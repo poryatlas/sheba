@@ -1881,6 +1881,7 @@ visibility = "public"
             {
                 "providers": {
                     "boundary": {
+                        "api": "openai-completions",
                         "apiKey": "BOUNDARY_FIXTURE_API_KEY",
                         "models": [
                             {"id": "seed", "baseUrl": f"{_BOUNDARY_ORIGIN}/v1"},
