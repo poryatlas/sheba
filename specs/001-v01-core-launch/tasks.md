@@ -17,9 +17,9 @@
 
 **Purpose**: Initialize Python 3.12+ stdlib-first package layout, pinned offline lockfile, linter/formatter config, and hermetic test harness.
 
-- [ ] T001 Create package skeleton (`src/sheba/__init__.py`, `src/sheba/__main__.py`, `src/sheba/hosts/__init__.py`) and `pyproject.toml` (Python `>=3.12`, zero runtime dependencies, `sheba` console script entrypoint, `ruff` & `pytest` dev dependencies) at repository root
-- [ ] T002 Generate pinned `uv.lock` via `uv lock` and verify offline dev environment reproducibility via `uv sync --frozen --offline --dev` at repository root (`uv.lock`)
-- [ ] T003 [P] Create shared hermetic test harness (isolated `HOME`/`XDG`, temporary Git repos & registered linked worktrees, fake host binaries, synthetic canary `auth.json`/keychain/`sessions/` files, reusable dual-layer CLI subprocess audit hook + `strace` assertion helper, local Pi fixture extension registering a unique RPC command, and local Codex fixture marketplace plugin providing an observable capability) in `tests/conftest.py`
+- [X] T001 Create package skeleton (`src/sheba/__init__.py`, `src/sheba/__main__.py`, `src/sheba/hosts/__init__.py`) and `pyproject.toml` (Python `>=3.12`, zero runtime dependencies, `sheba` console script entrypoint, `ruff` & `pytest` dev dependencies) at repository root
+- [X] T002 Generate pinned `uv.lock` via `uv lock` and verify offline dev environment reproducibility via `uv sync --frozen --offline --dev` at repository root (`uv.lock`)
+- [X] T003 [P] Create shared hermetic test harness (isolated `HOME`/`XDG`, temporary Git repos & registered linked worktrees, fake host binaries, synthetic canary `auth.json`/keychain/`sessions/` files, reusable dual-layer CLI subprocess audit hook + `strace` assertion helper, local Pi fixture extension registering a unique RPC command, and local Codex fixture marketplace plugin providing an observable capability) in `tests/conftest.py`
 
 ---
 
