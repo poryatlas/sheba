@@ -56,6 +56,50 @@ from sheba.types import (
 )
 
 _PINNED_VERSION = "0.85.1"
+# defaultModelPerProvider in the pinned model resolver.
+_DEFAULT_MODEL_PER_PROVIDER = {
+    "amazon-bedrock": "us.anthropic.claude-opus-4-6-v1",
+    "ant-ling": "Ring-2.6-1T",
+    "anthropic": "claude-opus-4-8",
+    "openai": "gpt-5.5",
+    "azure-openai-responses": "gpt-5.4",
+    "openai-codex": "gpt-5.5",
+    "radius": "auto",
+    "nvidia": "nvidia/nemotron-3-super-120b-a12b",
+    "deepseek": "deepseek-v4-pro",
+    "google": "gemini-3.1-pro-preview",
+    "google-vertex": "gemini-3.1-pro-preview",
+    "github-copilot": "gpt-5.4",
+    "openrouter": "moonshotai/kimi-k2.6",
+    "vercel-ai-gateway": "zai/glm-5.1",
+    "xai": "grok-4.6",
+    "groq": "openai/gpt-oss-120b",
+    "cerebras": "gpt-oss-120b",
+    "zai": "glm-5.3",
+    "zai-coding-cn": "glm-5.3",
+    "mistral": "devstral-medium-latest",
+    "minimax": "MiniMax-M2.7",
+    "minimax-cn": "MiniMax-M2.7",
+    "moonshotai": "kimi-k2.6",
+    "moonshotai-cn": "kimi-k2.6",
+    "huggingface": "moonshotai/Kimi-K2.6",
+    "fireworks": "accounts/fireworks/models/kimi-k2p6",
+    "together": "moonshotai/Kimi-K2.6",
+    "baseten": "zai-org/GLM-5.2",
+    "opencode": "kimi-k2.6",
+    "opencode-go": "kimi-k2.6",
+    "kimi-coding": "kimi-for-coding",
+    "cloudflare-workers-ai": "@cf/moonshotai/kimi-k2.6",
+    "cloudflare-ai-gateway": "workers-ai/@cf/moonshotai/kimi-k2.6",
+    "qwen-token-plan": "qwen3.7-max",
+    "qwen-token-plan-cn": "qwen3.7-max",
+    "qwen-token-plan-individual": "qwen3.8-max",
+    "xiaomi": "mimo-v2.5-pro",
+    "xiaomi-token-plan-cn": "mimo-v2.5-pro",
+    "xiaomi-token-plan-ams": "mimo-v2.5-pro",
+    "xiaomi-token-plan-sgp": "mimo-v2.5-pro",
+}
+_DATED_MODEL_ID = re.compile(r"-[0-9]{8}\Z")
 _PROJECT_DIR = ".pi"
 _PROJECT_SETTINGS = f"{_PROJECT_DIR}/settings.json"
 _SETTINGS_LOCK = "settings.json.lock"
@@ -216,6 +260,27 @@ def _model_name(model: dict[str, object]) -> str:
     return name.lower() if isinstance(name, str) else ""
 
 
+def _model_patterns(provider_id: str, pattern: str) -> Iterator[str]:
+    qualifier = f"{provider_id.lower()}/"
+    if pattern.lower().startswith(qualifier):
+        pattern = pattern[len(qualifier) :]
+    while True:
+        yield pattern
+        prefix, colon, suffix = pattern.rpartition(":")
+        if not colon or suffix not in VALID_PI_THINKING_LEVELS:
+            return
+        pattern = prefix
+
+
+def _partial_models(models: list[dict[str, object]], pattern: str) -> list[dict[str, object]]:
+    lower_pattern = pattern.lower()
+    return [
+        model
+        for model in models
+        if lower_pattern in str(model["id"]).lower() or lower_pattern in _model_name(model)
+    ]
+
+
 def _exact_model(
     provider_id: str, models: list[dict[str, object]], selected_model: str | None
 ) -> dict[str, object] | None:
@@ -224,19 +289,16 @@ def _exact_model(
 
     provider_id = provider_id.lower()
     qualifier = f"{provider_id}/"
-    pattern = selected_model
-    if pattern.lower().startswith(qualifier):
-        pattern = pattern[len(qualifier) :]
-    ids = [str(model["id"]).strip().lower() for model in models]
-    while pattern:
-        lower_pattern = pattern.lower()
-        candidate = lower_pattern.strip()
+    ids = [str(model["id"]).lower() for model in models]
+    for pattern in _model_patterns(provider_id, selected_model):
+        candidate = pattern.strip().lower()
         provider, _, bare_id = candidate.partition("/")
-        candidates = (
-            (bare_id.strip(), candidate)
-            if provider.strip() == provider_id and bare_id.strip()
-            else (candidate,)
-        )
+        candidates = []
+        if candidate.startswith(qualifier):
+            candidates.append(candidate.removeprefix(qualifier))
+        if provider.strip() == provider_id and bare_id.strip():
+            candidates.append(bare_id.strip())
+        candidates.append(candidate)
         for candidate_id in candidates:
             exact = [
                 model
@@ -246,16 +308,9 @@ def _exact_model(
             if exact:
                 return exact[0] if len(exact) == 1 else None
 
-        prefix, _, suffix = pattern.rpartition(":")
-        if suffix not in VALID_PI_THINKING_LEVELS:
-            break
         # Pi tries partial ID and name matches on the full pattern before stripping a suffix.
-        if any(
-            lower_pattern in str(model["id"]).lower() or lower_pattern in _model_name(model)
-            for model in models
-        ):
+        if _partial_models(models, pattern):
             break
-        pattern = prefix
     return None
 
 
@@ -263,6 +318,52 @@ def _endpoint_origin(value: object) -> str:
     if not isinstance(value, str):
         raise ValueError("expected a Pi endpoint URL")
     return normalize_origin(value)
+
+
+def _model_endpoint_urls(
+    provider_id: str,
+    route: dict[str, object],
+    models: list[dict[str, object]],
+    selected_model: str | None,
+) -> list[object]:
+    base_url = route.get("baseUrl")
+    if selected_model is None:
+        urls = [model.get("baseUrl", base_url) for model in models]
+        return [*urls, base_url] if "baseUrl" in route else urls
+    if not models:
+        return [base_url]
+
+    # Pi applies display-name overrides before it searches model names.
+    overrides = route.get("modelOverrides")
+    if isinstance(overrides, dict) and overrides:
+        models = models.copy()
+        for index, model in enumerate(models):
+            override = overrides.get(str(model["id"]))
+            if isinstance(override, dict) and isinstance(name := override.get("name"), str):
+                models[index] = {**model, "name": name}
+
+    exact = _exact_model(provider_id, models, selected_model)
+    if exact is not None:
+        return [exact.get("baseUrl", base_url)]
+
+    default_id = _DEFAULT_MODEL_PER_PROVIDER.get(provider_id)
+    for pattern in _model_patterns(provider_id, selected_model):
+        if matches := _partial_models(models, pattern):
+            aliases = [model for model in matches if not _DATED_MODEL_ID.search(str(model["id"]))]
+            matches = aliases or matches
+            break
+    else:
+        fallback = next((model for model in models if model["id"] == default_id), models[0])
+        # The native registry upserts duplicate IDs, so check every declaration of this ID.
+        matches = [model for model in models if model["id"] == fallback["id"]]
+
+    urls = [model.get("baseUrl", base_url) for model in matches]
+    if len(urls) > 1 and len({_normalize_endpoint(url) for url in urls}) > 1:
+        raise ValueError("ambiguous Pi model endpoint")
+    if default_id is not None or route.get("oauth") == "radius":
+        # Unlisted built-in models can still win partial matching or supply the fallback.
+        urls.append(base_url)
+    return urls
 
 
 def _check_pi_endpoint_lock(cwd: str, agent_dir: str, resolution: EffectiveResolution) -> None:
@@ -285,15 +386,7 @@ def _check_pi_endpoint_lock(cwd: str, agent_dir: str, resolution: EffectiveResol
             models = _route_models(route)
             if any("name" in model and not isinstance(model["name"], str) for model in models):
                 break
-            base_url = route.get("baseUrl")
-            exact = _exact_model(provider.id, models, selected_model)
-            if exact is not None:
-                urls = [exact.get("baseUrl", base_url)]
-            else:
-                # A partial match or a synthetic fallback can use any configured model URL.
-                urls = [model.get("baseUrl", base_url) for model in models]
-                if "baseUrl" in route:
-                    urls.append(base_url)
+            urls = _model_endpoint_urls(provider.id, route, models, selected_model)
             if not urls or any(
                 _endpoint_origin(url) not in provider.allowed_origins for url in urls
             ):
@@ -312,7 +405,7 @@ def _normalize_endpoint(value: object) -> str:
     return _endpoint_origin(value) + urlsplit(str(value)).path.rstrip("/")
 
 
-type _RegistrySignature = tuple[str, frozenset[tuple[str, str, str]]]
+type _RegistrySignature = tuple[str, tuple[tuple[str, str, str], ...]]
 
 
 def _registry_endpoints(
@@ -326,13 +419,15 @@ def _registry_endpoints(
         )
         exact = _exact_model(provider_id, models, selected_model)
         exact_url = None
-        model_entries = set()
+        model_entries = []
         for model in models:
             url = _normalize_endpoint(model["baseUrl"]) if "baseUrl" in model else base_url
-            model_entries.add((str(model["id"]).strip().lower(), _model_name(model).strip(), url))
+            name = model.get("name")
+            raw_name = name if isinstance(name, str) else ""
+            model_entries.append((str(model["id"]), raw_name, url))
             if model is exact:
                 exact_url = url
-        endpoints[provider_id] = (exact_url, (base_url, frozenset(model_entries)))
+        endpoints[provider_id] = (exact_url, (base_url, tuple(model_entries)))
     return endpoints
 
 
@@ -622,10 +717,7 @@ def _manifest_extension_files(
     files = []
     for path, info in candidates:
         if stat.S_ISDIR(info.st_mode):
-            discovered = _collect_auto_extension_entries(path)
-            if not discovered:
-                raise ValueError("Pi package extension directory has no verifiable entry files")
-            files.extend(discovered)
+            files.extend(_collect_auto_extension_entries(path))
         else:
             files.append((path, info))
     return files, has_literal
@@ -638,6 +730,25 @@ def _package_entry_files(directory: Path, entries: Sequence[object]) -> Iterator
             if not stat.S_ISREG(match[1].st_mode):
                 raise ValueError("Pi package entry point must be a regular file")
             yield match
+
+
+def _package_declared_entries(
+    directory: Path, package: dict[str, object] | None
+) -> list[_PackageEntry]:
+    entries: list[object] = list(_PACKAGE_INDEXES)
+    if package is not None:
+        entries.extend(package[key] for key in ("main", "module") if key in package)
+        exports = package.get("exports")
+        pending = [exports.get(".", exports) if isinstance(exports, dict) else exports]
+        while pending:
+            entry = pending.pop()
+            if isinstance(entry, dict):
+                pending.extend(entry.values())
+            elif isinstance(entry, list):
+                pending.extend(entry)
+            elif entry is not None:
+                entries.append(entry)
+    return list(_package_entry_files(directory, entries))
 
 
 def _scan_extension_children(directory: Path) -> Iterator[_PackageEntry]:
@@ -658,15 +769,15 @@ def _scan_extension_children(directory: Path) -> Iterator[_PackageEntry]:
 def _collect_auto_extension_entries(
     directory: Path, *, index_only: bool = False
 ) -> list[_PackageEntry]:
-    _, extensions = _read_package_manifest(directory)
+    package, extensions = _read_package_manifest(directory)
     files = []
     if extensions is not None:
         files, has_literal = _manifest_extension_files(directory, extensions)
-        if has_literal:
+        if has_literal and files:
             return files
-    indexes = list(_package_entry_files(directory, _EXTENSION_INDEXES))
-    if indexes or index_only:
-        return files + indexes
+    declared = _package_declared_entries(directory, package)
+    if declared or index_only:
+        return files + declared
     files.extend(_scan_extension_children(directory))
     return files
 
@@ -678,20 +789,7 @@ def _package_manifest_entries(directory: Path, info: os.stat_result) -> list[_Pa
         if extensions is not None:
             files, _ = _manifest_extension_files(directory, extensions)
         else:
-            entries: list[object] = list(_PACKAGE_INDEXES)
-            if package is not None:
-                entries.extend(package[key] for key in ("main", "module") if key in package)
-                exports = package.get("exports")
-                pending = [exports.get(".", exports) if isinstance(exports, dict) else exports]
-                while pending:
-                    entry = pending.pop()
-                    if isinstance(entry, dict):
-                        pending.extend(entry.values())
-                    elif isinstance(entry, list):
-                        pending.extend(entry)
-                    elif entry is not None:
-                        entries.append(entry)
-            files = list(_package_entry_files(directory, entries))
+            files = _package_declared_entries(directory, package)
             if (convention := _package_entry(directory, ("extensions",))) is not None:
                 path, convention_info = convention
                 if not stat.S_ISDIR(convention_info.st_mode):
@@ -1266,7 +1364,6 @@ class PiAdapter(HostAdapter):
             def stat_lock() -> os.stat_result:
                 return os.stat(_SETTINGS_LOCK, dir_fd=parent_fd, follow_symlinks=False)
 
-            lease_start_ns = time.monotonic_ns()
             lock_lost = False
 
             def lease_is_current() -> bool:
@@ -1288,6 +1385,7 @@ class PiAdapter(HostAdapter):
                         ) from None
                     created = None
                 else:
+                    lease_start_ns = time.monotonic_ns()
                     created = stat_lock()
 
                 lock_fd = os.open(
@@ -1304,6 +1402,7 @@ class PiAdapter(HostAdapter):
                     # Refresh only this inode while holding the flock, even if the name changes.
                     now_ns = time.time_ns()
                     os.utime(lock_fd, ns=(now_ns, now_ns))
+                    lease_start_ns = time.monotonic_ns()
                     adopted = os.fstat(lock_fd)
                     if (
                         adopted.st_mtime_ns == lock.st_mtime_ns
@@ -1330,7 +1429,7 @@ class PiAdapter(HostAdapter):
                 raise _write_window_unavailable() from None
 
             def check_active() -> None:
-                nonlocal lease_start_ns, lock, lock_lost
+                nonlocal lock_lost
                 try:
                     if not lease_is_current():
                         raise _write_window_unavailable()
@@ -1339,12 +1438,6 @@ class PiAdapter(HostAdapter):
                             raise _write_window_unavailable()
                     if not _same_lock(lock, stat_lock()) or not lease_is_current():
                         raise _write_window_unavailable()
-                    os.utime(lock_fd, None)
-                    refreshed = os.fstat(lock_fd)
-                    if not _same_lock(refreshed, stat_lock()) or not lease_is_current():
-                        raise _write_window_unavailable()
-                    lock = refreshed
-                    lease_start_ns = time.monotonic_ns()
                 except (ConflictOrDeniedError, OSError, PathError):
                     lock_lost = True
                     raise _write_window_unavailable() from None

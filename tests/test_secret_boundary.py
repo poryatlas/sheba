@@ -1121,6 +1121,67 @@ def test_pi_launch_checks_package_extension_directories(
         assert result.stdout == "pi handoff\n"
 
 
+def test_pi_launch_allows_manifest_glob_matching_an_empty_directory(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, configured_repo: Path
+) -> None:
+    package = configured_repo / "extension-package"
+    (package / "docs").mkdir(parents=True)
+    (package / "ext.js").write_text("export default function () {}\n", encoding="utf-8")
+    (package / "package.json").write_text(
+        json.dumps({"pi": {"extensions": ["./*"]}}), encoding="utf-8"
+    )
+
+    result = _launch_boundary_host(
+        audit_cli, boundary_env, configured_repo, "pi", "-e", package.name
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "pi handoff\n"
+
+
+@pytest.mark.parametrize(
+    "manifest",
+    [
+        pytest.param({"main": "./entry.js"}, id="main"),
+        pytest.param({"exports": {".": {"import": "./entry.js"}}}, id="root-exports"),
+        pytest.param({"exports": {"import": "./entry.js"}}, id="conditional-exports"),
+    ],
+)
+@pytest.mark.parametrize("escape", [False, True], ids=["valid-entry", "escaping-symlink"])
+def test_pi_launch_checks_nested_package_entry_points(
+    audit_cli: AuditCLI,
+    boundary_env: HermeticEnv,
+    canaries: CanaryFiles,
+    configured_repo: Path,
+    manifest: dict[str, object],
+    escape: bool,
+) -> None:
+    package = configured_repo / "extension-package"
+    nested = package / "extensions" / "subpkg"
+    nested.mkdir(parents=True)
+    (nested / "package.json").write_text(json.dumps(manifest), encoding="utf-8")
+    entry = nested / "entry.js"
+    if escape:
+        # A valid sibling must not mask an unsafe declared entry.
+        (nested.parent / "ext.js").write_text("export default function () {}\n", encoding="utf-8")
+        entry.symlink_to(canaries.pi_auth)
+    else:
+        entry.write_text("export default function () {}\n", encoding="utf-8")
+
+    result = _launch_boundary_host(
+        audit_cli, boundary_env, configured_repo, "pi", "-e", package.name
+    )
+
+    if escape:
+        assert result.returncode == 4, result.stderr
+        assert "Pi extension package entry points cannot be verified" in result.stderr
+        assert not result.stdout
+        _assert_host_not_executed(result, boundary_env, "pi")
+    else:
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == "pi handoff\n"
+
+
 def test_codex_app_server_rejects_disabled_private_plugin_in_public_config(
     audit_cli: AuditCLI, boundary_env: HermeticEnv, configured_repo: Path
 ) -> None:
@@ -1503,35 +1564,143 @@ def test_pi_launch_checks_model_routes_for_native_matches_and_unset_model(
     _assert_no_echo(result, blocked, str(native))
 
 
-def test_pi_launch_checks_first_fallback_model_endpoint(
-    audit_cli: AuditCLI, boundary_env: HermeticEnv, endpoint_locked_repo: Path
+@pytest.mark.parametrize(
+    ("pattern", "first_model", "second_model", "name_override", "expected_exit"),
+    [
+        pytest.param(
+            "sample", {"id": "sample "}, {"id": "sample-new"}, None, 2, id="trailing-space-in-id"
+        ),
+        pytest.param(
+            "sample:medium:high",
+            {"id": "alias", "name": "Sample model"},
+            {"id": "sample-20250929"},
+            None,
+            0,
+            id="recursive-thinking-suffixes-and-alias-tier",
+        ),
+        pytest.param(
+            "sample:high",
+            {"id": "sample:high-new"},
+            {"id": "sample"},
+            None,
+            0,
+            id="full-pattern-first",
+        ),
+        pytest.param(
+            "sample",
+            {"id": "unrelated-first"},
+            {"id": "unrelated-second"},
+            "Sample model",
+            2,
+            id="effective-display-name",
+        ),
+    ],
+)
+def test_pi_launch_checks_partial_models_in_the_winning_tier(
+    audit_cli: AuditCLI,
+    boundary_env: HermeticEnv,
+    endpoint_locked_repo: Path,
+    pattern: str,
+    first_model: dict[str, str],
+    second_model: dict[str, str],
+    name_override: str | None,
+    expected_exit: int,
 ) -> None:
     henv = boundary_env
     henv.write_global_config(
         _CONFIG_V1
-        + """
+        + f"""
 [models.boundary-model]
 provider = "boundary"
-remote_id = "unmatched-model"
+remote_id = {json.dumps(pattern)}
 visibility = "public"
 """
     )
-    # Pi 0.85.1 inherits the first model's baseUrl when the selected ID is unmatched.
+    allowed = f"{_BOUNDARY_ORIGIN}/v1"
     blocked = "https://unexpected.example.invalid/v1"
-    route = {
-        "baseUrl": f"{_BOUNDARY_ORIGIN}/v1",
-        "models": [{"id": "fallback-first", "baseUrl": blocked}],
+    route: dict[str, object] = {
+        "baseUrl": allowed,
+        "models": [
+            {**first_model, "baseUrl": allowed},
+            {**second_model, "baseUrl": blocked},
+        ],
     }
+    if name_override is not None:
+        route["modelOverrides"] = {second_model["id"]: {"name": name_override}}
     native = henv.pi_agent_dir / "models.json"
     native.write_text(json.dumps({"providers": {"boundary": route}}), encoding="utf-8")
 
     result = _launch_boundary_host(audit_cli, henv, endpoint_locked_repo, "pi")
 
-    assert result.returncode == 2, result.stderr
-    assert "endpoint" in result.stderr
+    assert result.returncode == expected_exit, result.stderr
+    if expected_exit == 0:
+        assert result.stdout == "pi handoff\n"
+    else:
+        assert "endpoint" in result.stderr
+        assert not result.stdout
+        _assert_host_not_executed(result, henv, "pi")
+    _assert_no_echo(result, blocked, str(native))
+
+
+@pytest.mark.parametrize(
+    ("provider_id", "second_id", "first_allowed", "expected_exit"),
+    [
+        pytest.param("boundary", "fallback-second", False, 2, id="blocked-first"),
+        pytest.param("boundary", "fallback-second", True, 0, id="allowed-first"),
+        pytest.param("openai", "gpt-5.5", True, 2, id="blocked-built-in-default"),
+        pytest.param("openai", "gpt-5.5", False, 0, id="allowed-built-in-default"),
+        pytest.param("openai", "fallback-second", True, 2, id="blocked-built-in-catalog"),
+    ],
+)
+def test_pi_launch_checks_fallback_model_endpoint(
+    audit_cli: AuditCLI,
+    boundary_env: HermeticEnv,
+    endpoint_locked_repo: Path,
+    provider_id: str,
+    second_id: str,
+    first_allowed: bool,
+    expected_exit: int,
+) -> None:
+    henv = boundary_env
+    if provider_id != "boundary":
+        machine = henv.sheba_config_dir / "host.toml"
+        henv.write_host_toml(
+            machine.read_text(encoding="utf-8").replace(
+                "[providers.boundary]", f"[providers.{provider_id}]"
+            )
+        )
+    henv.write_global_config(
+        _CONFIG_V1
+        + f"""
+[models.boundary-model]
+provider = "{provider_id}"
+remote_id = "unmatched-model"
+visibility = "public"
+"""
+    )
+    allowed = f"{_BOUNDARY_ORIGIN}/v1"
+    blocked = "https://unexpected.example.invalid/v1"
+    first, second = (allowed, blocked) if first_allowed else (blocked, allowed)
+    route = {
+        "baseUrl": allowed if second_id == "gpt-5.5" else second,
+        "models": [
+            {"id": "fallback-first", "baseUrl": first},
+            {"id": second_id, "baseUrl": second},
+        ],
+    }
+    native = henv.pi_agent_dir / "models.json"
+    native.write_text(json.dumps({"providers": {provider_id: route}}), encoding="utf-8")
+
+    result = _launch_boundary_host(audit_cli, henv, endpoint_locked_repo, "pi")
+
     assert any(event.resolved_path == str(native) for event in result.audit_events)
-    assert not result.stdout
-    _assert_host_not_executed(result, henv, "pi")
+    assert result.returncode == expected_exit, result.stderr
+    if expected_exit == 0:
+        assert result.stdout == "pi handoff\n"
+    else:
+        assert "endpoint" in result.stderr
+        assert not result.stdout
+        _assert_host_not_executed(result, henv, "pi")
     _assert_no_echo(result, blocked, str(native))
 
 

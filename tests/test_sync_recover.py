@@ -848,7 +848,23 @@ def test_multi_instance_provider_endpoint_mismatch_blocks_sync(
     _assert_committed(work, _settings(_NEW))
 
 
-def test_multi_instance_swapped_model_endpoints_block_sync(work: _Workspace, cli: CLI) -> None:
+@pytest.mark.parametrize(
+    ("primary_ids", "secondary_ids", "swap_urls"),
+    [
+        pytest.param(("alpha-1", "alpha-2"), ("alpha-1", "alpha-2"), True, id="swapped-endpoints"),
+        pytest.param(
+            ("alpha-1", "alpha-2"), ("alpha-2", "alpha-1"), True, id="reversed-model-order"
+        ),
+        pytest.param(("Alpha", "alpha"), ("alpha", "Alpha"), False, id="case-distinct-ids"),
+    ],
+)
+def test_multi_instance_model_resolution_mismatch_blocks_sync(
+    work: _Workspace,
+    cli: CLI,
+    primary_ids: tuple[str, str],
+    secondary_ids: tuple[str, str],
+    swap_urls: bool,
+) -> None:
     work.env.write_global_config(
         _PUBLIC_CONFIG
         + f"""
@@ -862,18 +878,18 @@ visibility = "public"
     work.seed_owned()
     project_models = work.target.with_name("models.json")
     agent_models = work.env.pi_agent_dir / "models.json"
-    other_url = "https://other.sync-fixture.invalid/v1"
-    for path, first, second in (
-        (project_models, _PUBLIC_URL, other_url),
-        (agent_models, other_url, _PUBLIC_URL),
+    endpoints = (_PUBLIC_URL, "https://other.sync-fixture.invalid/v1")
+    for path, model_ids, urls in (
+        (project_models, primary_ids, endpoints),
+        (agent_models, secondary_ids, endpoints[::-1] if swap_urls else endpoints),
     ):
         route = {
             "baseUrl": _PUBLIC_URL,
             "api": "openai-completions",
             "apiKey": _CRED_REFS[0],
             "models": [
-                {"id": "alpha-1", "name": "alpha-1", "baseUrl": first},
-                {"id": "alpha-2", "name": "alpha-2", "baseUrl": second},
+                {"id": model_id, "name": model_id, "baseUrl": url}
+                for model_id, url in zip(model_ids, urls, strict=True)
             ],
         }
         path.write_bytes(_json_bytes({"providers": {_PROVIDER: route}}))
@@ -1384,8 +1400,18 @@ def test_recover_with_production_pi_lock(
         assert not _temp_path(work, entry, _TXID).exists()
 
 
+@pytest.mark.parametrize(
+    ("active_offset_ns", "expired_offset_ns"),
+    [
+        pytest.param(0, 5_000_000_000, id="at-deadline"),
+        pytest.param(2_700_000_000, 5_400_000_000, id="checked-before-deadline"),
+    ],
+)
 def test_expired_pi_write_window_preserves_native_lock(
-    work: _Workspace, monkeypatch: pytest.MonkeyPatch
+    work: _Workspace,
+    monkeypatch: pytest.MonkeyPatch,
+    active_offset_ns: int,
+    expired_offset_ns: int,
 ) -> None:
     adapter = PiAdapter()
     monkeypatch.setattr(adapter, "verify_write_window", lambda *_args: True)
@@ -1399,9 +1425,10 @@ def test_expired_pi_write_window_preserves_native_lock(
         patch.object(pi_host.os, "rmdir", wraps=os.rmdir) as rmdir,
         adapter.acquire_write_window(str(work.repo), _A, work.env.env),
     ):
+        acquired = native_lock.stat()
+        now_ns += active_offset_ns
         adapter.require_active_write_window()
-        lock_identity = _identity(native_lock.stat())
-        now_ns += 5_000_000_001
+        now_ns += expired_offset_ns - active_offset_ns
         with pytest.raises(ConflictOrDeniedError) as denied:
             adapter.require_active_write_window()
 
@@ -1409,7 +1436,9 @@ def test_expired_pi_write_window_preserves_native_lock(
     assert denied.value.exit_code == 4
     rmdir.assert_not_called()
     assert native_lock.is_dir()
-    assert _identity(native_lock.stat()) == lock_identity
+    preserved = native_lock.stat()
+    assert os.path.samestat(acquired, preserved)
+    assert preserved.st_mtime_ns == acquired.st_mtime_ns
 
 
 @pytest.mark.parametrize("command", ["sync", "recover"])
