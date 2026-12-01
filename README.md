@@ -22,7 +22,7 @@
 
 ---
 
-> **Status**: Pre-code specification and repository guardrails phase (`v0.1` has not shipped yet). CLI examples below preview the planned Day-1 workflow.
+> **Status**: `v0.1` core launch implementation has passed the Launch Release Gate (pinned **Pi `0.85.1`** and **Codex `0.172.0`** launch/plugin projection, `sheba export-bin` launchers, and dual-layer zero-secret-open auditing). Capability-gated native-file sync (`claim`/`release`/`sync`/`recover`) is currently admitted **only** for pinned **`pi@0.85.1` `.pi/settings.json`**; unverified host versions and all other native targets (including Codex `config.toml` and Pi `models.json`) remain read-only/preview-only, and `dsh`/`agy` remain planned for `v0.2`.
 
 ## What Sheba Solves
 
@@ -46,7 +46,7 @@ Sheba provides one clean, offline-first control plane without patching upstream 
 | **Machine-Local** | `$XDG_CONFIG_HOME/sheba/host.toml` (`0600`) | Never | Host binary paths, private endpoints, credential `env_var` names, visibility overrides, copy-safe clone `grants`, private per-clone overrides, mux/review-plugin settings. |
 | **Project** | `<worktree>/sheba.toml` | Yes | Repo default model/profile IDs, enabled/disabled plugins/skills/MCPs/rules, repo-local relative assets (untrusted input; cannot escalate visibility). |
 
-## Day-1 Workflow Preview (`v0.1`)
+## Day-1 Workflow (`v0.1`)
 
 ```sh
 # 1. Zero-config read-only check / readiness summary (zero writes, zero lock files)
