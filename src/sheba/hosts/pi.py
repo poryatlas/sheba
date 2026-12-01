@@ -255,6 +255,58 @@ def _route_models(route: dict[str, object]) -> list[dict[str, object]]:
     return models
 
 
+def _model_name_overrides(route: dict[str, object]) -> dict[str, str]:
+    overrides = route.get("modelOverrides")
+    names = {}
+    if isinstance(overrides, dict):
+        for model_id, override in overrides.items():
+            if isinstance(override, dict) and "name" in override:
+                name = override["name"]
+                if not isinstance(name, str):
+                    raise ValueError("expected a Pi model override name")
+                names[str(model_id)] = name
+    return names
+
+
+def _compose_route_models(
+    route: dict[str, object], raw_models: list[dict[str, object]]
+) -> list[dict[str, object]]:
+    composed: list[dict[str, object]] = []
+    names = _model_name_overrides(route)
+    for definition in raw_models:
+        model_id = definition["id"]
+        existing_index = next(
+            (i for i, model in enumerate(composed) if model["id"] == model_id), -1
+        )
+        candidate_api = definition.get("api")
+        if not isinstance(candidate_api, str):
+            candidate_api = route.get("api")
+
+        defaults = composed[existing_index] if existing_index >= 0 else None
+        if defaults is None and isinstance(candidate_api, str):
+            defaults = next((model for model in composed if model["api"] == candidate_api), None)
+        if defaults is None:
+            defaults = next(
+                (model for model in composed if model["api"] == "openai-completions"),
+                composed[0] if composed else {},
+            )
+
+        name = definition.get("name", model_id)
+        if not isinstance(name, str):
+            raise ValueError("expected a Pi model name")
+        entry = {
+            "id": model_id,
+            "name": names.get(str(model_id), name),
+            "api": definition.get("api", route.get("api", defaults.get("api"))),
+            "baseUrl": definition.get("baseUrl", route.get("baseUrl", defaults.get("baseUrl"))),
+        }
+        if existing_index >= 0:
+            composed[existing_index] = entry
+        else:
+            composed.append(entry)
+    return composed
+
+
 def _model_name(model: dict[str, object]) -> str:
     name = model.get("name")
     return name.lower() if isinstance(name, str) else ""
@@ -327,41 +379,32 @@ def _model_endpoint_urls(
     selected_model: str | None,
 ) -> list[object]:
     base_url = route.get("baseUrl")
+    composed = _compose_route_models(route, models)
     if selected_model is None:
-        urls = [model.get("baseUrl", base_url) for model in models]
+        urls = [model["baseUrl"] for model in composed]
         return [*urls, base_url] if "baseUrl" in route else urls
-    if not models:
+    if not composed:
         return [base_url]
 
-    # Pi applies display-name overrides before it searches model names.
-    overrides = route.get("modelOverrides")
-    if isinstance(overrides, dict) and overrides:
-        models = models.copy()
-        for index, model in enumerate(models):
-            override = overrides.get(str(model["id"]))
-            if isinstance(override, dict) and isinstance(name := override.get("name"), str):
-                models[index] = {**model, "name": name}
-
-    exact = _exact_model(provider_id, models, selected_model)
+    exact = _exact_model(provider_id, composed, selected_model)
     if exact is not None:
-        return [exact.get("baseUrl", base_url)]
+        return [exact["baseUrl"]]
 
     default_id = _DEFAULT_MODEL_PER_PROVIDER.get(provider_id)
+    radius = route.get("oauth") == "radius"
     for pattern in _model_patterns(provider_id, selected_model):
-        if matches := _partial_models(models, pattern):
+        if matches := _partial_models(composed, pattern):
             aliases = [model for model in matches if not _DATED_MODEL_ID.search(str(model["id"]))]
-            matches = aliases or matches
-            break
-    else:
-        fallback = next((model for model in models if model["id"] == default_id), models[0])
-        # The native registry upserts duplicate IDs, so check every declaration of this ID.
-        matches = [model for model in models if model["id"] == fallback["id"]]
+            urls = [model["baseUrl"] for model in aliases or matches]
+            if radius or default_id is not None:
+                # Unlisted built-in models can also match the pattern.
+                urls.append(base_url)
+            return urls
 
-    urls = [model.get("baseUrl", base_url) for model in matches]
-    if len(urls) > 1 and len({_normalize_endpoint(url) for url in urls}) > 1:
-        raise ValueError("ambiguous Pi model endpoint")
-    if default_id is not None or route.get("oauth") == "radius":
-        # Unlisted built-in models can still win partial matching or supply the fallback.
+    fallback = next((model for model in composed if model["id"] == default_id), composed[0])
+    urls = [fallback["baseUrl"]]
+    if radius or default_id is not None:
+        # Unlisted built-in catalog models match before fallback and inherit route.baseUrl.
         urls.append(base_url)
     return urls
 
@@ -384,8 +427,6 @@ def _check_pi_endpoint_lock(cwd: str, agent_dir: str, resolution: EffectiveResol
                 continue
             route = providers[provider.id]
             models = _route_models(route)
-            if any("name" in model and not isinstance(model["name"], str) for model in models):
-                break
             urls = _model_endpoint_urls(provider.id, route, models, selected_model)
             if not urls or any(
                 _endpoint_origin(url) not in provider.allowed_origins for url in urls
@@ -405,7 +446,7 @@ def _normalize_endpoint(value: object) -> str:
     return _endpoint_origin(value) + urlsplit(str(value)).path.rstrip("/")
 
 
-type _RegistrySignature = tuple[str, tuple[tuple[str, str, str], ...]]
+type _RegistrySignature = tuple[str, tuple[tuple[str, str, str], ...], tuple[tuple[str, str], ...]]
 
 
 def _registry_endpoints(
@@ -413,7 +454,10 @@ def _registry_endpoints(
 ) -> dict[str, tuple[str | None, _RegistrySignature]]:
     endpoints = {}
     for provider_id, route in _registry_providers(registry).items():
-        models = _route_models(route)
+        raw_models = _route_models(route)
+        if any("baseUrl" in model and model["baseUrl"] is None for model in raw_models):
+            raise ValueError("expected a Pi endpoint URL")
+        models = _compose_route_models(route, raw_models)
         base_url = (
             _normalize_endpoint(route["baseUrl"]) if "baseUrl" in route else "<native-default>"
         )
@@ -421,13 +465,13 @@ def _registry_endpoints(
         exact_url = None
         model_entries = []
         for model in models:
-            url = _normalize_endpoint(model["baseUrl"]) if "baseUrl" in model else base_url
-            name = model.get("name")
-            raw_name = name if isinstance(name, str) else ""
-            model_entries.append((str(model["id"]), raw_name, url))
+            model_url = model["baseUrl"]
+            url = base_url if model_url is None else _normalize_endpoint(model_url)
+            model_entries.append((str(model["id"]), str(model["name"]), url))
             if model is exact:
                 exact_url = url
-        endpoints[provider_id] = (exact_url, (base_url, tuple(model_entries)))
+        override_names = tuple(_model_name_overrides(route).items())
+        endpoints[provider_id] = (exact_url, (base_url, tuple(model_entries), override_names))
     return endpoints
 
 
@@ -751,6 +795,10 @@ def _package_declared_entries(
     return list(_package_entry_files(directory, entries))
 
 
+def _has_extension_index(directory: Path, files: list[_PackageEntry]) -> bool:
+    return any(path.parent == directory and path.name in _EXTENSION_INDEXES for path, _ in files)
+
+
 def _scan_extension_children(directory: Path) -> Iterator[_PackageEntry]:
     with _directory_fd(directory) as directory_fd, os.scandir(directory_fd) as entries:
         for entry in entries:
@@ -775,10 +823,9 @@ def _collect_auto_extension_entries(
         files, has_literal = _manifest_extension_files(directory, extensions)
         if has_literal and files:
             return files
-    declared = _package_declared_entries(directory, package)
-    if declared or index_only:
-        return files + declared
-    files.extend(_scan_extension_children(directory))
+    files.extend(_package_declared_entries(directory, package))
+    if not index_only and not _has_extension_index(directory, files):
+        files.extend(_scan_extension_children(directory))
     return files
 
 
@@ -795,7 +842,7 @@ def _package_manifest_entries(directory: Path, info: os.stat_result) -> list[_Pa
                 if not stat.S_ISDIR(convention_info.st_mode):
                     raise ValueError("Pi package extensions path must be a directory")
                 files.extend(_collect_auto_extension_entries(path))
-            if package is None:
+            if not _has_extension_index(directory, files):
                 files.extend(_scan_extension_children(directory))
 
         if not files:

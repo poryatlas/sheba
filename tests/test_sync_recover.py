@@ -908,6 +908,43 @@ visibility = "public"
     _assert_committed(work, _settings("alpha"))
 
 
+def test_multi_instance_display_name_override_mismatch_blocks_sync(
+    work: _Workspace, cli: CLI
+) -> None:
+    work.env.write_global_config(
+        _PUBLIC_CONFIG
+        + f"""
+[models.pick-me]
+remote_id = "pick-me"
+provider = "{_PROVIDER}"
+visibility = "public"
+"""
+    )
+    work.select("pick-me")
+    work.seed_owned()
+    primary, secondary = _affected_models(work)
+    registry = json.loads(primary.read_bytes())
+    route = registry["providers"][_PROVIDER]
+    route["models"][0]["baseUrl"] = f"{_PUBLIC_URL}/one"
+    route["models"][1]["baseUrl"] = f"{_PUBLIC_URL}/two"
+    for path, model_id in ((primary, _OLD), (secondary, _NEW)):
+        route["modelOverrides"] = {model_id: {"name": "pick-me"}}
+        path.write_bytes(_json_bytes(registry))
+    before = work.snapshot()
+    models_before = (_fingerprint(primary), _fingerprint(secondary))
+
+    result = cli("sync", "--yes", "--json")
+
+    _assert_exit(result, 4)
+    assert json.loads(result.stderr)["error"]["code"] == "multi_instance_models_mismatch"
+    assert work.snapshot() == before
+    assert (_fingerprint(primary), _fingerprint(secondary)) == models_before
+
+    secondary.write_bytes(primary.read_bytes())
+    _assert_exit(cli("sync", "--yes"), 0)
+    _assert_committed(work, _settings("pick-me"))
+
+
 @pytest.mark.parametrize("command", ["sync", "recover"])
 def test_single_pi_registry_allows_model_endpoint_override(
     work: _Workspace, cli: CLI, command: str
