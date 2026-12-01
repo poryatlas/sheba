@@ -6,6 +6,7 @@ import json
 import os
 import re
 import tomllib
+from collections.abc import Iterable
 from pathlib import Path
 
 from sheba.config import normalize_origin
@@ -315,6 +316,21 @@ def _default_codex_home(env: dict[str, str]) -> str:
     return os.path.join(env.get("HOME") or os.path.expanduser("~"), ".codex")
 
 
+def _uses_private_instance_root(instances: Iterable[HostInstance], *roots: str) -> bool:
+    private_roots = [
+        instance.root_dir
+        for instance in instances
+        if instance.host is HostId.CODEX and instance.visibility is not Visibility.PUBLIC
+    ]
+    if not private_roots:
+        return False
+    try:
+        canonical = {os.path.realpath(root) for root in roots}
+        return any(os.path.realpath(root) in canonical for root in private_roots)
+    except (OSError, ValueError):
+        return True
+
+
 def _directories_overlap(first: str, second: str) -> bool:
     first_path = Path(os.path.realpath(first))
     second_path = Path(os.path.realpath(second))
@@ -512,22 +528,12 @@ class CodexAdapter(HostAdapter):
         else:
             codex_home = env.get("CODEX_HOME") or _default_codex_home(env)
         codex_home = os.path.join(cwd, codex_home)
-        if authorized_instance is None and loaded_config is not None:
-            private_roots = [
-                instance.root_dir
-                for instance in loaded_config.instances.values()
-                if instance.host is self.host_id and instance.visibility is not Visibility.PUBLIC
-            ]
-            if private_roots:
-                try:
-                    canonical = os.path.realpath(codex_home)
-                    unverified = any(canonical == os.path.realpath(root) for root in private_roots)
-                except (OSError, ValueError):
-                    unverified = True
-                if unverified:
-                    return NativeObservation(
-                        host_binary_status="unverified" if binary_found else "missing"
-                    )
+        if (
+            authorized_instance is None
+            and loaded_config is not None
+            and _uses_private_instance_root(loaded_config.instances.values(), codex_home)
+        ):
+            return NativeObservation(host_binary_status="unverified" if binary_found else "missing")
         config: dict[str, object] = {}
         source = None
         blockers: tuple[str, ...] = ()
@@ -748,11 +754,21 @@ class CodexAdapter(HostAdapter):
                 codex_home = instance.root_dir
             elif host is not None and host.codex_home is not None:
                 codex_home = host.codex_home
+            default_home = _default_codex_home(env)
+            cwd = parsed_args.effective_cwd
+            native_home = os.path.join(cwd, codex_home or default_home)
+            if instance is None and loaded_config is not None:
+                ambient = os.path.join(cwd, env.get("CODEX_HOME") or default_home)
+                if _uses_private_instance_root(
+                    loaded_config.instances.values(), ambient, native_home
+                ):
+                    raise ConflictOrDeniedError(
+                        "ambient native root belongs to an unauthorized private instance",
+                        code="private_instance_denied",
+                    )
 
         _check_endpoint_overrides(parsed_args.cli_config_overrides, resolution)
         if not reused:
-            home = codex_home or _default_codex_home(env)
-            native_home = os.path.join(parsed_args.effective_cwd, home)
             if provider is not None and provider.allowed_origins:
                 native_config = _read_launch_config(native_home, reused=False)
             else:

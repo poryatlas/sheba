@@ -1077,6 +1077,50 @@ enabled_by_default = false
     _assert_host_not_executed(result, henv, "pi")
 
 
+@pytest.mark.parametrize(
+    ("declared_extensions", "escape"),
+    [
+        pytest.param(False, True, id="convention-symlink"),
+        pytest.param(True, False, id="manifest-directory"),
+        pytest.param(True, True, id="manifest-directory-symlink"),
+    ],
+)
+def test_pi_launch_checks_package_extension_directories(
+    audit_cli: AuditCLI,
+    boundary_env: HermeticEnv,
+    canaries: CanaryFiles,
+    configured_repo: Path,
+    declared_extensions: bool,
+    escape: bool,
+) -> None:
+    package = configured_repo / "extension-package"
+    extensions = package / "extensions"
+    extensions.mkdir(parents=True)
+    if declared_extensions:
+        (package / "package.json").write_text(
+            json.dumps({"pi": {"extensions": ["./extensions"]}}), encoding="utf-8"
+        )
+    else:
+        (package / "index.js").write_text("export default function () {}\n", encoding="utf-8")
+    if escape:
+        name = "evil.js" if declared_extensions else "widget.js"
+        (extensions / name).symlink_to(canaries.pi_auth)
+    else:
+        (extensions / "widget.js").write_text("export default function () {}\n", encoding="utf-8")
+
+    result = _launch_boundary_host(
+        audit_cli, boundary_env, configured_repo, "pi", "-e", package.name
+    )
+
+    if escape:
+        assert result.returncode == 4, result.stderr
+        assert not result.stdout
+        _assert_host_not_executed(result, boundary_env, "pi")
+    else:
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == "pi handoff\n"
+
+
 def test_codex_app_server_rejects_disabled_private_plugin_in_public_config(
     audit_cli: AuditCLI, boundary_env: HermeticEnv, configured_repo: Path
 ) -> None:
@@ -1312,6 +1356,61 @@ visibility = "public"
     return configured_repo
 
 
+@pytest.mark.parametrize("host", ["pi", "codex"])
+def test_standalone_launch_rejects_private_ambient_root_before_reading_config(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, configured_repo: Path, host: str
+) -> None:
+    henv = boundary_env
+    endpoint = f"{_BOUNDARY_ORIGIN}/v1"
+    if host == "pi":
+        root = Path(henv.env["PI_CODING_AGENT_DIR"])
+        registry = root / "models.json"
+        settings = root / "settings.json"
+        registry.write_text(
+            json.dumps({"providers": {"boundary": {"baseUrl": endpoint}}}), encoding="utf-8"
+        )
+        settings.write_text(
+            json.dumps({"defaultProvider": "boundary", "defaultModel": "boundary-v1"}),
+            encoding="utf-8",
+        )
+        native_paths = (registry, settings)
+    else:
+        root = Path(henv.env["CODEX_HOME"])
+        config = root / "config.toml"
+        config.write_text(
+            'model_provider = "boundary"\nmodel = "boundary-v1"\n'
+            f"\n[model_providers.boundary]\nbase_url = {json.dumps(endpoint)}\n",
+            encoding="utf-8",
+        )
+        native_paths = (config,)
+    # Let the environment select the root without a host-level root override.
+    henv.write_host_toml(
+        _CONFIG_V1
+        + f"""
+[providers.boundary]
+protocol = "openai-compatible"
+auth_kind = "none"
+base_url = "{endpoint}"
+allowed_origins = ["{_BOUNDARY_ORIGIN}"]
+visibility = "public"
+
+[hosts.{host}.instances.private]
+root_dir = {json.dumps(str(root))}
+visibility = "granted-projects"
+"""
+    )
+
+    result = _launch_boundary_host(
+        audit_cli, henv, configured_repo, host, forbidden_paths=native_paths
+    )
+
+    assert result.returncode == 4, result.stderr
+    assert not result.stdout
+    _assert_host_not_executed(result, henv, host)
+    if not result.strace_available:
+        pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
+
+
 @pytest.mark.parametrize("drift", [False, True], ids=["allowed", "outside-allowed-origins"])
 @pytest.mark.parametrize(
     ("host", "model_override"),
@@ -1395,6 +1494,38 @@ def test_pi_launch_checks_model_routes_for_native_matches_and_unset_model(
     native.write_text(json.dumps({"providers": {"boundary": route}}), encoding="utf-8")
 
     result = _launch_boundary_host(audit_cli, henv, endpoint_locked_repo, "pi", *args)
+
+    assert result.returncode == 2, result.stderr
+    assert "endpoint" in result.stderr
+    assert any(event.resolved_path == str(native) for event in result.audit_events)
+    assert not result.stdout
+    _assert_host_not_executed(result, henv, "pi")
+    _assert_no_echo(result, blocked, str(native))
+
+
+def test_pi_launch_checks_first_fallback_model_endpoint(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, endpoint_locked_repo: Path
+) -> None:
+    henv = boundary_env
+    henv.write_global_config(
+        _CONFIG_V1
+        + """
+[models.boundary-model]
+provider = "boundary"
+remote_id = "unmatched-model"
+visibility = "public"
+"""
+    )
+    # Pi 0.85.1 inherits the first model's baseUrl when the selected ID is unmatched.
+    blocked = "https://unexpected.example.invalid/v1"
+    route = {
+        "baseUrl": f"{_BOUNDARY_ORIGIN}/v1",
+        "models": [{"id": "fallback-first", "baseUrl": blocked}],
+    }
+    native = henv.pi_agent_dir / "models.json"
+    native.write_text(json.dumps({"providers": {"boundary": route}}), encoding="utf-8")
+
+    result = _launch_boundary_host(audit_cli, henv, endpoint_locked_repo, "pi")
 
     assert result.returncode == 2, result.stderr
     assert "endpoint" in result.stderr

@@ -35,12 +35,14 @@ from conftest import (
 from sheba.cli import main
 from sheba.config import load_config
 from sheba.hosts import clear_adapters, list_adapters, register_adapter
+from sheba.hosts import pi as pi_host
 from sheba.hosts.base import ManagedFieldSpec, NativeAuthFieldSpec, NativeObservation
 from sheba.hosts.pi import PiAdapter
 from sheba.policy import resolve_effective
 from sheba.state import json_value_type, load_ledger_readonly
 from sheba.types import (
     CapabilityState,
+    ConflictOrDeniedError,
     FieldBaseline,
     HostAdapterCapability,
     LedgerTarget,
@@ -846,6 +848,50 @@ def test_multi_instance_provider_endpoint_mismatch_blocks_sync(
     _assert_committed(work, _settings(_NEW))
 
 
+def test_multi_instance_swapped_model_endpoints_block_sync(work: _Workspace, cli: CLI) -> None:
+    work.env.write_global_config(
+        _PUBLIC_CONFIG
+        + f"""
+[models.alpha]
+remote_id = "alpha"
+provider = "{_PROVIDER}"
+visibility = "public"
+"""
+    )
+    work.select("alpha")
+    work.seed_owned()
+    project_models = work.target.with_name("models.json")
+    agent_models = work.env.pi_agent_dir / "models.json"
+    other_url = "https://other.sync-fixture.invalid/v1"
+    for path, first, second in (
+        (project_models, _PUBLIC_URL, other_url),
+        (agent_models, other_url, _PUBLIC_URL),
+    ):
+        route = {
+            "baseUrl": _PUBLIC_URL,
+            "api": "openai-completions",
+            "apiKey": _CRED_REFS[0],
+            "models": [
+                {"id": "alpha-1", "name": "alpha-1", "baseUrl": first},
+                {"id": "alpha-2", "name": "alpha-2", "baseUrl": second},
+            ],
+        }
+        path.write_bytes(_json_bytes({"providers": {_PROVIDER: route}}))
+    before = work.snapshot()
+    agent_before = _fingerprint(agent_models)
+
+    result = cli("sync", "--yes", "--json")
+
+    _assert_exit(result, 4)
+    assert json.loads(result.stderr)["error"]["code"] == "multi_instance_models_mismatch"
+    assert work.snapshot() == before
+    assert _fingerprint(agent_models) == agent_before
+
+    agent_models.write_bytes(project_models.read_bytes())
+    _assert_exit(cli("sync", "--yes"), 0)
+    _assert_committed(work, _settings("alpha"))
+
+
 @pytest.mark.parametrize("command", ["sync", "recover"])
 def test_single_pi_registry_allows_model_endpoint_override(
     work: _Workspace, cli: CLI, command: str
@@ -1336,6 +1382,34 @@ def test_recover_with_production_pi_lock(
         assert _fingerprint(work.target) == before[work.target]
         assert not native_lock.exists()
         assert not _temp_path(work, entry, _TXID).exists()
+
+
+def test_expired_pi_write_window_preserves_native_lock(
+    work: _Workspace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter = PiAdapter()
+    monkeypatch.setattr(adapter, "verify_write_window", lambda *_args: True)
+    now_ns = time.monotonic_ns()
+    monkeypatch.setattr(
+        pi_host, "time", SimpleNamespace(monotonic_ns=lambda: now_ns, time_ns=time.time_ns)
+    )
+    native_lock = work.target.with_name("settings.json.lock")
+
+    with (
+        patch.object(pi_host.os, "rmdir", wraps=os.rmdir) as rmdir,
+        adapter.acquire_write_window(str(work.repo), _A, work.env.env),
+    ):
+        adapter.require_active_write_window()
+        lock_identity = _identity(native_lock.stat())
+        now_ns += 5_000_000_001
+        with pytest.raises(ConflictOrDeniedError) as denied:
+            adapter.require_active_write_window()
+
+    assert denied.value.code == "write_window_unavailable"
+    assert denied.value.exit_code == 4
+    rmdir.assert_not_called()
+    assert native_lock.is_dir()
+    assert _identity(native_lock.stat()) == lock_identity
 
 
 @pytest.mark.parametrize("command", ["sync", "recover"])

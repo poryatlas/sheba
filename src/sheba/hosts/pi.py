@@ -8,7 +8,7 @@ import os
 import re
 import stat
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from fnmatch import fnmatchcase
@@ -30,11 +30,13 @@ from sheba.safeio import (
     _directory_fd,
     find_executable_in_path,
     is_protected_segment,
+    reject_protected_path,
     safe_read_bytes,
     safe_read_text,
     sha256_bytes,
 )
 from sheba.types import (
+    VALID_PI_THINKING_LEVELS,
     CapabilityState,
     ConflictOrDeniedError,
     EffectiveResolution,
@@ -58,6 +60,7 @@ _PROJECT_DIR = ".pi"
 _PROJECT_SETTINGS = f"{_PROJECT_DIR}/settings.json"
 _SETTINGS_LOCK = "settings.json.lock"
 _LOCK_STALE_NS = 10_000_000_000  # Pi 0.85.1 uses proper-lockfile's ten-second default.
+_LEASE_BUDGET_NS = _LOCK_STALE_NS // 2
 _ACTIVE_WINDOW_CHECK: ContextVar[Callable[[], None] | None] = ContextVar(
     "pi_settings_write_window", default=None
 )
@@ -107,6 +110,7 @@ _NO_EXTENSIONS = ("--no-extensions", "-ne")
 _PROJECT_TRUST_FLAGS = {"--approve": True, "-a": True, "--no-approve": False, "-na": False}
 _EXTENSION_SUFFIXES = (".ts", ".js")
 _EXTENSION_INDEXES = ("index.ts", "index.js")
+_PACKAGE_INDEXES = (*_EXTENSION_INDEXES, "index.mjs")
 _SECRET_LABEL_PREFIXES = (
     "aiza",
     "akia",
@@ -200,56 +204,59 @@ def _registry_providers(registry: dict[str, object]) -> dict[str, dict[str, obje
 def _route_models(route: dict[str, object]) -> list[dict[str, object]]:
     models = route.get("models", [])
     if not isinstance(models, list) or any(
-        not isinstance(model, dict)
-        or not isinstance(model.get("id"), str)
-        or not model["id"]
-        or ("name" in model and not isinstance(model["name"], str))
+        not isinstance(model, dict) or not isinstance(model.get("id"), str) or not model["id"]
         for model in models
     ):
         raise ValueError("expected a Pi models array with model IDs")
     return models
 
 
-def _model_pattern_matches(reference: str, pattern: str) -> bool:
-    return (
-        reference == pattern
-        or (any(char in pattern for char in "*?[") and fnmatchcase(reference, pattern))
-        or (any(char in reference for char in "*?[") and fnmatchcase(pattern, reference))
-    )
+def _model_name(model: dict[str, object]) -> str:
+    name = model.get("name")
+    return name.lower() if isinstance(name, str) else ""
 
 
-def _matching_models(
+def _exact_model(
     provider_id: str, models: list[dict[str, object]], selected_model: str | None
-) -> list[dict[str, object]]:
+) -> dict[str, object] | None:
     if selected_model is None:
-        return models
+        return None
 
     provider_id = provider_id.lower()
-    ids = [str(model["id"]).lower() for model in models]
-    references = [f"{provider_id}/{model_id}" for model_id in ids]
-    names = [str(model.get("name", "")).lower() for model in models]
-    matching = set()
-    # Pi tries a full ID before recursively removing thinking-level suffixes. Check both
-    # candidates when a colon-suffixed model ID and a thinking-level selection can coexist.
-    pattern = selected_model.lower().strip()
+    qualifier = f"{provider_id}/"
+    pattern = selected_model
+    if pattern.lower().startswith(qualifier):
+        pattern = pattern[len(qualifier) :]
+    ids = [str(model["id"]).strip().lower() for model in models]
     while pattern:
-        prefix, _, bare_id = pattern.partition("/")
-        patterns = [pattern]
-        if prefix.strip() == provider_id and bare_id.strip():
-            patterns.append(bare_id.strip())
-        for candidate in patterns:
-            exact = candidate in ids or candidate in references
-            matching.update(
-                index
-                for index, (model_id, reference, name) in enumerate(
-                    zip(ids, references, names, strict=True)
-                )
-                if _model_pattern_matches(model_id, candidate)
-                or _model_pattern_matches(reference, candidate)
-                or (not exact and (candidate in model_id or candidate in name))
-            )
-        pattern = pattern.rpartition(":")[0].rstrip()
-    return [model for index, model in enumerate(models) if index in matching]
+        lower_pattern = pattern.lower()
+        candidate = lower_pattern.strip()
+        provider, _, bare_id = candidate.partition("/")
+        candidates = (
+            (bare_id.strip(), candidate)
+            if provider.strip() == provider_id and bare_id.strip()
+            else (candidate,)
+        )
+        for candidate_id in candidates:
+            exact = [
+                model
+                for model, model_id in zip(models, ids, strict=True)
+                if model_id == candidate_id
+            ]
+            if exact:
+                return exact[0] if len(exact) == 1 else None
+
+        prefix, _, suffix = pattern.rpartition(":")
+        if suffix not in VALID_PI_THINKING_LEVELS:
+            break
+        # Pi tries partial ID and name matches on the full pattern before stripping a suffix.
+        if any(
+            lower_pattern in str(model["id"]).lower() or lower_pattern in _model_name(model)
+            for model in models
+        ):
+            break
+        pattern = prefix
+    return None
 
 
 def _endpoint_origin(value: object) -> str:
@@ -276,15 +283,20 @@ def _check_pi_endpoint_lock(cwd: str, agent_dir: str, resolution: EffectiveResol
                 continue
             route = providers[provider.id]
             models = _route_models(route)
-            base_origin = _endpoint_origin(route["baseUrl"]) if "baseUrl" in route else None
-            matching = _matching_models(provider.id, models, selected_model)
-            origins = {
-                _endpoint_origin(model["baseUrl"]) if "baseUrl" in model else base_origin
-                for model in matching
-            }
-            if selected_model is None or not matching:
-                origins.add(base_origin)
-            if not origins.issubset(provider.allowed_origins):
+            if any("name" in model and not isinstance(model["name"], str) for model in models):
+                break
+            base_url = route.get("baseUrl")
+            exact = _exact_model(provider.id, models, selected_model)
+            if exact is not None:
+                urls = [exact.get("baseUrl", base_url)]
+            else:
+                # A partial match or a synthetic fallback can use any configured model URL.
+                urls = [model.get("baseUrl", base_url) for model in models]
+                if "baseUrl" in route:
+                    urls.append(base_url)
+            if not urls or any(
+                _endpoint_origin(url) not in provider.allowed_origins for url in urls
+            ):
                 break
             if path == "models.json":
                 return
@@ -300,30 +312,27 @@ def _normalize_endpoint(value: object) -> str:
     return _endpoint_origin(value) + urlsplit(str(value)).path.rstrip("/")
 
 
+type _RegistrySignature = tuple[str, frozenset[tuple[str, str, str]]]
+
+
 def _registry_endpoints(
     registry: dict[str, object], selected_model: str | None
-) -> dict[str, frozenset[str] | tuple[str, frozenset[tuple[str, str]]]]:
+) -> dict[str, tuple[str | None, _RegistrySignature]]:
     endpoints = {}
     for provider_id, route in _registry_providers(registry).items():
         models = _route_models(route)
         base_url = (
             _normalize_endpoint(route["baseUrl"]) if "baseUrl" in route else "<native-default>"
         )
-        if selected_model is None:
-            endpoints[provider_id] = (
-                base_url,
-                frozenset(
-                    (str(model["id"]), _normalize_endpoint(model["baseUrl"]))
-                    for model in models
-                    if "baseUrl" in model
-                ),
-            )
-        else:
-            matching = _matching_models(provider_id, models, selected_model)
-            endpoints[provider_id] = frozenset(
-                _normalize_endpoint(model["baseUrl"]) if "baseUrl" in model else base_url
-                for model in matching
-            ) or frozenset({base_url})
+        exact = _exact_model(provider_id, models, selected_model)
+        exact_url = None
+        model_entries = set()
+        for model in models:
+            url = _normalize_endpoint(model["baseUrl"]) if "baseUrl" in model else base_url
+            model_entries.add((str(model["id"]).strip().lower(), _model_name(model).strip(), url))
+            if model is exact:
+                exact_url = url
+        endpoints[provider_id] = (exact_url, (base_url, frozenset(model_entries)))
     return endpoints
 
 
@@ -481,28 +490,48 @@ def _extension_entries(directory: str, *, index_only: bool = False) -> list[str]
     return paths
 
 
-def _package_entry_parts(entry: object) -> tuple[str, ...]:
+type _PackageEntry = tuple[Path, os.stat_result]
+
+
+def _package_entry_parts(directory: Path, entry: object) -> tuple[str, ...]:
     if not isinstance(entry, str) or not entry.strip() or "\\" in entry or "\0" in entry:
         raise ValueError("invalid Pi package entry")
     path = Path(entry)
-    if (
-        path.is_absolute()
-        or not path.parts
-        or any(part == ".." or is_protected_segment(part) for part in path.parts)
-    ):
+    if any(part == ".." or is_protected_segment(part) for part in path.parts):
+        raise ValueError("unsafe Pi package entry path")
+    if path.is_absolute():
+        path = path.relative_to(directory)
+    if not path.parts:
         raise ValueError("unsafe Pi package entry path")
     return path.parts
 
 
-def _package_file(directory: Path, parts: tuple[str, ...]) -> os.stat_result | None:
+def _verify_package_entry(path: Path, info: os.stat_result) -> None:
+    reject_protected_path(path)
+    if (
+        not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode))
+        or info.st_mode & 0o022
+        or os.path.realpath(path, strict=True) != os.fspath(path)
+    ):
+        raise ValueError("unsafe Pi package entry")
+    current = path.lstat()
+    if not os.path.samestat(info, current) or current.st_mode != info.st_mode:
+        raise ValueError("Pi package entry changed during verification")
+
+
+def _package_entry(directory: Path, parts: tuple[str, ...]) -> _PackageEntry | None:
     try:
         with _directory_fd(directory, parts[:-1]) as parent_fd:
             info = os.stat(parts[-1], dir_fd=parent_fd, follow_symlinks=False)
     except FileNotFoundError:
         return None
-    if not stat.S_ISREG(info.st_mode):
-        raise ValueError("Pi package entry is not a regular file")
-    return info
+    path = directory.joinpath(*parts)
+    _verify_package_entry(path, info)
+    for parent in path.parents[: len(parts) - 1]:
+        mode = parent.lstat().st_mode
+        if not stat.S_ISDIR(mode) or mode & 0o022:
+            raise ValueError("unsafe Pi package entry directory")
+    return path, info
 
 
 def _expand_package_patterns(pattern: str) -> Iterator[str]:
@@ -523,14 +552,14 @@ def _expand_package_patterns(pattern: str) -> Iterator[str]:
             )
 
 
-def _glob_package_files(
+def _glob_package_entries(
     directory: Path, pattern: tuple[str, ...], parent: tuple[str, ...] = ()
-) -> Iterator[tuple[Path, os.stat_result]]:
+) -> Iterator[_PackageEntry]:
     segment, *remaining = pattern
     globstar = segment == "**"
     tail = tuple(remaining)
     if globstar and tail:
-        yield from _glob_package_files(directory, tail, parent)
+        yield from _glob_package_entries(directory, tail, parent)
 
     # Walk matching path segments relative to a directory fd, with no symlink traversal.
     with _directory_fd(directory, parent) as directory_fd, os.scandir(directory_fd) as entries:
@@ -539,64 +568,144 @@ def _glob_package_files(
                 continue
             info = entry.stat(follow_symlinks=False)
             is_dir = stat.S_ISDIR(info.st_mode)
-            if stat.S_ISLNK(info.st_mode) or (
-                is_protected_segment(entry.name) and (is_dir or not tail)
-            ):
-                raise ValueError("unsafe Pi package glob match")
             parts = (*parent, entry.name)
+            path = directory.joinpath(*parts)
+            if is_dir or not tail or stat.S_ISLNK(info.st_mode):
+                _verify_package_entry(path, info)
             if is_dir and (globstar or tail):
-                yield from _glob_package_files(directory, pattern if globstar else tail, parts)
-            elif not tail:
-                if not stat.S_ISREG(info.st_mode):
-                    raise ValueError("Pi package glob match is not a regular file")
-                yield directory.joinpath(*parts), info
+                yield from _glob_package_entries(directory, pattern if globstar else tail, parts)
+            if not tail:
+                yield path, info
 
 
-def _package_manifest_entries(directory: Path) -> list[tuple[Path, os.stat_result]] | None:
-    try:
-        try:
-            package, _ = _read_json_object(directory, "package.json")
-        except FileNotFoundError:
-            return None
+def _read_package_manifest(
+    directory: Path,
+) -> tuple[dict[str, object] | None, list[str] | None]:
+    manifest = _package_entry(directory, ("package.json",))
+    if manifest is None:
+        return None, None
+    path, info = manifest
+    package, opened = _read_json_object(directory, "package.json")
+    if not os.path.samestat(info, opened):
+        raise ValueError("Pi package manifest changed during verification")
+    _verify_package_entry(path, opened)
+    pi = package.get("pi", {})
+    if not isinstance(pi, dict):
+        raise ValueError("invalid Pi package manifest")
+    if "extensions" not in pi:
+        return package, None
+    extensions = pi["extensions"]
+    if not isinstance(extensions, list) or any(not isinstance(entry, str) for entry in extensions):
+        raise ValueError("invalid Pi package extension array")
+    return package, extensions
 
-        entries = [package[key] for key in ("main", "module") if key in package]
-        pi = package.get("pi", {})
-        if not isinstance(pi, dict) or not isinstance(extensions := pi.get("extensions", []), list):
-            raise ValueError("invalid Pi package extension array")
-        entries.extend(extensions)
 
-        pending = []
-        if "exports" in package:
-            exports = package["exports"]
-            pending.append(exports.get(".", exports) if isinstance(exports, dict) else exports)
-        while pending:
-            entry = pending.pop()
-            if isinstance(entry, dict):
-                pending.extend(entry.values())
-            elif isinstance(entry, list):
-                pending.extend(entry)
-            else:
-                entries.append(entry)
+def _manifest_extension_files(
+    directory: Path, extensions: list[str]
+) -> tuple[list[_PackageEntry], bool]:
+    candidates = []
+    has_literal = False
+    for extension in extensions:
+        override = extension.startswith(("!", "+", "-"))
+        entry = extension[1:] if override else extension
+        parts = _package_entry_parts(directory, entry)
+        # Auto-discovery also interprets positive manifest entries as literal paths.
+        if not override and (match := _package_entry(directory, parts)) is not None:
+            candidates.append(match)
+            has_literal = True
+        if any(char in entry for char in "*?[{"):
+            for pattern in _expand_package_patterns(entry):
+                parts = _package_entry_parts(directory, pattern)
+                if not override:
+                    candidates.extend(_glob_package_entries(directory, parts))
 
-        paths = {}
-        # Pi can also interpret manifest entries literally in the directory extension loader.
-        for entry in (*entries, *_EXTENSION_INDEXES):
-            parts = _package_entry_parts(entry)
-            if (info := _package_file(directory, parts)) is not None:
-                paths[directory.joinpath(*parts)] = info
-        for extension in extensions:
-            if not any(char in extension for char in "*?[{!"):
+    files = []
+    for path, info in candidates:
+        if stat.S_ISDIR(info.st_mode):
+            discovered = _collect_auto_extension_entries(path)
+            if not discovered:
+                raise ValueError("Pi package extension directory has no verifiable entry files")
+            files.extend(discovered)
+        else:
+            files.append((path, info))
+    return files, has_literal
+
+
+def _package_entry_files(directory: Path, entries: Sequence[object]) -> Iterator[_PackageEntry]:
+    for entry in entries:
+        parts = _package_entry_parts(directory, entry)
+        if (match := _package_entry(directory, parts)) is not None:
+            if not stat.S_ISREG(match[1].st_mode):
+                raise ValueError("Pi package entry point must be a regular file")
+            yield match
+
+
+def _scan_extension_children(directory: Path) -> Iterator[_PackageEntry]:
+    with _directory_fd(directory) as directory_fd, os.scandir(directory_fd) as entries:
+        for entry in entries:
+            if entry.name.startswith(".") or entry.name == "node_modules":
                 continue
-            exclusion = extension.startswith("!")
-            for pattern in _expand_package_patterns(extension.removeprefix("!")):
-                parts = _package_entry_parts(pattern)
-                # An exclusion only filters the source entries, all of which are checked.
-                if not exclusion:
-                    paths.update(_glob_package_files(directory, parts))
+            path = directory / entry.name
+            info = entry.stat(follow_symlinks=False)
+            if stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
+                _verify_package_entry(path, info)
+                yield from _collect_auto_extension_entries(path, index_only=True)
+            elif entry.name.endswith(_EXTENSION_SUFFIXES):
+                _verify_package_entry(path, info)
+                yield path, info
 
-        if not paths:
+
+def _collect_auto_extension_entries(
+    directory: Path, *, index_only: bool = False
+) -> list[_PackageEntry]:
+    _, extensions = _read_package_manifest(directory)
+    files = []
+    if extensions is not None:
+        files, has_literal = _manifest_extension_files(directory, extensions)
+        if has_literal:
+            return files
+    indexes = list(_package_entry_files(directory, _EXTENSION_INDEXES))
+    if indexes or index_only:
+        return files + indexes
+    files.extend(_scan_extension_children(directory))
+    return files
+
+
+def _package_manifest_entries(directory: Path, info: os.stat_result) -> list[_PackageEntry]:
+    try:
+        _verify_package_entry(directory, info)
+        package, extensions = _read_package_manifest(directory)
+        if extensions is not None:
+            files, _ = _manifest_extension_files(directory, extensions)
+        else:
+            entries: list[object] = list(_PACKAGE_INDEXES)
+            if package is not None:
+                entries.extend(package[key] for key in ("main", "module") if key in package)
+                exports = package.get("exports")
+                pending = [exports.get(".", exports) if isinstance(exports, dict) else exports]
+                while pending:
+                    entry = pending.pop()
+                    if isinstance(entry, dict):
+                        pending.extend(entry.values())
+                    elif isinstance(entry, list):
+                        pending.extend(entry)
+                    elif entry is not None:
+                        entries.append(entry)
+            files = list(_package_entry_files(directory, entries))
+            if (convention := _package_entry(directory, ("extensions",))) is not None:
+                path, convention_info = convention
+                if not stat.S_ISDIR(convention_info.st_mode):
+                    raise ValueError("Pi package extensions path must be a directory")
+                files.extend(_collect_auto_extension_entries(path))
+            if package is None:
+                files.extend(_scan_extension_children(directory))
+
+        if not files:
             raise ValueError("Pi package has no verifiable extension entry files")
-        return list(paths.items())
+        _verify_package_entry(directory, info)
+        for path, entry_info in files:
+            _verify_package_entry(path, entry_info)
+        return list(dict(files).items())
     except (OSError, PathError, ValueError, RecursionError):
         raise ConflictOrDeniedError(
             "Pi extension package entry points cannot be verified"
@@ -609,6 +718,21 @@ def _local_path(path: str, cwd: str, home: str) -> str:
     elif path.startswith("~/"):
         path = os.path.join(home, path[2:])
     return os.path.join(cwd, path)
+
+
+def _uses_private_instance_root(instances: Iterable[HostInstance], *roots: str) -> bool:
+    private_roots = [
+        instance.root_dir
+        for instance in instances
+        if instance.host is HostId.PI and instance.visibility is not Visibility.PUBLIC
+    ]
+    if not private_roots:
+        return False
+    try:
+        canonical = {os.path.realpath(root) for root in roots}
+        return any(os.path.realpath(root) in canonical for root in private_roots)
+    except (OSError, ValueError):
+        return True
 
 
 def _project_extensions(
@@ -708,8 +832,7 @@ def _project_extensions(
             for directory in (agent_extensions, project_extensions)
             for suffix in ("", *_EXTENSION_SUFFIXES, ".mjs")
         )
-    index_names = (*_EXTENSION_INDEXES, "index.mjs")
-    blocked_paths |= {path.parent for path in blocked_paths if path.name in index_names}
+    blocked_paths |= {path.parent for path in blocked_paths if path.name in _PACKAGE_INDEXES}
 
     def extension_stat(path: Path) -> os.stat_result | None:
         try:
@@ -719,17 +842,15 @@ def _project_extensions(
         except (OSError, ValueError):
             raise ConflictOrDeniedError("Pi extension identity cannot be verified") from None
 
-    def extension_members(path: Path) -> Iterator[tuple[Path, os.stat_result | None]]:
+    def extension_members(
+        path: Path, *, reference_path: Path | None = None
+    ) -> Iterator[tuple[Path, os.stat_result | None]]:
         info = extension_stat(path)
         yield path, info
         if info is not None and stat.S_ISDIR(info.st_mode):
-            entries = _package_manifest_entries(path)
-            if entries is not None:
-                yield from entries
-            for name in index_names if entries is None else ("index.mjs",):
-                index = canonical_path(str(path / name))
-                if (index_info := extension_stat(index)) is not None:
-                    yield index, index_info
+            if reference_path is not None and reference_path != path:
+                raise ConflictOrDeniedError("Pi extension package path must not traverse symlinks")
+            yield from _package_manifest_entries(path, info)
 
     blocked_identities = {
         (info.st_dev, info.st_ino)
@@ -741,16 +862,22 @@ def _project_extensions(
     def _is_blocked_extension(ref: str) -> bool:
         path = canonical_path(ref)
         key = indexed.get(path, path)
-        return (
-            key in blocked_paths
-            or not blocked_paths.isdisjoint(key.parents)
-            or any(
-                member in blocked_paths
-                or not blocked_paths.isdisjoint(member.parents)
-                or (info is not None and (info.st_dev, info.st_ino) in blocked_identities)
-                for member, info in extension_members(path)
-            )
-        )
+        if key in blocked_paths or not blocked_paths.isdisjoint(key.parents):
+            return True
+        reference_path = Path(os.path.abspath(_local_path(ref, cwd, home)))
+        members = list(extension_members(path, reference_path=reference_path))
+        if any(
+            member in blocked_paths
+            or not blocked_paths.isdisjoint(member.parents)
+            or (info is not None and (info.st_dev, info.st_ino) in blocked_identities)
+            for member, info in members
+        ):
+            return True
+        if any(
+            member != path and info is not None and info.st_nlink != 1 for member, info in members
+        ):
+            raise ConflictOrDeniedError("Pi extension package entry point has multiple hard links")
+        return False
 
     if any(_is_blocked_extension(ref) for ref in parsed.caller_extensions):
         raise ConflictOrDeniedError(
@@ -833,23 +960,9 @@ class PiAdapter(HostAdapter):
             agent_dir = env.get("PI_CODING_AGENT_DIR") or os.path.join(home, ".pi", "agent")
         agent_dir = _local_path(agent_dir, cwd, home)
         binary = host.binary if host is not None and host.binary else self.binary_name
-        if authorized_instance is None:
-            private_roots = [
-                instance.root_dir
-                for instance in instances
-                if instance.host is self.host_id and instance.visibility is not Visibility.PUBLIC
-            ]
-            if private_roots:
-                try:
-                    canonical = os.path.realpath(agent_dir)
-                    unverified = any(canonical == os.path.realpath(root) for root in private_roots)
-                except (OSError, ValueError):
-                    unverified = True
-                if unverified:
-                    binary_status, version = _observe_binary(binary, env.get("PATH", ""))
-                    return NativeObservation(
-                        host_binary_status=binary_status, host_binary_version=version
-                    )
+        if authorized_instance is None and _uses_private_instance_root(instances, agent_dir):
+            binary_status, version = _observe_binary(binary, env.get("PATH", ""))
+            return NativeObservation(host_binary_status=binary_status, host_binary_version=version)
         instance_dirs = [agent_dir]
         instance_dirs.extend(
             instance.root_dir
@@ -967,9 +1080,17 @@ class PiAdapter(HostAdapter):
 
         cwd = parsed_args.effective_cwd
         home = env.get("HOME") or os.path.expanduser("~")
-        effective_agent_dir = _local_path(
-            agent_dir or os.path.join(home, ".pi", "agent"), cwd, home
-        )
+        default_agent_dir = os.path.join(home, ".pi", "agent")
+        effective_agent_dir = _local_path(agent_dir or default_agent_dir, cwd, home)
+        if resolution.instance is None and loaded_config is not None:
+            ambient = _local_path(env.get("PI_CODING_AGENT_DIR") or default_agent_dir, cwd, home)
+            if _uses_private_instance_root(
+                loaded_config.instances.values(), ambient, effective_agent_dir
+            ):
+                raise ConflictOrDeniedError(
+                    "ambient native root belongs to an unauthorized private instance",
+                    code="private_instance_denied",
+                )
         _check_pi_endpoint_lock(cwd, effective_agent_dir, resolution)
         route = resolution.provider
 
@@ -1048,7 +1169,7 @@ class PiAdapter(HostAdapter):
                 registry_digests[identity] = digest
                 registry = _parse_json_object(raw.decode("utf-8"))
                 for provider_id, endpoint in _registry_endpoints(registry, selected_model).items():
-                    providers.setdefault(provider_id, set()).add(endpoint)
+                    providers.setdefault(provider_id, []).append(endpoint)
             except FileNotFoundError:
                 continue
             except (PathError, InvalidInputError, ValueError, RecursionError):
@@ -1056,12 +1177,21 @@ class PiAdapter(HostAdapter):
 
         if unreadable:
             reason = "affected Pi models.json cannot be read safely"
-        elif any(len(endpoints) > 1 for endpoints in providers.values()):
-            reason = (
-                "multi-instance models.json defines conflicting endpoints for the same provider"
-            )
         else:
             reason = None
+            for endpoints in providers.values():
+                if len(endpoints) < 2:
+                    continue
+                exact_urls = {url for url, _ in endpoints}
+                distinct = (
+                    {signature for _, signature in endpoints} if None in exact_urls else exact_urls
+                )
+                if len(distinct) > 1:
+                    reason = (
+                        "multi-instance models.json defines conflicting endpoints "
+                        "for the same provider"
+                    )
+                    break
         return MultiInstanceModelsCheck(
             ok=reason is None, reason=reason, models_json_digests=digests
         )
@@ -1136,6 +1266,16 @@ class PiAdapter(HostAdapter):
             def stat_lock() -> os.stat_result:
                 return os.stat(_SETTINGS_LOCK, dir_fd=parent_fd, follow_symlinks=False)
 
+            lease_start_ns = time.monotonic_ns()
+            lock_lost = False
+
+            def lease_is_current() -> bool:
+                return (
+                    not lock_lost
+                    and time.monotonic_ns() - lease_start_ns < _LEASE_BUDGET_NS
+                    and time.time_ns() - lock.st_mtime_ns < _LEASE_BUDGET_NS
+                )
+
             try:
                 parent = os.fstat(parent_fd)
                 try:
@@ -1174,26 +1314,39 @@ class PiAdapter(HostAdapter):
                 elif not _same_lock(created, lock):
                     raise _write_window_unavailable()
                 if not _same_lock(lock, stat_lock()):
+                    lock_lost = True
+                    raise _write_window_unavailable()
+                if created is None:
+                    # A native stale reclaimer may already have inspected the old mtime.
+                    time.sleep(0.05)
+                    if not _same_lock(lock, stat_lock()):
+                        lock_lost = True
+                        raise _write_window_unavailable()
+                if not lease_is_current():
+                    lock_lost = True
                     raise _write_window_unavailable()
             except OSError:
+                lock_lost = True
                 raise _write_window_unavailable() from None
 
             def check_active() -> None:
-                nonlocal lock
+                nonlocal lease_start_ns, lock, lock_lost
                 try:
+                    if not lease_is_current():
+                        raise _write_window_unavailable()
                     with _directory_fd(cwd, (_PROJECT_DIR,)) as live_fd:
                         if not os.path.samestat(parent, os.fstat(live_fd)):
                             raise _write_window_unavailable()
-                    if (
-                        not _same_lock(lock, stat_lock())
-                        or time.time_ns() - lock.st_mtime_ns >= _LOCK_STALE_NS
-                    ):
+                    if not _same_lock(lock, stat_lock()) or not lease_is_current():
                         raise _write_window_unavailable()
                     os.utime(lock_fd, None)
-                    lock = os.fstat(lock_fd)
-                    if not _same_lock(lock, stat_lock()):
+                    refreshed = os.fstat(lock_fd)
+                    if not _same_lock(refreshed, stat_lock()) or not lease_is_current():
                         raise _write_window_unavailable()
-                except (OSError, PathError):
+                    lock = refreshed
+                    lease_start_ns = time.monotonic_ns()
+                except (ConflictOrDeniedError, OSError, PathError):
+                    lock_lost = True
                     raise _write_window_unavailable() from None
 
             try:
@@ -1201,7 +1354,7 @@ class PiAdapter(HostAdapter):
                     yield
             finally:
                 with suppress(FileNotFoundError):
-                    if _same_lock(lock, stat_lock()):
+                    if lease_is_current() and _same_lock(lock, stat_lock()) and lease_is_current():
                         os.rmdir(_SETTINGS_LOCK, dir_fd=parent_fd)
 
     def require_active_write_window(self) -> None:
