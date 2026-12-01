@@ -1,0 +1,486 @@
+"""Final-state launch authorization and copy-safe clone grant mutations."""
+
+from __future__ import annotations
+
+import os
+from contextlib import suppress
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+from sheba.config import load_machine_config, merge_preferences, normalize_origin, validate_scope
+from sheba.git_identity import (
+    decide_clone_id_for_grant,
+    identity_matches_record,
+    read_clone_id,
+    resolve_worktree_details,
+    verify_clone_for_authorization,
+    write_clone_id,
+)
+from sheba.safeio import acquire_state_lock, ensure_private_dir, reject_path_interpolation
+from sheba.state import resolve_state_dir
+from sheba.tomledit import commit_host_toml_edits
+from sheba.types import (
+    ArgPrecedence,
+    CloneGrant,
+    CloneIdentityRecord,
+    ConflictOrDeniedError,
+    EffectiveResolution,
+    HostId,
+    InvalidInputError,
+    LoadedConfig,
+    MachineConfig,
+    MissingBindingError,
+    ProvenanceField,
+    ProviderRoute,
+    SourceLayer,
+    Visibility,
+    WorktreeIdentity,
+)
+
+_AUTHORIZED_OPT_IN = frozenset(
+    {SourceLayer.PROJECT, SourceLayer.MACHINE_CLONE, SourceLayer.PROFILE}
+)
+
+
+def normalize_scopes(raw_scopes: list[str] | tuple[str, ...] | None) -> tuple[str, ...]:
+    """Validate and canonicalize scopes before any grant mutation."""
+    if not raw_scopes:
+        return ("*",)
+    try:
+        return tuple(sorted({validate_scope(scope) for scope in raw_scopes}))
+    except InvalidInputError:
+        raise InvalidInputError("invalid grant scope syntax", code="invalid_scope") from None
+
+
+def grant_covers_scope(grant: CloneGrant | None, typed_scope: str) -> bool:
+    """Check for an all-items grant or the exact typed scope."""
+    return grant is not None and ("*" in grant.scopes or typed_scope in grant.scopes)
+
+
+def _canonical_cwd(cwd: str) -> str:
+    try:
+        resolved = os.path.realpath(cwd, strict=True)
+        if cwd and os.path.isdir(resolved):
+            return resolved
+    except (OSError, ValueError):
+        pass
+    raise InvalidInputError("cwd must be an existing directory", code="invalid_cwd")
+
+
+def _matches_record(
+    identity: WorktreeIdentity, record: CloneGrant | CloneIdentityRecord | None
+) -> bool:
+    return record is not None and identity_matches_record(
+        identity, record.common_dir_realpath, record.common_dir_dev, record.common_dir_ino
+    )
+
+
+def _resolve_clone(
+    cwd: str, machine: MachineConfig | None
+) -> tuple[str | None, CloneGrant | None, str | None]:
+    details = resolve_worktree_details(cwd)
+    identity = details[0] if details is not None else None
+    clone_id = None
+    if identity is not None and identity.reverse_gitdir_valid:
+        with suppress(ConflictOrDeniedError):
+            clone_id = read_clone_id(identity)
+
+    identities = machine.clone_identities if machine is not None else {}
+    grants = machine.grants if machine is not None else {}
+    grant, denial_reason = verify_clone_for_authorization(identity, clone_id, identities, grants)
+
+    if (
+        identity is not None
+        and clone_id is not None
+        and (grant is not None or _matches_record(identity, identities.get(clone_id)))
+    ):
+        return clone_id, grant, denial_reason
+    return None, grant, denial_reason
+
+
+@dataclass(frozen=True)
+class _VisibilityPolicy:
+    grant: CloneGrant | None
+    clone_denial_reason: str | None
+    reused_daemon_public_only: bool
+
+    def allows(self, scope: str, visibility: Visibility, *, opted_in: bool = False) -> bool:
+        if visibility is Visibility.PUBLIC:
+            return True
+        if self.reused_daemon_public_only:
+            return False
+        if visibility is Visibility.PROJECT_OPT_IN:
+            return opted_in
+        return grant_covers_scope(self.grant, scope)
+
+    def denial(self, scope: str, visibility: Visibility) -> ConflictOrDeniedError:
+        if self.reused_daemon_public_only:
+            return ConflictOrDeniedError(
+                "reused daemons require public visibility",
+                code=f"reused_daemon_requires_public:{scope}",
+                hint=(
+                    "Use a standalone launch or a strictly public configuration for reused daemons."
+                ),
+            )
+        if visibility is Visibility.PROJECT_OPT_IN:
+            return ConflictOrDeniedError(
+                "the selected item requires explicit project opt-in",
+                code=f"project_opt_in_required:{scope}",
+                hint="Opt in via sheba.toml, clone_overrides, or an active profile.",
+            )
+        if self.clone_denial_reason == "copied_linked_worktree":
+            return ConflictOrDeniedError(
+                "copied or unregistered linked worktree cannot use a clone grant",
+                code="copied_linked_worktree",
+                hint=(
+                    "Register a valid git worktree (git worktree add) before running `sheba grant`."
+                ),
+            )
+        if self.clone_denial_reason == "copied_clone_identity_mismatch":
+            return ConflictOrDeniedError(
+                "the clone ID is bound to a different Git common directory",
+                code="copied_clone_identity_mismatch",
+                hint="Run `sheba grant` in this copied clone to allocate an independent clone ID.",
+            )
+        if self.grant is not None:
+            return ConflictOrDeniedError(
+                "the clone grant does not cover the selected item",
+                code=f"grant_scope_missing:{scope}",
+                hint=f"Run `sheba grant --scope {scope}` to authorize this item.",
+            )
+        return ConflictOrDeniedError(
+            "the selected private item requires a clone grant",
+            code=f"grant_required:{scope}",
+            hint="Run `sheba grant` in this Git worktree to authorize private items.",
+        )
+
+
+def _env_vars_to_scrub(
+    config: LoadedConfig,
+    policy: _VisibilityPolicy,
+    provider: ProviderRoute | None,
+    *,
+    provider_opted_in: bool,
+) -> frozenset[str]:
+    # Inspect all declarations. A single unauthorized binding is enough to scrub a name.
+    names = {
+        route.env_var
+        for route in config.providers.values()
+        if route.env_var
+        and not policy.allows(
+            f"provider:{route.id}",
+            route.visibility,
+            opted_in=route is provider and provider_opted_in,
+        )
+    }
+    names.update(
+        binding.env_var
+        for binding in config.mcp_env.values()
+        if binding.env_var and not policy.allows(f"mcp_env:{binding.id}", binding.visibility)
+    )
+    return frozenset(names)
+
+
+def resolve_effective(
+    config: LoadedConfig | None,
+    *,
+    effective_cwd: str,
+    env: dict[str, str],
+    host: HostId | str | None = None,
+    subcommand: str | None = None,
+    cli_profile: str | None = None,
+    cli_model: str | None = None,
+    cli_provider: str | None = None,
+    cli_instance_id: str | None = None,
+    reused_daemon_public_only: bool = False,
+    enforce_required_env_vars: bool = False,
+    raise_on_denied: bool = True,
+) -> EffectiveResolution:
+    """Authorize the merged bindings for the final host and worktree."""
+    effective_cwd = _canonical_cwd(effective_cwd)
+    machine = config.machine_config if config is not None else None
+    clone_id, grant, clone_denial_reason = _resolve_clone(effective_cwd, machine)
+    merged = merge_preferences(
+        config,
+        host,
+        cli_profile=cli_profile,
+        cli_model=cli_model,
+        cli_provider=cli_provider,
+        cli_instance_id=cli_instance_id,
+        verified_clone_id=None if reused_daemon_public_only else clone_id,
+    )
+    if config is None:
+        return EffectiveResolution(
+            effective_cwd=effective_cwd,
+            host=merged.host,
+            subcommand=subcommand,
+            provider=None,
+            model=None,
+            instance=None,
+            plugins_enabled=(),
+            plugins_disabled=(),
+            provenance=merged.provenance,
+            env_vars_to_scrub=frozenset(),
+            authorization_verdict="allowed",
+        )
+
+    policy = _VisibilityPolicy(grant, clone_denial_reason, reused_daemon_public_only)
+    provenance = merged.provenance.copy()
+    model = config.models.get(merged.model_id) if merged.model_id is not None else None
+    if model is not None and model.hosts and merged.host not in model.hosts:
+        raise MissingBindingError("model does not support target host", code="host_model_mismatch")
+
+    profile = merged.profile
+    provider_override = merged.provider_override
+    if (
+        provider_override is not None
+        and model is not None
+        and profile is not None
+        and profile.arg_precedence is ArgPrecedence.PROFILE_WINS
+        and profile.default_model is not None
+    ):
+        provider_override = None
+        provenance["provider"] = replace(provenance["model"], value=model.provider)
+    provider_id = provider_override or (model.provider if model is not None else None)
+    provider = config.providers.get(provider_id) if provider_id is not None else None
+    if provider_id is not None and provider is None:
+        raise MissingBindingError("missing provider binding")
+    if provider is not None:
+        if provider.hosts and merged.host not in provider.hosts:
+            raise MissingBindingError(
+                "provider does not support target host", code="host_provider_mismatch"
+            )
+        if provider.allowed_origins and (
+            provider.base_url is None
+            or normalize_origin(provider.base_url) not in provider.allowed_origins
+        ):
+            raise InvalidInputError(
+                "provider base_url origin is outside allowed_origins",
+                code="endpoint_lock_violation",
+            )
+
+    instance = (
+        config.instances.get((merged.host, merged.instance_id)) if merged.instance_id else None
+    )
+    if instance is None and reused_daemon_public_only and merged.host is HostId.CODEX:
+        instance = config.instances.get((HostId.CODEX, "public"))
+        if instance is not None:
+            provenance["instance"] = ProvenanceField(
+                instance.id, SourceLayer.MACHINE, "host:public"
+            )
+
+    plugins_enabled = [config.plugins[name] for name in merged.plugins_enabled]
+    plugins_disabled = tuple(config.plugins[name] for name in merged.plugins_disabled)
+    plugin_choices = set(merged.plugins_enabled).union(merged.plugins_disabled)
+    for plugin in config.plugins.values():
+        scope = f"plugin:{plugin.id}"
+        if (
+            plugin.host is merged.host
+            and plugin.enabled_by_default
+            and plugin.id not in plugin_choices
+            and policy.allows(scope, plugin.visibility)
+        ):
+            plugins_enabled.append(plugin)
+            provenance[scope] = ProvenanceField(
+                True, plugin.source_layer, "plugin:enabled_by_default"
+            )
+
+    model_opted_in = bool(merged.opt_in_sources_for_model & _AUTHORIZED_OPT_IN)
+    provider_opted_in = model_opted_in and model is not None and provider_id == model.provider
+    instance_source = provenance.get("instance")
+    instance_opted_in = (
+        instance_source is not None and instance_source.source_layer in _AUTHORIZED_OPT_IN
+    ) or (
+        model_opted_in
+        and instance is not None
+        and profile is not None
+        and profile.instance_id == instance.id
+    )
+
+    denial = None
+    for kind, item, opted_in in (
+        ("model", model, model_opted_in),
+        ("provider", provider, provider_opted_in),
+        ("instance", instance, instance_opted_in),
+        *(("plugin", plugin, plugin.id in merged.opt_in_plugins) for plugin in plugins_enabled),
+    ):
+        if item is not None:
+            scope = f"{kind}:{item.id}"
+            if not policy.allows(scope, item.visibility, opted_in=opted_in):
+                denial = policy.denial(scope, item.visibility)
+                break
+
+    scrubbed = _env_vars_to_scrub(config, policy, provider, provider_opted_in=provider_opted_in)
+    if denial is not None and raise_on_denied:
+        raise denial
+    if denial is None and enforce_required_env_vars and provider is not None:
+        env_var = provider.env_var
+        if provider.auth_kind == "api-key" and (
+            not env_var or env_var in scrubbed or not env.get(env_var)
+        ):
+            raise MissingBindingError(
+                "required provider environment variable is missing or unauthorized",
+                code="missing_env_var",
+            )
+
+    return EffectiveResolution(
+        effective_cwd=effective_cwd,
+        host=merged.host,
+        subcommand=subcommand,
+        provider=provider,
+        model=model,
+        instance=instance,
+        plugins_enabled=tuple(plugins_enabled),
+        plugins_disabled=plugins_disabled,
+        provenance=provenance,
+        env_vars_to_scrub=scrubbed,
+        authorization_verdict="allowed" if denial is None else "denied",
+        denial_reason=denial.code if denial is not None else None,
+        recovery_hint=denial.hint if denial is not None else None,
+        profile=profile,
+        remote_model_id=model.remote_id if model is not None else None,
+        grant=grant,
+    )
+
+
+@dataclass(frozen=True)
+class GrantResult:
+    status: str
+    clone_id: str | None
+    common_dir_realpath: str
+    scopes: tuple[str, ...]
+    granted_at: str | None
+    host_toml_path: str
+
+
+def _grant_worktree(cwd: str | Path, *, revoke: bool = False) -> WorktreeIdentity:
+    details = resolve_worktree_details(cwd)
+    if details is None:
+        command = "sheba grant --revoke" if revoke else "sheba grant"
+        raise ConflictOrDeniedError(f"{command} requires a Git worktree", code="not_in_git_repo")
+    identity, _ = details
+    if not identity.reverse_gitdir_valid:
+        message = (
+            "copied or unregistered linked worktree cannot revoke grants"
+            if revoke
+            else "copied or unregistered linked worktree requires valid git worktree "
+            "registration (git worktree add) before running sheba grant"
+        )
+        raise ConflictOrDeniedError(message, code="copied_linked_worktree")
+    return identity
+
+
+def _grant_config_dir(host_toml_path: Path) -> Path:
+    if host_toml_path.name != "host.toml":
+        raise InvalidInputError(
+            "grant mutations require a machine configuration named host.toml",
+            code="invalid_host_config_path",
+        )
+    return host_toml_path.parent
+
+
+def _grant_timestamp(previous: str | None) -> str:
+    now = datetime.now(UTC)
+    if previous is not None and now == datetime.fromisoformat(previous):
+        now += timedelta(microseconds=1)
+    return now.isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+def grant_clone(
+    cwd: str | Path,
+    env: dict[str, str],
+    *,
+    raw_scopes: list[str] | tuple[str, ...] | None = None,
+) -> GrantResult:
+    """Grant or replace the verified clone's scopes under the state lock."""
+    scopes = normalize_scopes(raw_scopes)
+    identity = _grant_worktree(cwd)
+    common_dir_realpath = reject_path_interpolation(identity.common_dir_realpath)
+    with acquire_state_lock(resolve_state_dir(env)):
+        machine, host_toml_path = load_machine_config(env)
+        clone_identities = machine.clone_identities if machine is not None else {}
+        grants = machine.grants if machine is not None else {}
+        overrides = machine.clone_overrides if machine is not None else {}
+        clone_id, needs_id_write = decide_clone_id_for_grant(
+            identity, read_clone_id(identity), clone_identities, grants, overrides
+        )
+        # The ID selection reuses a recorded ID only when all its bindings match.
+        existing_grant = grants.get(clone_id)
+        identity_record_matches = _matches_record(identity, clone_identities.get(clone_id))
+        if (
+            existing_grant is not None
+            and identity_record_matches
+            and scopes == normalize_scopes(existing_grant.scopes)
+        ):
+            return GrantResult(
+                status="unchanged",
+                clone_id=clone_id,
+                common_dir_realpath=common_dir_realpath,
+                scopes=scopes,
+                granted_at=existing_grant.granted_at,
+                host_toml_path=str(host_toml_path),
+            )
+
+        config_dir = _grant_config_dir(host_toml_path)
+        if needs_id_write:
+            ensure_private_dir(config_dir)
+            # If the config commit fails, a retry can reuse this still-unbound ID.
+            write_clone_id(identity, clone_id)
+        granted_at = _grant_timestamp(
+            existing_grant.granted_at if existing_grant is not None else None
+        )
+        fields: dict[str, object] = {
+            "common_dir_realpath": common_dir_realpath,
+            "common_dir_dev": identity.common_dir_dev,
+            "common_dir_ino": identity.common_dir_ino,
+        }
+        tables = {
+            ("grants", clone_id): {**fields, "granted_at": granted_at, "scopes": list(scopes)}
+        }
+        if not identity_record_matches:
+            tables["clone_identities", clone_id] = fields
+        commit_host_toml_edits(config_dir, set_tables=tables)
+        return GrantResult(
+            status="updated" if existing_grant is not None else "granted",
+            clone_id=clone_id,
+            common_dir_realpath=common_dir_realpath,
+            scopes=scopes,
+            granted_at=granted_at,
+            host_toml_path=str(host_toml_path),
+        )
+
+
+def revoke_clone(cwd: str | Path, env: dict[str, str]) -> GrantResult:
+    """Revoke only this clone's active grant under the state lock."""
+    identity = _grant_worktree(cwd, revoke=True)
+    with acquire_state_lock(resolve_state_dir(env)):
+        machine, host_toml_path = load_machine_config(env)
+        clone_id = read_clone_id(identity)
+        status = "already_ungranted"
+        if machine is not None and clone_id is not None:
+            grant = machine.grants.get(clone_id)
+            record = machine.clone_identities.get(clone_id)
+            if any(
+                binding is not None and not _matches_record(identity, binding)
+                for binding in (record, grant)
+            ):
+                raise ConflictOrDeniedError(
+                    "copied clone cannot revoke the original clone's grant",
+                    code="copied_clone_identity_mismatch",
+                )
+            if grant is not None:
+                commit_host_toml_edits(
+                    _grant_config_dir(host_toml_path),
+                    remove_tables=[("grants", clone_id)],
+                    create_if_missing=False,
+                )
+                status = "revoked"
+        return GrantResult(
+            status=status,
+            clone_id=clone_id,
+            common_dir_realpath=identity.common_dir_realpath,
+            scopes=(),
+            granted_at=None,
+            host_toml_path=str(host_toml_path),
+        )

@@ -1,4 +1,4 @@
-"""Sheba's read-only diagnostics and project scaffolding commands."""
+"""Sheba's diagnostics, project scaffolding, and clone grant commands."""
 
 from __future__ import annotations
 
@@ -9,8 +9,10 @@ import sys
 from pathlib import Path
 from typing import Any, NoReturn
 
+from sheba.config import load_config
 from sheba.git_identity import resolve_worktree_details, resolve_worktree_identity
 from sheba.hosts import get_adapter
+from sheba.policy import grant_clone, resolve_effective, revoke_clone
 from sheba.safeio import atomic_write_bytes, safe_stat
 from sheba.state import (
     BaselineEvaluation,
@@ -23,6 +25,7 @@ from sheba.types import (
     VALID_TRUST_STATUSES,
     VALID_UNMET_REASONS,
     CapabilityState,
+    EffectiveResolution,
     ExitCode,
     HostId,
     InvalidInputError,
@@ -52,13 +55,20 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     check = commands.add_parser(
         "check", aliases=["doctor"], help="inspect host configuration", allow_abbrev=False
     )
-    check.add_argument("--host", choices=list(HostId), default=HostId.PI)
+    check.add_argument("--host", choices=list(HostId))
     check.add_argument("--profile", metavar="NAME")
+    check.add_argument("--model", metavar="NAME")
     check.add_argument("--entry", metavar="LABEL")
     check.add_argument("--evidence", metavar="-")
     init = commands.add_parser("init", help="create sheba.toml", allow_abbrev=False)
-    for command in (check, init):
-        command.add_argument("--cwd", metavar="DIR")
+    grant = commands.add_parser("grant", help="manage a Git clone grant", allow_abbrev=False)
+    grant_action = grant.add_mutually_exclusive_group()
+    grant_action.add_argument("--scope", action="append", metavar="ID")
+    grant_action.add_argument("--revoke", action="store_true")
+    for command in (check, grant):
+        command.add_argument("--cwd", "-C", metavar="DIR")
+    init.add_argument("--cwd", metavar="DIR")
+    for command in (check, init, grant):
         command.add_argument("--json", action="store_true")
     return parser.parse_args(argv)
 
@@ -72,6 +82,13 @@ def _resolve_cwd(cwd: str | None) -> str:
     except (OSError, ValueError):
         pass
     raise InvalidInputError("cwd must be an existing directory", code="invalid_cwd")
+
+
+def _environment() -> dict[str, str]:
+    env = dict(os.environ)
+    if "HOME" not in env:
+        env["HOME"] = str(Path.home())
+    return env
 
 
 def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -190,10 +207,11 @@ def _runtime_readout(
     }, blocker
 
 
-def _observe_shim(name: str, env: dict[str, str]) -> dict[str, str]:
-    data_home = env.get("XDG_DATA_HOME") or os.path.join(env["HOME"], ".local", "share")
-    bin_dir = Path(os.path.realpath(Path(data_home) / "sheba" / "bin"))
-    path = bin_dir / name
+def _observe_shim(name: str, env: dict[str, str], bin_dir: str | None) -> dict[str, str]:
+    if bin_dir is None:
+        data_home = env.get("XDG_DATA_HOME") or os.path.join(env["HOME"], ".local", "share")
+        bin_dir = os.path.join(data_home, "sheba", "bin")
+    path = Path(os.path.realpath(bin_dir)) / name
     try:
         path.lstat()
     except (FileNotFoundError, NotADirectoryError):
@@ -204,21 +222,83 @@ def _observe_shim(name: str, env: dict[str, str]) -> dict[str, str]:
     return {"name": name, "path": str(path), "status": status}
 
 
+def _declared_report(resolution: EffectiveResolution) -> dict[str, object] | None:
+    model, provider, grant = resolution.model, resolution.provider, resolution.grant
+    if not (
+        model
+        or provider
+        or resolution.profile
+        or resolution.plugins_enabled
+        or resolution.plugins_disabled
+    ):
+        return None
+
+    binding = model or provider
+    return {
+        "provider": provider.id if provider is not None else None,
+        "model": model.id if model is not None else None,
+        "visibility": binding.visibility.value if binding is not None else None,
+        "grant": (
+            {
+                "clone_id": grant.clone_id,
+                "scopes": list(grant.scopes),
+                "granted_at": grant.granted_at,
+            }
+            if grant is not None
+            else None
+        ),
+        "plugins_enabled": [plugin.id for plugin in resolution.plugins_enabled],
+        "plugins_disabled": [plugin.id for plugin in resolution.plugins_disabled],
+        "provenance": {
+            key: {
+                "value": list(field.value) if isinstance(field.value, tuple) else field.value,
+                "source_layer": field.source_layer.value,
+                "source_label": field.source_label,
+            }
+            for key, field in resolution.provenance.items()
+        },
+    }
+
+
 def _check(args: argparse.Namespace) -> dict[str, Any]:
     cwd = _resolve_cwd(args.cwd)
-    host = HostId(args.host)
-    default_shim_name = f"sheba-{host}"
-    entry = default_shim_name if args.entry is None else args.entry
     profile = args.profile
     if profile is not None and not ID_RE.fullmatch(profile):
         raise InvalidInputError("invalid profile name", code="invalid_profile")
     evidence = _read_evidence(args.evidence)
 
-    env = dict(os.environ)
-    if "HOME" not in env:
-        env["HOME"] = str(Path.home())
-    observation = get_adapter(host).observe_readonly(cwd, env, None)
+    env = _environment()
     worktree = resolve_worktree_details(cwd)
+    worktree_root = worktree[0].worktree_root if worktree is not None else None
+    loaded_config = load_config(cwd, env, worktree_root=worktree_root)
+    host = HostId(args.host) if args.host is not None else HostId.PI
+    declared = None
+    provider = None
+    profile_shim = None
+    bin_dir = None
+    if loaded_config is not None:
+        resolution = resolve_effective(
+            loaded_config,
+            effective_cwd=cwd,
+            env=env,
+            host=args.host,
+            cli_profile=args.profile,
+            cli_model=args.model,
+            enforce_required_env_vars=False,
+            raise_on_denied=True,
+        )
+        host = resolution.host
+        selected_profile = resolution.profile
+        profile = selected_profile.name if selected_profile is not None else None
+        profile_shim = selected_profile.shim_name if selected_profile is not None else None
+        declared = _declared_report(resolution)
+        provider = resolution.provider
+        if loaded_config.machine_config is not None:
+            bin_dir = loaded_config.machine_config.export_bin_dir
+
+    default_shim_name = f"sheba-{host.value}"
+    entry = default_shim_name if args.entry is None else args.entry
+    observation = get_adapter(host).observe_readonly(cwd, env, loaded_config)
     ledger = load_ledger_readonly(resolve_state_dir(env))
     target_relpath = observation.observed_target_relpath
     if target_relpath is None and host is HostId.PI:
@@ -236,7 +316,6 @@ def _check(args: argparse.Namespace) -> dict[str, Any]:
             observed_exists=observation.observed_target_relpath is not None,
         )
 
-    declared = None
     blockers = list(observation.blockers)
     if baseline.has_pending:
         blockers.append("unresolved_pending_transaction")
@@ -246,16 +325,17 @@ def _check(args: argparse.Namespace) -> dict[str, Any]:
     if evidence_blocker is not None:
         blockers.append(evidence_blocker)
 
-    shim = _observe_shim(default_shim_name if profile is None else f"{host}-{profile}", env)
+    shim = _observe_shim(profile_shim or default_shim_name, env, bin_dir)
     if baseline.has_pending:
         next_action = "Run `sheba recover` to reconcile the pending native write transaction."
-    elif declared is None and not os.path.lexists(Path(cwd) / _PROJECT_CONFIG):
+    elif declared is None and (loaded_config is None or loaded_config.project_config is None):
         next_action = "Run `sheba init` to create a minimal public sheba.toml."
     elif shim["status"] == "missing":
         next_action = "Run `sheba export-bin` to generate host launcher shims."
     else:
         next_action = "Run `sheba check --json` to re-verify host configuration state."
 
+    env_var = provider.env_var if provider is not None else None
     return {
         "schema_version": 1,
         "host": host,
@@ -277,8 +357,12 @@ def _check(args: argparse.Namespace) -> dict[str, Any]:
                 "status": observation.host_binary_status,
                 "version": observation.host_binary_version,
             },
-            "provider_url_missing": False,
-            "env_vars": [],
+            "provider_url_missing": (
+                provider is not None
+                and provider.protocol in ("openai-compatible", "anthropic-messages")
+                and not provider.base_url
+            ),
+            "env_vars": [{"name": env_var, "present": bool(env.get(env_var))}] if env_var else [],
             "native_oauth": "unverified",
             "native_trust": {
                 "verdict": observation.native_trust_verdict,
@@ -301,7 +385,11 @@ def _print_check(report: dict[str, Any]) -> None:
         report[key] for key in ("on_disk", "readiness", "runtime_observed")
     )
     print(f"{report['host']} diagnostics for {report['entry']!r} in {report['effective_cwd']!r}")
-    print("Declared configuration is absent.")
+    declared = report["declared"]
+    if declared is None:
+        print("Declared configuration is absent.")
+    else:
+        print(f"Declared provider {declared['provider']!r}, model {declared['model']!r}")
     print(
         f"On-disk configuration {on_disk['config_observe_status']} "
         f"(provider {on_disk['provider']!r}, model {on_disk['model']!r}, "
@@ -309,6 +397,11 @@ def _print_check(report: dict[str, Any]) -> None:
     )
     binary = readiness["host_binary"]
     print(f"Host binary {binary['status']} (version {binary['version']!r})")
+    if readiness["provider_url_missing"]:
+        print("Provider URL is missing.")
+    for env_var in readiness["env_vars"]:
+        status = "present" if env_var["present"] else "missing"
+        print(f"Environment variable {env_var['name']} is {status}.")
     print(f"Native trust {readiness['native_trust']['verdict']}")
     print(f"Host-managed policy {readiness['host_managed_policy']['status']}")
     print(
@@ -332,11 +425,33 @@ def _init(cwd: str | None) -> dict[str, Any]:
     return {"schema_version": 1, "status": status, "path": str(Path(root) / _PROJECT_CONFIG)}
 
 
+def _grant(args: argparse.Namespace) -> dict[str, Any]:
+    cwd = _resolve_cwd(args.cwd)
+    env = _environment()
+    result = revoke_clone(cwd, env) if args.revoke else grant_clone(cwd, env, raw_scopes=args.scope)
+    return {
+        "schema_version": 1,
+        "status": result.status,
+        "clone_id": result.clone_id,
+        "common_dir_realpath": result.common_dir_realpath,
+        "scopes": list(result.scopes),
+        "granted_at": result.granted_at,
+    }
+
+
 def _print_error(exc: ShebaError, as_json: bool) -> int:
+    message = exc.message
+    if exc.code == "copied_linked_worktree":
+        message = (
+            "copied or unregistered linked worktree. "
+            "Register a valid Git worktree with `git worktree add` before retrying."
+        )
+    elif exc.hint is not None:
+        message = f"{message}. {exc.hint}"
     if as_json:
-        print(json.dumps({"error": {"code": exc.code, "message": exc.message}}), file=sys.stderr)
+        print(json.dumps({"error": {"code": exc.code, "message": message}}), file=sys.stderr)
     else:
-        print(f"sheba: {exc.message}", file=sys.stderr)
+        print(f"sheba: {message}", file=sys.stderr)
     return int(exc.exit_code)
 
 
@@ -345,7 +460,12 @@ def main(argv: list[str] | None = None) -> int:
     arguments = sys.argv[1:] if argv is None else argv
     try:
         args = _parse_args(arguments)
-        report = _init(args.cwd) if args.command == "init" else _check(args)
+        if args.command == "init":
+            report = _init(args.cwd)
+        elif args.command == "grant":
+            report = _grant(args)
+        else:
+            report = _check(args)
     except ShebaError as exc:
         return _print_error(exc, "--json" in arguments)
     except OSError:
@@ -358,6 +478,9 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(report))
     elif args.command == "init":
         print(f"{report['status'].capitalize()} {report['path']!r}")
+    elif args.command == "grant":
+        status = report["status"].replace("_", " ")
+        print(f"Grant for {report['common_dir_realpath']!r} is {status}.")
     else:
         _print_check(report)
     return int(ExitCode.SUCCESS)
