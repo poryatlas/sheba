@@ -2,7 +2,7 @@
 
 **Feature**: [spec.md](../spec.md) · **Data Model**: [data-model.md](../data-model.md) · **Authoritative Design**: [DESIGN.md](../../../docs/DESIGN.md)
 
-All TOML inputs enforce **closed schemas**: unknown top-level or nested keys MUST fail closed with `exit 2`. Missing referenced logical IDs (`model`, `provider`, `profile`, `plugin`, `instance_id`) MUST fail with `exit 3`. Within any single layer, declaring the same plugin ID in both `plugins_enable` and `plugins_disable` MUST fail with `exit 2`; across layers, later layers override earlier layers cleanly. Visibility across transitive dependencies (`Profile` -> `ModelBinding` -> `ProviderRoute`, `HostInstance`, enabled `PluginDeclaration`s) is evaluated **conjunctively per item**: every `project-opt-in` item in the closure requires explicit enablement (`sheba.toml`, `clone_overrides`, active profile, or explicit CLI selection), and every `granted-projects` item in the closure requires a valid `CloneGrant` covering its scope.
+All TOML inputs enforce **closed schemas**: unknown top-level or nested keys MUST fail closed with `exit 2`. Missing referenced logical IDs (`model`, `provider`, `profile`, `plugin`, `instance_id`) MUST fail with `exit 3`. Within any single layer, declaring the same plugin ID in both `plugins_enable` and `plugins_disable` MUST fail with `exit 2`; across layers, later layers override earlier layers cleanly. Visibility across transitive dependencies (`Profile` -> `ModelBinding` -> `ProviderRoute`, `HostInstance`, enabled `PluginDeclaration`s) is evaluated **conjunctively per item**: every `project-opt-in` item in the closure requires explicit enablement by `<worktree>/sheba.toml`, `[clone_overrides.<clone_id>]`, or active `ProfileConfig` (never bare CLI selection alone -> `exit 4`), and every `granted-projects` item in the closure requires a valid `CloneGrant` covering `"*"` or its exact typed scope (`provider:<id>`, `model:<id>`, `plugin:<id>`, `instance:<id>`, `mcp_env:<id>`).
 
 ---
 
@@ -100,8 +100,9 @@ binary = "/home/user/.local/bin/codex"
 codex_home = "/home/user/.codex"
 
 [hosts.codex.public]
-# Dedicated verified public-only discovery root for reused/remote/unverified-standalone Codex launches.
+# Dedicated verified public-only discovery root for Sheba-spawned reused Codex daemons.
 # Closed key: `codex_home` only (maps to HostInstance(id="public", host="codex", root_dir=codex_home, visibility="public")).
+# Declaring `[hosts.codex.instances.public]` collides with this reserved ID and fails closed (`exit 2`).
 codex_home = "/home/user/.local/share/sheba/codex-public"
 
 [hosts.codex.instances.corp]
@@ -142,6 +143,12 @@ plugins_enable = ["corp-pi-ext"]
 plugins_disable = []
 arg_precedence = "caller-wins"
 
+[clone_identities."0123456789abcdef0123456789abcdef"]
+# Non-authorizing clone identity record retained across `grant --revoke` so copies never hijack clone_overrides
+common_dir_realpath = "/home/user/repos/my-repo/.git"
+common_dir_dev = 2049
+common_dir_ino = 12345678
+
 [grants."0123456789abcdef0123456789abcdef"]
 common_dir_realpath = "/home/user/repos/my-repo/.git"
 common_dir_dev = 2049
@@ -157,9 +164,10 @@ plugins_disable = []
 ```
 
 **Closed Keys & Rules**:
-- Top-level allowed: `schema_version`, `defaults`, `global`, `export`, `hosts`, `providers`, `mcp_env`, `models`, `plugins`, `profiles`, `grants`, `clone_overrides`.
+- Top-level allowed: `schema_version`, `defaults`, `global`, `export`, `hosts`, `providers`, `mcp_env`, `models`, `plugins`, `profiles`, `clone_identities`, `grants`, `clone_overrides`.
 - Any `api_key`, `token`, or inline secret field MUST be rejected (`exit 2`).
 - `providers.<id>.env_var` and `mcp_env.<id>.env_var` MUST NOT collide with reserved runtime, host-control, or T3-session env var names (`PATH`, `HOME`, `TERM`, `TMPDIR`, `LC_ALL`, `SHEBA_SHIM_DEPTH`, `PI_OFFLINE`, `PI_CODING_AGENT_DIR`, `CODEX_HOME`, `T3_MCP_URL`, `T3_MCP_BEARER_TOKEN`, or any `XDG_*` / `SHEBA_*` prefix; `exit 2`).
+- On host `codex`, instance ID `"public"` is reserved exclusively for `[hosts.codex.public]`; declaring `[hosts.codex.instances.public]` MUST fail closed (`exit 2`).
 - Omitted `visibility` on any `host.toml` `providers`, `mcp_env`, `models`, `plugins`, or `hosts.<h>.instances` entry defaults to `"granted-projects"`.
 - If `allowed_origins` is non-empty, `base_url` normalized origin MUST match an entry (`exit 2`).
 

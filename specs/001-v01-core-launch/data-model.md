@@ -54,7 +54,7 @@ Connects a logical model ID to a `ModelTemplate`, `ProviderRoute`, and closed pe
 - `ModelBinding.template`: `str | None`, optional reference to `ModelTemplate.id` (either `template` or explicit `remote_id` required).
 - `ModelBinding.remote_id`: `str | None`, optional override string when `template` is omitted.
 - `ModelBinding.provider`: `str`, required reference to `ProviderRoute.id` (missing -> `exit 3`).
-- `ModelBinding.visibility`: `Visibility`, defaults to `"granted-projects"` in `host.toml`, `"public"` in `global/config.toml`; transitive authorization is evaluated **conjunctively per item** across `ModelBinding`, its referenced `ProviderRoute`, active `HostInstance`, and enabled `PluginDeclaration`s (any `project-opt-in` item in the closure requires explicit enablement; any `granted-projects` item in the closure requires a verified `CloneGrant`).
+- `ModelBinding.visibility`: `Visibility`, defaults to `"granted-projects"` in `host.toml`, `"public"` in `global/config.toml`; transitive authorization is evaluated **conjunctively per item** across `ModelBinding`, its referenced `ProviderRoute`, active `HostInstance`, and enabled `PluginDeclaration`s (every `project-opt-in` item in the closure requires explicit enablement by `<worktree>/sheba.toml`, `clone_overrides`, or active `ProfileConfig` — never bare CLI alone; every `granted-projects` item in the closure requires a verified `CloneGrant` covering its typed scope).
 - `ModelBinding.hosts`: `tuple[HostId, ...]`, optional, intersected with `ProviderRoute.hosts`.
 - `ModelBinding.native`: `dict[HostId, PiModelNativeCompat | CodexModelNativeCompat]`, optional closed per-host compatibility specs.
 
@@ -72,11 +72,11 @@ Declares machine-private MCP credential environment variable names so `_launch` 
 - `McpEnvBinding.env_var`: `str`, required, regex `^[A-Z_][A-Z0-9_]{0,127}$`, MUST NOT collide with reserved runtime/host/T3 control env vars (`PATH`, `HOME`, `TERM`, `TMPDIR`, `LC_ALL`, `SHEBA_SHIM_DEPTH`, `PI_OFFLINE`, `PI_CODING_AGENT_DIR`, `CODEX_HOME`, `T3_MCP_URL`, `T3_MCP_BEARER_TOKEN`, or any `XDG_*` / `SHEBA_*` prefix; `exit 2`).
 - `McpEnvBinding.visibility`: `Visibility`, defaults to `"granted-projects"`.
 - `McpEnvBinding.hosts`: `tuple[HostId, ...]`, optional.
-- **Duplicate `env_var` Fail-Closed Rule**: If any **unauthorized** `granted-projects` `ProviderRoute` OR `McpEnvBinding` references `env_var` `X`, `X` MUST be stripped from the child environment even if another binding also names `X`.
+- **Duplicate `env_var` Fail-Closed Rule**: If any **unauthorized** `granted-projects` `ProviderRoute` OR `McpEnvBinding` references `env_var` `X`, `X` MUST be added to `EffectiveResolution.env_vars_to_scrub` and stripped from the child environment even if another binding also names `X`; if the selected provider requires `X` (`auth_kind == "api-key"`), post-scrub verification MUST fail closed with `exit 3` before `os.execve`.
 
 ### `HostInstance` (Machine-Local Layer)
 Named host root declared under `[hosts.pi.instances.<id>]` or `[hosts.codex.instances.<id>]`, plus the dedicated public Codex discovery root `[hosts.codex.public]` (whose closed TOML key `codex_home` maps to `HostInstance(id="public", host="codex", root_dir=codex_home, visibility="public")`).
-- `HostInstance.id`: `str`, required, regex `^[a-z0-9][a-z0-9._-]{0,63}$`.
+- `HostInstance.id`: `str`, required, regex `^[a-z0-9][a-z0-9._-]{0,63}$`; on host `codex`, `"public"` is reserved exclusively for `[hosts.codex.public]` (declaring `[hosts.codex.instances.public]` fails closed with `exit 2`).
 - `HostInstance.host`: `HostId`, required.
 - `HostInstance.root_dir`: `str`, required canonical absolute path (no `..`, no `$VAR`/backticks; `PI_CODING_AGENT_DIR` for Pi or `CODEX_HOME` for Codex; mapped from `codex_home` on `[hosts.codex.public]`).
 - `HostInstance.visibility`: `Visibility`, defaults to `"granted-projects"` (fixed to `"public"` for `[hosts.codex.public]`).
@@ -91,7 +91,7 @@ Named configuration preset exportable as a T3 Code launcher shim.
 - `ProfileConfig.plugins_disable`: `tuple[str, ...]`, optional list of `PluginDeclaration.id`.
 - `ProfileConfig.arg_precedence`: `ArgPrecedence`, default `"caller-wins"`.
 - `ProfileConfig.instance_id`: `str | None`, optional reference to `HostInstance.id` (missing -> `exit 3`).
-- **Private Profile Rule**: A profile is treated as private (`granted-projects`) whenever its resolved `ModelBinding`, `ProviderRoute`, `HostInstance`, or any enabled `PluginDeclaration` has effective visibility `"granted-projects"`.
+- **Non-Public Profile Rule**: A profile is treated as private (`granted-projects`) whenever its resolved `ModelBinding`, `ProviderRoute`, `HostInstance`, or any enabled `PluginDeclaration` has visibility `"granted-projects"`. On any Sheba-spawned reused daemon without per-thread workspace authorization, **every** final effective `ModelBinding`, `ProviderRoute`, `HostInstance`, and enabled `PluginDeclaration` MUST have `visibility == "public"` (rejecting both `"granted-projects"` AND `"project-opt-in"` items with `exit 4`).
 
 ### `ProjectHostSelection` & `ProjectConfig` (`<worktree>/sheba.toml` — Untrusted Input)
 Strictly closed schema; any unknown key or privileged field (`base_url`, `env_var`, `api_key`, `binary`, `command`, `grants`, `allowed_origins`, `providers`, `mcp_env`, `export`) fails closed with `exit 2`.
@@ -113,13 +113,17 @@ Machine-local private per-clone preference override winning over `<worktree>/she
 - `CloneOverride.plugins_enable`: `tuple[str, ...]`, optional (disjoint from `plugins_disable` -> `exit 2`).
 - `CloneOverride.plugins_disable`: `tuple[str, ...]`, optional.
 
-### `CloneGrant` (`host.toml` `[grants.<clone_id>]`) & `WorktreeIdentity` (Runtime Derived)
+### `CloneGrant` (`host.toml` `[grants.<clone_id>]`), `CloneIdentityRecord` (`host.toml` `[clone_identities.<clone_id>]`) & `WorktreeIdentity` (Runtime Derived)
 - `CloneGrant.clone_id`: `str`, required, regex `^[0-9a-f]{32}$`.
 - `CloneGrant.common_dir_realpath`: `str`, required canonical absolute path to Git `common-dir`.
 - `CloneGrant.common_dir_dev`: `int`, required `st_dev`.
 - `CloneGrant.common_dir_ino`: `int`, required `st_ino`.
 - `CloneGrant.granted_at`: `str`, required ISO-8601 UTC timestamp.
-- `CloneGrant.scopes`: `tuple[str, ...]`, required non-empty list (`"*"` or `provider:<id>` / `plugin:<id>` / `instance:<id>`).
+- `CloneGrant.scopes`: `tuple[str, ...]`, required non-empty list of `"*"` or exact typed scopes: `provider:<id>`, `model:<id>`, `plugin:<id>`, `instance:<id>`, `mcp_env:<id>` (each `granted-projects` item in the dependency closure requires `"*"` or its exact typed scope; any `granted-projects` `McpEnvBinding` not covered by `"*"` or `mcp_env:<id>` has its `env_var` scrubbed).
+- `CloneIdentityRecord.clone_id`: `str`, required, regex `^[0-9a-f]{32}$` (non-authorizing identity binding retained across `grant --revoke` so a `cp -a` copy can never reuse a revoked clone's `clone_id` or hijack its `clone_overrides`).
+- `CloneIdentityRecord.common_dir_realpath`: `str`, required canonical absolute path to Git `common-dir`.
+- `CloneIdentityRecord.common_dir_dev`: `int`, required `st_dev`.
+- `CloneIdentityRecord.common_dir_ino`: `int`, required `st_ino`.
 - `WorktreeIdentity.worktree_root`: `str`, canonical absolute path.
 - `WorktreeIdentity.is_linked_worktree`: `bool`.
 - `WorktreeIdentity.common_dir_realpath`: `str`.
@@ -205,7 +209,7 @@ Machine-local private per-clone preference override winning over `<worktree>/she
 
 ## 5. Key State Transitions
 
-1. **Grant Lifecycle**: `UNGRANTED` --(`grant`, default `scopes = ["*"]` when `--scope` omitted)--> `GRANTED`; `GRANTED` --(repeat `grant` on same verified clone)--> `GRANTED` (atomically replaces `scopes` with provided `--scope` list or `["*"]` if omitted); `GRANTED` --(`grant --revoke`)--> `UNGRANTED` (preserves `<common-dir>/sheba-clone-id` and any `[clone_overrides]`; repeat `--revoke` -> `exit 0` idempotent) --(re-`grant` on same original clone)--> `GRANTED` (reuses existing `clone_id`); `GRANTED` --(`cp -a` main clone)--> `DENIED (exit 4)` --(explicit `grant` on copy)--> allocates new `clone_id` keeping original `GRANTED` & `clone_overrides` intact (whereas `grant --revoke` on copy exits `4` preserving original `GRANTED`); `GRANTED` --(`cp -a` linked worktree)--> `DENIED (exit 4)` (requires valid Git worktree registration first).
+1. **Grant Lifecycle**: `UNGRANTED` --(`grant`, default `scopes = ["*"]` when `--scope` omitted)--> records non-authorizing `CloneIdentityRecord` + active `CloneGrant` (`GRANTED`); `GRANTED` --(repeat `grant` on same verified clone)--> if normalized `scopes` identical -> `unchanged` (preserves `granted_at`, zero `host.toml` writes), else `updated` (atomically replaces `scopes` & updates `granted_at`); `GRANTED` --(`grant --revoke`)--> removes `CloneGrant` while retaining `CloneIdentityRecord`, `<common-dir>/sheba-clone-id`, and any `[clone_overrides]` (`UNGRANTED`; repeat `--revoke` -> `exit 0` idempotent) --(re-`grant` on same original clone matching `CloneIdentityRecord`)--> `GRANTED` (reuses original `clone_id`); `GRANTED` or `REVOKED` --(`cp -a` main clone)--> `DENIED (exit 4)` --(explicit `grant` on copy, whose `clone_id` mismatches `CloneIdentityRecord`/`CloneGrant` or has orphan `clone_overrides`)--> allocates new `clone_id` + new `CloneIdentityRecord` keeping original `clone_id`, `CloneIdentityRecord`, `CloneGrant`, & `clone_overrides` intact (whereas `grant --revoke` on copy exits `4` preserving original state); `GRANTED` --(`cp -a` linked worktree)--> `DENIED (exit 4)` (requires valid Git worktree registration first).
 2. **Shim Lifecycle**: `ABSENT` --(`export-bin`)--> `CURRENT` --(config/binary changes)--> `STALE` --(`export-bin` refresh)--> `CURRENT`; `CURRENT` --(marker missing or SHA-256 mismatch)--> `CONFLICT (exit 4, preserved untouched)`.
 3. **Managed Native-File Lifecycle** (strictly gated by `WriteTargetAdmission.admitted == True` AND pre-diff credential-ref guard AND non-private target fence for shared/Git files):
    - `UNOWNED + Exists` --(`claim`)--> `OWNED (B=C)`
