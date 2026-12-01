@@ -1,0 +1,1230 @@
+"""L0/L1 contracts for exported launchers and native host handoff."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import tomllib
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+from threading import Barrier
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+
+from conftest import (
+    HermeticEnv,
+    create_pi_fixture_extension,
+    init_git_repo,
+    make_fake_host_binary,
+    run_sheba_subprocess,
+)
+from sheba.safeio import acquire_state_lock
+
+_CONFIG_V1 = "schema_version = 1\n"
+_MARKER = "# managed-by: sheba export-bin"
+_DEFAULT_SHIMS = {"sheba-pi": "pi", "sheba-codex": "codex"}
+_PROBES = ("--version", "-V", "--help", "-h")
+_NATIVE_STDOUT = '{"type":"native","ok":true}\n'
+_PINNED_CODEX = "codex-cli 0.172.0"
+_PUBLIC_REMOTE = "fast-v2"
+_CORP_REMOTE = "corp-fast-v2"
+_CORP_ORIGIN = "https://corp.example.invalid"
+_CORP_URL = f"{_CORP_ORIGIN}/v1"
+_PRIVATE_ENV_VARS = {"CORP_API_KEY", "CORP_MCP_TOKEN", "OPT_IN_API_KEY", "OPT_IN_MCP_TOKEN"}
+_T3_ENV_VARS = ("T3_MCP_URL", "T3_MCP_BEARER_TOKEN")
+_PUBLIC_PLUGIN = "public-tools@local-market"
+_TOGGLE_PLUGIN = "public-extra@local-market"
+_CORP_PLUGIN = "corp-tools@local-market"
+_CLONE_PLUGIN = "clone-tools@local-market"
+_CODEX_ENTRIES = ("sheba-codex", "codex-public", "codex-corp")
+
+
+def _exec_log(env: HermeticEnv) -> Path:
+    return env.root / "execve-called"
+
+
+def _install_sheba(henv: HermeticEnv, directory: Path) -> Path:
+    """Install the real CLI entry point with an audit hook for the execve boundary."""
+    directory.mkdir(exist_ok=True)
+    launcher = directory / "sheba"
+    launcher.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from sheba.cli import main\n"
+        "def record_exec(event, args):\n"
+        "    if event == 'os.exec':\n"
+        f"        Path({str(_exec_log(henv))!r}).touch()\n"
+        "sys.addaudithook(record_exec)\n"
+        "raise SystemExit(main())\n",
+        encoding="utf-8",
+    )
+    launcher.chmod(0o700)
+    return launcher
+
+
+@pytest.fixture
+def isolated_cli(hermetic_env: HermeticEnv) -> HermeticEnv:
+    henv = hermetic_env
+    tools = henv.root / "tools"
+    _install_sheba(henv, tools)
+    git = shutil.which("git")
+    assert git is not None, "Git is required for the shim contract tests"
+    (tools / "git").symlink_to(Path(git).resolve())
+    (henv.root / "git-templates").mkdir()
+    isolated = {
+        key: henv.env[key]
+        for key in (
+            "HOME",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_STATE_HOME",
+            "PI_CODING_AGENT_DIR",
+            "CODEX_HOME",
+            "LC_ALL",
+        )
+    }
+    henv.env.clear()
+    henv.env.update(
+        isolated,
+        PATH=str(tools),
+        TERM="dumb",
+        TMPDIR=str(henv.root),
+        XDG_CACHE_HOME=str(henv.root / "cache"),
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_TEMPLATE_DIR=str(henv.root / "git-templates"),
+        PYTHONDONTWRITEBYTECODE="1",
+        PYTHONNOUSERSITE="1",
+    )
+    for directory in (henv.home, henv.pi_agent_dir, henv.codex_home, henv.codex_public_home):
+        directory.chmod(0o700)
+    return henv
+
+
+@pytest.fixture
+def clone_a(isolated_cli: HermeticEnv) -> Path:
+    with patch.dict(os.environ, isolated_cli.env, clear=True):
+        return init_git_repo(isolated_cli.root / "clone A")
+
+
+@pytest.fixture
+def clone_b(isolated_cli: HermeticEnv) -> Path:
+    with patch.dict(os.environ, isolated_cli.env, clear=True):
+        return init_git_repo(isolated_cli.root / "clone B")
+
+
+def _run(
+    executable: Path, henv: HermeticEnv, *args: str, cwd: Path | None = None
+) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(
+        [str(executable), *args],
+        cwd=cwd if cwd is not None else henv.root,
+        env=henv.env,
+        capture_output=True,
+        check=False,
+        timeout=20,
+    )
+
+
+def _export(
+    henv: HermeticEnv, *args: str, cwd: Path | None = None
+) -> subprocess.CompletedProcess[bytes]:
+    return _run(henv.root / "tools" / "sheba", henv, "export-bin", *args, cwd=cwd)
+
+
+def _launch(
+    henv: HermeticEnv, host: str, *args: str, profile: str | None = None, cwd: Path | None = None
+) -> subprocess.CompletedProcess[str]:
+    selection = [] if profile is None else ["--profile", profile]
+    return run_sheba_subprocess(
+        ["_launch", "--host", host, *selection, "--", *args], henv.env, cwd=cwd or henv.root
+    )
+
+
+def _run_shim(
+    henv: HermeticEnv, name: str, cwd: Path, *args: str
+) -> subprocess.CompletedProcess[bytes]:
+    return _run(henv.sheba_bin_dir / name, henv, *args, cwd=cwd)
+
+
+def _assert_exit(
+    result: subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes], expected: int
+) -> None:
+    assert result.returncode == expected, (result.args, result.stdout, result.stderr)
+
+
+def _report(
+    result: subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes],
+) -> dict[str, Any]:
+    _assert_exit(result, 0)
+    return json.loads(result.stdout)
+
+
+def _snapshot(root: Path) -> dict[Path, tuple[int, int, int, int, bytes | Path | None]]:
+    # Directory mtimes/ctimes also catch a transient lock or staging file.
+    snapshot = {}
+    for path in (root, *root.rglob("*")):
+        info = path.lstat()
+        content = None
+        if stat.S_ISREG(info.st_mode):
+            content = path.read_bytes()
+        elif stat.S_ISLNK(info.st_mode):
+            content = path.readlink()
+        snapshot[path] = (info.st_mode, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, content)
+    return snapshot
+
+
+def _manifest_path(henv: HermeticEnv) -> Path:
+    return henv.sheba_state_dir / "v1" / "shims.json"
+
+
+def _manifest(henv: HermeticEnv) -> dict[str, Any]:
+    path = _manifest_path(henv)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    manifest = json.loads(path.read_bytes())
+    assert type(manifest["schema_version"]) is int and manifest["schema_version"] == 1
+    return manifest
+
+
+def _shim_profile(profile: str, name: str, host: str = "pi") -> str:
+    return f'\n[profiles.{profile}]\nhost = "{host}"\nshim_name = {json.dumps(name)}\n'
+
+
+@pytest.mark.parametrize(
+    "names",
+    [
+        pytest.param(("sheba-pi",), id="reserved-pi"),
+        pytest.param(("sheba-codex",), id="reserved-codex"),
+        pytest.param(("sheba-dsh",), id="reserved-dsh"),
+        pytest.param(("sheba-agy",), id="reserved-agy"),
+        pytest.param(("shared-shim", "shared-shim"), id="duplicate-across-hosts"),
+        pytest.param(("Uppercase",), id="uppercase"),
+        pytest.param(("nested/shim",), id="path-separator"),
+        pytest.param(("a" * 65,), id="too-long"),
+    ],
+)
+def test_export_validates_all_shim_names_before_writing(
+    isolated_cli: HermeticEnv, names: tuple[str, ...]
+) -> None:
+    henv = isolated_cli
+    # Establish that the export command works before expecting a semantic exit 2.
+    _assert_exit(_export(henv, "--dry-run"), 0)
+    profiles = "".join(
+        _shim_profile(f"profile-{index}", name, host)
+        for index, (name, host) in enumerate(zip(names, ("pi", "codex"), strict=False))
+    )
+    henv.write_host_toml(_CONFIG_V1 + profiles)
+    before = _snapshot(henv.root)
+    _assert_exit(_export(henv), 2)
+    assert _snapshot(henv.root) == before
+    assert not (henv.sheba_state_dir / "state.lock").exists()
+
+
+@pytest.mark.parametrize("prune", [(), ("--prune",)], ids=["preview", "preview-prune"])
+def test_export_dry_run_creates_no_directories_or_files(
+    isolated_cli: HermeticEnv, prune: tuple[str, ...]
+) -> None:
+    henv = isolated_cli
+    missing_parent = henv.root / "new-export-location"
+    before = _snapshot(henv.root)
+    report = _report(
+        _export(henv, "--bin-dir", str(missing_parent / "bin"), "--dry-run", *prune, "--json")
+    )
+    assert report["dry_run"] is True
+    assert not missing_parent.exists()
+    assert not henv.sheba_state_dir.exists()
+    assert _snapshot(henv.root) == before
+
+
+@pytest.mark.parametrize("dry_run", [False, True], ids=["write", "dry-run"])
+def test_export_refuses_an_unrecorded_file_unless_forced(
+    isolated_cli: HermeticEnv, dry_run: bool
+) -> None:
+    henv = isolated_cli
+    henv.sheba_bin_dir.mkdir(parents=True)
+    foreign = henv.sheba_bin_dir / "sheba-pi"
+    foreign.write_text("#!/bin/sh\n# user-owned launcher\nexit 0\n", encoding="utf-8")
+    if dry_run:
+        before = _snapshot(henv.root)
+        _assert_exit(_export(henv, "--dry-run"), 4)
+        assert _snapshot(henv.root) == before
+        _assert_exit(_export(henv, "--dry-run", "--force"), 0)
+        assert _snapshot(henv.root) == before
+        assert not (henv.sheba_state_dir / "state.lock").exists()
+    else:
+        before = _snapshot(henv.sheba_bin_dir)
+        _assert_exit(_export(henv), 4)
+        assert _snapshot(henv.sheba_bin_dir) == before
+        assert not _manifest_path(henv).exists()
+        _assert_exit(_export(henv, "--force"), 0)
+        assert _MARKER in foreign.read_text(encoding="utf-8").splitlines()
+
+
+@pytest.mark.parametrize("dry_run", [False, True], ids=["write", "dry-run"])
+@pytest.mark.parametrize("prune", [False, True], ids=["refresh", "prune"])
+@pytest.mark.parametrize("conflict", ["digest", "marker"])
+def test_export_checks_marker_and_digest_before_refresh_or_prune(
+    isolated_cli: HermeticEnv, dry_run: bool, prune: bool, conflict: str
+) -> None:
+    henv = isolated_cli
+    old_name = "pi-retired"
+    old_profile = _shim_profile("retired", old_name)
+    henv.write_host_toml(_CONFIG_V1 + old_profile)
+    _assert_exit(_export(henv), 0)
+
+    target = henv.sheba_bin_dir / old_name
+    if conflict == "digest":
+        target.write_bytes(target.read_bytes() + b"# hand-edited\n")
+        assert _MARKER.encode() in target.read_bytes()
+    else:
+        # Make the digest match a foreign file so this case requires a marker check.
+        foreign = b"#!/bin/sh\n# user-owned launcher\nexit 0\n"
+        target.write_bytes(foreign)
+        manifest = _manifest(henv)
+        manifest["directories"][str(henv.sheba_bin_dir)][old_name]["sha256"] = hashlib.sha256(
+            foreign
+        ).hexdigest()
+        _manifest_path(henv).write_text(json.dumps(manifest), encoding="utf-8")
+
+    new_profile = _shim_profile("added", "a-new-pi")
+    henv.write_host_toml(_CONFIG_V1 + new_profile + ("" if prune else old_profile))
+    args = ["--prune"] if prune else []
+    lock = henv.sheba_state_dir / "state.lock"
+    if dry_run:
+        # The preliminary export is finished, so remove its idle lock before the preview.
+        lock.unlink(missing_ok=True)
+        args.append("--dry-run")
+        before = _snapshot(henv.root)
+        _assert_exit(_export(henv, *args), 4)
+        assert _snapshot(henv.root) == before
+        _assert_exit(_export(henv, *args, "--force"), 0)
+        assert _snapshot(henv.root) == before
+        assert not lock.exists()
+    else:
+        before_shims = _snapshot(henv.sheba_bin_dir)
+        before_manifest = _snapshot(_manifest_path(henv).parent)
+        _assert_exit(_export(henv, *args), 4)
+        assert _snapshot(henv.sheba_bin_dir) == before_shims
+        assert _snapshot(_manifest_path(henv).parent) == before_manifest
+
+        _assert_exit(_export(henv, *args, "--force"), 0)
+        records = _manifest(henv)["directories"][str(henv.sheba_bin_dir)]
+        assert "a-new-pi" in records
+        if prune:
+            assert not target.exists()
+            assert old_name not in records
+        else:
+            content = target.read_bytes()
+            assert _MARKER.encode() in content
+            assert records[old_name]["sha256"] == hashlib.sha256(content).hexdigest()
+
+
+def test_export_merges_directories_and_refresh_prunes_only_its_own_directory(
+    isolated_cli: HermeticEnv,
+) -> None:
+    henv = isolated_cli
+    first, second = henv.root / "first-bin", henv.root / "second-bin"
+    henv.write_host_toml(_CONFIG_V1 + _shim_profile("retired", "pi-retired"))
+    _assert_exit(_export(henv, "--bin-dir", str(first)), 0)
+    first_records = _manifest(henv)["directories"][str(first)]
+    first_before = _snapshot(first)
+    _assert_exit(_export(henv, "--bin-dir", str(second)), 0)
+    both = _manifest(henv)["directories"]
+    assert set(both) == {str(first), str(second)}
+    assert both[str(first)] == first_records
+    assert _snapshot(first) == first_before
+    second_before = _snapshot(second)
+
+    henv.write_host_toml(_CONFIG_V1)
+    _assert_exit(_export(henv, "--bin-dir", str(first), "--prune"), 0)
+    refreshed = _manifest(henv)["directories"]
+    assert set(refreshed[str(first)]) == set(_DEFAULT_SHIMS)
+    assert not (first / "pi-retired").exists()
+    assert refreshed[str(second)] == both[str(second)]
+    assert (second / "pi-retired").is_file()
+    assert _snapshot(second) == second_before
+
+
+def test_concurrent_exports_keep_both_manifest_directories(isolated_cli: HermeticEnv) -> None:
+    henv = isolated_cli
+    henv.sheba_state_dir.mkdir(mode=0o700)
+    directories = (henv.root / "concurrent-a", henv.root / "concurrent-b")
+    start = Barrier(2, timeout=10)
+
+    def export(bin_dir: Path) -> subprocess.CompletedProcess[bytes]:
+        start.wait()
+        return _export(henv, "--bin-dir", str(bin_dir))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = tuple(pool.map(export, directories))
+    for result in results:
+        assert result.returncode in {0, 4}, (result.args, result.stdout, result.stderr)
+    succeeded = {
+        str(path)
+        for path, result in zip(directories, results, strict=True)
+        if result.returncode == 0
+    }
+    assert succeeded
+    assert set(_manifest(henv)["directories"]) == succeeded
+
+    for path, result in zip(directories, results, strict=True):
+        if result.returncode == 4:
+            # A contender is allowed to refuse immediately. Retrying must merge the winner.
+            assert not path.exists()
+            _assert_exit(_export(henv, "--bin-dir", str(path)), 0)
+    records = _manifest(henv)["directories"]
+    assert set(records) == {str(path) for path in directories}
+    for path in directories:
+        assert set(records[str(path)]) == set(_DEFAULT_SHIMS)
+        for name, record in records[str(path)].items():
+            assert record["sha256"] == hashlib.sha256((path / name).read_bytes()).hexdigest()
+
+
+def test_mutating_export_refuses_a_held_state_lock_without_writing(
+    isolated_cli: HermeticEnv,
+) -> None:
+    henv = isolated_cli
+    with acquire_state_lock(henv.sheba_state_dir):
+        before = _snapshot(henv.root)
+        _assert_exit(_export(henv), 4)
+        assert _snapshot(henv.root) == before
+
+
+@pytest.mark.parametrize("dry_run", [False, True], ids=["write", "dry-run"])
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        "json",
+        "boolean_version",
+        "unsupported_version",
+        "directories",
+        "directory_key",
+        "name",
+        "mismatched_name",
+        "host",
+        "profile",
+        "sha256",
+        "sheba_bin",
+    ],
+)
+def test_export_refuses_corrupt_manifest(
+    isolated_cli: HermeticEnv, dry_run: bool, invalid: str
+) -> None:
+    henv = isolated_cli
+    path = _manifest_path(henv)
+    henv.sheba_state_dir.mkdir(mode=0o700)
+    path.parent.mkdir(mode=0o700)
+    record = {
+        "name": "sheba-pi",
+        "host": "pi",
+        "profile": None,
+        "sha256": "0" * 64,
+        "sheba_bin": str(henv.root / "tools" / "sheba"),
+    }
+    # Corrupt a sibling entry so a reader must validate the entire manifest.
+    sibling_dir = "relative/bin" if invalid == "directory_key" else str(henv.root / "sibling-bin")
+    record_key = "Bad/name" if invalid == "name" else "sheba-pi"
+    manifest = {"schema_version": 1, "directories": {sibling_dir: {record_key: record}}}
+    bad_fields = {
+        "name": "Bad/name",
+        "host": "unknown",
+        "profile": 4,
+        "sha256": "A" * 64,
+        "sheba_bin": "relative/sheba",
+    }
+    if invalid in bad_fields:
+        record[invalid] = bad_fields[invalid]
+    elif invalid == "mismatched_name":
+        record["name"] = "another-shim"
+    elif invalid == "boolean_version":
+        manifest["schema_version"] = True
+    elif invalid == "unsupported_version":
+        manifest["schema_version"] = 2
+    elif invalid == "directories":
+        manifest[invalid] = []
+    raw = b'{"schema_version":' if invalid == "json" else json.dumps(manifest).encode()
+    path.write_bytes(raw)
+    path.chmod(0o600)
+
+    if dry_run:
+        before = _snapshot(henv.root)
+        _assert_exit(_export(henv, "--dry-run"), 6)
+        assert _snapshot(henv.root) == before
+        assert not (henv.sheba_state_dir / "state.lock").exists()
+    else:
+        before = _snapshot(path.parent)
+        _assert_exit(_export(henv), 6)
+        assert not henv.sheba_bin_dir.exists()
+        assert _snapshot(path.parent) == before
+
+
+@dataclass(frozen=True)
+class FakeHost:
+    binary: Path
+    capture: Path
+    version: str
+
+
+def _fake_host(henv: HermeticEnv, host: str, version: str) -> FakeHost:
+    capture = henv.root / f"{host}-capture.json"
+    binary = make_fake_host_binary(
+        henv.root / "tools", host, capture, version_text=version, extra_stdout=_NATIVE_STDOUT
+    )
+    return FakeHost(binary, capture, version)
+
+
+def _capture(host: FakeHost) -> dict[str, Any]:
+    captured = json.loads(host.capture.read_bytes())
+    assert Path(captured["argv"][0]).resolve() == host.binary.resolve()
+    return captured
+
+
+def _assert_handoff(
+    henv: HermeticEnv, host: FakeHost, result: subprocess.CompletedProcess[bytes]
+) -> dict[str, Any]:
+    _assert_exit(result, 0)
+    assert _exec_log(henv).is_file()
+    assert result.stdout == _NATIVE_STDOUT.encode()
+    return _capture(host)
+
+
+def _assert_no_handoff(
+    henv: HermeticEnv, host: FakeHost, result: subprocess.CompletedProcess[bytes], code: int
+) -> None:
+    _assert_exit(result, code)
+    assert not _exec_log(henv).exists()
+    if host.capture.exists():
+        # A subprocess may read native version metadata without an execve handoff.
+        args = _capture(host)["argv"][1:]
+        assert len(args) == 1 and args[0] in _PROBES
+
+
+@pytest.fixture
+def pi_host(isolated_cli: HermeticEnv) -> FakeHost:
+    return _fake_host(isolated_cli, "pi", "pi 0.64.0")
+
+
+@pytest.fixture
+def codex_host(isolated_cli: HermeticEnv) -> FakeHost:
+    return _fake_host(isolated_cli, "codex", _PINNED_CODEX)
+
+
+@pytest.fixture
+def launch_catalog(isolated_cli: HermeticEnv) -> HermeticEnv:
+    henv = isolated_cli
+    henv.env.update(
+        {name: "-".join(("sk", "synthetic", name.lower())) for name in _PRIVATE_ENV_VARS}
+    )
+    henv.env.update(
+        T3_MCP_URL="https://t3-session.example.invalid/mcp",
+        T3_MCP_BEARER_TOKEN="-".join(("bearer", "synthetic", "session", "0987654321")),
+    )
+    henv.write_global_config(
+        _CONFIG_V1
+        + f"""
+[defaults]
+model = "public-fast"
+
+[model_templates.fast]
+remote_id = "{_PUBLIC_REMOTE}"
+
+[providers.public_default]
+protocol = "openai-compatible"
+auth_kind = "none"
+base_url = "https://public.example.invalid/v1"
+visibility = "public"
+
+[models.public-fast]
+template = "fast"
+provider = "public_default"
+visibility = "public"
+
+[plugins.public-tools]
+host = "codex"
+native_ref = "{_PUBLIC_PLUGIN}"
+visibility = "public"
+enabled_by_default = true
+
+[plugins.public-extra]
+host = "codex"
+native_ref = "{_TOGGLE_PLUGIN}"
+visibility = "public"
+enabled_by_default = true
+
+[profiles.public]
+host = "codex"
+shim_name = "codex-public"
+default_model = "public-fast"
+instance_id = "public"
+plugins_disable = ["public-extra"]
+"""
+    )
+    pi_public = henv.root / "pi-public-agent"
+    codex_corp = henv.root / "codex-corp-home"
+    for directory in (pi_public, codex_corp):
+        directory.mkdir(mode=0o700)
+    henv.write_host_toml(
+        _CONFIG_V1
+        + f"""
+[hosts.pi]
+agent_dir = {json.dumps(str(pi_public))}
+
+[hosts.codex]
+codex_home = {json.dumps(str(henv.codex_home))}
+
+[hosts.codex.public]
+codex_home = {json.dumps(str(henv.codex_public_home))}
+
+[hosts.codex.instances.corp]
+root_dir = {json.dumps(str(codex_corp))}
+visibility = "granted-projects"
+
+[providers.corp]
+protocol = "openai-compatible"
+auth_kind = "api-key"
+base_url = "{_CORP_URL}"
+allowed_origins = ["{_CORP_ORIGIN}"]
+env_var = "CORP_API_KEY"
+visibility = "granted-projects"
+
+[providers.opt-in]
+protocol = "openai-compatible"
+auth_kind = "api-key"
+base_url = "https://opt-in.example.invalid/v1"
+env_var = "OPT_IN_API_KEY"
+visibility = "project-opt-in"
+
+[mcp_env.corp-mcp]
+env_var = "CORP_MCP_TOKEN"
+visibility = "granted-projects"
+
+[mcp_env.opt-in-mcp]
+env_var = "OPT_IN_MCP_TOKEN"
+visibility = "project-opt-in"
+
+[models.corp-fast]
+remote_id = "{_CORP_REMOTE}"
+provider = "corp"
+visibility = "granted-projects"
+
+[models.corp-next]
+remote_id = "corp-next-v3"
+provider = "corp"
+visibility = "granted-projects"
+
+[models.opt-in-fast]
+remote_id = "opt-in-v3"
+provider = "opt-in"
+visibility = "project-opt-in"
+
+[plugins.corp-tools]
+host = "codex"
+native_ref = "{_CORP_PLUGIN}"
+visibility = "granted-projects"
+
+[plugins.clone-tools]
+host = "codex"
+native_ref = "{_CLONE_PLUGIN}"
+visibility = "project-opt-in"
+
+[profiles.pi-corp]
+host = "pi"
+shim_name = "pi-corp"
+default_model = "corp-fast"
+
+[profiles.corp]
+host = "codex"
+shim_name = "codex-corp"
+default_model = "corp-fast"
+instance_id = "corp"
+plugins_enable = ["corp-tools"]
+plugins_disable = ["public-extra"]
+
+[profiles.opt-in]
+host = "codex"
+shim_name = "codex-opt-in"
+default_model = "opt-in-fast"
+"""
+    )
+    return henv
+
+
+def _append_host_toml(henv: HermeticEnv, text: str) -> None:
+    with (henv.sheba_config_dir / "host.toml").open("a", encoding="utf-8") as config:
+        config.write(text)
+
+
+def _grant_clone(henv: HermeticEnv, clone: Path, *scopes: str) -> str:
+    # Seed a valid grant for the real Git identity independently of the grant CLI.
+    common_dir = (clone / ".git").resolve()
+    info = common_dir.stat()
+    clone_id = hashlib.sha256(os.fsencode(clone)).hexdigest()[:32]
+    clone_id_file = common_dir / "sheba-clone-id"
+    clone_id_file.write_text(f"{clone_id}\n", encoding="utf-8")
+    clone_id_file.chmod(0o600)
+    identity = f"""common_dir_realpath = {json.dumps(str(common_dir))}
+common_dir_dev = {info.st_dev}
+common_dir_ino = {info.st_ino}
+"""
+    _append_host_toml(
+        henv,
+        f"""
+[clone_identities."{clone_id}"]
+{identity}
+[grants."{clone_id}"]
+{identity}granted_at = "2026-12-01T00:00:00Z"
+scopes = {json.dumps(scopes or ("*",))}
+""",
+    )
+    return clone_id
+
+
+def test_generated_shims_quote_the_sheba_path_and_omit_credentials_and_urls(
+    launch_catalog: HermeticEnv, pi_host: FakeHost
+) -> None:
+    henv = launch_catalog
+    sheba = _install_sheba(henv, henv.root / "Sheba's install")
+    henv.env["PATH"] = os.pathsep.join((str(sheba.parent), henv.env["PATH"]))
+    report = _report(_run(sheba, henv, "export-bin", "--json"))
+    records = _manifest(henv)["directories"][str(henv.sheba_bin_dir)]
+    assert set(records) == {entry["name"] for entry in report["entries"]}
+    assert {"sheba-pi", "sheba-codex", "pi-corp", "codex-corp"} <= records.keys()
+    for entry in report["entries"]:
+        path = Path(entry["path"])
+        assert path == henv.sheba_bin_dir / entry["name"]
+        assert stat.S_IMODE(path.stat().st_mode) == 0o700
+        content = path.read_bytes()
+        script = content.decode()
+        assert script.startswith("#!/bin/sh\n")
+        assert _MARKER in script.splitlines()
+        assert any(
+            line.startswith(f"exec {shlex.quote(str(sheba))} _launch ")
+            for line in script.splitlines()
+        )
+        assert "://" not in script
+        for name in (*_PRIVATE_ENV_VARS, *_T3_ENV_VARS):
+            assert henv.env[name] not in script
+        assert records[entry["name"]] == {
+            "name": entry["name"],
+            "host": entry["host"],
+            "profile": entry["profile"],
+            "sha256": hashlib.sha256(content).hexdigest(),
+            "sheba_bin": str(sheba),
+        }
+
+    probe = _run_shim(henv, "sheba-pi", henv.root, "--version")
+    _assert_exit(probe, 0)
+    assert probe.stdout == f"{pi_host.version}\n".encode()
+    assert _exec_log(henv).is_file()
+
+
+@pytest.mark.parametrize("host", ["pi", "codex"])
+@pytest.mark.parametrize("secondary", [False, True], ids=["default-bin-dir", "secondary-bin-dir"])
+def test_launch_rejects_first_path_match_in_every_manifest_directory(
+    isolated_cli: HermeticEnv, host: str, secondary: bool
+) -> None:
+    henv = isolated_cli
+    _assert_exit(_export(henv), 0)
+    bin_dir = henv.sheba_bin_dir
+    if secondary:
+        bin_dir = henv.root / "secondary-bin"
+        _assert_exit(_export(henv, "--bin-dir", str(bin_dir)), 0)
+        assert {str(henv.sheba_bin_dir), str(bin_dir)} <= _manifest(henv)["directories"].keys()
+
+    # Leave the manifest entry intact but remove the marker to require a directory/identity check.
+    loop_capture = henv.root / "loop-capture.json"
+    shim = make_fake_host_binary(bin_dir, f"sheba-{host}", loop_capture)
+    first = henv.root / "first-on-path"
+    first.mkdir()
+    (first / host).symlink_to(shim)
+    fallback = _fake_host(henv, host, "native fallback 1.0.0")
+    henv.env["PATH"] = os.pathsep.join((str(first), henv.env["PATH"]))
+
+    _assert_exit(_launch(henv, host, "--version"), 2)
+    assert not loop_capture.exists()
+    assert not fallback.capture.exists()
+
+
+@pytest.mark.parametrize("guard", ["depth", "marker", "inode"])
+def test_launch_rejects_depth_limit_marker_and_hardlinked_shims(
+    isolated_cli: HermeticEnv, pi_host: FakeHost, guard: str
+) -> None:
+    henv = isolated_cli
+    _assert_exit(_launch(henv, "pi", "--version"), 0)
+    pi_host.capture.unlink()
+    loop_capture = henv.root / "loop-capture.json"
+    if guard == "depth":
+        henv.env["SHEBA_SHIM_DEPTH"] = "2"
+    else:
+        first = henv.root / "first-on-path"
+        first.mkdir()
+        if guard == "marker":
+            candidate = make_fake_host_binary(first, "pi", loop_capture)
+            script = candidate.read_text(encoding="utf-8")
+            candidate.write_text(script.replace("\n", f"\n{_MARKER}\n", 1), encoding="utf-8")
+        else:
+            _assert_exit(_export(henv), 0)
+            shim = make_fake_host_binary(henv.sheba_bin_dir, "sheba-pi", loop_capture)
+            # Different realpaths and no marker. The two executables share an inode.
+            (first / "pi").hardlink_to(shim)
+        henv.env["PATH"] = os.pathsep.join((str(first), henv.env["PATH"]))
+
+    _assert_exit(_launch(henv, "pi", "--version"), 2)
+    assert not pi_host.capture.exists()
+    assert not loop_capture.exists()
+
+
+@pytest.mark.parametrize("host", ["pi", "codex"])
+@pytest.mark.parametrize("configured", [False, True], ids=["no-path-match", "missing-configured"])
+def test_launch_reports_missing_native_host_as_exit_five(
+    isolated_cli: HermeticEnv, host: str, configured: bool
+) -> None:
+    henv = isolated_cli
+    if configured:
+        _fake_host(henv, host, "native fallback 1.0.0")
+        henv.write_host_toml(
+            _CONFIG_V1 + f"\n[hosts.{host}]\nbinary = {json.dumps(str(henv.root / 'missing'))}\n"
+        )
+    _assert_exit(_launch(henv, host, "--version"), 5)
+    assert not (henv.root / f"{host}-capture.json").exists()
+
+
+@pytest.mark.parametrize("flag", _PROBES)
+@pytest.mark.parametrize("host,profile", [("pi", "pi-corp"), ("codex", "corp")])
+@pytest.mark.parametrize("broken_project", [False, True], ids=["ungranted", "invalid-project"])
+def test_standalone_probes_bypass_project_and_grant_checks_with_minimal_env(
+    launch_catalog: HermeticEnv,
+    clone_b: Path,
+    host: str,
+    profile: str,
+    flag: str,
+    broken_project: bool,
+) -> None:
+    henv = launch_catalog
+    fake = _fake_host(henv, host, f"{host} 0.1.0")
+    if broken_project:
+        (clone_b / "sheba.toml").write_text("schema_version = [\n", encoding="utf-8")
+    result = _launch(henv, host, flag, profile=profile, cwd=clone_b)
+    _assert_exit(result, 0)
+    expected_stdout = fake.version if flag in {"--version", "-V"} else f"Usage: {host} [OPTIONS]"
+    assert result.stdout == expected_stdout + "\n"
+    capture = _capture(fake)
+    assert capture["argv"][1:] == [flag]
+    assert capture["cwd"] == str(clone_b.resolve())
+    expected_env = {name: henv.env[name] for name in ("PATH", "HOME", "TERM", "TMPDIR")}
+    assert capture["env"] == {**expected_env, "LC_ALL": "C"}
+
+
+@pytest.mark.parametrize(
+    "host,args",
+    [("pi", ("--model", "corp-fast", "--help")), ("codex", ("--profile", "corp", "--version"))],
+)
+def test_mixed_probe_flags_do_not_bypass_authorization(
+    launch_catalog: HermeticEnv, clone_b: Path, host: str, args: tuple[str, ...]
+) -> None:
+    henv = launch_catalog
+    fake = _fake_host(henv, host, _PINNED_CODEX if host == "codex" else "pi 0.64.0")
+    _assert_exit(_export(henv), 0)
+    _assert_no_handoff(henv, fake, _run_shim(henv, f"sheba-{host}", clone_b, *args), 4)
+
+
+def _option_values(argv: list[str], *options: str) -> list[str]:
+    values = []
+    for index, arg in enumerate(argv):
+        flag, equals, value = arg.partition("=")
+        if flag in options:
+            values.append(value if equals else argv[index + 1])
+    return values
+
+
+def _assert_t3_session_env(henv: HermeticEnv, final_env: dict[str, str]) -> None:
+    for name in _T3_ENV_VARS:
+        assert final_env[name] == henv.env[name]
+
+
+def _assert_scrubbed_env(henv: HermeticEnv, final_env: dict[str, str]) -> None:
+    env_vars_to_scrub = _PRIVATE_ENV_VARS
+    assert env_vars_to_scrub <= henv.env.keys()
+    assert set(final_env.keys()).isdisjoint(env_vars_to_scrub)
+    _assert_t3_session_env(henv, final_env)
+
+
+@pytest.mark.parametrize("cwd_flag", [None, "--cwd", "-C"], ids=["direct", "long-cwd", "short-cwd"])
+def test_public_pi_runs_in_an_ungranted_directory_and_scrubs_unauthorized_env(
+    launch_catalog: HermeticEnv,
+    clone_a: Path,
+    clone_b: Path,
+    pi_host: FakeHost,
+    cwd_flag: str | None,
+) -> None:
+    henv = launch_catalog
+    _grant_clone(henv, clone_a)
+    _assert_exit(_export(henv), 0)
+    cwd, args = (clone_b, ()) if cwd_flag is None else (clone_a, (cwd_flag, str(clone_b)))
+    capture = _assert_handoff(henv, pi_host, _run_shim(henv, "sheba-pi", cwd, *args))
+    assert capture["cwd"] == str(clone_b.resolve())
+    assert _option_values(capture["argv"], "--provider") == ["public_default"]
+    assert _option_values(capture["argv"], "--model") == [_PUBLIC_REMOTE]
+    assert capture["env"]["PI_CODING_AGENT_DIR"] == str(henv.root / "pi-public-agent")
+    _assert_scrubbed_env(henv, capture["env"])
+
+
+@pytest.mark.parametrize("enabled", [True, False], ids=["plugin-enabled", "plugin-disabled"])
+def test_pi_profile_projects_rpc_args_and_real_single_extension_toggle(
+    launch_catalog: HermeticEnv, clone_a: Path, pi_host: FakeHost, enabled: bool
+) -> None:
+    henv = launch_catalog
+    _grant_clone(henv, clone_a)
+    agent_dir = henv.root / "pi-corp-agent"
+    toggle = create_pi_fixture_extension(agent_dir / "extensions" / "toggle", "toggle-ping")
+    sibling = create_pi_fixture_extension(agent_dir / "extensions" / "sibling", "sibling-ping")
+    caller = create_pi_fixture_extension(henv.root / "caller extension", "caller-ping")
+    plugin_field = "plugins_enable" if enabled else "plugins_disable"
+    _append_host_toml(
+        henv,
+        f"""
+[hosts.pi.instances.corp]
+root_dir = {json.dumps(str(agent_dir))}
+visibility = "granted-projects"
+
+[plugins.pi-toggle]
+host = "pi"
+native_ref = {json.dumps(str(toggle))}
+enabled_by_default = {json.dumps(not enabled)}
+
+[plugins.pi-sibling]
+host = "pi"
+native_ref = {json.dumps(str(sibling))}
+enabled_by_default = true
+
+[profiles.rpc]
+host = "pi"
+default_model = "corp-fast"
+instance_id = "corp"
+{plugin_field} = ["pi-toggle"]
+""",
+    )
+    _assert_exit(_export(henv), 0)
+    result = _run_shim(henv, "pi-rpc", clone_a, "--mode", "rpc", "-e", str(caller))
+    capture = _assert_handoff(henv, pi_host, result)
+    argv, final_env = capture["argv"], capture["env"]
+    assert _option_values(argv, "--provider") == ["corp"]
+    assert _option_values(argv, "--model") == [_CORP_REMOTE]
+    pairs = list(zip(argv, argv[1:], strict=False))
+    assert ("--mode", "rpc") in pairs
+    assert ("-e", str(caller)) in pairs
+    assert "--no-extensions" in argv
+    expected_extensions = [str(sibling), str(caller)]
+    if enabled:
+        expected_extensions.append(str(toggle))
+    assert sorted(_option_values(argv, "-e")) == sorted(expected_extensions)
+    assert final_env["PI_OFFLINE"] == "1"
+    assert final_env["PI_CODING_AGENT_DIR"] == str(agent_dir)
+    assert final_env["CORP_API_KEY"] == henv.env["CORP_API_KEY"]
+    _assert_t3_session_env(henv, final_env)
+
+
+@pytest.mark.parametrize(
+    "unauthorized",
+    [
+        pytest.param('\n[mcp_env.shadow]\nenv_var = "CORP_API_KEY"\n', id="mcp-env"),
+        pytest.param(
+            '\n[providers.shadow]\nprotocol = "openai-compatible"\n'
+            'auth_kind = "api-key"\nbase_url = "https://shadow.example.invalid/v1"\n'
+            'env_var = "CORP_API_KEY"\n',
+            id="provider",
+        ),
+    ],
+)
+def test_required_provider_env_is_checked_after_scrubbing_duplicate_bindings(
+    launch_catalog: HermeticEnv, clone_a: Path, pi_host: FakeHost, unauthorized: str
+) -> None:
+    henv = launch_catalog
+    _grant_clone(henv, clone_a, "model:corp-fast", "provider:corp")
+    _assert_exit(_export(henv), 0)
+    capture = _assert_handoff(henv, pi_host, _run_shim(henv, "pi-corp", clone_a))
+    assert capture["env"]["CORP_API_KEY"] == henv.env["CORP_API_KEY"]
+    pi_host.capture.unlink()
+    _exec_log(henv).unlink()
+
+    _append_host_toml(henv, unauthorized)
+    _assert_no_handoff(henv, pi_host, _run_shim(henv, "pi-corp", clone_a), 3)
+
+
+def _codex_config(argv: list[str]) -> dict[str, Any]:
+    config = {}
+    for setting in _option_values(argv, "-c", "--config"):
+        name, separator, value = setting.partition("=")
+        assert separator, setting
+        try:
+            parsed = tomllib.loads(f"value = {value}")["value"]
+        except tomllib.TOMLDecodeError:
+            # Codex also accepts unquoted string values in -c overrides.
+            parsed = value.strip()
+        config[name.strip()] = parsed
+    return config
+
+
+def _codex_plugins(config: dict[str, Any], argv: list[str]) -> dict[str, bool]:
+    assert all(arg.partition("=")[0] not in {"--enable", "--disable"} for arg in argv)
+    table = config.get("plugins")
+    if isinstance(table, dict):
+        return {
+            ref: entry["enabled"]
+            for ref, entry in table.items()
+            if isinstance(entry, dict) and isinstance(entry.get("enabled"), bool)
+        }
+    return {
+        key.removeprefix('plugins."').removesuffix('".enabled'): value
+        for key, value in config.items()
+        if key.startswith('plugins."') and key.endswith('".enabled')
+    }
+
+
+@pytest.mark.parametrize(
+    "flags,equals",
+    [
+        pytest.param(("-p", "-m", "-c", "-C"), False, id="short"),
+        pytest.param(("--profile", "--model", "--config", "--cd"), False, id="long"),
+        pytest.param(("-p", "-m", "-c", "-C"), True, id="short-equals"),
+        pytest.param(("--profile", "--model", "--config", "--cd"), True, id="long-equals"),
+    ],
+)
+@pytest.mark.parametrize("verdict", ["accepted", "endpoint-lock", "ungranted-cwd"])
+def test_codex_aliases_have_equivalent_selection_and_security_verdicts(
+    launch_catalog: HermeticEnv,
+    clone_a: Path,
+    clone_b: Path,
+    codex_host: FakeHost,
+    flags: tuple[str, ...],
+    equals: bool,
+    verdict: str,
+) -> None:
+    henv = launch_catalog
+    _grant_clone(henv, clone_a)
+    _assert_exit(_export(henv), 0)
+    from_dir, to_dir = (clone_a, clone_b) if verdict == "ungranted-cwd" else (clone_b, clone_a)
+    endpoint = "https://unapproved.example.invalid/v1" if verdict == "endpoint-lock" else _CORP_URL
+    values = ("corp", "corp-next", f'model_providers.corp.base_url="{endpoint}"', str(to_dir))
+    args = []
+    for flag, value in zip(flags, values, strict=True):
+        args.extend((f"{flag}={value}",) if equals else (flag, value))
+    result = _run_shim(henv, "sheba-codex", from_dir, *args)
+    if verdict == "accepted":
+        capture = _assert_handoff(henv, codex_host, result)
+        argv = capture["argv"]
+        config = _codex_config(argv)
+        assert (config["model_provider"], config["model"]) == ("corp", "corp-next-v3")
+        assert capture["cwd"] == str(to_dir.resolve())
+        assert capture["env"]["CODEX_HOME"] == str(henv.root / "codex-corp-home")
+        assert _codex_plugins(config, argv)[_CORP_PLUGIN] is True
+    else:
+        _assert_no_handoff(henv, codex_host, result, 2 if verdict == "endpoint-lock" else 4)
+
+
+@pytest.mark.parametrize("args", [("--oss",), ("--local-provider", "ollama")])
+def test_codex_rejects_unmanaged_provider_overrides(
+    launch_catalog: HermeticEnv, clone_a: Path, codex_host: FakeHost, args: tuple[str, ...]
+) -> None:
+    henv = launch_catalog
+    _grant_clone(henv, clone_a)
+    _assert_exit(_export(henv), 0)
+    _assert_no_handoff(henv, codex_host, _run_shim(henv, "sheba-codex", clone_a, *args), 2)
+
+
+@pytest.mark.parametrize(
+    "entry,provider,remote_model,toggle,private_plugin",
+    [
+        ("sheba-codex", "public_default", _PUBLIC_REMOTE, True, False),
+        ("codex-public", "public_default", _PUBLIC_REMOTE, False, False),
+        ("codex-corp", "corp", _CORP_REMOTE, False, True),
+    ],
+)
+def test_bare_codex_always_requests_standalone_and_projects_model_and_plugin_state(
+    launch_catalog: HermeticEnv,
+    clone_a: Path,
+    codex_host: FakeHost,
+    entry: str,
+    provider: str,
+    remote_model: str,
+    toggle: bool,
+    private_plugin: bool,
+) -> None:
+    henv = launch_catalog
+    _grant_clone(henv, clone_a)
+    _assert_exit(_export(henv), 0)
+    capture = _assert_handoff(henv, codex_host, _run_shim(henv, entry, clone_a))
+    argv = capture["argv"]
+    assert "--no-daemon" in argv
+    config = _codex_config(argv)
+    assert (config["model_provider"], config["model"]) == (provider, remote_model)
+    plugins = _codex_plugins(config, argv)
+    assert plugins[_PUBLIC_PLUGIN] is True
+    assert plugins[_TOGGLE_PLUGIN] is toggle
+    if private_plugin:
+        assert plugins[_CORP_PLUGIN] is True
+    else:
+        assert not plugins.get(_CORP_PLUGIN, False)
+
+
+def test_codex_foreground_app_server_remains_public_from_authorized_clone(
+    launch_catalog: HermeticEnv, clone_a: Path, codex_host: FakeHost
+) -> None:
+    henv = launch_catalog
+    clone_id = _grant_clone(henv, clone_a)
+    _append_host_toml(
+        henv,
+        f"""
+[clone_overrides."{clone_id}"]
+default_model = "opt-in-fast"
+plugins_enable = ["clone-tools", "corp-tools"]
+plugins_disable = ["public-tools"]
+""",
+    )
+    _assert_exit(_export(henv), 0)
+
+    # Establish that this clone activates the private preferences in a standalone process.
+    standalone = _assert_handoff(henv, codex_host, _run_shim(henv, "sheba-codex", clone_a))
+    standalone_config = _codex_config(standalone["argv"])
+    assert (standalone_config["model_provider"], standalone_config["model"]) == (
+        "opt-in",
+        "opt-in-v3",
+    )
+    assert _codex_plugins(standalone_config, standalone["argv"])[_CLONE_PLUGIN] is True
+    assert standalone["env"]["CORP_MCP_TOKEN"] == henv.env["CORP_MCP_TOKEN"]
+    assert standalone["env"]["OPT_IN_API_KEY"] == henv.env["OPT_IN_API_KEY"]
+    codex_host.capture.unlink()
+    _exec_log(henv).unlink()
+
+    capture = _assert_handoff(
+        henv, codex_host, _run_shim(henv, "sheba-codex", clone_a, "app-server", "--stdio")
+    )
+    argv, final_env = capture["argv"], capture["env"]
+    assert capture["cwd"] == str(clone_a.resolve())
+    assert "app-server" in argv and "--stdio" in argv
+    assert not _option_values(argv, "-p", "--profile")
+    assert final_env["CODEX_HOME"] == str(henv.codex_public_home)
+    _assert_scrubbed_env(henv, final_env)
+    config = _codex_config(argv)
+    assert (config["model_provider"], config["model"]) == ("public_default", _PUBLIC_REMOTE)
+    plugins = _codex_plugins(config, argv)
+    assert {ref for ref, enabled in plugins.items() if enabled} == {_PUBLIC_PLUGIN, _TOGGLE_PLUGIN}
+    assert _CLONE_PLUGIN not in plugins
+    assert _CORP_PLUGIN not in plugins
+
+
+@pytest.mark.parametrize(
+    "entry,args",
+    [
+        pytest.param("codex-corp", (), id="granted-profile-shim"),
+        pytest.param("codex-opt-in", (), id="opt-in-profile-shim"),
+        pytest.param("sheba-codex", ("-p", "corp"), id="granted-cli-profile"),
+        pytest.param("sheba-codex", ("-p", "opt-in"), id="opt-in-cli-profile"),
+        pytest.param("sheba-codex", ("-m", "corp-fast"), id="granted-cli-model"),
+        pytest.param("sheba-codex", ("-m", "opt-in-fast"), id="opt-in-cli-model"),
+    ],
+)
+def test_codex_foreground_app_server_refuses_explicit_nonpublic_requests(
+    launch_catalog: HermeticEnv,
+    clone_a: Path,
+    codex_host: FakeHost,
+    entry: str,
+    args: tuple[str, ...],
+) -> None:
+    henv = launch_catalog
+    _grant_clone(henv, clone_a)
+    _assert_exit(_export(henv), 0)
+    result = _run_shim(henv, entry, clone_a, *args, "app-server", "--stdio")
+    _assert_no_handoff(henv, codex_host, result, 4)
+
+
+@pytest.mark.parametrize("entry", _CODEX_ENTRIES)
+@pytest.mark.parametrize(
+    "version,args",
+    [
+        pytest.param(_PINNED_CODEX, ("app-server", "daemon", "start"), id="managed-daemon"),
+        pytest.param(_PINNED_CODEX, ("app-server", "proxy"), id="app-server-proxy"),
+        pytest.param(_PINNED_CODEX, ("remote-control",), id="remote-control"),
+        pytest.param(_PINNED_CODEX, ("exec-server",), id="exec-server"),
+        pytest.param(_PINNED_CODEX, ("--remote", "https://remote.example.invalid"), id="remote"),
+        pytest.param(_PINNED_CODEX, ("--code-mode-host", "remote"), id="code-mode-host"),
+        pytest.param(_PINNED_CODEX, ("--worktree",), id="worktree"),
+        pytest.param(_PINNED_CODEX, ("frobnicate",), id="unknown-subcommand"),
+        pytest.param(_PINNED_CODEX, ("exec",), id="unverified-exec"),
+        pytest.param(_PINNED_CODEX, ("review",), id="unverified-review"),
+        pytest.param("codex-cli 0.171.0", (), id="unverified-bare"),
+    ],
+)
+def test_codex_existing_managed_remote_and_unverified_backends_fail_closed(
+    launch_catalog: HermeticEnv, clone_a: Path, entry: str, version: str, args: tuple[str, ...]
+) -> None:
+    henv = launch_catalog
+    fake = _fake_host(henv, "codex", version)
+    _grant_clone(henv, clone_a)
+    _assert_exit(_export(henv), 0)
+    _assert_no_handoff(henv, fake, _run_shim(henv, entry, clone_a, *args), 4)
+
+
+def test_sc001_day_one_check_init_export_and_check_entry(
+    isolated_cli: HermeticEnv, clone_a: Path, pi_host: FakeHost
+) -> None:
+    henv = isolated_cli
+    project = clone_a / "sheba.toml"
+    before = _snapshot(henv.root)
+    initial = _report(run_sheba_subprocess(["check", "--json"], henv.env, cwd=clone_a))
+    assert initial["declared"] is None
+    assert initial["shim"]["status"] == "missing"
+    assert _snapshot(henv.root) == before
+
+    init = _report(run_sheba_subprocess(["init", "--json"], henv.env, cwd=clone_a))
+    assert init["status"] == "created"
+    assert Path(init["path"]) == project
+    assert tomllib.loads(project.read_text(encoding="utf-8")) == {"schema_version": 1}
+    after_init = _snapshot(henv.root)
+    assert after_init.keys() - before.keys() == {project}
+    assert {
+        path: value for path, value in after_init.items() if path not in {project, clone_a}
+    } == {path: value for path, value in before.items() if path != clone_a}
+
+    preview = _report(_export(henv, "--dry-run", "--json", cwd=clone_a))
+    assert preview["dry_run"] is True
+    assert _snapshot(henv.root) == after_init
+    assert not (henv.sheba_state_dir / "state.lock").exists()
+
+    exported = _report(_export(henv, "--json", cwd=clone_a))
+    assert exported["dry_run"] is False
+    for report in (preview, exported):
+        assert report["schema_version"] == 1
+        assert report["bin_dir"] == str(henv.sheba_bin_dir)
+        assert {entry["name"]: entry["host"] for entry in report["entries"]} == _DEFAULT_SHIMS
+        for entry in report["entries"]:
+            path = Path(entry["path"])
+            assert path.is_absolute()
+            assert path == (henv.sheba_bin_dir / entry["name"]).resolve(strict=True)
+            assert entry["profile"] is None
+            assert entry["action"] == "create"
+
+    after_export = _snapshot(henv.root)
+    checked = _report(
+        run_sheba_subprocess(
+            ["check", "--host", "pi", "--entry", "t3:sheba-pi", "--json"], henv.env, cwd=clone_a
+        )
+    )
+    assert checked["entry"] == "t3:sheba-pi"
+    assert checked["shim"] == {
+        "name": "sheba-pi",
+        "path": str(henv.sheba_bin_dir / "sheba-pi"),
+        "status": "current",
+    }
+    assert _snapshot(henv.root) == after_export
+    assert not pi_host.capture.exists()

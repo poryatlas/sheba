@@ -1,4 +1,4 @@
-"""Sheba's diagnostics, project scaffolding, and clone grant commands."""
+"""Sheba's command-line entry points."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import sys
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -14,6 +15,7 @@ from sheba.git_identity import resolve_worktree_details, resolve_worktree_identi
 from sheba.hosts import get_adapter
 from sheba.policy import grant_clone, resolve_effective, revoke_clone
 from sheba.safeio import atomic_write_bytes, safe_stat
+from sheba.shims import export_shims, inspect_shim_status_readonly, launch_host
 from sheba.state import (
     BaselineEvaluation,
     evaluate_baseline_readonly,
@@ -65,11 +67,31 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     grant_action = grant.add_mutually_exclusive_group()
     grant_action.add_argument("--scope", action="append", metavar="ID")
     grant_action.add_argument("--revoke", action="store_true")
+    export = commands.add_parser("export-bin", help="export host launchers", allow_abbrev=False)
+    export.add_argument("--bin-dir", metavar="DIR")
+    for flag in ("--dry-run", "--prune", "--force"):
+        export.add_argument(flag, action="store_true")
+    launch = commands.add_parser("_launch", add_help=False, allow_abbrev=False)
+    launch.add_argument("--host", type=HostId, choices=list(HostId), required=True)
+    launch.add_argument("--profile", metavar="NAME")
     for command in (check, grant):
         command.add_argument("--cwd", "-C", metavar="DIR")
     init.add_argument("--cwd", metavar="DIR")
-    for command in (check, init, grant):
+    for command in (check, init, grant, export):
         command.add_argument("--json", action="store_true")
+
+    if argv[:1] == ["_launch"]:
+        # Only the leading Sheba options belong to argparse. Native options and
+        # any separators within the host arguments must reach the adapter intact.
+        end = 1
+        while end < len(argv):
+            option, equals, _ = argv[end].partition("=")
+            if option not in {"--host", "--profile"}:
+                break
+            end += 1 if equals else 2
+        args = parser.parse_args(argv[:end])
+        args.host_args = argv[end + 1 :] if argv[end : end + 1] == ["--"] else argv[end:]
+        return args
     return parser.parse_args(argv)
 
 
@@ -207,21 +229,6 @@ def _runtime_readout(
     }, blocker
 
 
-def _observe_shim(name: str, env: dict[str, str], bin_dir: str | None) -> dict[str, str]:
-    if bin_dir is None:
-        data_home = env.get("XDG_DATA_HOME") or os.path.join(env["HOME"], ".local", "share")
-        bin_dir = os.path.join(data_home, "sheba", "bin")
-    path = Path(os.path.realpath(bin_dir)) / name
-    try:
-        path.lstat()
-    except (FileNotFoundError, NotADirectoryError):
-        status = "missing"
-    else:
-        # The export manifest is needed to establish ownership of an existing entry.
-        status = "conflict"
-    return {"name": name, "path": str(path), "status": status}
-
-
 def _declared_report(resolution: EffectiveResolution) -> dict[str, object] | None:
     model, provider, grant = resolution.model, resolution.provider, resolution.grant
     if not (
@@ -274,8 +281,7 @@ def _check(args: argparse.Namespace) -> dict[str, Any]:
     host = HostId(args.host) if args.host is not None else HostId.PI
     declared = None
     provider = None
-    profile_shim = None
-    bin_dir = None
+    selected_profile = None
     if loaded_config is not None:
         resolution = resolve_effective(
             loaded_config,
@@ -290,11 +296,8 @@ def _check(args: argparse.Namespace) -> dict[str, Any]:
         host = resolution.host
         selected_profile = resolution.profile
         profile = selected_profile.name if selected_profile is not None else None
-        profile_shim = selected_profile.shim_name if selected_profile is not None else None
         declared = _declared_report(resolution)
         provider = resolution.provider
-        if loaded_config.machine_config is not None:
-            bin_dir = loaded_config.machine_config.export_bin_dir
 
     default_shim_name = f"sheba-{host.value}"
     entry = default_shim_name if args.entry is None else args.entry
@@ -325,7 +328,7 @@ def _check(args: argparse.Namespace) -> dict[str, Any]:
     if evidence_blocker is not None:
         blockers.append(evidence_blocker)
 
-    shim = _observe_shim(profile_shim or default_shim_name, env, bin_dir)
+    shim = inspect_shim_status_readonly(env, loaded_config, host=host, profile=selected_profile)
     if baseline.has_pending:
         next_action = "Run `sheba recover` to reconcile the pending native write transaction."
     elif declared is None and (loaded_config is None or loaded_config.project_config is None):
@@ -458,24 +461,42 @@ def _print_error(exc: ShebaError, as_json: bool) -> int:
 def main(argv: list[str] | None = None) -> int:
     """Parse and execute a Sheba command, returning its semantic exit code."""
     arguments = sys.argv[1:] if argv is None else argv
+    errors_as_json = arguments[:1] != ["_launch"] and "--json" in arguments
     try:
         args = _parse_args(arguments)
-        if args.command == "init":
+        if args.command == "_launch":
+            launch_host(args.host, args.profile, args.host_args, _environment(), os.getcwd())
+            return int(ExitCode.SUCCESS)
+        if args.command == "export-bin":
+            report = asdict(
+                export_shims(
+                    os.getcwd(),
+                    _environment(),
+                    bin_dir=args.bin_dir,
+                    dry_run=args.dry_run,
+                    prune=args.prune,
+                    force=args.force,
+                )
+            )
+        elif args.command == "init":
             report = _init(args.cwd)
         elif args.command == "grant":
             report = _grant(args)
         else:
             report = _check(args)
     except ShebaError as exc:
-        return _print_error(exc, "--json" in arguments)
+        return _print_error(exc, errors_as_json)
     except OSError:
         exc = StateIOError("filesystem operation failed", code="filesystem_error")
-        return _print_error(exc, "--json" in arguments)
+        return _print_error(exc, errors_as_json)
     except SystemExit as exc:
         return int(exc.code)
 
     if args.json:
         print(json.dumps(report))
+    elif args.command == "export-bin":
+        for entry in report["entries"]:
+            print(entry["path"])
     elif args.command == "init":
         print(f"{report['status'].capitalize()} {report['path']!r}")
     elif args.command == "grant":

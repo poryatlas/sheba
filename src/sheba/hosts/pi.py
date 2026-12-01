@@ -1,4 +1,4 @@
-"""Read-only observation of Pi's native settings and readiness."""
+"""Pi launch projection and read-only observation of native settings."""
 
 from __future__ import annotations
 
@@ -6,6 +6,8 @@ import json
 import os
 import re
 import shutil
+import stat
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 
 from sheba.hosts.base import (
@@ -18,15 +20,19 @@ from sheba.hosts.base import (
     ParsedHostArgs,
     validate_host_adapter_capability,
 )
-from sheba.safeio import safe_read_text
+from sheba.safeio import _directory_fd, safe_read_text
 from sheba.types import (
     CapabilityState,
+    ConflictOrDeniedError,
     EffectiveResolution,
     HostAdapterCapability,
     HostId,
+    InvalidInputError,
     JsonValueType,
     LoadedConfig,
     PathError,
+    PiModelNativeCompat,
+    SourceLayer,
     TargetPurpose,
     WriteTargetAdmission,
 )
@@ -38,6 +44,46 @@ _MANAGED_FIELDS = (
 )
 _PI_PACKAGES = ("@earendil-works/pi-coding-agent", "@mariozechner/pi-coding-agent")
 _VERSION_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?")
+_STANDALONE_KIND = "standalone_verified"
+_LAUNCH_VALUE_OPTIONS = {
+    "--cwd": "--cwd",
+    "-C": "--cwd",
+    "--model": "--model",
+    "-m": "--model",
+    "--provider": "--provider",
+    "--profile": "--profile",
+    "--mode": "--mode",
+    "--extension": "--extension",
+    "-e": "--extension",
+    "--thinking": "--thinking",
+}
+# Pi consumes the next token for these options even when it looks like a flag.
+_NATIVE_VALUE_OPTIONS = frozenset(
+    {
+        "--api-key",
+        "--system-prompt",
+        "--append-system-prompt",
+        "--name",
+        "-n",
+        "--session",
+        "--session-id",
+        "--session-dir",
+        "--fork",
+        "--models",
+        "--tools",
+        "-t",
+        "--exclude-tools",
+        "-xt",
+        "--export",
+        "--skill",
+        "--prompt-template",
+        "--theme",
+    }
+)
+_NO_EXTENSIONS = ("--no-extensions", "-ne")
+_PROJECT_TRUST_FLAGS = {"--approve": True, "-a": True, "--no-approve": False, "-na": False}
+_EXTENSION_SUFFIXES = (".ts", ".js")
+_EXTENSION_INDEXES = ("index.ts", "index.js")
 
 
 def _reject_constant(_value: str) -> None:
@@ -125,6 +171,167 @@ def _observe_trust(cwd: str, agent_dir: str) -> tuple[str, str | None]:
     return "unknown", source
 
 
+def _arg_groups(args: Sequence[str]) -> Iterator[tuple[str, str | None, Sequence[str]]]:
+    index = 0
+    while index < len(args):
+        start = index
+        arg = args[index]
+        index += 1
+        if arg == "--":
+            yield arg, None, args[start:]
+            return
+
+        flag, equals, value = arg.partition("=")
+        option = _LAUNCH_VALUE_OPTIONS.get(flag)
+        if option is not None or (not equals and flag in _NATIVE_VALUE_OPTIONS):
+            if not equals and index < len(args):
+                if args[index] == "--":
+                    raise InvalidInputError("Pi option requires a value before --")
+                value = args[index]
+                index += 1
+            if option is not None and not value:
+                raise InvalidInputError(f"{option} requires a value")
+        yield option or arg, value if option is not None else None, args[start:index]
+
+
+def _extension_entries(directory: str, *, index_only: bool = False) -> list[str]:
+    """Enumerate Pi's local file and directory-index extensions without opening files."""
+    files = []
+    subdirectories = []
+    try:
+        with _directory_fd(directory) as directory_fd, os.scandir(directory_fd) as entries:
+            for entry in entries:
+                if entry.name.startswith(".") or entry.name in {"node_modules", "sessions"}:
+                    continue
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                    if entry.name.endswith(_EXTENSION_SUFFIXES):
+                        files.append(entry.name)
+                elif stat.S_ISDIR(info.st_mode) and not index_only:
+                    subdirectories.append(entry.name)
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    except (OSError, PathError, ValueError):
+        raise ConflictOrDeniedError("Pi extension directory cannot be scanned safely") from None
+
+    for entrypoint in _EXTENSION_INDEXES:
+        if entrypoint in files:
+            return [os.path.join(directory, entrypoint)]
+    if index_only:
+        return []
+    paths = [os.path.join(directory, name) for name in sorted(files)]
+    for name in sorted(subdirectories):
+        paths.extend(_extension_entries(os.path.join(directory, name), index_only=True))
+    return paths
+
+
+def _local_path(path: str, cwd: str, home: str) -> str:
+    if path == "~":
+        path = home
+    elif path.startswith("~/"):
+        path = os.path.join(home, path[2:])
+    return os.path.join(cwd, path)
+
+
+def _project_extensions(
+    parsed: ParsedHostArgs, resolution: EffectiveResolution, agent_dir: str, home: str
+) -> tuple[list[str], tuple[str, ...]]:
+    enabled = [plugin for plugin in resolution.plugins_enabled if plugin.host is HostId.PI]
+    disabled = [
+        plugin.native_ref for plugin in resolution.plugins_disabled if plugin.host is HostId.PI
+    ]
+    if not enabled and not disabled:
+        return [], parsed.passthrough_args
+
+    restrict_discovery = bool(disabled) or any(
+        (source := resolution.provenance.get(f"plugin:{plugin.id}")) is not None
+        and source.source_layer
+        in (SourceLayer.PROJECT, SourceLayer.MACHINE_CLONE, SourceLayer.PROFILE)
+        for plugin in enabled
+    )
+    enabled_refs = [plugin.native_ref for plugin in enabled]
+    cwd = parsed.effective_cwd
+    groups = tuple(_arg_groups(parsed.passthrough_args))
+    keep_discovered = restrict_discovery and not any(
+        flag in _NO_EXTENSIONS for flag, _, _ in groups
+    )
+    discovered: list[str] = []
+    if keep_discovered or any(ref.startswith("ext:") for ref in (*enabled_refs, *disabled)):
+        discovered = _extension_entries(os.path.join(agent_dir, "extensions"))
+        project_entries = _extension_entries(os.path.join(cwd, ".pi", "extensions"))
+        if project_entries:
+            trust_override = next(
+                (
+                    _PROJECT_TRUST_FLAGS[flag]
+                    for flag, _, _ in reversed(groups)
+                    if flag in _PROJECT_TRUST_FLAGS
+                ),
+                None,
+            )
+            # Pi treats explicit -e paths as caller-approved.
+            if trust_override is True or (
+                trust_override is None and _observe_trust(cwd, agent_dir)[0] == "trusted"
+            ):
+                discovered.extend(project_entries)
+
+    def resolve_ref(ref: str) -> str:
+        if not ref.startswith("ext:"):
+            return ref
+        name = ref.removeprefix("ext:")
+        matches = [
+            entry
+            for entry in discovered
+            if (path := Path(entry)).stem == name
+            or (path.name in _EXTENSION_INDEXES and path.parent.name == name)
+        ]
+        if len(matches) > 1:
+            raise ConflictOrDeniedError("Pi extension identifier matches multiple entries")
+        return matches[0] if matches else name
+
+    indexed = {
+        path.parent: path
+        for entry in discovered
+        if (path := Path(entry)).name in _EXTENSION_INDEXES
+    }
+
+    def path_key(ref: str) -> Path:
+        path = Path(os.path.realpath(_local_path(ref, cwd, home)))
+        return indexed.get(path, path)
+
+    disabled_paths = {path_key(resolve_ref(ref)) for ref in disabled}
+    refs = enabled_refs + (discovered if keep_discovered else [])
+    seen: set[Path] = set()
+    argv = ["--no-extensions"] if restrict_discovery else []
+    passthrough = parsed.passthrough_args
+    if restrict_discovery:
+        kept = []
+        for flag, value, raw in groups:
+            if flag in _NO_EXTENSIONS:
+                continue
+            if disabled and flag == "--extension" and value is not None:
+                key = path_key(value)
+                if key not in seen:
+                    seen.add(key)
+                    argv.extend(("-e", value))
+                continue
+            kept.extend(raw)
+        passthrough = tuple(kept)
+    if not disabled:
+        seen.update(path_key(ref) for ref in parsed.caller_extensions)
+
+    for ref in refs:
+        ref = resolve_ref(ref)
+        key = path_key(ref)
+        if key in seen or key in disabled_paths or any(p in disabled_paths for p in key.parents):
+            continue
+        argv.extend(("-e", ref))
+        seen.add(key)
+    return argv, passthrough
+
+
 class PiAdapter(HostAdapter):
     host_id = HostId.PI
     binary_name = "pi"
@@ -134,7 +341,7 @@ class PiAdapter(HostAdapter):
             HostAdapterCapability(
                 host=self.host_id,
                 pinned_version=None,
-                subcommand_matrix={"": "fail_closed_unverified"},
+                subcommand_matrix={"": _STANDALONE_KIND},
                 config_observe_state=CapabilityState.PASSED,
                 write_targets={
                     _PROJECT_SETTINGS: WriteTargetAdmission(
@@ -223,7 +430,44 @@ class PiAdapter(HostAdapter):
         )
 
     def parse_args(self, host_args: list[str], default_cwd: str) -> ParsedHostArgs:
-        raise NotImplementedError
+        selections: dict[str, str] = {}
+        passthrough = []
+        extensions = []
+        mode_rpc = False
+        for option, value, raw in _arg_groups(host_args):
+            if value is not None and option in {"--cwd", "--model", "--provider", "--profile"}:
+                selections[option] = value
+                continue
+            if option == "--mode":
+                mode_rpc = value == "rpc"
+            if option == "--extension" and value is not None:
+                extensions.append(value)
+            passthrough.extend(raw)
+
+        cwd = default_cwd
+        if "--cwd" in selections:
+            try:
+                cwd = os.path.realpath(os.path.join(cwd, selections["--cwd"]), strict=True)
+            except (OSError, ValueError):
+                raise InvalidInputError(
+                    "cwd must be an existing directory", code="invalid_cwd"
+                ) from None
+            if not os.path.isdir(cwd):
+                raise InvalidInputError("cwd must be an existing directory", code="invalid_cwd")
+
+        return ParsedHostArgs(
+            subcommand=None,
+            subcommand_kind=_STANDALONE_KIND,
+            is_standalone_probe=len(host_args) == 1
+            and host_args[0] in ("--version", "-V", "--help", "-h"),
+            effective_cwd=cwd,
+            cli_profile=selections.get("--profile"),
+            cli_model=selections.get("--model"),
+            cli_provider=selections.get("--provider"),
+            passthrough_args=tuple(passthrough),
+            caller_extensions=tuple(extensions),
+            mode_rpc=mode_rpc,
+        )
 
     def build_launch_projection(
         self,
@@ -233,7 +477,53 @@ class PiAdapter(HostAdapter):
         loaded_config: LoadedConfig | None,
         real_binary: str,
     ) -> LaunchProjection:
-        raise NotImplementedError
+        machine = loaded_config.machine_config if loaded_config is not None else None
+        host = machine.hosts.get(self.host_id) if machine is not None else None
+        env_updates: dict[str, str] = {}
+        if host is None or host.offline:
+            env_updates["PI_OFFLINE"] = "1"
+        agent_dir = env.get("PI_CODING_AGENT_DIR")
+        if resolution.instance is not None:
+            agent_dir = resolution.instance.root_dir
+        elif host is not None and host.agent_dir is not None:
+            agent_dir = host.agent_dir
+        if agent_dir is not None:
+            env_updates["PI_CODING_AGENT_DIR"] = agent_dir
+
+        argv = [real_binary]
+        model = resolution.model
+        provider = resolution.provider.id if resolution.provider is not None else None
+        model_id = (resolution.remote_model_id or model.id) if model is not None else None
+        if loaded_config is None and model_id is None and provider is None:
+            provider, model_id = parsed_args.cli_provider, parsed_args.cli_model
+        if provider is not None:
+            argv.extend(("--provider", provider))
+        if model_id is not None:
+            argv.extend(("--model", model_id))
+
+        cwd = parsed_args.effective_cwd
+        home = env.get("HOME") or os.path.expanduser("~")
+        discovery_root = os.path.normpath(
+            _local_path(agent_dir or os.path.join(home, ".pi", "agent"), cwd, home)
+        )
+        extension_args, passthrough = _project_extensions(
+            parsed_args, resolution, discovery_root, home
+        )
+        argv.extend(extension_args)
+        compat = model.native.get(self.host_id) if model is not None else None
+        if isinstance(compat, PiModelNativeCompat):
+            for option, value, raw in _arg_groups(passthrough):
+                if option == "--thinking" and value is not None:
+                    level = compat.thinking_level_map.get(value, value)
+                    if level in compat.disabled_thinking_levels:
+                        continue
+                    if level != value:
+                        argv.extend(("--thinking", level))
+                        continue
+                argv.extend(raw)
+        else:
+            argv.extend(passthrough)
+        return LaunchProjection(argv=tuple(argv), env_updates=env_updates, effective_cwd=cwd)
 
     def check_multi_instance_models(
         self, cwd: str, env: dict[str, str], loaded_config: LoadedConfig | None

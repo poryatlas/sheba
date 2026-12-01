@@ -201,8 +201,13 @@ def resolve_effective(
     effective_cwd = _canonical_cwd(effective_cwd)
     machine = config.machine_config if config is not None else None
     clone_id, grant, clone_denial_reason = _resolve_clone(effective_cwd, machine)
+    effective_config = (
+        replace(config, project_config=None)
+        if config is not None and reused_daemon_public_only
+        else config
+    )
     merged = merge_preferences(
-        config,
+        effective_config,
         host,
         cli_profile=cli_profile,
         cli_model=cli_model,
