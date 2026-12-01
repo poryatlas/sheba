@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check shell hook syntax & redacted whitespace check
+        run: |
+          sh -n .githooks/pre-commit
+          sh -n .githooks/commit-msg
+          empty_tree=$(git hash-object -t tree /dev/null)
+          set +e
+          ws_raw=$(git -c core.quotepath=false diff-tree --no-color --no-ext-diff --check "$empty_tree" HEAD 2>&1)
+          ws_rc=$?
+          set -e
+          if [ "$ws_rc" -ne 0 ]; then
+            echo "Whitespace errors or conflict markers detected (line content redacted):" >&2
+            printf "%s\n" "$ws_raw" | grep -E '^[^[:space:]+-][^:]*:[0-9]+:' >&2 || true
+            exit 1
+          fi
+
+      - name: Set up uv & Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check commit-range history & HEAD blobs (paths, secrets, Markdown links/anchors)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: uv run --no-project --locked --no-build --script .github/scripts/verify_repo.py
+
+      - name: Python lint, format check & tests
+        if: hashFiles('pyproject.toml') != ''
+        run: |
+          uv sync --frozen --dev
+          uv run --frozen --offline ruff format --check .
+          uv run --frozen --offline ruff check .
+          uv run --frozen --offline pytest
+
+      - name: Set up Neovim for Lua client checks
+        if: hashFiles('clients/nvim/**/*.lua') != ''
+        uses: rhysd/action-setup-vim@v1
+        with:
+          neovim: true
+          version: stable
+
+      - name: Run headless Neovim client checks
+        if: hashFiles('clients/nvim/**/*.lua') != ''
+        run: |
+          nvim --version | head -n 3
+          if [ -f clients/nvim/scripts/test.sh ]; then
+            sh clients/nvim/scripts/test.sh
+          else
+            nvim --headless -u NONE +"set rtp+=clients/nvim" +"lua local ok, err = pcall(require, 'sheba'); if not ok then io.stderr:write(tostring(err) .. '\n'); vim.cmd('cquit 1') end" +qa!
+          fi

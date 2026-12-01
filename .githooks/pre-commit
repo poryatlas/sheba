@@ -1,0 +1,253 @@
+#!/bin/sh
+# Sheba pre-commit guardrail hook.
+# Enable locally with: git config --local core.hooksPath .githooks
+
+set -eu
+
+branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || echo "")
+
+# 1. Block accidental direct commits to main/master unless explicitly overridden.
+if [ "$branch" = "main" ] || [ "$branch" = "master" ]; then
+  if [ "${SHEBA_ALLOW_MAIN:-0}" != "1" ]; then
+    echo "pre-commit: direct commits to '$branch' are blocked." >&2
+    echo "  Create a branch (e.g. git checkout -b feat/your-topic) and open a PR instead." >&2
+    echo "  For an intentional maintainer bootstrap commit, run: SHEBA_ALLOW_MAIN=1 git commit ..." >&2
+    exit 1
+  fi
+fi
+
+# 2. Validate author and committer identity (and optional local email allowlist).
+allowed_email_pattern=$(git config --get sheba.allowedEmailPattern 2>/dev/null || true)
+
+check_ident() {
+  role="$1"
+  ident_var="$2"
+  ident=$(git var "$ident_var" 2>/dev/null || true)
+  if [ -z "$ident" ]; then
+    echo "pre-commit: $role identity is not configured. Set git user.name and user.email." >&2
+    exit 1
+  fi
+
+  name=$(printf "%s" "$ident" | sed -n 's/ <[^>]*>.*$//p')
+  email=$(printf "%s" "$ident" | sed -n 's/^.*<\([^>]*\)>.*$/\1/p')
+
+  if [ -z "$name" ] || printf "%s\n" "$name" | grep -Eiq '^(root|unknown|your name|user)$'; then
+    echo "pre-commit: invalid $role name '$name'. Set a real handle with: git config user.name <name>" >&2
+    exit 1
+  fi
+
+  if [ -z "$email" ] || ! printf "%s\n" "$email" | grep -Eq '^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$'; then
+    echo "pre-commit: invalid $role email '$email'. Set a valid email with: git config user.email <email>" >&2
+    exit 1
+  fi
+
+  if printf "%s\n" "$email" | grep -Eiq '(^root@|@localhost$|\.localhost$|\.localdomain$|\.local$|@example\.(com|org|net)$)'; then
+    echo "pre-commit: refusing placeholder or host-local $role email '$email'." >&2
+    echo "  Recommended: use your GitHub noreply email (<id>+<user>@users.noreply.github.com)." >&2
+    exit 1
+  fi
+
+  if [ -n "$allowed_email_pattern" ]; then
+    if ! printf "%s\n" "$email" | grep -Eiq -e "$allowed_email_pattern"; then
+      echo "pre-commit: $role email '$email' does not match local sheba.allowedEmailPattern ('$allowed_email_pattern')." >&2
+      echo "  Fix your repo/includeIf email (e.g. git config user.email <id>+<user>@users.noreply.github.com)." >&2
+      exit 1
+    fi
+  fi
+}
+
+check_ident "author" "GIT_AUTHOR_IDENT"
+check_ident "committer" "GIT_COMMITTER_IDENT"
+
+# 3. Enumerate staged raw paths ONCE via NUL-delimited output (including typechange T)
+#    inside a private 0700 temp directory; signal traps exit non-zero so EXIT cleans up once.
+tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/sheba-precommit.XXXXXX")
+cleanup_tmp() {
+  rm -rf -- "$tmp_dir"
+}
+trap cleanup_tmp EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+chmod -- 700 "$tmp_dir"
+staged_z="${tmp_dir}/paths.z"
+ctrl_tmp="${tmp_dir}/ctrl.raw"
+diff_tmp="${tmp_dir}/diff.raw"
+diff_san_tmp="${tmp_dir}/diff.san"
+added_tmp="${tmp_dir}/added.raw"
+view_nl_tmp="${tmp_dir}/view_nl.txt"
+view_strip_tmp="${tmp_dir}/view_strip.txt"
+
+if ! git diff --cached --no-color --no-ext-diff -z --name-only --diff-filter=ACMRT >"$staged_z"; then
+  echo "pre-commit: failed to enumerate staged paths; refusing commit." >&2
+  exit 1
+fi
+tr -cd '\012\015' <"$staged_z" >"$ctrl_tmp"
+if [ -s "$ctrl_tmp" ]; then
+  echo "pre-commit: refusing staged filename containing a CR or LF control character." >&2
+  exit 1
+fi
+staged_files=$(tr '\0' '\n' <"$staged_z")
+
+# 4. Block staged temporary, runtime, host-private, or agent auth files.
+#    Match basenames at any depth and forbidden directory segments anywhere in path.
+#    Note: .env.example is exempt from filename blocking ONLY; its content is still scanned below.
+blocked_files=""
+if [ -n "$staged_files" ]; then
+  while IFS= read -r f; do
+    [ -z "$f" ] && continue
+    f_lower=$(printf "%s" "$f" | tr '[:upper:]' '[:lower:]')
+    base=${f_lower##*/}
+    is_blocked=0
+
+    case "/$f_lower/" in
+      */sessions/*|*/tmp/*|*/temp/*|*/scratch/*|*/.sheba-tmp-*/*)
+        is_blocked=1
+        ;;
+    esac
+
+    # Match `v1/ledger.json` and `v1/ledger.*.json` strictly on adjacent path segments
+    # (never letting `*` cross `/` to misclassify e.g. `v1/ledger.examples/sample-ledger.json`).
+    if [ "$is_blocked" -eq 0 ]; then
+      prev_seg=""
+      rem="$f_lower"
+      while [ -n "$rem" ]; do
+        case "$rem" in
+          */*)
+            seg=${rem%%/*}
+            rem=${rem#*/}
+            ;;
+          *)
+            seg="$rem"
+            rem=""
+            ;;
+        esac
+        if [ "$prev_seg" = "v1" ]; then
+          case "$seg" in
+            ledger.json|ledger.*.json)
+              is_blocked=1
+              break
+              ;;
+          esac
+        fi
+        prev_seg="$seg"
+      done
+    fi
+
+    if [ "$is_blocked" -eq 0 ]; then
+      case "$base" in
+        .env.example)
+          is_blocked=0
+          ;;
+        host.toml|host.*.toml|auth.json|auth.*.json|trust.json|models-store.json|.env|.env.*|*.secret|*.secret.*|*.key|*.pem|*.crt|*.age|*.local|*.local.*|*.tmp|.sheba-tmp-*|*.temp|*.bak|*.bak.*|*.orig|*.rej|*.db|*.db-wal|*.db-shm|*.db-journal|*.sqlite|*.sqlite-wal|*.sqlite-shm|*.sqlite-journal|*.sqlite3|*.sqlite3-wal|*.sqlite3-shm|*.sqlite3-journal|*.pid|*.sock|*.log)
+          is_blocked=1
+          ;;
+      esac
+    fi
+
+    if [ "$is_blocked" -eq 1 ]; then
+      blocked_files="${blocked_files}  - ${f}\n"
+    fi
+  done <<EOF
+$staged_files
+EOF
+fi
+
+if [ -n "$blocked_files" ]; then
+  echo "pre-commit: refusing to commit temporary, runtime, or sensitive file(s):" >&2
+  printf "%b" "$blocked_files" >&2
+  echo "  Unstage them with: git reset HEAD -- <file>" >&2
+  exit 1
+fi
+
+# 5. Scan staged added lines across ALL staged files (including hooks & workflows)
+#    and report ONLY file path + rule name (never echoing matched secret values).
+scan_added_lines() {
+  file="$1"
+  # Use --literal-pathspecs, --no-textconv, and --text so pathspec magic names and
+  # .gitattributes binary/-diff/textconv rules cannot suppress unified hunk scanning.
+  if ! git --literal-pathspecs diff --cached --no-color --no-ext-diff --no-textconv --text -U0 -- "$file" >"$diff_tmp"; then
+    echo "pre-commit: failed to inspect staged diff for '$file'; refusing commit." >&2
+    exit 1
+  fi
+  # Replace NUL bytes BEFORE awk (no pipe) so BSD/Apple awk substr() (which uses C strlen) never truncates
+  # UTF-16 or NUL-bearing lines, then produce both boundary-preserving and NUL-stripped scan views.
+  tr '\0' '\001' <"$diff_tmp" >"$diff_san_tmp"
+  awk '/^diff --git / { in_hunk=0; next } /^@@ / { in_hunk=1; next } in_hunk && /^\+/ { print substr($0, 2) }' <"$diff_san_tmp" >"$added_tmp"
+  [ -s "$added_tmp" ] || return 0
+
+  # Run grep in LC_ALL=C so UTF-8/UTF-16 BOM bytes and raw binary bytes never defeat ASCII boundary regexes.
+  tr '\001' '\n' <"$added_tmp" >"$view_nl_tmp"
+  tr -d '\001' <"$added_tmp" >"$view_strip_tmp"
+
+  grep_view() {
+    flags="$1"
+    pattern="$2"
+    target_view="$3"
+    rc=0
+    LC_ALL=C grep "$flags" -e "$pattern" -- "$target_view" || rc=$?
+    if [ "$rc" -eq 0 ]; then
+      return 0
+    elif [ "$rc" -eq 1 ]; then
+      return 1
+    else
+      echo "pre-commit: secret scanner failed while inspecting '$file' (grep exit $rc); refusing commit." >&2
+      exit 1
+    fi
+  }
+
+  check_rule() {
+    rule_name="$1"
+    pattern="$2"
+    if grep_view "-Eq" "$pattern" "$view_nl_tmp" || grep_view "-Eq" "$pattern" "$view_strip_tmp"; then
+      secret_hits="${secret_hits}  - ${file} [${rule_name}]\n"
+    fi
+  }
+
+  check_rule_ci() {
+    rule_name="$1"
+    pattern="$2"
+    if grep_view "-Eiq" "$pattern" "$view_nl_tmp" || grep_view "-Eiq" "$pattern" "$view_strip_tmp"; then
+      secret_hits="${secret_hits}  - ${file} [${rule_name}]\n"
+    fi
+  }
+
+  check_rule "private-key-header" '-----BEGIN (ENCRYPTED |(RSA |EC |DSA |OPENSSH |PGP )?)PRIVATE KEY( BLOCK)?-----'
+  check_rule "sk-api-token" '(^|[^A-Za-z0-9_-])sk-(proj-|ant-api[0-9]{2}-)?[A-Za-z0-9_-]{20,}'
+  check_rule "github-token" '(^|[^A-Za-z0-9_])(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})'
+  check_rule "aws-access-key" '(^|[^A-Za-z0-9])AKIA[0-9A-Z]{16}([^A-Za-z0-9]|$)'
+  check_rule "slack-token" '(^|[^A-Za-z0-9-])xox[baprs]-[A-Za-z0-9-]{16,}'
+  check_rule "google-api-key" '(^|[^A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35}([^A-Za-z0-9_-]|$)'
+  check_rule "basic-auth-url" '(https?|socks5h?)://[^[:space:]:/@<>]+:[^[:space:]@<>]{6,}@'
+  check_rule_ci "bearer-token" 'authorization:[[:space:]]*bearer[[:space:]]+[a-z0-9._~+/=-]{16,}'
+}
+
+secret_hits=""
+if [ -n "$staged_files" ]; then
+  while IFS= read -r f; do
+    [ -z "$f" ] && continue
+    scan_added_lines "$f"
+  done <<EOF
+$staged_files
+EOF
+fi
+
+if [ -n "$secret_hits" ]; then
+  echo "pre-commit: potential secret or credential detected in staged changes (values redacted):" >&2
+  printf "%b" "$secret_hits" >&2
+  echo "  Remove or replace sensitive values with placeholders (e.g. <TOKEN>) before committing." >&2
+  exit 1
+fi
+
+# 6. Check staged whitespace issues and merge conflict markers without echoing line content.
+set +e
+ws_raw=$(git -c core.quotepath=false diff --cached --no-color --no-ext-diff --check 2>&1)
+ws_rc=$?
+set -e
+if [ "$ws_rc" -ne 0 ]; then
+  echo "pre-commit: whitespace errors or conflict markers detected in staged changes (line content redacted):" >&2
+  printf "%s\n" "$ws_raw" | grep -E '^[^[:space:]+-][^:]*:[0-9]+:' >&2 || echo "  (run 'git diff --cached --check' locally to inspect)" >&2
+  exit 1
+fi
+
+exit 0
