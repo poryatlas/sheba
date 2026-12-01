@@ -1,28 +1,28 @@
 # CLI, JSON Report & Shim Contracts (`v0.1`)
 
-**Feature**: [spec.md](../spec.md) · **Data Model**: [data-model.md](../data-model.md) · **Authoritative Design**: [DESIGN.md](../../../docs/DESIGN.md)
+**Feature**: [spec.md](../spec.md) · **Data Model**: [data-model.md](../data-model.md) · **Config Schemas**: [config-schema.md](config-schema.md)
 
 ---
 
-## 1. Semantic Exit Codes
+## 1. Semantic Exit Codes & Per-Command Matrix
 
-| Exit Code | Meaning |
+| Exit Code | Meaning & Triggers |
 | --- | --- |
-| `0` | Success (including read-only `check`/`doctor` reporting `drifted: true` or `runtime_observed.status: "unverified"`). |
+| `0` | Success: zero-config `check`/`doctor`, read-only drift (`drifted: true`), non-destructive `init`, `grant` / idempotent `grant --revoke`, `export-bin`, `claim` / `claim --accept-current` (`C == D != B`, zero `pending`) / `release`, `sync` (`noop` or admitted write), `recover` (Boundaries 1/4 no-op or Rule 1/2). |
 | `1` | Reserved for future `sheba check --ci` policy/drift/evidence failures. |
-| `2` | Invalid CLI args, closed-schema/unknown key error, cross-layer privilege escalation, broken explicit config path, insecure `host.toml`/`$XDG_CONFIG_HOME/sheba` permissions, invalid/colliding shim name, endpoint-lock rejection, or shim recursion loop. |
-| `3` | Missing or unresolvable required host binding, profile, model/plugin ID, or required `env_var` reference. |
-| `4` | Visibility/grant denial (ungranted clone, copied main clone, copied linked worktree), shim digest/ownership conflict, `needs_claim`, drift/conflict, post-confirm input change, `state.lock` contention, unresolved `pending`, unsafe target syntax, multi-instance endpoint mismatch, unverified/lost native write window, or `granted-projects` profile targeting ungated reused `codex app-server`. |
-| `5` | Missing or incompatible native host binary/version. |
-| `6` | Filesystem or internal I/O failure, or corrupt state file. |
+| `2` | Invalid CLI args, invalid `--evidence -` JSON/types/unknown keys, closed-schema/unknown key, cross-layer privilege escalation, plaintext key in `host.toml`, broken explicit config path, insecure `host.toml` (`!= 0600`/wrong owner) or config dir (`!= 0700`), invalid/colliding `shim_name`, endpoint-lock violation, or shim recursion loop. |
+| `3` | Missing or unresolvable required host binding, profile, model/plugin/instance ID, or required `env_var` reference. |
+| `4` | Visibility/grant denial (ungranted clone, copied main clone, copied linked worktree, revoked grant), shim marker/SHA-256 conflict, `needs_claim`, write drift/conflict, non-TTY `sync` without `--yes`, post-confirm input change, `state.lock` contention, unresolved `pending` (including `claim`/`release` blocked by `pending` and `recover` Rule 3 conflict), unsafe target syntax, plaintext credential in native auth leaf (pre-diff), private `granted-projects` write onto shared/Git file, multi-instance endpoint mismatch, unverified/lost write window, or `granted-projects` profile on ungated reused daemon (`codex app-server` / `daemon` / `remote-control` / `exec-server`). |
+| `5` | Missing or incompatible native host binary/version required for launch. |
+| `6` | Filesystem/internal I/O failure or corrupt persisted state (`v1/ledger.json` / `v1/shims.json`). |
 
 ---
 
-## 2. Command Surface (`v0.1`)
+## 2. Read-Only Diagnostics & Scaffolding (`check`, `doctor`, `init`)
 
-### Read-Only Commands (Zero Disk Writes, Zero Lock Files)
-- **`sheba check [--host pi|codex] [--profile <name>] [--entry <label>] [--cwd <dir>] [--evidence -] [--json]`**
+### `sheba check [--host pi|codex] [--profile <name>] [--entry <label>] [--cwd <dir>] [--evidence -] [--json]`
 - **`sheba doctor [...]`**: Exact read-model alias for `sheba check`.
+- **Zero-Write Guarantee**: Performs zero disk writes, creates zero lock files, and reads host versions strictly via proven zero-write metadata methods (reporting `version: null, status: "unverified"` whenever a write-free version readout is unavailable — never invoking write-capable host `--version` paths).
 
 **JSON Output Contract (`schema_version: 1`)**:
 ```json
@@ -32,64 +32,110 @@
   "profile": null,
   "entry": "t3:sheba-pi",
   "effective_cwd": "/abs/path/to/worktree",
-  "declared": {
-    "provider": "public_default",
-    "model": "fast-v2",
-    "source_layer": "project",
-    "visibility": "public",
-    "grant": "not_required"
-  },
+  "declared": null,
   "on_disk": {
     "provider": "public_default",
     "model": "fast-v2",
     "source": ".pi/settings.json",
-    "drifted": false
+    "baseline_status": "missing",
+    "drifted": false,
+    "affected_instances": ["/home/user/.pi/agent"]
   },
   "readiness": {
-    "host_binary": { "status": "present", "version": "1.5.0" },
+    "host_binary": { "status": "unverified", "version": null },
+    "provider_url_missing": false,
     "env_vars": [{ "name": "CORP_API_KEY", "present": false }],
     "native_oauth": "unverified",
-    "host_managed_policy": "unverified"
+    "host_managed_policy": { "verdict": "unverified", "source": null }
   },
-  "shim": { "name": "sheba-pi", "path": "/abs/path/sheba-pi", "status": "current" },
+  "shim": { "name": "sheba-pi", "path": "/abs/path/sheba-pi", "status": "missing" },
   "runtime_observed": {
     "status": "unverified",
+    "provider": null,
+    "model": null,
+    "evidence_source": null,
     "missing": ["session_bound_host_readout"],
     "candidate_causes": ["trust_gate", "explicit_cli_override", "cwd_or_instance_mismatch"]
   },
   "blockers": [],
-  "next_action": "Supply redacted thread readout via `sheba check --evidence -` to verify runtime selection."
+  "next_action": "Run `sheba init` to create a minimal public sheba.toml, then `sheba export-bin`."
 }
 ```
-- `readiness.env_vars` reports ONLY variable names and boolean `present` — NEVER values!
-- `--evidence -` reads a redacted JSON object from `stdin` (`schema_version: 1`, `entry`, `host`, `provider`, `model`, `cwd`, optional `explicit_cli_override`, `trust_status`) and upgrades `runtime_observed.status` to `"passed"` or `"failed"` accordingly.
+- When 3-layer config exists, `declared` is an object containing resolved `provider`, `model`, `visibility`, `grant`, `plugins_enabled`, `plugins_disabled`, and `provenance` (redacted source labels).
+- **`--evidence -` Stdin Contract (Closed JSON Schema)**:
+  - Required keys: `schema_version` (`1`), `entry` (`str`), `host` (`"pi" | "codex"`), `session_id` (`str`, non-empty), `cwd` (`str`, absolute path), `provider` (`str | null`), `model` (`str | null`).
+  - Optional keys: `explicit_cli_override` (`bool`), `trust_status` (`"trusted" | "untrusted" | "unknown"`).
+  - Invalid JSON, unknown keys, or wrong types MUST fail closed with redacted error (`exit 2`).
+  - If `entry` or `host` does NOT match the checked entry/host, `runtime_observed.status` MUST remain `"unverified"` with a mismatch blocker (terminal evidence NEVER upgrades an orchestrator entry).
 
-### Scaffolding & Authorization Commands
-- **`sheba init [--cwd <dir>] [--json]`**: Creates minimal public `<worktree>/sheba.toml` only when absent; preserves any existing file untouched (`exit 0`, reporting `created` vs `preserved`).
-- **`sheba grant [--cwd <dir>] [--scope <id>...] [--json]`**: Verifies worktree & reverse `gitdir` back-pointer, initializes `<common-dir>/sheba-clone-id` if absent, and atomically records `CloneGrant` in `0600` `host.toml` inside `state.lock`.
-- **`sheba grant --revoke [--cwd <dir>] [--json]`**: Atomically removes the current verified clone's grant from `host.toml` inside `state.lock`.
+### `sheba init [--cwd <dir>] [--json]`
+- Creates minimal public `<worktree>/sheba.toml` (`schema_version = 1`) only when absent; preserves existing `sheba.toml` byte-for-byte (`exit 0`, returning `status: "created" | "preserved"`).
 
-### Launcher Export & Execution Commands
-- **`sheba export-bin [--bin-dir <dir>] [--dry-run] [--prune] [--force] [--json]`**:
-  1. Compute all default shims (`sheba-pi`, `sheba-codex`) + all configured profile shims; fail closed (`exit 2`, zero writes) on any duplicate or reserved-name collision.
-  2. For each target shim: check existing file on disk against marker (`# managed-by: sheba export-bin`) + `v1/shims.json` SHA-256 digest; if mismatched without `--force`, preserve untouched and exit `4`.
-  3. Stage `0700` temp file + `fsync` + `os.replace`, then atomically update `v1/shims.json`.
-  4. On `--prune`, delete only stale entries recorded in `v1/shims.json` whose on-disk marker + SHA-256 still match (refusing foreign/hand-edited files with `exit 4`).
-  5. Print expanded absolute shim paths ready to copy into T3 Code (and return structured list under `--json`).
-- **Generated Shim Template (zero secrets)**:
-  ```sh
-  #!/bin/sh
-  # managed-by: sheba export-bin
-  exec '/abs/path/to/sheba' _launch --host pi --profile corp -- "$@"
-  ```
-- **`sheba _launch --host <pi|codex> [--profile <name>] -- [HOST_ARGS...]`**:
-  1. **Recursion & Binary Check**: Increment/check `SHEBA_SHIM_DEPTH` (`>= 2` -> `exit 2`); resolve native host binary and compare realpath + `(st_dev, st_ino)` against export bin dir (`exit 2` on loop; `exit 5` if missing).
-  2. **Minimal-Env Probe Passthrough**: If `HOST_ARGS` is a standalone probe (`--version`, `-V`, `--help`, `-h`), immediately `os.execve(real_binary, [real_binary, *HOST_ARGS], minimal_env)` where `minimal_env` contains ONLY `PATH`, `HOME`, `TERM`, `TMPDIR` (if set), and `LC_ALL=C` — zero extra stdout, zero config/grant checks.
-  3. **Subcommand, Final-`cwd`, Two-Phase Resolution & Fail-Closed Daemon Gate**: Parse host subcommand (`codex app-server`, `codex exec`, `pi --mode rpc`) and explicit `--cwd`/`-C`/`--cd` to determine `effective_cwd`; merge preferences; enforce Fail-Closed Daemon Rule (`sheba-codex app-server` keeps all Sheba-managed env bindings & discoverable Sheba resources `public`-only; `granted-projects` profile targeting `app-server` exits `4`); run Phase 2 Final-State Authorization Gate (`exit 4` if ungranted).
-  4. **Sanitized `os.execve`**: Start from caller `os.environ` (preserving `T3_MCP_URL`, `T3_MCP_BEARER_TOKEN`, etc.), **remove every `env_var` declared by any `granted-projects` private provider/MCP in `host.toml` that is not authorized for this launch** (stripping all of them on `public`-only `sheba-codex app-server`), apply verified host env vars (`PI_OFFLINE=1`, `PI_CODING_AGENT_DIR`, `CODEX_HOME`, etc.) and subcommand-supported flags (never passing `--profile` to `codex app-server`; applying launch-time plugin enable/disable), emit zero extra stdout, and `os.execve`.
+---
 
-### Capability-Gated Shared Native-File Write Commands
-- **`sheba claim [--accept-current] [--host pi|codex] [--cwd <dir>]`**: Ledger-only under `state.lock`; requires zero unresolved `pending` (`exit 4` -> run `recover` first); sets `B = C` for eligible Row 4/5 (`claim`) or Row 9 (`--accept-current`).
-- **`sheba release [--host pi|codex] [--cwd <dir>]`**: Ledger-only under `state.lock`; requires zero unresolved `pending`; drops local claim without touching host files.
-- **`sheba sync [--host pi|codex] [--cwd <dir>] [--yes]`**: Requires version-level `L2` write-window admission AND per-operation write-window verification + in-lock re-read + credential-reference projection guard + 11-state `(B, C, D)` check; unverified targets stay read-only (`exit 4` with redacted diff and native guidance).
-- **`sheba recover [--host pi|codex] [--cwd <dir>]`**: Inside `state.lock` and verified write window, executes the deterministic 3-rule recovery against `v1/ledger.json` `pending` intent (Rule 1 pre-state clean, Rule 2 post-state commit, Rule 3 fail-closed conflict preserving disk, old `B`, and `pending` with `exit 4`).
+## 3. Authorization (`grant`, `grant --revoke`)
+
+- **`sheba grant [--cwd <dir>] [--scope <id>...] [--json]`**:
+  - Verifies Git worktree identity and reverse `gitdir` pointer (`exit 4` on copied linked worktree, reporting that valid Git worktree registration is required before `sheba grant`).
+  - Inside `state.lock`, if `<common-dir>/sheba-clone-id` is missing OR already bound in `host.toml` to a **different** `(common_dir_realpath, common_dir_dev, common_dir_ino)` (i.e., a copied main clone `cp -a repoA repoB`), allocates a **new 32-hex `clone_id`** for this copy and writes `[grants.<new_clone_id>]` via the span-preserving TOML editor (`tomledit.py`) + `tomllib` semantic-diff verification + atomic `0600` replace — preserving the original clone's grant and `clone_overrides` untouched (`exit 0`).
+- **`sheba grant --revoke [--cwd <dir>] [--json]`**:
+  - Verifies worktree identity (`exit 4` on copied/mismatched identity or lock contention).
+  - Inside `state.lock`, removes `[grants.<clone_id>]` via `tomledit.py` + `tomllib` semantic-diff verification + atomic `0600` replace (`exit 0`, `"status": "revoked"`). Repeating `--revoke` on an already ungranted verified clone returns `exit 0` (`"status": "already_ungranted"`).
+
+---
+
+## 4. Launcher Export & Launch (`export-bin`, `_launch`)
+
+### `sheba export-bin [--bin-dir <dir>] [--dry-run] [--prune] [--force] [--json]`
+1. **Pre-Write Collision Check**: Validate syntax (`^[a-z0-9][a-z0-9._-]{0,63}$`) and check ALL four reserved default names (`sheba-pi`, `sheba-codex`, `sheba-dsh`, `sheba-agy`) plus ALL configured profile `shim_name`s for duplicates/collisions (`exit 2`, zero writes). `v0.1` exports defaults `sheba-pi` and `sheba-codex` plus configured profile shims.
+2. **Pre-Write Ownership Check**: Against `$XDG_STATE_HOME/sheba/v1/shims.json` (`directories[canonical_bin_dir]`), verify BOTH the management marker (`# managed-by: sheba export-bin`) AND on-disk SHA-256 digest for every existing target shim AND every `--prune` candidate BEFORE mutating disk (`exit 4`, preserving mismatched/foreign files unless `--force`).
+3. **`--dry-run` Zero-Write Guarantee**: Creates zero directories, zero locks, zero shim files, and zero manifest files.
+4. **Atomic Write & Quoting**: Generate `0700` zero-secret POSIX shims using `shlex.quote(sheba_bin)` (safely handling paths containing single quotes `'`), stage + `fsync` + `os.replace`, then atomically update `0600` `v1/shims.json`. Print expanded absolute shim paths ready to paste into T3 Code.
+   ```sh
+   #!/bin/sh
+   # managed-by: sheba export-bin
+   exec '/abs/path/to/sheba' _launch --host pi --profile corp -- "$@"
+   ```
+5. **JSON Output (`--json`)**:
+   ```json
+   {
+     "schema_version": 1,
+     "bin_dir": "/home/user/.local/share/sheba/bin",
+     "dry_run": false,
+     "entries": [
+       { "name": "sheba-pi", "host": "pi", "profile": null, "path": "/home/user/.local/share/sheba/bin/sheba-pi", "action": "create" }
+     ]
+   }
+   ```
+
+### `sheba _launch --host <pi|codex> [--profile <name>] -- [HOST_ARGS...]`
+1. **Recursion Guard & Trusted Binary Resolution (Before Project Config)**:
+   - Check/increment `SHEBA_SHIM_DEPTH` (`>= 2` -> `exit 2`).
+   - Resolve trusted native binary from validated `0600` `host.toml` `[hosts.<id>.binary]` (if present) else `PATH` scan skipping the export `bin_dir`; compare resolved binary realpath and `(st_dev, st_ino)` against export `bin_dir` (`exit 2` on loop; `exit 5` if missing).
+2. **Exact Standalone Metadata Probe Passthrough**:
+   - Iff `HOST_ARGS` is a single standalone token in `{"--version", "-V", "--help", "-h"}`, immediately `os.execve(real_binary, [real_binary, *HOST_ARGS], minimal_env)` with `minimal_env` containing ONLY `PATH`, `HOME`, `TERM`, `TMPDIR` (if set), and `LC_ALL="C"` — zero extra stdout, zero project/grant checks. Mixed flags (e.g., `--version --model X`) are NOT probes and proceed to Step 3.
+3. **Adapter Arg Parsing, Two-Phase Resolution & Fail-Closed Daemon Gate**:
+   - Adapter parses real subcommands (`codex`: `app-server`, `daemon`, `remote-control`, `exec-server`, `exec`, `review`; `pi`: `--mode rpc`, `-e`), `--` end-of-options, effective `cwd` (`--cwd`/`-C`/`--cd`), `--profile`, `--model`, and `-c` overrides.
+   - Run Phase 1 merge (`caller-wins` default vs. `profile-wins`), enforce Fail-Closed Daemon Rule (reused daemon subcommands keep `sheba-codex` strictly `public`-only via verified public `CODEX_HOME` and strip ALL `granted-projects` provider + MCP `env_var`s even when started from clone A; `granted-projects` profiles fail closed `exit 4` before `os.execve`), and run Phase 2 Final-State Authorization on the **exact final `argv` and `effective_cwd` handed to the host** (`exit 4` on denial, `exit 2` on endpoint-lock violation).
+4. **Sanitized `os.execve` Handoff**:
+   - Inherit caller/T3 session env (`T3_MCP_URL`, `T3_MCP_BEARER_TOKEN`, etc.), strip every `env_var` in `EffectiveResolution.env_vars_to_scrub` (unauthorized wins on duplicate names), apply verified host env (`PI_OFFLINE=1`, `PI_CODING_AGENT_DIR`, `CODEX_HOME`), apply adapter-verified flags (Pi: `--no-extensions` + explicit `-e` for enabled extensions + preserved `--mode rpc`/caller `-e`; Codex: verified model & `-c 'plugins."<id>@<marketplace>".enabled=true|false'`, NEVER `--profile` on `app-server`), emit zero extra `stdout`, and call `os.execve`.
+
+---
+
+## 5. Capability-Gated Shared Native-File Sync & Recovery (`claim`, `release`, `sync`, `recover`)
+
+- **Pre-Diff Credential-Reference Guard (All Targets, Verified or Unverified)**: Before constructing ANY diff, recording baselines, or writing, check every adapter-declared native auth leaf contains strictly an approved full `$VAR` or `${VAR}` reference; raw plaintext fails closed (`exit 4`, **zero diff output**, zero writes).
+- **`sheba claim [--accept-current] [--host pi|codex] [--cwd <dir>]`** & **`sheba release [--host pi|codex] [--cwd <dir>]`**:
+  - Hold `state.lock`, require zero unresolved `pending` (`exit 4` if `pending` exists -> run `recover` first), update ONLY `v1/ledger.json` atomically (`exit 0`; `--accept-current` valid for FR-010 Row 9 `C == D != B` only, exiting `4` on Row 8 `drifted`).
+- **`sheba sync [--host pi|codex] [--cwd <dir>] [--yes]`**:
+  1. Run safe preflight, pre-diff credential-ref guard, and shared/Git file private-item fence (forbidding `granted-projects` items in `create`/`update` on shared/Git files -> `exit 4`, zero writes).
+  2. Check `WriteTargetAdmission.admitted` (`L2` exclusive write-window proof + real state-changing `L2` write test; one target never vouches for another). If unadmitted, output redacted diff + native guidance and exit `4` (zero writes).
+  3. If changes are planned (`create`/`update`), require interactive TTY confirmation or explicit `--yes` (`--yes` ONLY replaces interactive confirmation; non-TTY without `--yes` exits `4`, zero writes).
+  4. Acquire per-operation host write window + `state.lock`; re-read inputs, grants, ALL affected `models.json`, target physical identity + whole-file digest, and `v1/ledger.json`. Any change, lost window, or multi-instance same-provider different-endpoint mismatch aborts (`exit 4`, zero writes).
+  5. Apply FR-010 11-row group-atomic decision (`noop` writes zero target & zero ledger bytes), stage `0600` `.sheba-tmp-<key8>-<txid>` + `fsync`, persist `pending`, `os.replace`, advance `B` + identity, clear `pending`.
+- **`sheba recover [--host pi|codex] [--cwd <dir>]`**:
+  - Inside `state.lock` and active verified write window:
+    - **Boundary 1 / Boundary 4 (no `pending`)**: No-op (`exit 0`, zero writes; preserves old or committed target and `B`).
+    - **Boundary 2 (Rule 1 — pre-state match)**: Parent `(st_dev, st_ino)` + target pre-identity/digest match -> unlink `temp_name` only if matching `staged_identity`, keep old `B`, clear `pending` (`exit 0`).
+    - **Boundary 3 (Rule 2 — post-state match)**: Parent `(st_dev, st_ino)` + target `staged_identity` + `expected_digest` match -> advance `B`, update target identity, clear `pending` (`exit 0`).
+    - **Rule 3 (conflict / third state / mismatched identity / lost window)**: Preserve disk, old `B`, **and `pending`**, exit `4`.

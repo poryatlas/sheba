@@ -2,7 +2,7 @@
 
 **Feature**: [spec.md](../spec.md) · **Data Model**: [data-model.md](../data-model.md) · **Authoritative Design**: [DESIGN.md](../../../docs/DESIGN.md)
 
-All TOML inputs enforce **closed schemas**: unknown top-level or nested keys MUST fail closed with `exit 2`.
+All TOML inputs enforce **closed schemas**: unknown top-level or nested keys MUST fail closed with `exit 2`. Missing referenced logical IDs (`model`, `provider`, `profile`, `plugin`, `instance_id`) MUST fail with `exit 3`. Within any single layer, declaring the same plugin ID in both `plugins_enable` and `plugins_disable` MUST fail with `exit 2`; across layers, later layers override earlier layers cleanly. `project-opt-in` items are disabled unless explicitly enabled by `<worktree>/sheba.toml`, `clone_overrides`, or the active profile AND permitted by host and grant policy.
 
 ---
 
@@ -33,27 +33,39 @@ hosts = ["pi", "codex"]
 [models.fast-v2]
 template = "fast_v2"
 provider = "public_default"
+visibility = "public"
+hosts = ["pi", "codex"]
 
 [models.fast-v2.native.pi]
 disabled_thinking_levels = ["off"]
 
-[plugins.pi-codemode]
+[models.fast-v2.native.codex]
+reasoning_effort = "medium"
+
+[plugins.local-pi-ext]
 host = "pi"
-native_ref = "builtin:codemode"
+native_ref = "ext:local-pi-ext"
 visibility = "public"
-enabled_by_default = true
+enabled_by_default = false
+
+[plugins.local-codex-plugin]
+host = "codex"
+native_ref = "local-codex-plugin@local-marketplace"
+visibility = "project-opt-in"
+enabled_by_default = false
 
 [profiles.pi-public]
 host = "pi"
 shim_name = "pi-public"
 default_model = "fast-v2"
-plugins_enable = ["pi-codemode"]
+plugins_enable = ["local-pi-ext"]
+plugins_disable = []
 arg_precedence = "caller-wins"
 ```
 
-**Validation Rules**:
-- Reject plaintext credential patterns (`api_key`, `token`, `secret`, basic-auth URLs `user:pass@`) with `exit 2`.
-- Reject relative path traversal (`..`) or shell interpolation tokens (`$VAR`, `` ` ``) in path fields with `exit 2`.
+**Closed Keys**:
+- Top-level allowed: `schema_version`, `defaults`, `model_templates`, `providers`, `models`, `plugins`, `profiles`.
+- Reject plaintext credentials (`api_key`, `token`, `secret`, basic-auth URLs `user:pass@`), `..` escapes, or `$VAR`/backtick path interpolation (`exit 2`).
 
 ---
 
@@ -64,12 +76,14 @@ Never in Git. Directory MUST be `uid == euid` and `0700`; file MUST be `uid == e
 ```toml
 schema_version = 1
 
+[defaults]
+host = "pi"
+model = "fast-v2"
+
 [global]
-# Optional override path to Git-synced global dir (default: $XDG_CONFIG_HOME/sheba/global)
 dir = "/home/user/.config/sheba/global"
 
 [export]
-# Optional override export dir (default: $XDG_DATA_HOME/sheba/bin)
 bin_dir = "/home/user/.local/share/sheba/bin"
 
 [hosts.pi]
@@ -77,9 +91,21 @@ binary = "/home/user/.local/bin/pi"
 agent_dir = "/home/user/.pi/agent"
 offline = true
 
+[hosts.pi.instances.corp]
+root_dir = "/home/user/.local/share/pi-instances/corp"
+visibility = "granted-projects"
+
 [hosts.codex]
 binary = "/home/user/.local/bin/codex"
 codex_home = "/home/user/.codex"
+
+[hosts.codex.public]
+# Dedicated verified public-only discovery root for reused `sheba-codex app-server`
+codex_home = "/home/user/.local/share/sheba/codex-public"
+
+[hosts.codex.instances.corp]
+root_dir = "/home/user/.local/share/codex-instances/corp"
+visibility = "granted-projects"
 
 [providers.corp]
 protocol = "openai-compatible"
@@ -89,14 +115,30 @@ allowed_origins = ["https://corp-gateway.example.invalid"]
 env_var = "CORP_API_KEY"
 # Omitting visibility defaults to "granted-projects" (fail closed)
 
+[mcp_env.corp_jira]
+# Minimal v0.1 MCP env metadata so `_launch` scrubs unauthorized MCP secrets
+env_var = "CORP_JIRA_TOKEN"
+visibility = "granted-projects"
+hosts = ["pi", "codex"]
+
 [models.corp-fast]
 template = "fast_v2"
 provider = "corp"
+# Omitting visibility in host.toml defaults to "granted-projects"
+
+[plugins.corp-pi-ext]
+host = "pi"
+native_ref = "/home/user/.local/share/pi-ext/corp/index.mjs"
+# Omitting visibility in host.toml defaults to "granted-projects"
+enabled_by_default = false
 
 [profiles.corp]
 host = "pi"
 shim_name = "pi-corp"
 default_model = "corp-fast"
+instance_id = "corp"
+plugins_enable = ["corp-pi-ext"]
+plugins_disable = []
 arg_precedence = "caller-wins"
 
 [grants."0123456789abcdef0123456789abcdef"]
@@ -108,11 +150,15 @@ scopes = ["*"]
 
 [clone_overrides."0123456789abcdef0123456789abcdef"]
 default_model = "corp-fast"
+profile = "corp"
+plugins_enable = ["local-codex-plugin"]
+plugins_disable = []
 ```
 
-**Validation Rules**:
-- Any `api_key`, `token`, or inline secret field in `host.toml` MUST be rejected (`exit 2`).
-- `providers.<id>.visibility` omitted in `host.toml` MUST default to `"granted-projects"`.
+**Closed Keys & Rules**:
+- Top-level allowed: `schema_version`, `defaults`, `global`, `export`, `hosts`, `providers`, `mcp_env`, `models`, `plugins`, `profiles`, `grants`, `clone_overrides`.
+- Any `api_key`, `token`, or inline secret field MUST be rejected (`exit 2`).
+- Omitted `visibility` on any `host.toml` `providers`, `mcp_env`, `models`, `plugins`, or `hosts.<h>.instances` entry defaults to `"granted-projects"`.
 - If `allowed_origins` is non-empty, `base_url` normalized origin MUST match an entry (`exit 2`).
 
 ---
@@ -124,41 +170,76 @@ Git-tracked, **untrusted input**.
 ```toml
 schema_version = 1
 default_host = "pi"
+default_profile = "pi-public"
 default_model = "fast-v2"
 
 [hosts.pi]
 default_model = "fast-v2"
-plugins_enable = ["pi-codemode"]
+profile = "pi-public"
+plugins_enable = ["local-pi-ext"]
 plugins_disable = []
 
 [hosts.codex]
 default_model = "fast-v2"
-plugins_enable = []
+plugins_enable = ["local-codex-plugin"]
 plugins_disable = []
 ```
 
-**Validation Rules**:
-- Strictly closed schema: any `base_url`, `env_var`, `api_key`, `binary`, `command`, `grants`, `allowed_origins`, `providers`, `export`, or unknown key MUST fail closed with `exit 2`.
-- All referenced models, profiles, and plugins are logical IDs validated through Phase 2 Final-State Authorization Gate.
+**Closed Keys**:
+- Top-level allowed: `schema_version`, `default_host`, `default_profile`, `default_model`, `hosts`.
+- Under `hosts.<pi|codex>`: `default_model`, `profile`, `plugins_enable`, `plugins_disable` (logical IDs only).
+- Any `base_url`, `env_var`, `api_key`, `binary`, `command`, `grants`, `allowed_origins`, `providers`, `mcp_env`, `export`, `..` escape, or unknown key MUST fail closed with `exit 2`.
 
 ---
 
-## 4. State Artifacts (`$XDG_STATE_HOME/sheba`, `0700`)
+## 4. State Artifacts (`$XDG_STATE_HOME/sheba`, dir `0700`, files `0600`)
 
-- **`v1/shims.json`** (`0600`):
-  ```json
-  {
-    "schema_version": 1,
-    "bin_dir": "/home/user/.local/share/sheba/bin",
-    "shims": {
+### `v1/shims.json` (`0600`)
+```json
+{
+  "schema_version": 1,
+  "directories": {
+    "/home/user/.local/share/sheba/bin": {
       "sheba-pi": {
         "name": "sheba-pi",
         "host": "pi",
         "profile": null,
-        "sha256": "<64-hex>",
+        "sha256": "<64-lowercase-hex>",
         "sheba_bin": "/home/user/.local/bin/sheba"
       }
     }
   }
-  ```
-- **`v1/ledger.json`** (`0600`): Stores `schema_version: 1`, `targets` map keyed by `(worktree_root, git_dir, relative_path)` containing `(target_dev, target_ino)`, per-JSON-Pointer `FieldBaseline` (`value_type`, `sha256`), and optional `PendingIntent` (`txid`, `parent_dev`, `parent_ino`, `pre_exists`, `pre_dev`, `pre_ino`, `pre_digest`, `expected_digest`, `staged_dev`, `staged_ino`, `temp_name`, `next_fields`). Never stores raw mixed file bodies or plaintext secrets.
+}
+```
+
+### `v1/ledger.json` (`0600`)
+```json
+{
+  "schema_version": 1,
+  "targets": {
+    "<64-hex-sha256-of-[worktree_root,git_dir,relative_path]>": {
+      "target_key": "<64-hex>",
+      "worktree_root": "/home/user/repos/my-repo",
+      "git_dir": "/home/user/repos/my-repo/.git",
+      "relative_path": ".pi/settings.json",
+      "target_dev": 2049,
+      "target_ino": 987654,
+      "fields": {
+        "/defaultProvider": {
+          "pointer": "/defaultProvider",
+          "value_type": "string",
+          "normalized_sha256": "<64-hex>"
+        },
+        "/defaultModel": {
+          "pointer": "/defaultModel",
+          "value_type": "string",
+          "normalized_sha256": "<64-hex>"
+        }
+      },
+      "pending": null
+    }
+  }
+}
+```
+- Corrupt or schema-invalid `v1/shims.json` or `v1/ledger.json` MUST fail closed with `exit 6` (distinct from a missing `v1/ledger.json`, which invalidates prior claims and causes `sync` on existing fields to return `needs_claim` `exit 4`).
+- `v1/ledger.json` NEVER stores raw mixed native file contents or plaintext secrets.
