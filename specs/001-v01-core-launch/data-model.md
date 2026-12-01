@@ -36,7 +36,7 @@ Protocol routing and authorization binding for a model provider.
 - `ProviderRoute.auth_kind`: `str`, required, enum `{"api-key", "oauth", "none"}`.
 - `ProviderRoute.base_url`: `str | None`, optional; **forbidden in `<worktree>/sheba.toml`**; if present must be valid `http://` or `https://` URL with no embedded `user:pass@`, query, fragment, or control chars.
 - `ProviderRoute.allowed_origins`: `tuple[str, ...]`, optional (Machine-Local only); each item normalized `<scheme>://<host>[:<port>]`; if non-empty, `base_url` origin MUST belong to `allowed_origins` (`exit 2` on mismatch).
-- `ProviderRoute.env_var`: `str | None`, optional (Machine-Local only; **forbidden in `<worktree>/sheba.toml`**); if present must match `^[A-Z_][A-Z0-9_]{0,127}$`; plaintext secret patterns rejected (`exit 2`).
+- `ProviderRoute.env_var`: `str | None`, optional (Machine-Local only; **forbidden in `<worktree>/sheba.toml`**); if present must match `^[A-Z_][A-Z0-9_]{0,127}$`, MUST NOT collide with reserved runtime/host/T3 control env vars (`PATH`, `HOME`, `TERM`, `TMPDIR`, `LC_ALL`, `SHEBA_SHIM_DEPTH`, `PI_OFFLINE`, `PI_CODING_AGENT_DIR`, `CODEX_HOME`, `T3_MCP_URL`, `T3_MCP_BEARER_TOKEN`, or any `XDG_*` / `SHEBA_*` prefix; `exit 2`), and plaintext secret patterns are rejected (`exit 2`).
 - `ProviderRoute.visibility`: `Visibility`, defaults to `"granted-projects"` when omitted in `host.toml`, or `"public"` for non-private global catalog entries.
 - `ProviderRoute.hosts`: `tuple[HostId, ...]`, optional, non-empty when set (omitted = all `v0.1` hosts).
 
@@ -54,7 +54,7 @@ Connects a logical model ID to a `ModelTemplate`, `ProviderRoute`, and closed pe
 - `ModelBinding.template`: `str | None`, optional reference to `ModelTemplate.id` (either `template` or explicit `remote_id` required).
 - `ModelBinding.remote_id`: `str | None`, optional override string when `template` is omitted.
 - `ModelBinding.provider`: `str`, required reference to `ProviderRoute.id` (missing -> `exit 3`).
-- `ModelBinding.visibility`: `Visibility`, defaults to `"granted-projects"` in `host.toml`, `"public"` in `global/config.toml`; effective visibility is the stricter of `ModelBinding.visibility` and its referenced `ProviderRoute.visibility` (transitive dependency check).
+- `ModelBinding.visibility`: `Visibility`, defaults to `"granted-projects"` in `host.toml`, `"public"` in `global/config.toml`; transitive authorization is evaluated **conjunctively per item** across `ModelBinding`, its referenced `ProviderRoute`, active `HostInstance`, and enabled `PluginDeclaration`s (any `project-opt-in` item in the closure requires explicit enablement; any `granted-projects` item in the closure requires a verified `CloneGrant`).
 - `ModelBinding.hosts`: `tuple[HostId, ...]`, optional, intersected with `ProviderRoute.hosts`.
 - `ModelBinding.native`: `dict[HostId, PiModelNativeCompat | CodexModelNativeCompat]`, optional closed per-host compatibility specs.
 
@@ -69,17 +69,17 @@ Named host plugin/extension toggleable at launch time.
 ### `McpEnvBinding` (Machine-Local Layer — Minimal `v0.1` Env-Scrub Metadata)
 Declares machine-private MCP credential environment variable names so `_launch` scrubs unauthorized MCP `env_var`s in `v0.1` (full MCP resource projection stays in `v0.2`).
 - `McpEnvBinding.id`: `str`, required, regex `^[a-z0-9][a-z0-9._-]{0,63}$`.
-- `McpEnvBinding.env_var`: `str`, required, regex `^[A-Z_][A-Z0-9_]{0,127}$`.
+- `McpEnvBinding.env_var`: `str`, required, regex `^[A-Z_][A-Z0-9_]{0,127}$`, MUST NOT collide with reserved runtime/host/T3 control env vars (`PATH`, `HOME`, `TERM`, `TMPDIR`, `LC_ALL`, `SHEBA_SHIM_DEPTH`, `PI_OFFLINE`, `PI_CODING_AGENT_DIR`, `CODEX_HOME`, `T3_MCP_URL`, `T3_MCP_BEARER_TOKEN`, or any `XDG_*` / `SHEBA_*` prefix; `exit 2`).
 - `McpEnvBinding.visibility`: `Visibility`, defaults to `"granted-projects"`.
 - `McpEnvBinding.hosts`: `tuple[HostId, ...]`, optional.
 - **Duplicate `env_var` Fail-Closed Rule**: If any **unauthorized** `granted-projects` `ProviderRoute` OR `McpEnvBinding` references `env_var` `X`, `X` MUST be stripped from the child environment even if another binding also names `X`.
 
 ### `HostInstance` (Machine-Local Layer)
-Named host root declared under `[hosts.pi.instances.<id>]` or `[hosts.codex.instances.<id>]` (plus default host root and `[hosts.codex.public]`).
+Named host root declared under `[hosts.pi.instances.<id>]` or `[hosts.codex.instances.<id>]`, plus the dedicated public Codex discovery root `[hosts.codex.public]` (whose closed TOML key `codex_home` maps to `HostInstance(id="public", host="codex", root_dir=codex_home, visibility="public")`).
 - `HostInstance.id`: `str`, required, regex `^[a-z0-9][a-z0-9._-]{0,63}$`.
 - `HostInstance.host`: `HostId`, required.
-- `HostInstance.root_dir`: `str`, required canonical absolute path (no `..`, no `$VAR`/backticks; `PI_CODING_AGENT_DIR` for Pi or `CODEX_HOME` for Codex).
-- `HostInstance.visibility`: `Visibility`, defaults to `"granted-projects"` (must be `"public"` for `[hosts.codex.public]`).
+- `HostInstance.root_dir`: `str`, required canonical absolute path (no `..`, no `$VAR`/backticks; `PI_CODING_AGENT_DIR` for Pi or `CODEX_HOME` for Codex; mapped from `codex_home` on `[hosts.codex.public]`).
+- `HostInstance.visibility`: `Visibility`, defaults to `"granted-projects"` (fixed to `"public"` for `[hosts.codex.public]`).
 
 ### `ProfileConfig` (Global or Machine-Local Layer)
 Named configuration preset exportable as a T3 Code launcher shim.
@@ -160,6 +160,7 @@ Machine-local private per-clone preference override winning over `<worktree>/she
 - `HostAdapterCapability.subcommand_matrix`: `dict[str, str]` (subcommand -> `"standalone_verified"` | `"requires_no_daemon"` | `"reused_daemon"` | `"probe"`; any `--remote` invocation or unclassified subcommand fails closed for `granted-projects` private profiles).
 - `HostAdapterCapability.launch_projection_state`: `CapabilityState`.
 - `HostAdapterCapability.plugin_toggle_state`: `CapabilityState`.
+- `HostAdapterCapability.config_observe_state`: `CapabilityState` (tracked independently of launch projection so "launch verified, config observation unverified" stays distinguishable).
 - `HostAdapterCapability.write_targets`: `dict[str, WriteTargetAdmission]` keyed by `target_relpath`.
 
 ---
@@ -204,7 +205,7 @@ Machine-local private per-clone preference override winning over `<worktree>/she
 
 ## 5. Key State Transitions
 
-1. **Grant Lifecycle**: `UNGRANTED` --(`grant` on verified clone)--> `GRANTED`; `GRANTED` --(`cp -a` main clone)--> `DENIED (exit 4)` --(explicit `grant` on copy)--> allocates new `clone_id` keeping original `GRANTED` intact; `GRANTED` --(`cp -a` linked worktree)--> `DENIED (exit 4)` (requires valid Git worktree registration first); `GRANTED` --(`grant --revoke`)--> `UNGRANTED` (subsequent repeat revoke -> `exit 0` idempotent).
+1. **Grant Lifecycle**: `UNGRANTED` --(`grant`, default `scopes = ["*"]` when `--scope` omitted)--> `GRANTED`; `GRANTED` --(repeat `grant` on same verified clone)--> `GRANTED` (atomically replaces `scopes` with provided `--scope` list or `["*"]` if omitted); `GRANTED` --(`grant --revoke`)--> `UNGRANTED` (preserves `<common-dir>/sheba-clone-id` and any `[clone_overrides]`; repeat `--revoke` -> `exit 0` idempotent) --(re-`grant` on same original clone)--> `GRANTED` (reuses existing `clone_id`); `GRANTED` --(`cp -a` main clone)--> `DENIED (exit 4)` --(explicit `grant` on copy)--> allocates new `clone_id` keeping original `GRANTED` & `clone_overrides` intact (whereas `grant --revoke` on copy exits `4` preserving original `GRANTED`); `GRANTED` --(`cp -a` linked worktree)--> `DENIED (exit 4)` (requires valid Git worktree registration first).
 2. **Shim Lifecycle**: `ABSENT` --(`export-bin`)--> `CURRENT` --(config/binary changes)--> `STALE` --(`export-bin` refresh)--> `CURRENT`; `CURRENT` --(marker missing or SHA-256 mismatch)--> `CONFLICT (exit 4, preserved untouched)`.
 3. **Managed Native-File Lifecycle** (strictly gated by `WriteTargetAdmission.admitted == True` AND pre-diff credential-ref guard AND non-private target fence for shared/Git files):
    - `UNOWNED + Exists` --(`claim`)--> `OWNED (B=C)`

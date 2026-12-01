@@ -27,9 +27,9 @@
 - [x] All functional requirements (`FR-001`–`FR-011`) have clear acceptance criteria
 - [x] User scenarios (`US1`–`US5`) cover all primary `v0.1` flows and Constitution `v1.1.0` invariants
 - [x] Specification defines verifiable requirements mapped to Success Criteria (`SC-001`–`SC-005` are defined and testable; runtime fulfillment of `SC-001`–`SC-005` — including `L2` and dual-layer audit evidence — remains pending implementation, with current product test status `NOT RUN`)
-- [x] No internal implementation details leak into specification
+- [x] Full traceability verified from acceptance scenarios (`US1`–`US5`) and requirements (`FR-001`–`FR-011`, `SC-001`–`SC-005`) to [plan.md](../plan.md), [data-model.md](../data-model.md), [contracts/](../contracts/cli-contract.md), and [tasks.md](../tasks.md)
 
 ## Notes
 
-- Re-verified against [Constitution v1.1.0](../../../.specify/memory/constitution.md), [DESIGN.md](../../../docs/DESIGN.md), and [ROADMAP.md](../../../ROADMAP.md) after incorporating all 9 findings from Astra 6.2 MAX's spec review.
-- Zero `[NEEDS CLARIFICATION]` markers remain; `spec.md` is ready for `$speckit-plan` alignment.
+- Re-verified against [Constitution v1.1.0](../../../.specify/memory/constitution.md), [DESIGN.md](../../../docs/DESIGN.md), and [ROADMAP.md](../../../ROADMAP.md) across `$speckit-specify`, `$speckit-plan`, `$speckit-tasks`, and `$speckit-analyze` reviews with Astra 6.2 MAX.
+- Zero `[NEEDS CLARIFICATION]` markers remain; cross-artifact specifications, contracts, data model, and tasks are aligned and ready for `$speckit-implement`.
