@@ -5,7 +5,7 @@
 ## Related Scope
 
 - [ ] Aligned with `docs/DESIGN.md` and `ROADMAP.md`
-- Milestone / Capability: <!-- e.g. v0.1 Diagnose Pi model selection / #12 -->
+- Milestone / Capability: <!-- e.g. v0.1 3-Layer Config Core, Pi & Codex Management & T3 Code Shims / #12 -->
 
 ## Verification Evidence
 

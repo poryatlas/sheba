@@ -4,78 +4,115 @@
 
 ---
 
-> **Delivery Policy**: Start with one command, one host, and one urgent daily question — zero writes, zero Sheba config required. Every milestone below defines **planned acceptance commands** to ship alongside its implementation (no product code or tests exist on `chore/repo-init` yet). Any missing host binary, unavailable OS tracer, or skipped test keeps the corresponding capability strictly `unverified`.
+> **Delivery Policy**: Ship usable vertical slices milestone by milestone without letting unverified shared-file write windows stall launch-time value. **`v0.1`** sets its required release gate on **safe launching and honest explanation for Pi & Codex**, while admitting shared native-file writes independently per `host@version x target`. Every milestone defines **planned acceptance commands** to ship with its implementation (no product code or tests exist on this docs branch yet). Missing host binaries, OS tracers, multiplexers, headless Neovim, or skipped tests keep the corresponding capability strictly `unverified` (logging `BLOCKED`, never `PASS`).
 
 ## Horizon Overview
 
-| Release | Core Question | Primary Deliverable |
+| Release | Focus | Primary Deliverables |
 | --- | --- | --- |
-| **[v0.1](#v01--diagnose-pi-model-selection)** | Why did Pi select different models in Terminal vs. T3 Code? | Read-only `sheba check [--json]` for Pi |
-| **[v0.2](#v02--explain-codex-native-selection)** | Which native settings & evidence explain a Codex launch? | Read-only `sheba check --host codex [--json]` |
-| **[v0.3](#v03--safely-change-one-pi-project-model)** | How to update one Pi project model without losing hand-edits or breaking sibling instances? | Interactive `claim`, `release`, `sync`, `recover`, `grant` for `.pi/settings.json` |
-| **[Future](#future--reproduce-project-checks-in-ci)** | Team CI checks, optional editor UX, extra hosts & OS hardening | `sheba check --ci` first; remaining candidates on demand |
+| **[v0.1](#v01--3-layer-config-core-pi--codex-launch--t3-code-shims)** | Safely launch Pi & Codex under 3-layer config/visibility and explain what won | 3-tier config + copy-safe grants & final-state auth gate, `check`/`doctor`/`init`, Pi & Codex launch shims (`export-bin`, `sheba-pi`, `sheba-codex`, profile shims), capability-gated native sync |
+| **[v0.2](#v02--unified-skill--mcp--rule-dsh--agy--bundled-workflow-skills)** | Complete 4-host coverage, unified revocable resources, ergonomic onboarding & workflow skills | Unified `skill`/`mcp`/`rule` + revocable private projection + byte footprints + flat presets, `dsh` & `agy` adapters + shims, `import --dry-run`, `model set`, static `completion`, bundled skills |
+| **[v0.3](#v03--pluggable-multiplexer-bridge--neovim-ai-diff-review-interface)** | Bridge agents and developers through a fast, AI-operable multiplexer and custom Neovim diff review plugin | Multiplexer selection rubric & benchmark, `MuxAdapter` (`tmux` first; `zellij`/`wezterm` interfaces), `ReviewBridge v1` contract (`sheba mux`, `sheba review`) |
+| **[v0.4](#v04--shebanvim-interactive-management-frontend)** | Rich visual management inside Neovim consuming the same CLI read/error model | `sheba.nvim` (`0.10+`) modular UI frontend over `sheba --json` for configs, models, plugins, resources, visibility, shims, and review launch |
+| **[Future](#future--team-ci-pinned-skills-additional-backends--hardening)** | Exploratory candidates (possible future support, not yet committed) | Uncommitted candidates: `check --ci`, `skill add <repo>@<sha>`, `zellij`/`wezterm`, worktree-mux binding, named proxies, `prompt`/`hook`/`subagent`, experimental OSC 7501, explicit `sheba run` & OS hardening |
 
 ---
 
-## v0.1 · Diagnose Pi model selection
+## v0.1 · 3-Layer Config Core, Pi & Codex Launch & T3 Code Shims
 
-- **Core question**: Why did Pi in the same Git worktree select different models across a direct terminal and a T3 Code thread?
-- **Deliverables**:
-  - `sheba` / `sheba check [--json]` running offline with zero config, zero initialization, and zero disk writes.
-  - Redacted, versioned JSON report separating `Declared` (empty in `v0.1`), `On-Disk`, `Runtime Observed`, and observable host-managed policy ceilings, plus explicit `--evidence -` input for redacted session-bound readouts.
-  - When original session evidence is absent, report `runtime_observed = unverified` with bounded candidate causes and the exact missing evidence.
-- **Out of scope**: Any disk writes, `sheba.toml` / multi-layer merge, `plan` / `diff`, model catalogs, full rules/skills inventory, Codex, `check --ci`, `sheba.nvim`.
+- **Release Gate**: Safely launch **Pi** and **Codex** under 3-layer config + visibility/grants, export T3-Code-callable launchers, and honestly explain what configuration won and why — **never letting an unverified shared-file write window stall the `v0.1` launch workflow**.
+- **Required Deliverables (Release Gate)**:
+  - **3-Layer Config, Copy-Safe Grants & Final-State Authorization**: Merge Git-synced `global/config.toml` (supporting portable `model_templates -> providers -> host compat` separation), `0600` machine-local `host.toml` (defaults + private per-clone overrides), `<worktree>/sheba.toml`, profile, and CLI args, then enforce visibility & grants (`public` / `granted-projects` [fail-closed default for private items] / `project-opt-in`) on the **final effective selection and final host `cwd`/args**. Bind grants to `clone-id` + verified Git `common-dir` `(realpath, st_dev, st_ino)` + worktree reverse `gitdir` back-pointer verification (explaining clearly that a copied linked worktree requires proper Git worktree registration before `sheba grant`).
+  - **Day-1 Diagnostics & Scaffolding (`sheba check`, `sheba doctor`, `sheba init`)**: Zero-config read-only `check [--json]` (and identical read-model alias `doctor [--json]`, zero disk writes, zero lock files) showing `Declared`, `On-Disk` + zero-secret readiness (missing URL / `env_var` presence only; native OAuth kept `unverified`), `Runtime Observed` (`--evidence -`), blocker reasons, and **one executable next action**. `sheba init` creates only minimal public project declarations while preserving any existing file untouched.
+  - **T3 Code Exported Launchers (`sheba export-bin` + `_launch`)**: Generate default host shims (`sheba-pi`, `sheba-codex`) and named profile shims (`pi-corp`, `codex-fast`) in `~/.local/share/sheba/bin`, printing copy-ready absolute paths for T3 Code. Enforce pre-write collision checks (`exit 2`), SHA-256 digest ownership in `v1/shims.json` (`exit 4`), `--dry-run`/`--prune`, recursion guard, minimal-env probe passthrough (`--version`/`--help`) before grant checks, inherited caller/T3 session env (`T3_MCP_URL`, `T3_MCP_BEARER_TOKEN`) while stripping any unauthorized `host.toml`-declared `granted-projects` `env_var`s, subcommand-aware launch args (including Pi `PI_OFFLINE=1`, `--mode rpc` + zero extra stdout, launch-time plugin/extension toggling; Codex `app-server` strictly `public`-only in both Sheba-managed env bindings AND discoverable Sheba resources on default shim and fail-closed `exit 4` on ungated `granted-projects` profiles without unsupported `--profile`), and clean `os.execve` handoff.
+- **Capability-Gated Deliverables (Admitted Independently per `host@version x target`)**:
+  - **Safe Shared Native-File Sync (`claim`, `release`, `sync`, `recover`)**: Shared mutable native host files (e.g., `.pi/settings.json`) unlock writes ONLY when both version-level `L2` write-window proof AND per-operation window verification + in-lock re-read pass. Any unverified target delivers read-only redacted diffs + native command guidance without blocking `v0.1`. Every target advertising writes MUST pass the complete 3-way `(B, C, D)` drift matrix, credential-reference projection guard, byte-preserving JSON edits, ledger-only `claim`/`release` (blocked by `pending`), multi-instance endpoint mismatch guard, and 4-boundary crash + 3-rule `recover`.
+- **Out of scope**: `dsh` and `agy` adapters, unified `skill`/`mcp`/`rule` projection, `import --dry-run`, `model set`, static `completion`, bundled workflow skills, `MuxAdapter`, `ReviewBridge`, `sheba.nvim`, `sheba check --ci`.
 - **Exit gate**:
   ```sh
-  uv run --frozen --offline pytest -q tests/test_observe.py tests/test_secret_boundary.py tests/test_host_evidence.py::test_pi_observe
+  # Required v0.1 release gate (config/visibility, shims, secret boundary, isolated Pi & Codex launch/plugin-toggle)
+  uv run --frozen --offline pytest -q tests/test_config_visibility.py tests/test_shims.py tests/test_secret_boundary.py tests/test_host_evidence.py::test_pi_v01_launch tests/test_host_evidence.py::test_codex_v01_launch
+
+  # Required additionally per host@version x target advertising native-file writes
+  # (select each declared write target's own L2 test, e.g. test_pi_settings_write_window; one target never vouches for another)
+  uv run --frozen --offline pytest -q tests/test_sync_recover.py tests/test_host_evidence.py::test_<host>_<target>_write_window
   ```
-  - Pass synthetic same-worktree cases: **A1** (explicit CLI `--model` override), **A2** (ancestor-aware trust gate with interactive approval vs. non-interactive fallback), **B** (missing T3 session readout -> `runtime_observed = unverified`), a matching no-fault control reporting zero divergence, and **confirmation that any present Sheba `host.toml` / `sheba.toml` is ignored in `v0.1`**.
-  - Isolated `HOME`/`XDG`/host roots assert zero writes to repo or host state; OS tracer with positive control confirms zero readable open attempts on canary credentials/sessions and zero secret leakage in stdout/stderr/JSON.
-  - Pinned isolated Pi instance passes `L2`; only session-bound evidence from the real entry grants `L3` (a fresh RPC subprocess proves only itself).
+  - Two-phase resolution and Final-State Authorization Gate (including final `--cwd`/`-C`) pass; a registered linked worktree shares a grant while **both** a copied main `.git` clone AND a copied linked worktree (`cp -a wt1 wt1_copy`) are denied (`exit 4`) with actionable recovery guidance; privilege-escalation inputs exit `2`; zero-config `sheba check`/`doctor` makes zero disk writes and creates zero lock files; `sheba init` preserves existing files.
+  - Shim suite verifies collision rejection (`exit 2`), hand-edited/foreign shim preservation via `v1/shims.json` SHA-256 digests (`exit 4`), minimal-env `--version`/`--help` passthrough from ungranted directories, Pi `--mode rpc` + extension args + synthetic `T3_MCP_URL`/`T3_MCP_BEARER_TOKEN` env delivery + zero-extra-stdout handshake, recursion-loop blocking, and Codex `app-server` fail-closed behavior (`codex-corp app-server` exits `4` without per-thread workspace gating; with a synthetic `host.toml` `granted-projects` private `env_var` pre-set in the parent env, authorized clone A and unauthorized clone B sequentially entering the **same started `sheba-codex app-server` instance** observe strictly `public`-only configs/resources and never receive the stripped private `env_var`).
+  - Isolated `L2` evidence passes for pinned Pi and Codex versions — including **both enabling and disabling a plugin/extension** via verified launch args / isolated profiles — and dual-layer zero-secret-open (`execve`-bounded audit hook + OS tracer + positive control) passes.
+  - For every target advertising native writes, `tests/test_sync_recover.py` and its per-target `L2` write-window check pass completely; targets without that proof stay read-only.
 
 ---
 
-## v0.2 · Explain Codex native selection
+## v0.2 · Unified `skill` / `mcp` / `rule`, `dsh` & `agy` & Bundled Workflow Skills
 
-- **Core question**: Which native settings did this Codex launch read, and what evidence explains its final selection?
+- **Goal**: Expand Sheba into a unified 4-host control plane managing `skill`, `mcp`, and `rule` resources consistently with revocable private isolation, smoother daily onboarding/editing UX, and reusable multi-model workflow skills.
 - **Deliverables**:
-  - `sheba check --host codex [--json]` reusing the `v0.1` report contract.
-  - Read-only inspection of launch `cwd`, instance root (`CODEX_HOME`), `[projects]` trust, observable managed constraints (`/etc/codex/requirements.toml`, `managed_config.toml`), and Codex `0.134.0+` native `<name>.config.toml` profiles (emitting `--profile` launch hints only when version behavior is verified).
-- **Out of scope**: Installing profiles, patching global `config.toml`, any write commands, `check --ci`, `sheba.nvim`.
+  - **Unified Resource Registry, Revocable Projection, Flat Presets & Honest Footprints**: Canonical `skill` / `mcp` / `rule` definitions across Global / Machine-Local / Project layers with visibility & per-host filtering (`hosts = [...]`). Project `public` resources safely to host-native paths; project `granted-projects` private resources **only** into non-Git, grant-scoped revocable directories cleaned up on `sheba grant --revoke` / `sync` (documenting honestly that revocation governs subsequent launches/discovery, not already-running host memory). Support flat presets via profile resource-ID lists (authorized item-by-item), separate byte-footprint reporting (`rule_bytes`, `skill_index_bytes`, `skill_body_bytes`, with dynamic MCP tool schemas marked `unknown`), and `LICENSE`-preserving safe skill collection.
+  - **`dsh` & `agy` Host Adapters**: Empirically probe and pin `dsh` and `agy` versions (`L2`), add config / default model / plugin / resource management, and export `sheba-dsh`, `sheba-agy`, and named profile shims via `sheba export-bin`.
+  - **Ergonomic CLI Helpers**: Read-only `sheba import [--host ...] --dry-run` (proposing sanitized TOML from known-safe native fields without opening `auth.json`), `sheba model set --scope project` (editing only explicit `<worktree>/sheba.toml` declarations with next-launch preview), and zero-side-effect static `sheba completion zsh|bash|fish` (public commands & flags only).
+  - **Bundled Workflow Skills (`skills/`)**: Ship first-party reusable skills (`multi-model-collab`, `adversarial-review`, initial `ai-diff-review` spec, plus curated portable skills with preserved original licenses) installable and toggleable through Sheba's `skill` manager.
+- **Out of scope**: Automatic import write-back, nested bundle algebra, fabricated token/billing estimates, terminal multiplexer operations (`sheba mux`), live Neovim `ReviewBridge` execution, `sheba.nvim`, `sheba check --ci`.
 - **Exit gate**:
   ```sh
-  uv run --frozen --offline pytest -q tests/test_observe.py tests/test_secret_boundary.py tests/test_host_evidence.py::test_codex_observe
+  uv run --frozen --offline pytest -q tests/test_config_visibility.py tests/test_shims.py tests/test_resources.py tests/test_sync_recover.py tests/test_secret_boundary.py tests/test_host_evidence.py
   ```
-  - Against a pinned isolated Codex version, separately verify **profile present**, **launch flag forwarded**, and **original session selected**; removing the session readout leaves the first two valid while downgrading selection to `unverified`.
-  - Cover trusted vs. untrusted projects, opaque managed policies, unknown Codex versions, zero disk writes, and zero-secret-open boundaries.
+  - Full revocation lifecycle passes: **grant repo A -> enable private `skill`/`mcp`/`rule` -> revoke grant -> launch/check repo A and repo B**, proving neither discovers stale private resources and zero private content is written to Git-tracked (`AGENTS.md`) or shared multi-project host files.
+  - Per **`host x resource`** matrix records `projected`, `enumerated`, and `selected` separately across pinned isolated `Pi`, `Codex`, `dsh`, and `agy` (`L2`), with zero credential/session opens prior to `execve`.
+  - Flat profile presets, honest byte footprints (`unknown` for dynamic MCP schemas), `LICENSE`-preserving safe skill collection, `import --dry-run`, `model set --scope project`, and static `completion` all pass `L0`/`L1`.
 
 ---
 
-## v0.3 · Safely change one Pi project model
+## v0.3 · Pluggable Multiplexer Bridge & Neovim AI Diff Review Interface
 
-- **Core question**: How can a developer update one project's Pi model while preserving hand-edits and protecting other Pi instances sharing the same worktree?
+- **Goal**: Enable AI agents and CLI workflows to open panes/windows, inspect files/diffs in Neovim, run visible interactive terminal commands, and integrate cleanly with a new custom Neovim AI diff review plugin.
 - **Deliverables**:
-  - Interactive `claim`, `release`, `sync`, `recover`, plus minimal project/private inputs (`<worktree>/sheba.toml`, `0600` `host.toml`, `clone-id`, and `grant` whenever the bound provider's `visibility` requires authorization).
-  - Sole writable host target: `<worktree>/.pi/settings.json` atomic field group `/defaultProvider` + `/defaultModel` for already-registered models only (prioritizing existing `.pi/` parent dirs; missing `.pi/` may emit native init guidance).
-  - Normative 11-state `B / C / D` decisions, pure-Python byte-preserving JSON edits, multi-instance same-provider-name different-endpoint blocking, single `state.lock` + `v1/ledger.json`, and 3-rule `recover`.
-- **Out of scope**: Global `models.json` writes (`--scope machine`), unattended `apply --no-input`, `rollback`, Codex writes, `base`/`machine-role`/`project-local` layers, `sheba.nvim`.
+  - **Multiplexer Selection Evaluation**: Execute and record a reproducible local evaluation comparing `tmux`, `zellij`, and `wezterm` on **AI operability**, **pane/editor latency & throughput**, **idle/active CPU & RAM overhead** (including headless/SSH Linux), and **no-`sudo` ergonomics**.
+  - **Pluggable `MuxAdapter` (`tmux` first)**: Ship `sheba mux status`, `sheba mux open <file[:line[:col]]>`, and `sheba mux run -- <cmd...>` using the `tmux` adapter, while locking a clean `MuxAdapter` backend interface & compliance test harness reserving slots for `zellij` and `wezterm`.
+  - **AI Diff Review Interface (`ReviewBridge v1`)**: Implement `sheba review [range|path] [--annotations <json>] [--wait --json]`, atomic `ReviewRequest v1` / `ReviewResult v1` I/O inside `0700` runtime dirs, injection-free `nvim -c 'lua ...' --` + `vim.env` plugin invocation hooks (Lua module / Ex command / `argv_template`), strict result validation (`schema_version`, `session_id`, safe-open path), deterministic `closed_without_result` handling, and wire the bundled `ai-diff-review` skill to it.
+- **Out of scope**: Full `sheba.nvim` configuration management UI (`v0.4`), implementing production `zellij`/`wezterm` backends unless chosen as follow-ups, `sheba check --ci`.
 - **Exit gate**:
   ```sh
-  uv run --frozen --offline pytest -q tests/test_observe.py tests/test_decide.py tests/test_json_edit.py tests/test_sync_recover.py tests/test_secret_boundary.py tests/test_host_evidence.py::test_pi_write_window
+  uv run --frozen --offline pytest -q tests/test_mux_review.py tests/test_secret_boundary.py
   ```
-  - All 11 `(B, C, D)` states pass; sibling drift blocks group writes; all-`noop` writes zero bytes; unauthorized JSON spans match byte-for-byte while semantic diff matches the exact planned keys and values.
-  - Default `visibility = "granted-projects"` (including when `visibility` is omitted on an ungranted clone), revoked `grant`, `0644 host.toml` (`exit 2`), post-confirm input change, `state.lock` contention, and dual-instance same-provider different-endpoint mismatch all block writes (`exit 4` on write guards).
-  - Without `pending`, replacing the target file with identical bytes on a new `(st_dev, st_ino)` (or losing `v1/ledger.json`) invalidates the prior claim so the next `sync` returns `needs_claim` (`exit 4`) and preserves the file; interruptions across all 4 commit boundaries reconcile cleanly via 3-rule `recover` (parent `(st_dev, st_ino)`, target identity, and whole-file digest; identical bytes with changed inode halts with exit `4`).
-  - **Decisive write gate**: Positive exclusive write-window evidence on the pinned `host@version x target` plus one real state-changing `L2` write (advisory `flock`, user confirmation, or repeated reads never suffice). Without that proof, `.pi/settings.json` stays strictly read-only with redacted diff and native edit guidance.
+  - `MuxAdapter` compliance suite passes against an isolated real `tmux` server (`L2`) and verifies mock/interface compliance for future `zellij`/`wezterm` backends with zero tmux-flag leakage and zero shell-injection vectors (missing `tmux`/`nvim` reports `BLOCKED`, never `PASS`).
+  - Headless Neovim `L2` tests cover all three core `ReviewBridge v1` cases using the `nvim -c 'lua ...' --` invocation contract: (1) runtime directory path containing quotes and `|` characters verifying the plugin's `open(...)` entrypoint (and Ex command hook) is **actually invoked** with the exact request path and zero code injection, (2) normal `submitted` atomic round-trip with schema/`session_id` validation (plus corrupt/mismatched rejection `exit 6`), and (3) closing Neovim without writing a result file (`exit 0` with `status: "cancelled"`, `reason: "closed_without_result"`).
+  - Selection evaluation rubric results are recorded cleanly for the tested host environment.
 
 ---
 
-## Future · Reproduce project checks in CI
+## v0.4 · `sheba.nvim` Interactive Management Frontend
 
-- **First candidate (`sheba check --ci --json`)**:
-  - **Entry condition**: Active team usage of committed project declarations (`sheba.toml`).
-  - **Exit gate**: `uv run --frozen --offline pytest -q tests/test_check_ci.py` proving identical JSON and exit codes (`0` pass, `1` policy/missing required evidence, `2` invalid declaration) across a clean `HOME` and a dirty `HOME` with corrupt `host.toml`, broken inherited selectors, and stale `v1/ledger.json`.
-- **Additional demand-driven candidates** (scheduled only with concrete user demand and standalone gates):
-  - **Editor UX**: Optional zero-plugin `sheba.nvim` (`0.10+`) over `sheba --json` with visible terminal-split handoff (no standalone fullscreen TUI).
-  - **Config & Host Expansion**: Extra layers (`base`, `machine-role`, `project-local`), machine-scope global `models.json` registration, constrained `apply --no-input` / reconstructible `rollback`, and additional hosts (`agy`, Claude Code, OpenCode, DSH).
-  - **Future Hardening**: Linux `openat2` / `STATX_MNT_ID`, FD-bound Linux/Darwin extended ACLs, `setgid`/`fchown` normalization, multi-writer resumable workflows, host power-loss `fsync` ordering proofs, and independent runtime credential isolation (`sheba run` / local proxy).
+- **Goal**: Provide a fast, modular, interactive management UI inside Neovim (`0.10+`) over the `sheba` CLI consuming the exact same JSON capability & error model so developers can inspect and manage all Sheba resources without leaving their editor.
+- **Deliverables**:
+  - **`clients/nvim/` (`sheba.nvim`)**: Thin Lua client over `sheba --json` with modular Neovim UI views for:
+    - 3-layer effective config, readiness & provenance inspection (`Global` / `Machine` / `Project`);
+    - Default model, profile, and plugin switching across `Pi`, `Codex`, `dsh`, and `agy`;
+    - Unified `skill` / `mcp` / `rule` toggling, visibility badges, byte footprints, and explicit `grant`/`sync` confirmation flows;
+    - T3 Code shim dashboard (`export-bin` preview, digest/freshness status);
+    - In-process `ReviewBridge v1` handoff to the custom Neovim AI diff review plugin;
+    - `:checkhealth sheba` integration.
+- **Out of scope**: Re-implementing config merge, visibility checks, or host file writes in Lua; standalone fullscreen non-Neovim TUI.
+- **Exit gate**:
+  ```sh
+  uv run --frozen --offline pytest -q tests/test_nvim_client.py tests/test_config_visibility.py tests/test_secret_boundary.py
+  ```
+  - Headless Neovim `0.10+` suite verifies JSON decoding against the live CLI capability/error schema, view state transitions, explicit confirmation before CLI mutations, `:checkhealth sheba`, and zero direct writes to `host.toml` or native host configs from Lua.
+
+---
+
+## Future · Team CI, Pinned Skills, Additional Backends & Hardening
+
+> **Status**: **Possible future support — not yet committed.** The items below are tentative post-`v0.4` candidates collected from ecosystem benchmarks and design discussions. None are guaranteed or scheduled yet; any promoted item must receive an explicit milestone and standalone acceptance gate.
+
+### Near-Term Candidates (Possible, Uncommitted)
+- **Team CI (`sheba check --ci --json`)**: Repo-only isolation mode ignoring user `HOME`/`host.toml`/`v1/ledger.json` so the same commit yields identical JSON and exit codes (`0` pass, `1` policy/drift/missing evidence, `2` invalid declaration) across clean and dirty `HOME`s.
+- **Pinned External Skills (`sheba skill add <repo>@<full-sha>`)**: Fetch external `SKILL.md` packages pinned to an explicit full Git commit SHA, recording source URL, SHA, content digest, and preserved `LICENSE` for offline reproducibility; **fetch and enable stay strictly separate** (zero auto-execution of remote skills).
+
+### Exploratory Candidates (Possible, Uncommitted — Require Empirical Evidence)
+- **Additional Multiplexer Backends & Worktree-Mux Binding**: Production `zellij` and `wezterm` `MuxAdapter` implementations guided by the `v0.3` benchmark, plus optional mapping from display-only project aliases (never replacing grant identity) to specific mux windows/panes.
+- **Machine-Local Named Proxy Profiles (`[proxies.<name>]`)**: Opt-in named HTTP(S) proxy selection with strict URL validation (no DNS/auth echo), consistent uppercase/lowercase `HTTP_PROXY`/`http_proxy`/`NO_PROXY` handling, and zero silent proxy fallback.
+- **Additional Configurable Resources**: Static prompt templates (`prompt`) first; executable `hook` and `subagent` abstractions only after host trigger timing and permission-inheritance behavior are empirically verified.
+- **Experimental Agent-State Signaling (OSC 7501)**: Display-only pane status indicator (`working` / `waiting` / `done`) — never driving authorization or proving task completion.
+- **Additional Hosts & Cross-OS Cold Install**: Optional adapters (e.g., Claude Code, OpenCode) and verified clean cold-install matrices across Linux & macOS.
+- **OS Hardening, Explicit `sheba run` Secret Backends & Structured Usage Views**: Linux `openat2` / `STATX_MNT_ID`, FD-bound ACLs, `setgid`/`fchown`, power-loss `fsync` proofs; independent explicit `sheba run` integration for external secret managers (`1Password`/`pass`/`age`); and read-only usage views consuming **only user-supplied structured stats** (explicitly rejecting session-transcript scanning, guessed billing/tokens, automatic import write-back, auto-executing remote skills, or resident workbench daemons).

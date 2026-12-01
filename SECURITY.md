@@ -6,8 +6,8 @@ Please **do not** report security vulnerabilities, credential leaks, endpoint-bi
 
 Instead, report security issues privately using **GitHub Private Vulnerability Reporting** (`Security` tab -> `Report a vulnerability` on the repository page). Please include:
 
-- Affected component, commit hash, or version (CLI or host adapter);
-- Clear reproduction steps and threat boundary (e.g., untrusted repository `sheba.toml`, endpoint-secret lock bypass, symlink/hardlink escape, secret exposure in `--json` or logs, or unauthorized write/privilege escalation);
+- Affected component, commit hash, or version (CLI, host adapter, exported shim launcher, mux/review bridge, or `sheba.nvim`);
+- Clear reproduction steps and threat boundary (e.g., untrusted repository `sheba.toml` privilege escalation, visibility/grant bypass, endpoint-secret lock bypass, symlink/hardlink escape, shell/argv injection in shims or `MuxAdapter`/`ReviewBridge`, secret exposure in `--json` or logs, or unauthorized native write);
 - Expected vs. observed behavior.
 
 ## Sensitive Data Reminder
@@ -15,7 +15,7 @@ Instead, report security issues privately using **GitHub Private Vulnerability R
 When filing normal bug reports, diagnostic dumps, or pull requests, **always redact and exclude**:
 
 - Host-private binding files (`host.toml`) and private internal gateway URLs;
-- Agent runtime authentication and state files (`auth.json`, `trust.json`, `models-store.json`, `sessions/`, `v1/ledger.json`, OS keychain exports);
+- Agent runtime authentication and state files (`auth.json`, `trust.json`, `models-store.json`, `sessions/`, `v1/ledger.json`, `v1/shims.json`, `reviews/*.request.json`, `reviews/*.result.json`, OS keychain exports);
 - API keys, OAuth tokens, bearer tokens, basic-auth URLs, private keys (`.key`, `.pem`, `.age`), and `.env` files;
 - Machine-local absolute paths, usernames, or internal corporate hostnames.
 

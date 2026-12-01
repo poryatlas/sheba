@@ -18,7 +18,7 @@ The hooks automatically check:
 - No accidental direct commits to `main` (explicit override `SHEBA_ALLOW_MAIN=1` for rare maintainer actions only).
 - Valid author & committer identity (blocks empty/placeholder/host-local emails; optionally enforces local `sheba.allowedEmailPattern`).
 - Zero whitespace errors or merge conflict markers (`git diff --cached --check`).
-- Zero staged temp, runtime, private, or credential files (`host.toml`, `auth.json`, `trust.json`, `models-store.json`, `sessions/`, `v1/ledger.json`, `.env`, keys, SQLite DBs) and zero leaked secrets in added lines.
+- Zero staged temp, runtime, private, or credential files (`host.toml`, `auth.json`, `trust.json`, `models-store.json`, `sessions/`, `v1/ledger.json`, `v1/shims.json`, `reviews/*.request.json`, `reviews/*.result.json`, `.env`, keys, SQLite DBs) and zero leaked secrets in added lines.
 - Valid Conventional Commits 1.0 headers.
 
 ---
@@ -48,7 +48,7 @@ Follow **[Conventional Commits 1.0](https://www.conventionalcommits.org/)**:
 ```
 
 - **Types**: `feat`, `fix`, `docs`, `refactor`, `test`, `perf`, `build`, `ci`, `chore`, `revert`.
-- **Suggested scopes**: `cli`, `safeio`, `pi`, `codex`, `config`, `policy`, `jsonedit`, `decide`, `state`, `spec`, `docs`, `repo`.
+- **Suggested scopes**: `cli`, `safeio`, `config`, `policy`, `state`, `jsonedit`, `shims`, `pi`, `codex`, `dsh`, `agy`, `resources`, `skills`, `mux`, `review`, `nvim`, `spec`, `docs`, `repo`.
 - Keep headers concise (recommended `<= 72` chars, **hard limit `<= 100` chars**) and keep commits atomic.
 
 ---

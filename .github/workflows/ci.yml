@@ -46,6 +46,13 @@ jobs:
           PUSH_BEFORE_SHA: ${{ github.event.before }}
         run: uv run --no-project --locked --no-build --script .github/scripts/verify_repo.py
 
+      - name: Set up Neovim for ReviewBridge and Lua client checks
+        if: hashFiles('tests/test_mux_review.py', 'tests/test_nvim_client.py', 'clients/nvim/**/*.lua') != ''
+        uses: rhysd/action-setup-vim@v1
+        with:
+          neovim: true
+          version: stable
+
       - name: Python lint, format check & tests
         if: hashFiles('pyproject.toml') != ''
         run: |
@@ -53,13 +60,6 @@ jobs:
           uv run --frozen --offline ruff format --check .
           uv run --frozen --offline ruff check .
           uv run --frozen --offline pytest
-
-      - name: Set up Neovim for Lua client checks
-        if: hashFiles('clients/nvim/**/*.lua') != ''
-        uses: rhysd/action-setup-vim@v1
-        with:
-          neovim: true
-          version: stable
 
       - name: Run headless Neovim client checks
         if: hashFiles('clients/nvim/**/*.lua') != ''

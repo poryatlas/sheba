@@ -106,8 +106,9 @@ if [ -n "$staged_files" ]; then
         ;;
     esac
 
-    # Match `v1/ledger.json` and `v1/ledger.*.json` strictly on adjacent path segments
-    # (never letting `*` cross `/` to misclassify e.g. `v1/ledger.examples/sample-ledger.json`).
+    # Match `v1/ledger.json`, `v1/shims.json` (and rotated variants) and
+    # `reviews/*.request.json` / `reviews/*.result.json` strictly on adjacent
+    # path segments (never letting `*` cross `/` to misclassify unrelated fixtures).
     if [ "$is_blocked" -eq 0 ]; then
       prev_seg=""
       rem="$f_lower"
@@ -124,7 +125,14 @@ if [ -n "$staged_files" ]; then
         esac
         if [ "$prev_seg" = "v1" ]; then
           case "$seg" in
-            ledger.json|ledger.*.json)
+            ledger.json|ledger.*.json|shims.json|shims.*.json)
+              is_blocked=1
+              break
+              ;;
+          esac
+        elif [ "$prev_seg" = "reviews" ]; then
+          case "$seg" in
+            *.request.json|*.result.json)
               is_blocked=1
               break
               ;;

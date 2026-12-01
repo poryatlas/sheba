@@ -754,13 +754,28 @@ def main() -> int:
                 parts = [seg.lower() for seg in rel.split("/")]
                 dir_parts = parts[:-1]
                 base = parts[-1]
-                # Block Sheba's authoritative runtime state snapshot `v1/ledger.json` (and `v1/ledger.*.json`) at any depth.
-                is_ledger_state = any(
-                    parts[i] == "v1"
-                    and (parts[i + 1] == "ledger.json" or fnmatch.fnmatchcase(parts[i + 1], "ledger.*.json"))
+                # Block Sheba runtime state (`v1/ledger.json`, `v1/shims.json`, and rotated variants)
+                # and runtime review bridge payloads (`reviews/*.request.json`, `reviews/*.result.json`)
+                # strictly on adjacent path segments at any depth.
+                is_runtime_state = any(
+                    (
+                        parts[i] == "v1"
+                        and (
+                            parts[i + 1] in ("ledger.json", "shims.json")
+                            or fnmatch.fnmatchcase(parts[i + 1], "ledger.*.json")
+                            or fnmatch.fnmatchcase(parts[i + 1], "shims.*.json")
+                        )
+                    )
+                    or (
+                        parts[i] == "reviews"
+                        and (
+                            fnmatch.fnmatchcase(parts[i + 1], "*.request.json")
+                            or fnmatch.fnmatchcase(parts[i + 1], "*.result.json")
+                        )
+                    )
                     for i in range(len(parts) - 1)
                 )
-                if is_ledger_state or any(seg in FORBIDDEN_DIRS or seg.startswith(".sheba-tmp-") for seg in dir_parts):
+                if is_runtime_state or any(seg in FORBIDDEN_DIRS or seg.startswith(".sheba-tmp-") for seg in dir_parts):
                     bad_paths.append(f"{short_c}:{rel}")
                 elif base != ".env.example" and any(fnmatch.fnmatchcase(base, pat) for pat in FORBIDDEN_PATTERNS):
                     bad_paths.append(f"{short_c}:{rel}")

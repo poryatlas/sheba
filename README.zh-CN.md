@@ -5,7 +5,7 @@
 <h1 align="center">Sheba</h1>
 
 <p align="center">
-  <strong>面向本地 Coding Agent 的跨入口配置观测台与有条件字段级对账器。</strong>
+  <strong>面向本地 Coding Agent（Pi、Codex、dsh、agy）的统一配置、资源与工作台控制面。</strong>
 </p>
 
 <p align="center">
@@ -22,47 +22,73 @@
 
 ---
 
-> **当前状态**：处于代码开工前的顶层设计与仓库护栏阶段（`v0.1` 尚未发布）。下文示例为规划中的 `v0.1` 接口预览；技术设计、路线图与贡献规范以英文版为唯一权威来源。
+> **当前状态**：处于代码开工前的顶层设计与仓库护栏阶段（`v0.1` 尚未发布）。下文示例为规划中的首日使用路径预览；架构设计、路线图与贡献规范以英文版为唯一权威来源。
 
 ## Sheba 解决什么问题？
 
-当你同时从**直接终端**与**编排器**（如 T3 Code）在同一 Git worktree 中运行本地 Coding Agent（**Pi**、**Codex CLI**）时，两个入口常会静默选中不同模型或配置。
+当你同时在多仓库、多 Git worktree、直接终端以及 **T3 Code** 等编排器中使用 **Pi**、**Codex CLI**、**dsh** 和 **agy** 时，各宿主的配置文件、默认模型、插件、`skill`/`mcp`/`rule` 资源以及终端/编辑器协作往往高度分散且难以治理。
 
-Sheba 先把最急需的一件事做扎实：**零配置、只读解释最终生效的是什么以及为什么**，不碰凭据、不读会话、不改宿主文件。
+Sheba 提供一套离线优先、不修改上游宿主二进制、不向 Git 泄露明文凭据的统一控制面：
 
-- **零配置只读诊断（`v0.1`）**：任意仓库直接跑 `sheba check`，无需 `sheba.toml`，零初始化、零写盘。
-- **诚实证据边界**：拆开 `Declared`、`On-Disk`、`Runtime Observed` 与宿主托管策略；缺少原会话读数时明确输出 `unverified` 与候选原因，绝不拿磁盘状态或新探针冒充原会话结果。
-- **零秘密打开**：默认命令永不打开凭据与会话文件（`auth.json`、系统钥匙串、`sessions/`）。
-- **有条件的窄字段写入（`v0.3`）**：仅在锁定宿主版本与排他写窗口通过实证后，才支持更新 `.pi/settings.json`（`/defaultProvider` + `/defaultModel`）并提供十一态漂移保护与恢复；否则保持只读并给出原生操作指引。
+- **三层配置与可见性治理（`v0.1`）**：组合 **Git 同步全局默认层**、**`0600` 机器本地私有层（`host.toml`）** 与 **项目级配置（`sheba.toml`）**，通过 `public` / `granted-projects`（私有项默认闭失败）/ `project-opt-in` 与防复制 clone/worktree 授权控制各项目可见资源。
+- **多宿主配置、默认模型与插件管理（`v0.1`–`v0.2`）**：`v0.1` 率先支持 **Pi** 与 **Codex**，`v0.2` 扩展至 **dsh** 与 **agy**；优先通过启动期投影生效，共享原生文件写入按 `host@version × target` 独立验收开放并带三向漂移保护。
+- **导出 T3 Code 可直接调用的启动器（`v0.1`–`v0.2`）**：通过 `sheba export-bin` 同时导出默认宿主入口（`v0.1`：`sheba-pi`、`sheba-codex`；`v0.2`：`sheba-dsh`、`sheba-agy`）与命名 profile 入口（如 `pi-corp`、`codex-fast`），输出可直接填入 T3 Code 的绝对路径，并以 `execve` 透明拉起原生宿主。
+- **统一 `skill` / `mcp` / `rule` 与内置协作技能（`v0.2`）**：单一规范注册表、可撤销的私有授权隔离投影、平铺 preset、诚实字节占用报告，以及内置多模型协作（`multi-model-collab`）、对抗评审与 AI diff review 技能。
+- **可插拔终端复用器桥接与 AI Diff Review 接口（`v0.3`）**：先围绕“AI 可操作、高性能、低资源开销”完成多路复用器选型评估，优先落地 `tmux` 并预留 `zellij`/`wezterm` 接口；通过零注入 `ReviewBridge v1` 契约对接自研 Neovim AI diff review 插件。
+- **Neovim 交互式管理前端（`v0.4`）**：基于 `sheba --json` 构建轻量 `sheba.nvim`（`0.10+`）管理界面，不重复实现配置核心逻辑，不做独立全屏 TUI。
+- **零秘密打开与诚实证据边界**：Git 仓库与导出启动器零明文密钥，默认永不读取 `auth.json`/钥匙串/`sessions/`，测试执行状态与能力实证状态严格分离。
 
-## 规划预览（`v0.1`）
+## 首日使用路径预览（`v0.1`）
 
 ```sh
-# 只读检查当前工作树的 Pi 模型解析（零写入）
-sheba check --json
+# 1. 零配置只读诊断与就绪检查（零写入、零锁文件）
+sheba check --json   # 别名：sheba doctor --json
+
+# 2. 生成最小公开 <worktree>/sheba.toml（遇已有文件自动保留）
+sheba init
+
+# 3. 预览并导出 T3 Code 启动器，输出可直接填入 T3 Code 的绝对路径
+sheba export-bin --dry-run
+sheba export-bin
+# -> /home/<user>/.local/share/sheba/bin/sheba-pi
+# -> /home/<user>/.local/share/sheba/bin/sheba-codex
+
+# 4. 在 T3 Code 中填入上述绝对路径，随后核对该入口证据
+sheba check --host pi --entry t3:sheba-pi --json
 ```
+
+> **关于复用 Codex `app-server` 进程的公开边界提示**：当 T3 Code 复用单个 `codex app-server` 进程服务多个仓库线程时，纯 `execve` 启动器无法对后续 RPC 线程逐一重新鉴权。`v0.1` 中默认 `sheba-codex app-server` 将所有 Sheba 托管绑定（剔除父进程中 `host.toml` 声明的 `granted-projects` 私有环境变量）与可发现的 Sheba 资源严格限定为 **`public`-only**；需要 `granted-projects` 私有绑定的 profile 启动器在 `app-server` 上默认闭失败（`exit 4`），而在单会话 `codex` 与逐线程 Pi `--mode rpc` 下正常生效。
 
 ```json
 {
   "schema_version": 1,
   "host": "pi",
-  "entry": "t3:pi-base-local",
-  "declared": null,
-  "on_disk": { "provider": "corp", "model": "fast-v2", "source": ".pi/settings.json" },
+  "profile": null,
+  "entry": "t3:sheba-pi",
+  "declared": {
+    "provider": "public-default",
+    "model": "fast-v2",
+    "source_layer": "project",
+    "visibility": "public"
+  },
+  "on_disk": { "provider": "public-default", "model": "fast-v2", "source": ".pi/settings.json" },
+  "shim": { "name": "sheba-pi", "status": "current" },
   "runtime_observed": {
     "status": "unverified",
     "missing": ["session_bound_host_readout"],
     "candidate_causes": ["trust_gate", "explicit_cli_override", "cwd_or_instance_mismatch"]
-  }
+  },
+  "next_action": "Supply redacted thread readout via `sheba check --evidence -` to verify runtime selection."
 }
 ```
 
 ## 交付计划速览
 
-- **`v0.1`**：只读 `sheba check [--json]`，诊断 Pi 在终端与编排器间的模型分歧。
-- **`v0.2`**：只读 `sheba check --host codex [--json]`，解释 Codex 原生配置层叠、信任与 profile。
-- **`v0.3`**：在排他写窗口获实证后，开放 `.pi/settings.json` 两字段的安全交互写入（`claim`/`release`/`sync`/`recover`/`grant`）。
-- **`Future`**：按真实需求推进 `sheba check --ci`、可选 `sheba.nvim`、更多配置层/宿主、全局登记与 OS 级加固。
+- **`v0.1`**：三层配置 + 防复制授权 + 最终态门禁、`check`/`doctor`/`init`、Pi & Codex 启动器导出（`sheba export-bin`），以及按 `host@version × target` 独立开放的安全原生写。
+- **`v0.2`**：统一 `skill` / `mcp` / `rule` 可撤销投影、`dsh` & `agy` 适配器和启动器、只读 `import --dry-run`、`model set`、静态 `completion` 及内置多模型协作等工作流技能。
+- **`v0.3`**：多路复用器选型评估、可插拔 `MuxAdapter`（先 `tmux`，预留 `zellij`/`wezterm` 接口）与面向自研 Neovim AI diff review 插件的 `ReviewBridge v1` 契约。
+- **`v0.4`**：基于 `sheba --json` 消费同一能力与错误模型的 `sheba.nvim`（`0.10+`）交互式管理前端。
+- **`Future`（可能支持，暂未确定）**：候选方向包括 `sheba check --ci`、固定 commit SHA 的 `sheba skill add <repo>@<sha>`、`zellij`/`wezterm`、worktree-mux 绑定、命名代理、`prompt`/`hook`/`subagent`、实验性 OSC 7501、显式 `sheba run` 与 OS 加固（均尚未排期承诺）。
 
 完整英文权威文档请查阅 [docs/DESIGN.md](docs/DESIGN.md)、[ROADMAP.md](ROADMAP.md) 与 [CONTRIBUTING.md](CONTRIBUTING.md)。
 

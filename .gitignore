@@ -30,9 +30,13 @@ trust.json
 models-store.json
 sessions/
 
-# Runtime state, ledgers, locks, databases & logs
+# Runtime state, ledgers, shim manifests, review payloads, locks, databases & logs
 **/[vV]1/[lL][eE][dD][gG][eE][rR].[jJ][sS][oO][nN]
 **/[vV]1/[lL][eE][dD][gG][eE][rR].*.[jJ][sS][oO][nN]
+**/[vV]1/[sS][hH][iI][mM][sS].[jJ][sS][oO][nN]
+**/[vV]1/[sS][hH][iI][mM][sS].*.[jJ][sS][oO][nN]
+**/[rR][eE][vV][iI][eE][wW][sS]/*.[rR][eE][qQ][uU][eE][sS][tT].[jJ][sS][oO][nN]
+**/[rR][eE][vV][iI][eE][wW][sS]/*.[rR][eE][sS][uU][lL][tT].[jJ][sS][oO][nN]
 *.db
 *.db-wal
 *.db-shm
