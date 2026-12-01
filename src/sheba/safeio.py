@@ -1,0 +1,470 @@
+"""Descriptor-relative I/O for data files under authorized directories."""
+
+from __future__ import annotations
+
+import errno
+import fcntl
+import hashlib
+import json
+import os
+import secrets
+import stat
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager, suppress
+from pathlib import Path
+
+from sheba.types import ExitCode, InvalidInputError, LockBusyError, PathError
+
+_PRIVATE_DIR_MODE = 0o700
+_PRIVATE_FILE_MODE = 0o600
+_MAX_READ_BYTES = 4 * 1024 * 1024
+_NOFOLLOW_FLAGS = os.O_NOFOLLOW | os.O_CLOEXEC
+_DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW_FLAGS
+
+
+@contextmanager
+def _redact_os_errors() -> Iterator[None]:
+    try:
+        yield
+    except FileNotFoundError:
+        raise FileNotFoundError(errno.ENOENT, "file or directory does not exist") from None
+    except UnicodeEncodeError:
+        raise PathError("path cannot be encoded for the filesystem") from None
+    except OSError as exc:
+        if exc.errno in {
+            errno.EACCES,
+            errno.EEXIST,
+            errno.EISDIR,
+            errno.ELOOP,
+            errno.EMLINK,
+            errno.ENAMETOOLONG,
+            errno.ENOTDIR,
+            errno.EPERM,
+        }:
+            raise PathError("file or directory is unsafe or inaccessible") from None
+        raise PathError(
+            "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+        ) from None
+
+
+def _relative_parts(relpath: str) -> tuple[str, ...]:
+    parts = tuple(relpath.split("/"))
+    if "\0" in relpath or any(part in ("", ".", "..") for part in parts):
+        raise PathError("expected a relative path without empty or dot segments")
+    return parts
+
+
+def _check_filename(name: str) -> None:
+    if len(_relative_parts(name)) != 1:
+        raise PathError("expected a single filename")
+
+
+def _check_permissions(
+    info: os.stat_result, *, require_owner: bool, required_mode: int | None
+) -> None:
+    if require_owner and info.st_uid != os.geteuid():
+        raise InvalidInputError("owner does not match the effective user")
+    if required_mode is not None and info.st_mode & 0o777 != required_mode:
+        raise InvalidInputError(f"permissions must be {required_mode:04o}")
+
+
+def _directory_stat_at(dir_fd: int, name: str) -> os.stat_result:
+    info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    if not stat.S_ISDIR(info.st_mode):
+        raise PathError("expected a directory without symlinks")
+    return info
+
+
+def _mkdir_at(dir_fd: int, name: str) -> None:
+    try:
+        os.mkdir(name, _PRIVATE_DIR_MODE, dir_fd=dir_fd)
+    except FileExistsError:
+        return
+    info = _directory_stat_at(dir_fd, name)
+    _check_permissions(info, require_owner=True, required_mode=None)
+    if info.st_mode & 0o777 != _PRIVATE_DIR_MODE:
+        # Restore owner permissions masked by umask only on the new directory via fchmod.
+        child_fd = os.open(name, _DIRECTORY_FLAGS, dir_fd=dir_fd)
+        try:
+            child_info = os.fstat(child_fd)
+            _check_permissions(child_info, require_owner=True, required_mode=None)
+            os.fchmod(child_fd, _PRIVATE_DIR_MODE)
+        finally:
+            os.close(child_fd)
+
+
+def _open_child_directory(
+    dir_fd: int, name: str, *, create: bool, required_mode: int | None
+) -> int:
+    if create:
+        try:
+            _directory_stat_at(dir_fd, name)
+        except FileNotFoundError:
+            _mkdir_at(dir_fd, name)
+    if required_mode is not None:
+        # Inspect metadata first so an unreadable private directory still reports its mode/owner.
+        info = _directory_stat_at(dir_fd, name)
+        _check_permissions(info, require_owner=True, required_mode=required_mode)
+    return os.open(name, _DIRECTORY_FLAGS, dir_fd=dir_fd)
+
+
+@contextmanager
+def _directory_fd(
+    root: str | Path,
+    relative_dirs: tuple[str, ...] = (),
+    *,
+    required_mode: int | None = None,
+    create_root: bool = False,
+    create_parents: bool = False,
+) -> Iterator[int]:
+    raw_root = os.fspath(root)
+    path = Path(raw_root)
+    if not raw_root or "\0" in raw_root or ".." in path.parts or path.anchor == "//":
+        raise PathError("invalid authorized directory path")
+    root_parts = path.parts[1:] if path.anchor else path.parts
+    dir_fd = os.open(path.anchor or ".", _DIRECTORY_FLAGS)
+    try:
+        if required_mode is not None and not root_parts:
+            _check_permissions(os.fstat(dir_fd), require_owner=True, required_mode=required_mode)
+        for index, part in enumerate(root_parts + relative_dirs, start=1):
+            mode = required_mode if index == len(root_parts) else None
+            create = create_root if index <= len(root_parts) else create_parents
+            child_fd = _open_child_directory(dir_fd, part, create=create, required_mode=mode)
+            dir_fd, previous_fd = child_fd, dir_fd
+            os.close(previous_fd)
+            if mode is not None:
+                _check_permissions(os.fstat(dir_fd), require_owner=True, required_mode=mode)
+        yield dir_fd
+    finally:
+        os.close(dir_fd)
+
+
+@contextmanager
+def _parent_fd(
+    root: str | Path,
+    relpath: str,
+    *,
+    require_root_mode: int | None = None,
+    create_parents: bool = False,
+) -> Iterator[tuple[int, str]]:
+    parts = _relative_parts(relpath)
+    with _directory_fd(
+        root, parts[:-1], required_mode=require_root_mode, create_parents=create_parents
+    ) as dir_fd:
+        yield dir_fd, parts[-1]
+
+
+def check_private_dir(path: str | Path) -> Path:
+    """Verify a private directory without creating or modifying it."""
+    with _redact_os_errors(), _directory_fd(path, required_mode=_PRIVATE_DIR_MODE):
+        return Path(path)
+
+
+def ensure_private_dir(path: str | Path, *, mode: int = _PRIVATE_DIR_MODE) -> Path:
+    """Create missing directories securely and verify the final directory."""
+    if mode != _PRIVATE_DIR_MODE:
+        raise InvalidInputError("private directories require mode 0700")
+    with _redact_os_errors(), _directory_fd(path, required_mode=mode, create_root=True):
+        return Path(path)
+
+
+def _check_regular_file(info: os.stat_result) -> None:
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise PathError("expected a regular file with exactly one link")
+
+
+def _stat_file_at(dir_fd: int, name: str) -> os.stat_result | None:
+    try:
+        info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    _check_regular_file(info)
+    return info
+
+
+@contextmanager
+def _regular_file_fd(
+    dir_fd: int,
+    name: str,
+    flags: int,
+    *,
+    require_owner: bool = False,
+    required_mode: int | None = None,
+) -> Iterator[tuple[int, os.stat_result]]:
+    # Reject known special files before open. Nonblocking open also covers a racing FIFO.
+    info = _stat_file_at(dir_fd, name)
+    if info is not None:
+        _check_permissions(info, require_owner=require_owner, required_mode=required_mode)
+    fd = os.open(name, flags | _NOFOLLOW_FLAGS | os.O_NONBLOCK, _PRIVATE_FILE_MODE, dir_fd=dir_fd)
+    try:
+        info = os.fstat(fd)
+        _check_regular_file(info)
+        _check_permissions(info, require_owner=require_owner, required_mode=required_mode)
+        yield fd, info
+    finally:
+        os.close(fd)
+
+
+def safe_read_bytes(
+    root: str | Path,
+    relpath: str,
+    *,
+    require_owner: bool = False,
+    required_mode: int | None = None,
+    require_root_mode: int | None = None,
+    max_bytes: int = _MAX_READ_BYTES,
+) -> tuple[bytes, os.stat_result]:
+    """Read a verified file within the limit, or fail if it is too large."""
+    if max_bytes < 0:
+        raise InvalidInputError("read size limit must be nonnegative")
+    with (
+        _redact_os_errors(),
+        _parent_fd(root, relpath, require_root_mode=require_root_mode) as (dir_fd, name),
+        _regular_file_fd(
+            dir_fd, name, os.O_RDONLY, require_owner=require_owner, required_mode=required_mode
+        ) as (fd, info),
+    ):
+        if info.st_size > max_bytes:
+            raise PathError("file exceeds the read size limit")
+        data = bytearray()
+        while len(data) < max_bytes:
+            chunk = os.read(fd, min(64 * 1024, max_bytes - len(data)))
+            if not chunk:
+                break
+            data.extend(chunk)
+        if len(data) == max_bytes and os.fstat(fd).st_size > max_bytes:
+            raise PathError("file exceeds the read size limit")
+        return bytes(data), info
+
+
+def safe_read_text(
+    root: str | Path,
+    relpath: str,
+    *,
+    require_owner: bool = False,
+    required_mode: int | None = None,
+    require_root_mode: int | None = None,
+    max_bytes: int = _MAX_READ_BYTES,
+) -> tuple[str, os.stat_result]:
+    """Read a verified UTF-8 file."""
+    data, info = safe_read_bytes(
+        root,
+        relpath,
+        require_owner=require_owner,
+        required_mode=required_mode,
+        require_root_mode=require_root_mode,
+        max_bytes=max_bytes,
+    )
+    try:
+        return data.decode("utf-8"), info
+    except UnicodeDecodeError:
+        raise PathError("file is not valid UTF-8") from None
+
+
+def safe_stat(root: str | Path, relpath: str) -> os.stat_result | None:
+    """Inspect a verified leaf without opening it for reading."""
+    try:
+        with _redact_os_errors(), _parent_fd(root, relpath) as (dir_fd, name):
+            return _stat_file_at(dir_fd, name)
+    except FileNotFoundError:
+        return None
+
+
+def _identity(info: os.stat_result) -> tuple[int, int]:
+    return info.st_dev, info.st_ino
+
+
+def _unlink_matching_at(dir_fd: int, name: str, expected: tuple[int, int]) -> bool:
+    info = _stat_file_at(dir_fd, name)
+    if info is None or _identity(info) != expected:
+        return False
+    try:
+        os.unlink(name, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+@contextmanager
+def _staged_file(dir_fd: int, name: str, data: bytes, mode: int) -> Iterator[os.stat_result]:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW_FLAGS
+    fd = os.open(name, flags, mode, dir_fd=dir_fd)
+    initial_info = None
+    try:
+        try:
+            initial_info = os.fstat(fd)
+            _check_regular_file(initial_info)
+            os.fchmod(fd, mode)
+            remaining = memoryview(data)
+            while remaining:
+                written = os.write(fd, remaining)
+                if not written:
+                    raise PathError(
+                        "temporary file write failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+                    )
+                remaining = remaining[written:]
+            os.fsync(fd)
+            info = os.fstat(fd)
+            _check_regular_file(info)
+        finally:
+            os.close(fd)
+        yield info
+    except BaseException:
+        with suppress(OSError, PathError):
+            if initial_info is None:
+                os.unlink(name, dir_fd=dir_fd)
+            else:
+                _unlink_matching_at(dir_fd, name, _identity(initial_info))
+        raise
+
+
+def _fsync_directory(dir_fd: int) -> None:
+    try:
+        os.fsync(dir_fd)
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.EBADF):
+            raise
+
+
+def _replace_at(dir_fd: int, temp_name: str, target_name: str, expected: tuple[int, int]) -> None:
+    _stat_file_at(dir_fd, target_name)
+    info = _stat_file_at(dir_fd, temp_name)
+    if info is None or _identity(info) != expected:
+        raise PathError("staged file changed", exit_code=ExitCode.CONFLICT_OR_DENIED)
+    os.replace(temp_name, target_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    _fsync_directory(dir_fd)
+
+
+def atomic_write_bytes(
+    root: str | Path,
+    relpath: str,
+    data: bytes,
+    *,
+    mode: int = _PRIVATE_FILE_MODE,
+    temp_prefix: str = ".sheba-tmp-",
+    temp_name: str | None = None,
+    create_parents: bool = False,
+) -> os.stat_result:
+    """Replace a file with synchronized content staged in the same directory."""
+    if temp_name is None:
+        temp_name = f"{temp_prefix}{secrets.token_hex(8)}"
+    _check_filename(temp_name)
+    if temp_name == relpath.rsplit("/", 1)[-1]:
+        raise PathError("temporary name must differ from the target name")
+    with (
+        _redact_os_errors(),
+        _parent_fd(root, relpath, create_parents=create_parents) as parent,
+    ):
+        dir_fd, name = parent
+        _stat_file_at(dir_fd, name)
+        with _staged_file(dir_fd, temp_name, data, mode) as info:
+            _replace_at(dir_fd, temp_name, name, _identity(info))
+            return info
+
+
+def stage_temp_file(
+    parent_dir: str | Path, temp_name: str, data: bytes, *, mode: int = _PRIVATE_FILE_MODE
+) -> tuple[os.stat_result, os.stat_result]:
+    """Synchronize a named temp file and return its parent and file metadata."""
+    _check_filename(temp_name)
+    with _redact_os_errors(), _directory_fd(parent_dir) as dir_fd:
+        parent_info = os.fstat(dir_fd)
+        with _staged_file(dir_fd, temp_name, data, mode) as info:
+            _fsync_directory(dir_fd)
+            return parent_info, info
+
+
+def replace_staged_file(
+    parent_dir: str | Path,
+    temp_name: str,
+    target_name: str,
+    *,
+    expected_parent_dev: int,
+    expected_parent_ino: int,
+    expected_staged_dev: int,
+    expected_staged_ino: int,
+) -> None:
+    """Publish a staged file after verifying the recorded parent and file identities."""
+    _check_filename(temp_name)
+    _check_filename(target_name)
+    if temp_name == target_name:
+        raise PathError("temporary name must differ from the target name")
+    try:
+        with _redact_os_errors(), _directory_fd(parent_dir) as dir_fd:
+            if _identity(os.fstat(dir_fd)) != (expected_parent_dev, expected_parent_ino):
+                raise PathError("staging directory changed", exit_code=ExitCode.CONFLICT_OR_DENIED)
+            _replace_at(dir_fd, temp_name, target_name, (expected_staged_dev, expected_staged_ino))
+    except FileNotFoundError:
+        raise PathError(
+            "staging directory or file is missing", exit_code=ExitCode.CONFLICT_OR_DENIED
+        ) from None
+
+
+def unlink_matching_file(
+    parent_dir: str | Path, name: str, *, expected_dev: int, expected_ino: int
+) -> bool:
+    """Unlink a regular file only if its identity matches the recorded identity."""
+    _check_filename(name)
+    try:
+        with _redact_os_errors(), _directory_fd(parent_dir) as dir_fd:
+            return _unlink_matching_at(dir_fd, name, (expected_dev, expected_ino))
+    except FileNotFoundError:
+        return False
+
+
+@contextmanager
+def acquire_state_lock(state_dir: str | Path) -> Iterator[int]:
+    """Acquire the private state lock without waiting."""
+    with ExitStack() as stack:
+        with _redact_os_errors():
+            dir_fd = stack.enter_context(
+                _directory_fd(state_dir, required_mode=_PRIVATE_DIR_MODE, create_root=True)
+            )
+            fd, info = stack.enter_context(
+                _regular_file_fd(dir_fd, "state.lock", os.O_RDWR | os.O_CREAT)
+            )
+            if info.st_uid != os.geteuid():
+                raise PathError("state lock owner does not match the effective user")
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                if isinstance(exc, BlockingIOError) or exc.errno in (
+                    errno.EAGAIN,
+                    errno.EWOULDBLOCK,
+                ):
+                    raise LockBusyError() from None
+                raise
+        try:
+            with _redact_os_errors():
+                if info.st_mode & 0o777 != _PRIVATE_FILE_MODE:
+                    os.fchmod(fd, _PRIVATE_FILE_MODE)
+            yield fd
+        finally:
+            with _redact_os_errors():
+                fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+def sha256_bytes(data: bytes) -> str:
+    """Return the SHA-256 digest of raw bytes as lowercase hexadecimal."""
+    return hashlib.sha256(data).hexdigest()
+
+
+def normalize_json_sha256(value: object) -> str:
+    """Hash the normalized UTF-8 representation of a JSON value."""
+    return sha256_bytes(
+        json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    )
+
+
+def reject_path_interpolation(value: str) -> str:
+    """Validate a configured path as literal text."""
+    if (
+        ".." in value.split("/")
+        or "`" in value
+        or any(
+            tail.startswith(("{", "(", "_")) or tail[:1].isalpha() for tail in value.split("$")[1:]
+        )
+        or any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in value)
+    ):
+        raise InvalidInputError("path contains traversal, interpolation, or control characters")
+    return value
