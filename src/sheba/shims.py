@@ -7,7 +7,7 @@ import os
 import stat
 from collections.abc import Collection
 from contextlib import ExitStack, suppress
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import NoReturn, TypedDict
 
@@ -16,6 +16,7 @@ from sheba.git_identity import resolve_worktree_details
 from sheba.hosts import get_adapter
 from sheba.policy import resolve_effective
 from sheba.safeio import (
+    MAX_DATA_FILE_BYTES,
     acquire_state_lock,
     atomic_write_at,
     atomic_write_bytes,
@@ -82,6 +83,20 @@ class ExportResult:
 
 def serialize_shim_manifest(manifest: ShimManifest) -> bytes:
     return (json.dumps(asdict(manifest), sort_keys=True, indent=2) + "\n").encode("utf-8")
+
+
+def _export_manifest_payload(
+    manifest: ShimManifest, dir_key: str, records: dict[str, ShimRecord], *, prune: bool
+) -> bytes:
+    updated = records if prune else manifest.directories.get(dir_key, {}) | records
+    payload = serialize_shim_manifest(
+        replace(manifest, directories=manifest.directories | {dir_key: updated})
+    )
+    if len(payload) > MAX_DATA_FILE_BYTES:
+        raise ConflictOrDeniedError(
+            "serialized file exceeds maximum supported size", code="file_too_large"
+        )
+    return payload
 
 
 def _load_worktree_config(cwd: str | Path, env: dict[str, str]) -> LoadedConfig | None:
@@ -165,9 +180,13 @@ def export_shims(
         # Pin an existing directory before taking the lock so an unsafe path leaves no writes.
         with suppress(FileNotFoundError):
             dir_fd = stack.enter_context(open_publish_dir(directory, create=False))
+        payload = _export_manifest_payload(manifest, dir_key, records, prune=prune)
         if not dry_run:
             stack.enter_context(acquire_state_lock(state_dir))
-            manifest = load_shim_manifest_readonly(state_dir) or ShimManifest()
+            locked_manifest = load_shim_manifest_readonly(state_dir) or ShimManifest()
+            if locked_manifest != manifest:
+                manifest = locked_manifest
+                payload = _export_manifest_payload(manifest, dir_key, records, prune=prune)
         existing = manifest.directories.get(dir_key, {})
         retired = sorted(existing.keys() - records.keys()) if prune else []
         _check_state_overlap(directory, retired, state_dir)
@@ -200,9 +219,6 @@ def export_shims(
 
         if not dry_run:
             assert dir_fd is not None
-            manifest.directories[dir_key] = records if prune else existing | records
-            payload = serialize_shim_manifest(manifest)
-
             ensure_private_dir(state_dir / "v1")
             for entry in entries:
                 if entry["action"] != "unchanged":

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
@@ -10,6 +11,7 @@ import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
+from fnmatch import fnmatchcase
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -180,13 +182,87 @@ def _read_settings(
     return settings, _PROJECT_SETTINGS, info
 
 
+def _selected_model_id(resolution: EffectiveResolution) -> str | None:
+    return resolution.remote_model_id or (
+        resolution.model.id if resolution.model is not None else None
+    )
+
+
+def _registry_providers(registry: dict[str, object]) -> dict[str, dict[str, object]]:
+    providers = registry.get("providers", {})
+    if not isinstance(providers, dict) or any(
+        not isinstance(route, dict) for route in providers.values()
+    ):
+        raise ValueError("expected a Pi providers object")
+    return providers
+
+
+def _route_models(route: dict[str, object]) -> list[dict[str, object]]:
+    models = route.get("models", [])
+    if not isinstance(models, list) or any(
+        not isinstance(model, dict)
+        or not isinstance(model.get("id"), str)
+        or not model["id"]
+        or ("name" in model and not isinstance(model["name"], str))
+        for model in models
+    ):
+        raise ValueError("expected a Pi models array with model IDs")
+    return models
+
+
+def _model_pattern_matches(reference: str, pattern: str) -> bool:
+    return (
+        reference == pattern
+        or (any(char in pattern for char in "*?[") and fnmatchcase(reference, pattern))
+        or (any(char in reference for char in "*?[") and fnmatchcase(pattern, reference))
+    )
+
+
+def _matching_models(
+    provider_id: str, models: list[dict[str, object]], selected_model: str | None
+) -> list[dict[str, object]]:
+    if selected_model is None:
+        return models
+
+    provider_id = provider_id.lower()
+    ids = [str(model["id"]).lower() for model in models]
+    references = [f"{provider_id}/{model_id}" for model_id in ids]
+    names = [str(model.get("name", "")).lower() for model in models]
+    matching = set()
+    # Pi tries a full ID before recursively removing thinking-level suffixes. Check both
+    # candidates when a colon-suffixed model ID and a thinking-level selection can coexist.
+    pattern = selected_model.lower().strip()
+    while pattern:
+        prefix, _, bare_id = pattern.partition("/")
+        patterns = [pattern]
+        if prefix.strip() == provider_id and bare_id.strip():
+            patterns.append(bare_id.strip())
+        for candidate in patterns:
+            exact = candidate in ids or candidate in references
+            matching.update(
+                index
+                for index, (model_id, reference, name) in enumerate(
+                    zip(ids, references, names, strict=True)
+                )
+                if _model_pattern_matches(model_id, candidate)
+                or _model_pattern_matches(reference, candidate)
+                or (not exact and (candidate in model_id or candidate in name))
+            )
+        pattern = pattern.rpartition(":")[0].rstrip()
+    return [model for index, model in enumerate(models) if index in matching]
+
+
+def _endpoint_origin(value: object) -> str:
+    if not isinstance(value, str):
+        raise ValueError("expected a Pi endpoint URL")
+    return normalize_origin(value)
+
+
 def _check_pi_endpoint_lock(cwd: str, agent_dir: str, resolution: EffectiveResolution) -> None:
     provider = resolution.provider
     if provider is None or not provider.allowed_origins:
         return
-    target_model_id = resolution.remote_model_id or (
-        resolution.model.id if resolution.model is not None else None
-    )
+    selected_model = _selected_model_id(resolution)
 
     # Pi 0.85.1 uses the agent registry even when the project declares a provider.
     try:
@@ -195,29 +271,20 @@ def _check_pi_endpoint_lock(cwd: str, agent_dir: str, resolution: EffectiveResol
                 config, _ = _read_json_object(root, path)
             except FileNotFoundError:
                 continue
-            providers = config.get("providers")
-            if not isinstance(providers, dict) or provider.id not in providers:
+            providers = _registry_providers(config)
+            if provider.id not in providers:
                 continue
-            entry = providers[provider.id]
-            if not isinstance(entry, dict):
-                break
-            base_url = entry.get("baseUrl")
-            models = entry.get("models")
-            endpoints = []
-            if isinstance(models, list):
-                for model in models:
-                    if not isinstance(model, dict) or (
-                        target_model_id is not None and model.get("id") != target_model_id
-                    ):
-                        continue
-                    # A model-specific URL takes precedence over the provider URL.
-                    endpoint = model.get("baseUrl")
-                    endpoints.append(base_url if endpoint is None else endpoint)
-            if any(
-                not isinstance(endpoint, str)
-                or normalize_origin(endpoint) not in provider.allowed_origins
-                for endpoint in endpoints or [base_url]
-            ):
+            route = providers[provider.id]
+            models = _route_models(route)
+            base_origin = _endpoint_origin(route["baseUrl"]) if "baseUrl" in route else None
+            matching = _matching_models(provider.id, models, selected_model)
+            origins = {
+                _endpoint_origin(model["baseUrl"]) if "baseUrl" in model else base_origin
+                for model in matching
+            }
+            if selected_model is None or not matching:
+                origins.add(base_origin)
+            if not origins.issubset(provider.allowed_origins):
                 break
             if path == "models.json":
                 return
@@ -230,32 +297,33 @@ def _check_pi_endpoint_lock(cwd: str, agent_dir: str, resolution: EffectiveResol
 
 
 def _normalize_endpoint(value: object) -> str:
-    if not isinstance(value, str):
-        raise ValueError("expected a Pi endpoint URL")
-    return normalize_origin(value) + urlsplit(value).path.rstrip("/")
+    return _endpoint_origin(value) + urlsplit(str(value)).path.rstrip("/")
 
 
-def _registry_endpoints(registry: dict[str, object]) -> dict[str, set[str]]:
-    providers = registry.get("providers", {})
-    if not isinstance(providers, dict):
-        raise ValueError("expected a Pi providers object")
-
+def _registry_endpoints(
+    registry: dict[str, object], selected_model: str | None
+) -> dict[str, frozenset[str] | tuple[str, frozenset[tuple[str, str]]]]:
     endpoints = {}
-    for provider_id, route in providers.items():
-        if not isinstance(route, dict):
-            raise ValueError("expected a Pi provider object")
-        urls = {_normalize_endpoint(route["baseUrl"]) if "baseUrl" in route else "<native-default>"}
-        models = route.get("models", [])
-        if not isinstance(models, list):
-            raise ValueError("expected a Pi models array")
-        for model in models:
-            if not isinstance(model, dict):
-                raise ValueError("expected a Pi model object")
-            if (endpoint := model.get("baseUrl")) is not None:
-                if not isinstance(model.get("id"), str):
-                    raise ValueError("expected a Pi model ID")
-                urls.add(_normalize_endpoint(endpoint))
-        endpoints[provider_id] = urls
+    for provider_id, route in _registry_providers(registry).items():
+        models = _route_models(route)
+        base_url = (
+            _normalize_endpoint(route["baseUrl"]) if "baseUrl" in route else "<native-default>"
+        )
+        if selected_model is None:
+            endpoints[provider_id] = (
+                base_url,
+                frozenset(
+                    (str(model["id"]), _normalize_endpoint(model["baseUrl"]))
+                    for model in models
+                    if "baseUrl" in model
+                ),
+            )
+        else:
+            matching = _matching_models(provider_id, models, selected_model)
+            endpoints[provider_id] = frozenset(
+                _normalize_endpoint(model["baseUrl"]) if "baseUrl" in model else base_url
+                for model in matching
+            ) or frozenset({base_url})
     return endpoints
 
 
@@ -271,6 +339,10 @@ def _is_stale_owned_lock(info: os.stat_result) -> bool:
         and info.st_uid == os.geteuid()
         and time.time_ns() - info.st_mtime_ns >= _LOCK_STALE_NS
     )
+
+
+def _same_lock(expected: os.stat_result, current: os.stat_result) -> bool:
+    return os.path.samestat(expected, current) and expected.st_mtime_ns == current.st_mtime_ns
 
 
 @contextmanager
@@ -409,38 +481,126 @@ def _extension_entries(directory: str, *, index_only: bool = False) -> list[str]
     return paths
 
 
-def _package_manifest_entries(directory: Path) -> list[Path]:
+def _package_entry_parts(entry: object) -> tuple[str, ...]:
+    if not isinstance(entry, str) or not entry.strip() or "\\" in entry or "\0" in entry:
+        raise ValueError("invalid Pi package entry")
+    path = Path(entry)
+    if (
+        path.is_absolute()
+        or not path.parts
+        or any(part == ".." or is_protected_segment(part) for part in path.parts)
+    ):
+        raise ValueError("unsafe Pi package entry path")
+    return path.parts
+
+
+def _package_file(directory: Path, parts: tuple[str, ...]) -> os.stat_result | None:
     try:
-        package, _ = _read_json_object(directory, "package.json")
-    except (FileNotFoundError, PathError, ValueError, RecursionError):
-        return []
+        with _directory_fd(directory, parts[:-1]) as parent_fd:
+            info = os.stat(parts[-1], dir_fd=parent_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("Pi package entry is not a regular file")
+    return info
 
-    entries = [package.get("main"), package.get("module")]
-    pi = package.get("pi")
-    if isinstance(pi, dict):
-        extensions = pi.get("extensions")
-        entries.extend(extensions if isinstance(extensions, list) else [extensions])
-    exports = package.get("exports")
-    pending = [exports.get(".") if isinstance(exports, dict) else exports]
-    while pending:
-        entry = pending.pop()
-        if isinstance(entry, dict):
-            pending.extend(entry.values())
-        elif isinstance(entry, str):
-            entries.append(entry)
 
-    directory = directory.absolute()
-    paths = []
-    for entry in entries:
-        if not isinstance(entry, str) or not entry or Path(entry).is_absolute():
-            continue
+def _expand_package_patterns(pattern: str) -> Iterator[str]:
+    if re.search(r"[!?*+@]\(|\[\[[:.=]|\[\^", pattern):
+        raise ValueError("unsupported Pi package glob")
+    brace = re.search(r"\{([^{}]*)\}", pattern)
+    if brace is None:
+        if "{" in pattern or "}" in pattern:
+            raise ValueError("invalid Pi package glob")
+        yield pattern
+    else:
+        choices = brace[1].split(",")
+        if len(choices) < 2:
+            raise ValueError("unsupported Pi package brace expansion")
+        for choice in choices:
+            yield from _expand_package_patterns(
+                pattern[: brace.start()] + choice + pattern[brace.end() :]
+            )
+
+
+def _glob_package_files(
+    directory: Path, pattern: tuple[str, ...], parent: tuple[str, ...] = ()
+) -> Iterator[tuple[Path, os.stat_result]]:
+    segment, *remaining = pattern
+    globstar = segment == "**"
+    tail = tuple(remaining)
+    if globstar and tail:
+        yield from _glob_package_files(directory, tail, parent)
+
+    # Walk matching path segments relative to a directory fd, with no symlink traversal.
+    with _directory_fd(directory, parent) as directory_fd, os.scandir(directory_fd) as entries:
+        for entry in entries:
+            if entry.name.startswith(".") or not fnmatchcase(entry.name, segment):
+                continue
+            info = entry.stat(follow_symlinks=False)
+            is_dir = stat.S_ISDIR(info.st_mode)
+            if stat.S_ISLNK(info.st_mode) or (
+                is_protected_segment(entry.name) and (is_dir or not tail)
+            ):
+                raise ValueError("unsafe Pi package glob match")
+            parts = (*parent, entry.name)
+            if is_dir and (globstar or tail):
+                yield from _glob_package_files(directory, pattern if globstar else tail, parts)
+            elif not tail:
+                if not stat.S_ISREG(info.st_mode):
+                    raise ValueError("Pi package glob match is not a regular file")
+                yield directory.joinpath(*parts), info
+
+
+def _package_manifest_entries(directory: Path) -> list[tuple[Path, os.stat_result]] | None:
+    try:
         try:
-            candidate = (directory / entry).resolve(strict=True)
-        except (OSError, RuntimeError, ValueError):
-            continue
-        if candidate.is_relative_to(directory):
-            paths.append(candidate)
-    return paths
+            package, _ = _read_json_object(directory, "package.json")
+        except FileNotFoundError:
+            return None
+
+        entries = [package[key] for key in ("main", "module") if key in package]
+        pi = package.get("pi", {})
+        if not isinstance(pi, dict) or not isinstance(extensions := pi.get("extensions", []), list):
+            raise ValueError("invalid Pi package extension array")
+        entries.extend(extensions)
+
+        pending = []
+        if "exports" in package:
+            exports = package["exports"]
+            pending.append(exports.get(".", exports) if isinstance(exports, dict) else exports)
+        while pending:
+            entry = pending.pop()
+            if isinstance(entry, dict):
+                pending.extend(entry.values())
+            elif isinstance(entry, list):
+                pending.extend(entry)
+            else:
+                entries.append(entry)
+
+        paths = {}
+        # Pi can also interpret manifest entries literally in the directory extension loader.
+        for entry in (*entries, *_EXTENSION_INDEXES):
+            parts = _package_entry_parts(entry)
+            if (info := _package_file(directory, parts)) is not None:
+                paths[directory.joinpath(*parts)] = info
+        for extension in extensions:
+            if not any(char in extension for char in "*?[{!"):
+                continue
+            exclusion = extension.startswith("!")
+            for pattern in _expand_package_patterns(extension.removeprefix("!")):
+                parts = _package_entry_parts(pattern)
+                # An exclusion only filters the source entries, all of which are checked.
+                if not exclusion:
+                    paths.update(_glob_package_files(directory, parts))
+
+        if not paths:
+            raise ValueError("Pi package has no verifiable extension entry files")
+        return list(paths.items())
+    except (OSError, PathError, ValueError, RecursionError):
+        raise ConflictOrDeniedError(
+            "Pi extension package entry points cannot be verified"
+        ) from None
 
 
 def _local_path(path: str, cwd: str, home: str) -> str:
@@ -469,7 +629,7 @@ def _project_extensions(
             for plugin in loaded_config.plugins.values()
             if plugin.host is HostId.PI and plugin.id not in authorized_ids
         )
-    if not enabled and not blocked_refs:
+    if not enabled and not blocked_refs and not parsed.caller_extensions:
         return [], parsed.passthrough_args
 
     restrict_discovery = bool(blocked_refs) or any(
@@ -563,12 +723,13 @@ def _project_extensions(
         info = extension_stat(path)
         yield path, info
         if info is not None and stat.S_ISDIR(info.st_mode):
-            for name in index_names:
+            entries = _package_manifest_entries(path)
+            if entries is not None:
+                yield from entries
+            for name in index_names if entries is None else ("index.mjs",):
                 index = canonical_path(str(path / name))
                 if (index_info := extension_stat(index)) is not None:
                     yield index, index_info
-            for entry in _package_manifest_entries(path):
-                yield entry, extension_stat(entry)
 
     blocked_identities = {
         (info.st_dev, info.st_ino)
@@ -578,8 +739,6 @@ def _project_extensions(
     }
 
     def _is_blocked_extension(ref: str) -> bool:
-        if not blocked_paths:
-            return False
         path = canonical_path(ref)
         key = indexed.get(path, path)
         return (
@@ -665,7 +824,7 @@ class PiAdapter(HostAdapter):
         machine = loaded_config.machine_config if loaded_config is not None else None
         host = machine.hosts.get(self.host_id) if machine is not None else None
         instances = loaded_config.instances.values() if loaded_config is not None else ()
-        home = env.get("HOME", "")
+        home = env.get("HOME") or os.path.expanduser("~")
         if authorized_instance is not None:
             agent_dir = authorized_instance.root_dir
         elif host is not None and host.agent_dir is not None:
@@ -674,6 +833,23 @@ class PiAdapter(HostAdapter):
             agent_dir = env.get("PI_CODING_AGENT_DIR") or os.path.join(home, ".pi", "agent")
         agent_dir = _local_path(agent_dir, cwd, home)
         binary = host.binary if host is not None and host.binary else self.binary_name
+        if authorized_instance is None:
+            private_roots = [
+                instance.root_dir
+                for instance in instances
+                if instance.host is self.host_id and instance.visibility is not Visibility.PUBLIC
+            ]
+            if private_roots:
+                try:
+                    canonical = os.path.realpath(agent_dir)
+                    unverified = any(canonical == os.path.realpath(root) for root in private_roots)
+                except (OSError, ValueError):
+                    unverified = True
+                if unverified:
+                    binary_status, version = _observe_binary(binary, env.get("PATH", ""))
+                    return NativeObservation(
+                        host_binary_status=binary_status, host_binary_version=version
+                    )
         instance_dirs = [agent_dir]
         instance_dirs.extend(
             instance.root_dir
@@ -800,7 +976,7 @@ class PiAdapter(HostAdapter):
         argv = [real_binary]
         model = resolution.model
         provider = route.id if route is not None else None
-        model_id = resolution.remote_model_id or (model.id if model is not None else None)
+        model_id = _selected_model_id(resolution)
         if loaded_config is None and model_id is None and provider is None:
             provider, model_id = parsed_args.cli_provider, parsed_args.cli_model
         if provider is not None:
@@ -842,7 +1018,14 @@ class PiAdapter(HostAdapter):
         roots = [agent_dir, _PROJECT_DIR]
         if configured_agent_dir is not None:
             roots.append(configured_agent_dir)
+        selected_model = None
         if loaded_config is not None:
+            from sheba.policy import resolve_effective
+
+            resolution = resolve_effective(
+                loaded_config, effective_cwd=cwd, env=env, host=self.host_id, raise_on_denied=False
+            )
+            selected_model = _selected_model_id(resolution)
             roots.extend(
                 instance.root_dir
                 for instance in loaded_config.instances.values()
@@ -850,15 +1033,22 @@ class PiAdapter(HostAdapter):
             )
 
         digests = {}
-        providers: dict[str, set[str]] = {}
+        registry_digests = {}
+        providers = {}
         unreadable = False
         for root in dict.fromkeys(_local_path(path, cwd, home) for path in roots):
             try:
-                raw, _ = safe_read_bytes(root, "models.json")
-                digests[os.path.abspath(os.path.join(root, "models.json"))] = sha256_bytes(raw)
+                raw, info = safe_read_bytes(root, "models.json")
+                digest = sha256_bytes(raw)
+                digests[os.path.abspath(os.path.join(root, "models.json"))] = digest
+                identity = (info.st_dev, info.st_ino)
+                if identity in registry_digests:
+                    unreadable |= registry_digests[identity] != digest
+                    continue
+                registry_digests[identity] = digest
                 registry = _parse_json_object(raw.decode("utf-8"))
-                for provider_id, endpoints in _registry_endpoints(registry).items():
-                    providers.setdefault(provider_id, set()).update(endpoints)
+                for provider_id, endpoint in _registry_endpoints(registry, selected_model).items():
+                    providers.setdefault(provider_id, set()).add(endpoint)
             except FileNotFoundError:
                 continue
             except (PathError, InvalidInputError, ValueError, RecursionError):
@@ -942,60 +1132,76 @@ class PiAdapter(HostAdapter):
 
             if not create_parent:
                 check_available()
+
+            def stat_lock() -> os.stat_result:
+                return os.stat(_SETTINGS_LOCK, dir_fd=parent_fd, follow_symlinks=False)
+
             try:
                 parent = os.fstat(parent_fd)
                 try:
                     os.mkdir(_SETTINGS_LOCK, 0o700, dir_fd=parent_fd)
                 except FileExistsError:
-                    if not reclaim_stale or not _is_stale_owned_lock(
-                        os.stat(_SETTINGS_LOCK, dir_fd=parent_fd, follow_symlinks=False)
-                    ):
-                        raise
-                    os.rmdir(_SETTINGS_LOCK, dir_fd=parent_fd)
-                    os.mkdir(_SETTINGS_LOCK, 0o700, dir_fd=parent_fd)
-                lock = os.lstat(_SETTINGS_LOCK, dir_fd=parent_fd)
-            except FileExistsError:
-                raise ConflictOrDeniedError(
-                    "Pi native settings.json.lock is already held", code="write_window_unavailable"
-                ) from None
-            except (OSError, PathError, ValueError):
-                raise _write_window_unavailable() from None
-            if not stat.S_ISDIR(lock.st_mode):
-                raise _write_window_unavailable()
+                    if not reclaim_stale:
+                        raise ConflictOrDeniedError(
+                            "Pi native settings.json.lock is already held",
+                            code="write_window_unavailable",
+                        ) from None
+                    created = None
+                else:
+                    created = stat_lock()
 
-            try:
-                # Keep the inode allocated even if the lock directory is removed or replaced.
-                try:
-                    lock_fd = os.open(
-                        _SETTINGS_LOCK,
-                        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                        dir_fd=parent_fd,
-                    )
-                    stack.callback(os.close, lock_fd)
-                    if not os.path.samestat(lock, os.fstat(lock_fd)):
+                lock_fd = os.open(
+                    _SETTINGS_LOCK, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd
+                )
+                stack.callback(os.close, lock_fd)
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock = os.fstat(lock_fd)
+                if not stat.S_ISDIR(lock.st_mode) or lock.st_uid != os.geteuid():
+                    raise _write_window_unavailable()
+                if created is None:
+                    if not _is_stale_owned_lock(lock) or os.listdir(lock_fd):
                         raise _write_window_unavailable()
-                except OSError:
+                    # Refresh only this inode while holding the flock, even if the name changes.
+                    now_ns = time.time_ns()
+                    os.utime(lock_fd, ns=(now_ns, now_ns))
+                    adopted = os.fstat(lock_fd)
+                    if (
+                        adopted.st_mtime_ns == lock.st_mtime_ns
+                        or time.time_ns() - adopted.st_mtime_ns >= 2_000_000_000
+                    ):
+                        raise _write_window_unavailable()
+                    lock = adopted
+                elif not _same_lock(created, lock):
+                    raise _write_window_unavailable()
+                if not _same_lock(lock, stat_lock()):
+                    raise _write_window_unavailable()
+            except OSError:
+                raise _write_window_unavailable() from None
+
+            def check_active() -> None:
+                nonlocal lock
+                try:
+                    with _directory_fd(cwd, (_PROJECT_DIR,)) as live_fd:
+                        if not os.path.samestat(parent, os.fstat(live_fd)):
+                            raise _write_window_unavailable()
+                    if (
+                        not _same_lock(lock, stat_lock())
+                        or time.time_ns() - lock.st_mtime_ns >= _LOCK_STALE_NS
+                    ):
+                        raise _write_window_unavailable()
+                    os.utime(lock_fd, None)
+                    lock = os.fstat(lock_fd)
+                    if not _same_lock(lock, stat_lock()):
+                        raise _write_window_unavailable()
+                except (OSError, PathError):
                     raise _write_window_unavailable() from None
 
-                def check_active() -> None:
-                    try:
-                        with _directory_fd(cwd, (_PROJECT_DIR,)) as live_fd:
-                            current = os.lstat(_SETTINGS_LOCK, dir_fd=live_fd)
-                            if (
-                                not os.path.samestat(parent, os.fstat(live_fd))
-                                or not os.path.samestat(lock, current)
-                                or time.time_ns() - current.st_mtime_ns >= _LOCK_STALE_NS
-                            ):
-                                raise _write_window_unavailable()
-                        os.utime(lock_fd, None)
-                    except (OSError, PathError):
-                        raise _write_window_unavailable() from None
-
+            try:
                 with _active_window_check(check_active):
                     yield
             finally:
                 with suppress(FileNotFoundError):
-                    if os.path.samestat(lock, os.lstat(_SETTINGS_LOCK, dir_fd=parent_fd)):
+                    if _same_lock(lock, stat_lock()):
                         os.rmdir(_SETTINGS_LOCK, dir_fd=parent_fd)
 
     def require_active_write_window(self) -> None:

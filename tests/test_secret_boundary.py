@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import compileall
 import json
 import os
 import shutil
@@ -10,6 +11,7 @@ import subprocess
 import sys
 from collections.abc import Callable
 from contextlib import suppress
+from importlib.util import cache_from_source
 from pathlib import Path
 from textwrap import dedent
 from unittest.mock import patch
@@ -132,10 +134,13 @@ def _report_owner_in_child(path: Path, uid: int) -> str:
 
 
 def _snapshot(henv: HermeticEnv) -> Snapshot:
+    return _snapshot_tree(henv.root, exclude=henv.root / "audit-logs")
+
+
+def _snapshot_tree(root: Path, *, exclude: Path | None = None) -> Snapshot:
     snapshot = {}
-    audit_logs = henv.root / "audit-logs"
-    for path in (henv.root, *henv.root.rglob("*")):
-        if path.is_relative_to(audit_logs):
+    for path in (root, *root.rglob("*")):
+        if exclude is not None and path.is_relative_to(exclude):
             continue
         info = path.lstat()
         contents = None
@@ -469,25 +474,70 @@ def test_check_redacts_token_shaped_native_labels(
     _assert_no_echo(result, provider, model)
 
 
-@pytest.mark.parametrize("read_only", [True, False], ids=["read-only-install", "writable-install"])
-def test_installed_check_is_read_only_with_cold_python_cache(
-    boundary_env: HermeticEnv, canaries: CanaryFiles, configured_repo: Path, read_only: bool
+@pytest.mark.parametrize("host", ["pi", "codex"])
+def test_check_skips_unselected_private_ambient_instance(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, repo: Path, host: str
 ) -> None:
     henv = boundary_env
-    install_root = henv.root / "cold-install"
+    provider = "ambient-private-provider"
+    model = "ambient-private-model"
+    if host == "pi":
+        root = Path(henv.env["PI_CODING_AGENT_DIR"])
+        native = root / "settings.json"
+        config = json.dumps({"defaultProvider": provider, "defaultModel": model})
+    else:
+        root = Path(henv.env["CODEX_HOME"])
+        native = root / "config.toml"
+        config = f'model_provider = "{provider}"\nmodel = "{model}"\n'
+    native.write_text(config, encoding="utf-8")
+    henv.write_host_toml(
+        _CONFIG_V1
+        + f"\n[hosts.{host}.instances.private]\n"
+        + f"root_dir = {json.dumps(str(root))}\n"
+        + 'visibility = "granted-projects"\n'
+    )
+    before = _snapshot(henv)
+
+    result = audit_cli("check", "--host", host, "--json", cwd=repo, forbidden_paths=(native,))
+
+    assert result.returncode == 0, result.stderr
+    on_disk = json.loads(result.stdout)["on_disk"]
+    assert on_disk["config_observe_status"] == "unverified"
+    assert on_disk["provider"] is None
+    assert on_disk["model"] is None
+    _assert_no_echo(result, provider, model)
+    _assert_no_write_opens(result)
+    _assert_snapshot_preserved(henv, before)
+
+
+@pytest.mark.parametrize(
+    "install", ["read-only-install", "precompiled-writable-install", "uncompiled-writable-install"]
+)
+def test_installed_check_is_read_only_with_cold_python_cache(
+    boundary_env: HermeticEnv,
+    canaries: CanaryFiles,
+    configured_repo: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+    install: str,
+) -> None:
+    henv = boundary_env
+    install_root = tmp_path_factory.mktemp("cold-install")
     package = install_root / "sheba"
     shutil.copytree(
         Path(sheba.__file__).parent, package, ignore=shutil.ignore_patterns("__pycache__", "*.pyc")
     )
+    assert not list(install_root.rglob("*.pyc"))
     assert not list(henv.root.rglob("*.pyc"))
-    env = henv.env | {"PYTHONPATH": str(install_root), "PYTHONDONTWRITEBYTECODE": "1"}
-    if read_only:
-        env.pop("PYTHONDONTWRITEBYTECODE")
-    package_dirs = (package, package / "hosts")
+    env = henv.env | {"PYTHONPATH": str(install_root)}
+    env.pop("PYTHONDONTWRITEBYTECODE", None)
+    package_dirs = (package, *(path for path in package.rglob("*") if path.is_dir()))
     try:
         for directory in package_dirs:
-            directory.chmod(0o555 if read_only else 0o700)
-        before = _snapshot(henv)
+            directory.chmod(0o555 if install == "read-only-install" else 0o700)
+        if install == "precompiled-writable-install":
+            assert compileall.compile_dir(install_root, quiet=1)
+        before = _snapshot_tree(henv.root)
+        before_install = _snapshot_tree(install_root)
 
         result = subprocess.run(
             [str(henv.root / "tools" / "sheba"), "check", "--host", "pi", "--json"],
@@ -496,14 +546,24 @@ def test_installed_check_is_read_only_with_cold_python_cache(
             capture_output=True,
             text=True,
             check=False,
+            timeout=20,
         )
 
         assert result.returncode == 0, result.stderr
         assert json.loads(result.stdout)["declared"]["model"] == "boundary-model"
         _assert_no_echo(result, *canaries.all_tokens)
-        _assert_snapshot_preserved(henv, before)
+        assert _snapshot_tree(henv.root) == before
         assert not list(henv.root.rglob("*.pyc"))
         assert not list(henv.root.rglob("state.lock"))
+        install_pycs = set(install_root.rglob("*.pyc"))
+        if install == "uncompiled-writable-install":
+            # CPython can cache the package initializer before executing it.
+            bootstrap = Path(cache_from_source(str(package / "__init__.py"), optimization=""))
+            assert install_pycs <= {bootstrap}
+        else:
+            assert _snapshot_tree(install_root) == before_install
+            if install == "read-only-install":
+                assert not install_pycs
     finally:
         for directory in package_dirs:
             directory.chmod(0o700)
@@ -969,6 +1029,54 @@ enabled_by_default = {json.dumps(enabled)}
     _assert_host_not_executed(result, henv, "pi")
 
 
+@pytest.mark.parametrize(
+    "manifest_kind", ["malformed", "unsafe-symlink", "extension-glob", "conditional-exports"]
+)
+def test_pi_launch_rejects_unverifiable_package_entry_points(
+    audit_cli: AuditCLI,
+    boundary_env: HermeticEnv,
+    canaries: CanaryFiles,
+    configured_repo: Path,
+    manifest_kind: str,
+) -> None:
+    henv = boundary_env
+    blocked = configured_repo / "blocked-extension.js"
+    blocked.write_text("export default function () {}\n", encoding="utf-8")
+    with (henv.sheba_config_dir / "host.toml").open("a", encoding="utf-8") as machine:
+        machine.write(
+            f"""
+[plugins.blocked-extension]
+host = "pi"
+native_ref = {json.dumps(str(blocked))}
+visibility = "public"
+enabled_by_default = false
+"""
+        )
+
+    package = configured_repo / "extension-package"
+    package.mkdir()
+    manifest = package / "package.json"
+    if manifest_kind == "malformed":
+        manifest.write_text('{"name":', encoding="utf-8")
+    elif manifest_kind == "unsafe-symlink":
+        manifest.symlink_to(canaries.pi_auth)
+    elif manifest_kind == "extension-glob":
+        (package / "ext").mkdir()
+        (package / "ext" / "escape.js").symlink_to(blocked)
+        manifest.write_text(json.dumps({"pi": {"extensions": ["./ext/*.js"]}}), encoding="utf-8")
+    else:
+        (package / "escape.js").symlink_to(blocked)
+        manifest.write_text(json.dumps({"exports": {"import": "./escape.js"}}), encoding="utf-8")
+
+    result = _launch_boundary_host(
+        audit_cli, henv, configured_repo, "pi", "-e", package.name, forbidden_paths=(blocked,)
+    )
+
+    assert result.returncode == 4, result.stderr
+    assert not result.stdout
+    _assert_host_not_executed(result, henv, "pi")
+
+
 def test_codex_app_server_rejects_disabled_private_plugin_in_public_config(
     audit_cli: AuditCLI, boundary_env: HermeticEnv, configured_repo: Path
 ) -> None:
@@ -1040,6 +1148,67 @@ visibility = "granted-projects"
     assert not result.stdout
     _assert_host_not_executed(result, henv, "codex")
     _assert_no_echo(result, provider, str(public_config))
+
+
+def test_codex_app_server_checks_native_model_visibility_for_its_provider(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, configured_repo: Path
+) -> None:
+    henv = boundary_env
+    henv.write_global_config(_CONFIG_V1)
+    (configured_repo / "sheba.toml").write_text(_CONFIG_V1, encoding="utf-8")
+    with (henv.sheba_config_dir / "host.toml").open("a", encoding="utf-8") as machine:
+        machine.write(
+            """
+[providers.pub_prov]
+protocol = "openai-compatible"
+auth_kind = "none"
+base_url = "https://public.example.invalid/v1"
+visibility = "public"
+
+[providers.eff_prov]
+protocol = "openai-compatible"
+auth_kind = "none"
+base_url = "https://effective.example.invalid/v1"
+visibility = "public"
+
+[models.pub_m]
+provider = "pub_prov"
+remote_id = "shared-id"
+visibility = "public"
+
+[models.priv_m]
+provider = "eff_prov"
+remote_id = "shared-id"
+visibility = "granted-projects"
+"""
+        )
+    public_config = henv.codex_public_home / "config.toml"
+    public_config.write_text(
+        'model_provider = "eff_prov"\nmodel = "shared-id"\n'
+        "\n[model_providers.eff_prov]\n"
+        'name = "Effective provider"\n'
+        'base_url = "https://effective.example.invalid/v1"\n'
+        'wire_api = "responses"\n',
+        encoding="utf-8",
+    )
+    exported = audit_cli("export-bin", cwd=configured_repo)
+    assert exported.returncode == 0, exported.stderr
+
+    result = subprocess.run(
+        [str(henv.sheba_bin_dir / "sheba-codex"), "app-server", "--stdio"],
+        cwd=configured_repo,
+        env=henv.env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=20,
+    )
+
+    assert result.returncode == 4, result.stderr
+    assert "non-public model" in result.stderr
+    assert not result.stdout
+    assert not (henv.root / "codex-launch.json").exists()
+    _assert_no_echo(result, "shared-id", "priv_m", str(public_config))
 
 
 @pytest.mark.parametrize(
@@ -1126,6 +1295,23 @@ hosts = ["codex"]
         assert {name: child_env[name] for name in private_values} == private_values
 
 
+@pytest.fixture
+def endpoint_locked_repo(boundary_env: HermeticEnv, configured_repo: Path) -> Path:
+    machine = boundary_env.sheba_config_dir / "host.toml"
+    with machine.open("a", encoding="utf-8") as config:
+        config.write(
+            f"""
+[providers.boundary]
+protocol = "openai-compatible"
+auth_kind = "none"
+base_url = "{_BOUNDARY_ORIGIN}/v1"
+allowed_origins = ["{_BOUNDARY_ORIGIN}"]
+visibility = "public"
+"""
+        )
+    return configured_repo
+
+
 @pytest.mark.parametrize("drift", [False, True], ids=["allowed", "outside-allowed-origins"])
 @pytest.mark.parametrize(
     ("host", "model_override"),
@@ -1138,24 +1324,12 @@ hosts = ["codex"]
 def test_launch_enforces_native_provider_endpoint_lock(
     audit_cli: AuditCLI,
     boundary_env: HermeticEnv,
-    configured_repo: Path,
+    endpoint_locked_repo: Path,
     host: str,
     model_override: bool,
     drift: bool,
 ) -> None:
     henv = boundary_env
-    machine = henv.sheba_config_dir / "host.toml"
-    with machine.open("a", encoding="utf-8") as config:
-        config.write(
-            f"""
-[providers.boundary]
-protocol = "openai-compatible"
-auth_kind = "none"
-base_url = "{_BOUNDARY_ORIGIN}/v1"
-allowed_origins = ["{_BOUNDARY_ORIGIN}"]
-visibility = "public"
-"""
-        )
     allowed = f"{_BOUNDARY_ORIGIN}/v1"
     endpoint = "https://unexpected.example.invalid/v1" if drift else allowed
     if host == "pi":
@@ -1172,7 +1346,7 @@ visibility = "public"
             encoding="utf-8",
         )
 
-    result = _launch_boundary_host(audit_cli, henv, configured_repo, host)
+    result = _launch_boundary_host(audit_cli, henv, endpoint_locked_repo, host)
 
     assert any(event.resolved_path == str(native) for event in result.audit_events)
     if result.strace_available:
@@ -1186,6 +1360,48 @@ visibility = "public"
     else:
         assert result.returncode == 0, result.stderr
         assert result.stdout == f"{host} handoff\n"
+
+
+@pytest.mark.parametrize(
+    ("registry_model", "provider_only", "blocked_provider_url"),
+    [
+        pytest.param("BOUNDARY-V1", False, False, id="case-insensitive-model"),
+        pytest.param("boundary-*", False, False, id="model-glob"),
+        pytest.param("boundary-v1", True, True, id="unset-model-provider-url"),
+        pytest.param("boundary-v1", True, False, id="unset-model-model-url"),
+    ],
+)
+def test_pi_launch_checks_model_routes_for_native_matches_and_unset_model(
+    audit_cli: AuditCLI,
+    boundary_env: HermeticEnv,
+    endpoint_locked_repo: Path,
+    registry_model: str,
+    provider_only: bool,
+    blocked_provider_url: bool,
+) -> None:
+    henv = boundary_env
+    args = ()
+    if provider_only:
+        henv.write_global_config(_CONFIG_V1)
+        (endpoint_locked_repo / "sheba.toml").write_text(_CONFIG_V1, encoding="utf-8")
+        args = ("--provider", "boundary")
+    allowed = f"{_BOUNDARY_ORIGIN}/v1"
+    blocked = "https://unexpected.example.invalid/v1"
+    route = {
+        "baseUrl": blocked if blocked_provider_url else allowed,
+        "models": [{"id": registry_model, "baseUrl": allowed if blocked_provider_url else blocked}],
+    }
+    native = henv.pi_agent_dir / "models.json"
+    native.write_text(json.dumps({"providers": {"boundary": route}}), encoding="utf-8")
+
+    result = _launch_boundary_host(audit_cli, henv, endpoint_locked_repo, "pi", *args)
+
+    assert result.returncode == 2, result.stderr
+    assert "endpoint" in result.stderr
+    assert any(event.resolved_path == str(native) for event in result.audit_events)
+    assert not result.stdout
+    _assert_host_not_executed(result, henv, "pi")
+    _assert_no_echo(result, blocked, str(native))
 
 
 @pytest.mark.parametrize(

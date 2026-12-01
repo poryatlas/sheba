@@ -450,21 +450,24 @@ def _is_staged_link(info: os.stat_result, expected_identity: tuple[int, int]) ->
     )
 
 
+def _is_staged_link_at(dir_fd: int, name: str, expected_identity: tuple[int, int]) -> bool:
+    try:
+        info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return _is_staged_link(info, expected_identity)
+
+
 def _matches_staged_links_at(
     dir_fd: int, target_name: str, temp_name: str, expected_identity: tuple[int, int]
 ) -> bool:
     _check_filename(target_name)
     _check_filename(temp_name)
-    if target_name == temp_name:
-        return False
-    for name in (target_name, temp_name):
-        try:
-            info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-        except FileNotFoundError:
-            return False
-        if not _is_staged_link(info, expected_identity):
-            return False
-    return True
+    return (
+        target_name != temp_name
+        and _is_staged_link_at(dir_fd, target_name, expected_identity)
+        and _is_staged_link_at(dir_fd, temp_name, expected_identity)
+    )
 
 
 def read_staged_link_at(
@@ -476,20 +479,33 @@ def read_staged_link_at(
     expected_digest: str,
 ) -> tuple[bytes, os.stat_result] | None:
     """Read a staged inode still linked at both recorded names in a verified parent."""
-    with _redact_os_errors():
-        if not _matches_staged_links_at(dir_fd, target_name, temp_name, expected_identity):
-            return None
-        fd = os.open(target_name, os.O_RDONLY | os.O_NONBLOCK | _NOFOLLOW_FLAGS, dir_fd=dir_fd)
+    _check_filename(target_name)
+    _check_filename(temp_name)
+    if target_name == temp_name:
+        return None
+    if not hasattr(os, "O_PATH"):
+        raise PathError("cannot pin staged file for reading", exit_code=ExitCode.CONFLICT_OR_DENIED)
+
+    with _redact_os_errors(), ExitStack() as stack:
         try:
-            info = os.fstat(fd)
-            if not _is_staged_link(info, expected_identity):
-                raise PathError("staged file changed", exit_code=ExitCode.CONFLICT_OR_DENIED)
-            data = _read_file_contents(fd, info, _MAX_READ_BYTES)
-            if sha256_bytes(data) != expected_digest:
-                raise PathError("staged file changed", exit_code=ExitCode.CONFLICT_OR_DENIED)
-            return data, info
-        finally:
-            os.close(fd)
+            path_fd = os.open(target_name, os.O_PATH | _NOFOLLOW_FLAGS, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return None
+        stack.callback(os.close, path_fd)
+        if not _is_staged_link(os.fstat(path_fd), expected_identity) or not _is_staged_link_at(
+            dir_fd, temp_name, expected_identity
+        ):
+            return None
+
+        fd = os.open(f"/proc/self/fd/{path_fd}", os.O_RDONLY | os.O_CLOEXEC)
+        stack.callback(os.close, fd)
+        info = os.fstat(fd)
+        if not _is_staged_link(info, expected_identity):
+            raise PathError("staged file changed", exit_code=ExitCode.CONFLICT_OR_DENIED)
+        data = _read_file_contents(fd, info, MAX_DATA_FILE_BYTES)
+        if sha256_bytes(data) != expected_digest:
+            raise PathError("staged file changed", exit_code=ExitCode.CONFLICT_OR_DENIED)
+        return data, info
 
 
 def _unlink_regular_at(dir_fd: int, name: str, expected: tuple[int, int] | None) -> bool:

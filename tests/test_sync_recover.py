@@ -455,6 +455,31 @@ def test_credential_guard_precedes_diff_and_ledger(
     assert work.snapshot() == before
 
 
+@pytest.mark.parametrize("command", ["claim", "sync"])
+def test_native_auth_refusal_precedes_missing_model_binding(
+    work: _Workspace, cli: CLI, command: str
+) -> None:
+    work.select("missing-model")
+    credential = "-".join(("sk", "synthetic", "plaintext", "1234567890"))
+    work.target.write_bytes(_json_bytes({**_settings(), "apiKey": credential}))
+    before = work.snapshot()
+    state_before = _fingerprint(work.env.xdg_state)
+    options = ("--yes",) if command == "sync" else ()
+
+    result = cli(command, "--json", *options)
+
+    _assert_exit(result, 4)
+    assert json.loads(result.stderr)["error"]["code"] == "plaintext_native_auth"
+    assert not result.stdout
+    output = _output(result)
+    assert not _DIFF_LINE.search(output)
+    _assert_no_echo(output, credential)
+    assert not work.lock.exists()
+    assert _fingerprint(work.env.xdg_state) == state_before
+    assert not work.adapter.window_requests
+    assert work.snapshot() == before
+
+
 @pytest.mark.parametrize("reference", _CRED_REFS, ids=["plain-ref", "braced-ref"])
 def test_full_credential_references_allow_admitted_claim_and_sync(
     work: _Workspace, cli: CLI, reference: str
@@ -819,6 +844,31 @@ def test_multi_instance_provider_endpoint_mismatch_blocks_sync(
     _models_file(secondary.parent, _PUBLIC_URL)
     _assert_exit(cli("sync", "--yes"), 0)
     _assert_committed(work, _settings(_NEW))
+
+
+@pytest.mark.parametrize("command", ["sync", "recover"])
+def test_single_pi_registry_allows_model_endpoint_override(
+    work: _Workspace, cli: CLI, command: str
+) -> None:
+    models = _models_file(work.env.pi_agent_dir, _PUBLIC_URL)
+    registry = json.loads(models.read_bytes())
+    registry["providers"][_PROVIDER]["models"][1]["baseUrl"] = (
+        "https://model.sync-fixture.invalid/v1"
+    )
+    models.write_bytes(_json_bytes(registry))
+    models_before = _fingerprint(models)
+    if command == "sync":
+        work.seed_owned()
+        result = cli("sync", "--yes", "--json")
+    else:
+        _interrupted_write(work, published=True)
+        result = cli("recover", "--json")
+
+    _assert_exit(result, 0)
+    assert json.loads(result.stdout)["status"] == "committed"
+    assert json.loads(work.target.read_bytes()) == _settings(_NEW)
+    _assert_committed(work, _settings(_NEW))
+    assert _fingerprint(models) == models_before
 
 
 def test_non_tty_noop_without_yes_writes_nothing(work: _Workspace, cli: CLI) -> None:
@@ -1222,33 +1272,70 @@ def test_recover_does_not_recreate_missing_pi_parent(
 
 
 @pytest.mark.parametrize("published", [False, True], ids=["boundary-2", "boundary-3"])
-@pytest.mark.parametrize("stale", [False, True], ids=["fresh-lock", "stale-lock"])
+@pytest.mark.parametrize("lock_state", ["fresh-lock", "stale-lock", "replaced-lock"])
 def test_recover_with_production_pi_lock(
-    work: _Workspace, production_pi_cli: CLI, published: bool, stale: bool
+    work: _Workspace,
+    production_pi_cli: CLI,
+    monkeypatch: pytest.MonkeyPatch,
+    published: bool,
+    lock_state: str,
 ) -> None:
     entry = _interrupted_write(work, published=published)
     native_lock = work.target.with_name("settings.json.lock")
     native_lock.mkdir(mode=0o700)
-    if stale:
+    if lock_state != "fresh-lock":
         stale_time = time.time_ns() - 30_000_000_000
         os.utime(native_lock, ns=(stale_time, stale_time))
     before = work.snapshot()
+    checked_locks: list[tuple[int, int]] = []
+    after_swap = None
+    check_window = PiAdapter.require_active_write_window
 
-    result = production_pi_cli("recover", "--json")
+    def check_then_replace(adapter: PiAdapter) -> None:
+        nonlocal after_swap
+        check_window(adapter)
+        if checked_locks:
+            return
+        checked_locks.append(_identity(native_lock.stat()))
+        if lock_state == "replaced-lock":
+            # Simulate another writer taking the path after the first verification.
+            native_lock.rename(native_lock.with_name("displaced-lock"))
+            native_lock.mkdir(mode=0o700)
+            assert _identity(native_lock.stat()) != checked_locks[0]
+            after_swap = work.snapshot()
 
-    if stale:
+    monkeypatch.setattr(PiAdapter, "require_active_write_window", check_then_replace)
+    # Pin the original inode so removing and recreating the lock cannot reuse it.
+    lock_fd = os.open(native_lock, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        original_lock = _identity(os.fstat(lock_fd))
+        result = production_pi_cli("recover", "--json")
+    finally:
+        os.close(lock_fd)
+
+    if lock_state == "fresh-lock":
+        _assert_exit(result, 4)
+        assert json.loads(result.stderr)["error"]["code"] == "write_window_unavailable"
+        assert not checked_locks
+        assert not work.lock.exists()
+        assert work.snapshot() == before
+    elif lock_state == "replaced-lock":
+        _assert_exit(result, 4)
+        assert json.loads(result.stderr)["error"]["code"] == "write_window_unavailable"
+        assert checked_locks == [original_lock]
+        assert native_lock.is_dir()
+        assert after_swap is not None
+        assert work.snapshot() == after_swap
+        assert work.read() == {entry.target_key: entry}
+    else:
         _assert_exit(result, 0)
+        assert checked_locks == [original_lock]
         assert json.loads(result.stdout)["status"] == ("committed" if published else "rolled_back")
         expected = _committed(entry) if published else replace(entry, pending=None)
         assert work.read() == {entry.target_key: expected}
         assert _fingerprint(work.target) == before[work.target]
         assert not native_lock.exists()
         assert not _temp_path(work, entry, _TXID).exists()
-    else:
-        _assert_exit(result, 4)
-        assert json.loads(result.stderr)["error"]["code"] == "write_window_unavailable"
-        assert not work.lock.exists()
-        assert work.snapshot() == before
 
 
 @pytest.mark.parametrize("command", ["sync", "recover"])

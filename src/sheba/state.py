@@ -691,6 +691,31 @@ def _find_pending_target(
     return None
 
 
+def _preflight_native_auth(
+    ledger: dict[str, LedgerTarget],
+    worktree: WorktreeIdentity,
+    host: HostId | str | None,
+    *,
+    plaintext_only: bool = False,
+) -> None:
+    try:
+        candidates = tuple(_candidate_write_targets(host))
+    except ShebaError:
+        if plaintext_only and not ledger:
+            # Sync resolves adapter errors after reading config when there is no pending check.
+            return
+        raise
+    _require_no_pending(_find_pending_target(ledger, worktree, candidates))
+    for adapter, path in candidates:
+        try:
+            raw, _ = _read_native(_target_for_path(worktree, path))
+            _guarded_native_document(adapter, path, raw)
+        except ShebaError as exc:
+            # Sync reports other native file errors from its selected-target validation.
+            if not plaintext_only or exc.code == "plaintext_native_auth":
+                raise
+
+
 def claim_target(
     cwd: str | Path,
     env: dict[str, str],
@@ -702,11 +727,7 @@ def claim_target(
     state_dir = resolve_state_dir(env)
     ledger = load_ledger_readonly(state_dir) or {}
     worktree = _require_worktree(cwd)
-    candidates = tuple(_candidate_write_targets(host))
-    _require_no_pending(_find_pending_target(ledger, worktree, candidates))
-    for adapter, path in candidates:
-        raw, _ = _read_native(_target_for_path(worktree, path))
-        _guarded_native_document(adapter, path, raw)
+    _preflight_native_auth(ledger, worktree, host)
 
     with acquire_state_lock(state_dir):
         ledger = load_ledger_readonly(state_dir) or {}
@@ -1144,7 +1165,7 @@ def sync_target(
     raw_ledger = _read_ledger_bytes(state_dir)
     ledger = _parse_ledger_bytes(raw_ledger) if raw_ledger is not None else {}
     worktree = _require_worktree(cwd)
-    _require_no_pending(_find_pending_target(ledger, worktree, _candidate_write_targets(host)))
+    _preflight_native_auth(ledger, worktree, host, plaintext_only=True)
     context = _select_target(cwd, env, host, worktree, check_version=True)
     target = ledger.get(context.target.target_key, context.target)
     _require_no_pending(target)
@@ -1223,7 +1244,10 @@ def _verified_recovery_parent(target: LedgerTarget, pending: PendingIntent) -> I
 
 
 def _recover_pending(
-    target: LedgerTarget, pending: PendingIntent, native: _NativeFingerprint
+    target: LedgerTarget,
+    pending: PendingIntent,
+    native: _NativeFingerprint,
+    check_window: Callable[[], None] | None,
 ) -> tuple[LedgerTarget, TargetOperationResult]:
     pre_state = (
         (pending.pre_dev, pending.pre_ino, pending.pre_digest) if pending.pre_exists else None
@@ -1235,6 +1259,8 @@ def _recover_pending(
             with suppress(FileNotFoundError):
                 staged = os.stat(pending.temp_name, dir_fd=fd, follow_symlinks=False)
                 if _identity(staged) == (pending.staged_dev, pending.staged_ino):
+                    if check_window is not None:
+                        check_window()
                     unlink_matching_file(
                         fd,
                         pending.temp_name,
@@ -1245,6 +1271,8 @@ def _recover_pending(
         if native == post_state:
             if not pending.pre_exists:
                 name = Path(target.relative_path).name
+                if check_window is not None:
+                    check_window()
                 unlink_matching_file(
                     fd,
                     pending.temp_name,
@@ -1296,12 +1324,14 @@ def recover_target(
     with _locked_snapshot(cwd, env, host, state_dir, context, preflight, check_version=True) as (
         ledger,
         target,
-        _,
+        check_window,
     ):
         if target.pending is None:
             raise _snapshot_changed()
         ledger[target.target_key], result = _recover_pending(
-            target, target.pending, preflight.native
+            target, target.pending, preflight.native, check_window
         )
+        if check_window is not None:
+            check_window()
         save_ledger_locked(state_dir, ledger)
     return result

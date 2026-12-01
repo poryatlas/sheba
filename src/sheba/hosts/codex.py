@@ -359,36 +359,34 @@ def _check_public_codex_root(
 
     config = _read_launch_config(codex_home, reused=True)
     native_provider = config.get("model_provider")
-    if resolution.provider is None and isinstance(native_provider, str):
-        route = loaded_config.providers.get(native_provider)
-        if route is not None and route.visibility is not Visibility.PUBLIC:
-            raise ConflictOrDeniedError(
-                "public Codex config defaults to a non-public provider",
-                code="reused_daemon_requires_public",
-            )
+    effective_provider = resolution.provider.id if resolution.provider is not None else None
+    if effective_provider is None and isinstance(native_provider, str):
+        effective_provider = native_provider
+    if (
+        effective_provider is not None
+        and (route := loaded_config.providers.get(effective_provider)) is not None
+        and route.visibility is not Visibility.PUBLIC
+    ):
+        raise ConflictOrDeniedError(
+            "public Codex config defaults to a non-public provider",
+            code="reused_daemon_requires_public",
+        )
 
     native_model = config.get("model")
-    if resolution.model is None and isinstance(native_model, str):
-        matches = [
-            model
+    if (
+        resolution.model is None
+        and isinstance(native_model, str)
+        and any(
+            model.visibility is not Visibility.PUBLIC
+            and (effective_provider is None or model.provider == effective_provider)
+            and native_model in (model.id, model.remote_id)
             for model in loaded_config.models.values()
-            if native_model in (model.id, model.remote_id)
-        ]
-        public_remote_ids = {
-            model.remote_id
-            for model in matches
-            if model.visibility is Visibility.PUBLIC
-            and (route := loaded_config.providers.get(model.provider)) is not None
-            and route.visibility is Visibility.PUBLIC
-        }
-        if any(
-            model.visibility is not Visibility.PUBLIC and model.remote_id not in public_remote_ids
-            for model in matches
-        ):
-            raise ConflictOrDeniedError(
-                "public Codex config defaults to a non-public model",
-                code="reused_daemon_requires_public",
-            )
+        )
+    ):
+        raise ConflictOrDeniedError(
+            "public Codex config defaults to a non-public model",
+            code="reused_daemon_requires_public",
+        )
     return config
 
 
@@ -512,8 +510,24 @@ class CodexAdapter(HostAdapter):
         elif host_config is not None and host_config.codex_home is not None:
             codex_home = host_config.codex_home
         else:
-            codex_home = env.get("CODEX_HOME") or os.path.join(env.get("HOME", ""), ".codex")
+            codex_home = env.get("CODEX_HOME") or _default_codex_home(env)
         codex_home = os.path.join(cwd, codex_home)
+        if authorized_instance is None and loaded_config is not None:
+            private_roots = [
+                instance.root_dir
+                for instance in loaded_config.instances.values()
+                if instance.host is self.host_id and instance.visibility is not Visibility.PUBLIC
+            ]
+            if private_roots:
+                try:
+                    canonical = os.path.realpath(codex_home)
+                    unverified = any(canonical == os.path.realpath(root) for root in private_roots)
+                except (OSError, ValueError):
+                    unverified = True
+                if unverified:
+                    return NativeObservation(
+                        host_binary_status="unverified" if binary_found else "missing"
+                    )
         config: dict[str, object] = {}
         source = None
         blockers: tuple[str, ...] = ()

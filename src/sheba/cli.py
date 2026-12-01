@@ -102,12 +102,8 @@ def _cmd_launch(argv: list[str]) -> int:
             if index == len(argv):
                 raise _invalid_arguments()
             value = argv[index]
-            if value.startswith("-") and value != "-" and " " not in value:
-                # Preserve argparse's acceptance of negative numeric option values.
-                import re
-
-                if re.match(r"^-(?:\d+|\d*\.\d+)$", value) is None:
-                    raise _invalid_arguments()
+            if value.startswith("-"):
+                raise _invalid_arguments()
             index += 1
         if option == "--host":
             try:

@@ -401,6 +401,46 @@ def test_mutating_export_refuses_a_held_state_lock_without_writing(
         assert _snapshot(henv.root) == before
 
 
+def test_export_refuses_oversized_manifest_before_creating_or_pruning_shims(
+    isolated_cli: HermeticEnv,
+) -> None:
+    henv = isolated_cli
+    henv.write_host_toml(_CONFIG_V1 + _shim_profile("retired", "pi-retired"))
+    _assert_exit(_export(henv), 0)
+    manifest = _manifest(henv)
+    directories = manifest["directories"]
+    retired = directories[str(henv.sheba_bin_dir)]["pi-retired"]
+    archive = str(henv.root / "previous-bin")
+
+    def encode_with_archived_entries(count: int) -> bytes:
+        names = (f"archived-{index:05d}" for index in range(count))
+        directories[archive] = {name: {**retired, "name": name} for name in names}
+        return (json.dumps(manifest, sort_keys=True, indent=2) + "\n").encode("utf-8")
+
+    # Pad with valid records so the next serialization retains their size.
+    limit = 4 * 1024 * 1024
+    first_size = len(encode_with_archived_entries(1))
+    record_size = len(encode_with_archived_entries(2)) - first_size
+    count = 1 + (limit - 1 - first_size) // record_size
+    payload = encode_with_archived_entries(count)
+    assert 0 < limit - len(payload) <= record_size
+    path = _manifest_path(henv)
+    path.write_bytes(payload)
+    # Three new shims exceed the remaining space even after pruning the retired one.
+    henv.write_host_toml(
+        _CONFIG_V1 + "".join(_shim_profile(f"added-{i}", f"pi-added-{i}") for i in range(3))
+    )
+    before = _snapshot(henv.sheba_bin_dir)
+
+    result = _export(henv, "--prune", "--json")
+
+    _assert_exit(result, 4)
+    assert json.loads(result.stderr)["error"]["code"] == "file_too_large"
+    assert not result.stdout
+    assert _snapshot(henv.sheba_bin_dir) == before
+    assert path.read_bytes() == payload
+
+
 @pytest.mark.parametrize("dry_run", [False, True], ids=["write", "dry-run"])
 @pytest.mark.parametrize(
     "invalid",
@@ -733,6 +773,29 @@ def test_generated_shims_quote_the_sheba_path_and_omit_credentials_and_urls(
     _assert_exit(probe, 0)
     assert probe.stdout == f"{pi_host.version}\n".encode()
     assert _exec_log(henv).is_file()
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        pytest.param(("--host", "--profile=foo", "bar"), id="host-before-profile"),
+        pytest.param(("--host", "--profile=foo bar"), id="host-before-profile-with-space"),
+        pytest.param(("--host", "--shim-dir=/tmp/x"), id="host-before-shim-dir"),
+        pytest.param(
+            ("--host", "pi", "--profile", "--shim-dir=/tmp/x y"),
+            id="profile-before-shim-dir-with-space",
+        ),
+    ],
+)
+def test_launch_rejects_option_in_place_of_shim_option_value(
+    isolated_cli: HermeticEnv, options: tuple[str, ...]
+) -> None:
+    henv = isolated_cli
+    result = run_sheba_subprocess(["_launch", *options, "--"], henv.env, cwd=henv.root)
+
+    _assert_exit(result, 2)
+    assert "invalid command line arguments" in result.stderr
+    assert not result.stdout
 
 
 @pytest.mark.parametrize("host", ["pi", "codex"])
