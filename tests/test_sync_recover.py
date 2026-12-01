@@ -985,6 +985,33 @@ visibility = "public"
     _assert_committed(work, _settings("display:high"))
 
 
+def test_multi_instance_repeated_builtin_model_id_retains_first_url(
+    work: _Workspace, cli: CLI
+) -> None:
+    work.seed_owned()
+    primary, secondary = _affected_models(work)
+    for path, suffix in ((primary, "one"), (secondary, "two")):
+        registry = {
+            "providers": {
+                "openai": {
+                    "apiKey": _CRED_REFS[0],
+                    "models": [
+                        {"id": "gpt-5.5", "baseUrl": f"{_PUBLIC_URL}/{suffix}"},
+                        {"id": "gpt-5.5"},
+                    ],
+                }
+            }
+        }
+        path.write_bytes(_json_bytes(registry))
+    before = work.snapshot()
+
+    blocked = cli("sync", "--yes", "--json")
+
+    _assert_exit(blocked, 4)
+    assert json.loads(blocked.stderr)["error"]["code"] == "multi_instance_models_mismatch"
+    assert work.snapshot() == before
+
+
 @pytest.mark.parametrize("command", ["sync", "recover"])
 def test_single_pi_registry_allows_model_endpoint_override(
     work: _Workspace, cli: CLI, command: str

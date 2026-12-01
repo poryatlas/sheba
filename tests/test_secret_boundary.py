@@ -1862,6 +1862,48 @@ visibility = "public"
     _assert_no_echo(result, blocked, str(native))
 
 
+def test_pi_launch_ignores_stale_override_for_absent_model_on_custom_provider(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, endpoint_locked_repo: Path
+) -> None:
+    henv = boundary_env
+    henv.write_global_config(
+        _CONFIG_V1
+        + """
+[models.boundary-model]
+provider = "boundary"
+remote_id = "display:high"
+visibility = "public"
+"""
+    )
+    native = henv.pi_agent_dir / "models.json"
+    native.write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "boundary": {
+                        "apiKey": "BOUNDARY_FIXTURE_API_KEY",
+                        "models": [
+                            {"id": "seed", "baseUrl": f"{_BOUNDARY_ORIGIN}/v1"},
+                            {"id": "display"},
+                            {
+                                "id": "display-other",
+                                "baseUrl": "https://unexpected.example.invalid/v1",
+                            },
+                        ],
+                        "modelOverrides": {"absent-model": {"name": "display:high"}},
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    result = _launch_boundary_host(audit_cli, henv, endpoint_locked_repo, "pi")
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "pi handoff\n"
+
+
 @pytest.mark.parametrize(
     ("command", "options", "exit_codes"),
     [

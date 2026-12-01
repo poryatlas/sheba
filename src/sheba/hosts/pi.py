@@ -300,8 +300,13 @@ def _compose_route_models(
         if not isinstance(name, str):
             raise ValueError("expected a Pi model name")
         # Built-in providers seed models from Pi's bundled catalog before models.json entries,
-        # so omitting both model and route baseUrl inherits Pi's bundled URL, not an earlier entry.
-        inherited_url = None if builtin_catalog else defaults.get("baseUrl")
+        # so an initial entry omitting both model and route baseUrl inherits Pi's bundled URL,
+        # whereas a repeated ID inherits the earlier models.json entry's URL.
+        inherited_url = (
+            composed[existing_index]["baseUrl"]
+            if existing_index >= 0
+            else (None if builtin_catalog else defaults.get("baseUrl"))
+        )
         entry = {
             "id": model_id,
             "name": names.get(str(model_id), name),
@@ -397,7 +402,16 @@ def _model_endpoint_urls(
 ) -> list[object]:
     base_url = route.get("baseUrl")
     composed = _compose_route_models(provider_id, route, models)
-    override_names = _model_name_overrides(route).values()
+    listed_ids = {str(model["id"]) for model in composed}
+    override_names = (
+        tuple(
+            name
+            for model_id, name in _model_name_overrides(route).items()
+            if model_id not in listed_ids
+        )
+        if _has_builtin_catalog(provider_id, route)
+        else ()
+    )
     if selected_model is None:
         urls = [model["baseUrl"] for model in composed]
         return [*urls, base_url] if "baseUrl" in route else urls
