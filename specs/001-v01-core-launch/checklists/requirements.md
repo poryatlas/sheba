@@ -26,7 +26,7 @@
 
 - [x] All functional requirements (`FR-001`–`FR-011`) have clear acceptance criteria
 - [x] User scenarios (`US1`–`US5`) cover all primary `v0.1` flows and Constitution `v1.1.0` invariants
-- [x] Feature meets measurable outcomes defined in Success Criteria
+- [x] Specification defines verifiable requirements mapped to Success Criteria (`SC-001`–`SC-005` are defined and testable; runtime fulfillment of `SC-001`–`SC-005` — including `L2` and dual-layer audit evidence — remains pending implementation, with current product test status `NOT RUN`)
 - [x] No internal implementation details leak into specification
 
 ## Notes
