@@ -8,11 +8,11 @@
 
 | Exit Code | Meaning & Triggers |
 | --- | --- |
-| `0` | Success: zero-config `check`/`doctor`, read-only drift (`drifted: true`), non-destructive `init`, `grant` / idempotent `grant --revoke`, `export-bin`, `claim` / `claim --accept-current` (`C == D != B`, zero `pending`) / `release`, `sync` (`noop` or admitted write), `recover` (Boundaries 1/4 no-op or Rule 1/2). |
+| `0` | Success: zero-config `check`/`doctor`, read-only drift (`drifted: true`), non-destructive `init`, `grant` / idempotent `grant --revoke`, `export-bin`, `claim` / `claim --accept-current` (`C == D != B`, zero `pending`) / `release`, `sync` (`noop` — including non-TTY without `--yes` — or admitted write), `recover` (Boundaries 1/4 no-op or Rule 1/2). |
 | `1` | Reserved for future `sheba check --ci` policy/drift/evidence failures. |
 | `2` | Invalid CLI args, invalid `--evidence -` JSON/types/unknown keys, closed-schema/unknown key, cross-layer privilege escalation, plaintext key in `host.toml`, broken explicit config path, insecure `host.toml` (`!= 0600`/wrong owner) or config dir (`!= 0700`), invalid/colliding `shim_name`, endpoint-lock violation, or shim recursion loop. |
 | `3` | Missing or unresolvable required host binding, profile, model/plugin/instance ID, or required `env_var` reference. |
-| `4` | Visibility/grant denial (ungranted clone, copied main clone, copied linked worktree, revoked grant), shim marker/SHA-256 conflict, `needs_claim`, write drift/conflict, non-TTY `sync` without `--yes`, post-confirm input change, `state.lock` contention, unresolved `pending` (including `claim`/`release` blocked by `pending` and `recover` Rule 3 conflict), unsafe target syntax, plaintext credential in native auth leaf (pre-diff), private `granted-projects` write onto shared/Git file, multi-instance endpoint mismatch, unverified/lost write window, or `granted-projects` profile on ungated reused daemon (`codex app-server` / `daemon` / `remote-control` / `exec-server`). |
+| `4` | Visibility/grant denial (ungranted clone, copied main clone, copied linked worktree, revoked grant), shim marker/SHA-256 conflict, `needs_claim`, write drift/conflict, non-TTY `sync` with planned `create`/`update` writes without `--yes` (`noop` `C == B == D` exits `0` with zero writes), post-confirm/in-lock input or grant/`models.json` change, `state.lock` contention, unresolved `pending` (including `claim`/`release` blocked by `pending` and `recover` Rule 3 conflict), unsafe target syntax, plaintext credential in native auth leaf (pre-diff), private `granted-projects` write onto shared/Git file, multi-instance endpoint mismatch, unverified/lost write window, or `granted-projects` profile on ungated reused/remote Codex daemon (`app-server` / `daemon` / `remote-control` / `exec-server` / `--remote`) or Codex entrypoint lacking verified standalone (`--no-daemon`) isolation or per-thread authorization. |
 | `5` | Missing or incompatible native host binary/version required for launch. |
 | `6` | Filesystem/internal I/O failure or corrupt persisted state (`v1/ledger.json` / `v1/shims.json`). |
 
@@ -58,7 +58,7 @@
     "candidate_causes": ["trust_gate", "explicit_cli_override", "cwd_or_instance_mismatch"]
   },
   "blockers": [],
-  "next_action": "Run `sheba init` to create a minimal public sheba.toml, then `sheba export-bin`."
+  "next_action": "Run `sheba init` to create a minimal public sheba.toml."
 }
 ```
 - When 3-layer config exists, `declared` is an object containing resolved `provider`, `model`, `visibility`, `grant`, `plugins_enabled`, `plugins_disabled`, and `provenance` (redacted source labels).
@@ -114,11 +114,14 @@
    - Resolve trusted native binary from validated `0600` `host.toml` `[hosts.<id>.binary]` (if present) else `PATH` scan skipping the export `bin_dir`; compare resolved binary realpath and `(st_dev, st_ino)` against export `bin_dir` (`exit 2` on loop; `exit 5` if missing).
 2. **Exact Standalone Metadata Probe Passthrough**:
    - Iff `HOST_ARGS` is a single standalone token in `{"--version", "-V", "--help", "-h"}`, immediately `os.execve(real_binary, [real_binary, *HOST_ARGS], minimal_env)` with `minimal_env` containing ONLY `PATH`, `HOME`, `TERM`, `TMPDIR` (if set), and `LC_ALL="C"` — zero extra stdout, zero project/grant checks. Mixed flags (e.g., `--version --model X`) are NOT probes and proceed to Step 3.
-3. **Adapter Arg Parsing, Two-Phase Resolution & Fail-Closed Daemon Gate**:
-   - Adapter parses real subcommands (`codex`: `app-server`, `daemon`, `remote-control`, `exec-server`, `exec`, `review`; `pi`: `--mode rpc`, `-e`), `--` end-of-options, effective `cwd` (`--cwd`/`-C`/`--cd`), `--profile`, `--model`, and `-c` overrides.
-   - Run Phase 1 merge (`caller-wins` default vs. `profile-wins`), enforce Fail-Closed Daemon Rule (reused daemon subcommands keep `sheba-codex` strictly `public`-only via verified public `CODEX_HOME` and strip ALL `granted-projects` provider + MCP `env_var`s even when started from clone A; `granted-projects` profiles fail closed `exit 4` before `os.execve`), and run Phase 2 Final-State Authorization on the **exact final `argv` and `effective_cwd` handed to the host** (`exit 4` on denial, `exit 2` on endpoint-lock violation).
+3. **Adapter Arg Parsing, Two-Phase Resolution & Fail-Closed Daemon/Backend Gate**:
+   - Adapter parses real subcommands (`codex`: bare interactive, `app-server`, `daemon`, `remote-control`, `exec-server`, `exec`, `review`; `pi`: `--mode rpc`, `-e`), `--` end-of-options, effective `cwd` (`--cwd`/`-C`/`--cd`), `--remote`, `--no-daemon`, `--profile`, `--model`, and `-c` overrides.
+   - Run Phase 1 merge (`caller-wins` default vs. `profile-wins`), enforce Fail-Closed Daemon/Backend Rule:
+     - Reused/remote Codex entrypoints (`app-server`, `daemon`, `remote-control`, `exec-server`, ANY subcommand with `--remote`, or unknown subcommands): default `sheba-codex` stays strictly `public`-only via verified public `CODEX_HOME` and strips ALL declared `granted-projects` provider + MCP `env_var`s even when started from clone A; `granted-projects` profiles fail closed (`exit 4`) before `os.execve` when per-thread workspace gating is absent.
+     - Bare `codex` (and `codex exec` / `codex review`) with a `granted-projects` profile: require `--remote` absent AND either empirically verified standalone non-reused execution (injecting `--no-daemon` on verified `0.172.0` bare `codex` with isolated authorized `CODEX_HOME`, or verified standalone execution for `exec`/`review`) OR verified per-thread workspace authorization — otherwise fail closed (`exit 4`) before `os.execve`.
+   - Run Phase 2 Final-State Authorization on the **exact final `argv` and `effective_cwd` handed to the host** (`exit 4` on denial, `exit 2` on endpoint-lock violation).
 4. **Sanitized `os.execve` Handoff**:
-   - Inherit caller/T3 session env (`T3_MCP_URL`, `T3_MCP_BEARER_TOKEN`, etc.), strip every `env_var` in `EffectiveResolution.env_vars_to_scrub` (unauthorized wins on duplicate names), apply verified host env (`PI_OFFLINE=1`, `PI_CODING_AGENT_DIR`, `CODEX_HOME`), apply adapter-verified flags (Pi: `--no-extensions` + explicit `-e` for enabled extensions + preserved `--mode rpc`/caller `-e`; Codex: verified model & `-c 'plugins."<id>@<marketplace>".enabled=true|false'`, NEVER `--profile` on `app-server`), emit zero extra `stdout`, and call `os.execve`.
+   - Inherit caller/T3 session env (`T3_MCP_URL`, `T3_MCP_BEARER_TOKEN`, etc.), strip every `env_var` in `EffectiveResolution.env_vars_to_scrub` (unauthorized wins on duplicate names), apply verified host env (`PI_OFFLINE=1`, `PI_CODING_AGENT_DIR`, `CODEX_HOME`), apply adapter-verified flags (Pi: `--no-extensions` + explicit `-e` for enabled extensions + preserved `--mode rpc`/caller `-e`; Codex: verified model, `--no-daemon` when required for standalone private-profile bare `codex`, & `-c 'plugins."<id>@<marketplace>".enabled=true|false'`, NEVER `--profile` on `app-server`), emit zero extra `stdout`, and call `os.execve`.
 
 ---
 
@@ -128,14 +131,17 @@
 - **`sheba claim [--accept-current] [--host pi|codex] [--cwd <dir>]`** & **`sheba release [--host pi|codex] [--cwd <dir>]`**:
   - Hold `state.lock`, require zero unresolved `pending` (`exit 4` if `pending` exists -> run `recover` first), update ONLY `v1/ledger.json` atomically (`exit 0`; `--accept-current` valid for FR-010 Row 9 `C == D != B` only, exiting `4` on Row 8 `drifted`).
 - **`sheba sync [--host pi|codex] [--cwd <dir>] [--yes]`**:
-  1. Run safe preflight, pre-diff credential-ref guard, and shared/Git file private-item fence (forbidding `granted-projects` items in `create`/`update` on shared/Git files -> `exit 4`, zero writes).
-  2. Check `WriteTargetAdmission.admitted` (`L2` exclusive write-window proof + real state-changing `L2` write test; one target never vouches for another). If unadmitted, output redacted diff + native guidance and exit `4` (zero writes).
-  3. If changes are planned (`create`/`update`), require interactive TTY confirmation or explicit `--yes` (`--yes` ONLY replaces interactive confirmation; non-TTY without `--yes` exits `4`, zero writes).
-  4. Acquire per-operation host write window + `state.lock`; re-read inputs, grants, ALL affected `models.json`, target physical identity + whole-file digest, and `v1/ledger.json`. Any change, lost window, or multi-instance same-provider different-endpoint mismatch aborts (`exit 4`, zero writes).
-  5. Apply FR-010 11-row group-atomic decision (`noop` writes zero target & zero ledger bytes), stage `0600` `.sheba-tmp-<key8>-<txid>` + `fsync`, persist `pending`, `os.replace`, advance `B` + identity, clear `pending`.
+  1. Run safe preflight and the **pre-diff credential-reference guard** (for ALL targets, admitted or unadmitted): if any adapter-declared native auth leaf contains raw plaintext instead of an approved `$VAR`/`${VAR}` ref, abort immediately (`exit 4`, **zero diff output**, zero writes).
+  2. Check `WriteTargetAdmission.admitted` (`L2` exclusive write-window proof + real state-changing `L2` write test; one target never vouches for another). If **unadmitted** (e.g., Target B): output the redacted diff + native command/edit guidance (noting if `D` references a `granted-projects` item that shared/Git file writes are forbidden) and exit `4` with zero writes — never skipping the redacted diff when auth fields are valid refs.
+  3. For **admitted** targets, enforce the **shared/Git file private-item fence** before confirmation/staging: if the target is `shared_host_config` or `git_tracked` and planned `create`/`update` (`D`) transitively references any `granted-projects` item, abort with `exit 4` and zero writes (preserving disk and baseline).
+  4. If planned `create`/`update` changes exist on an admitted non-private target, require interactive TTY confirmation or explicit `--yes` (`--yes` ONLY replaces interactive confirmation; non-TTY with planned writes without `--yes` exits `4`, zero writes). For `noop` (`C == B == D`), skip confirmation and proceed to Step 5 (returning `exit 0` with zero writes even in non-TTY without `--yes`).
+  5. Acquire per-operation host write window + `state.lock`; re-read inputs, grants, ALL affected `models.json`, target physical identity + whole-file digest, and `v1/ledger.json`. Any change, lost window, or multi-instance same-provider different-endpoint mismatch aborts (`exit 4`, zero writes).
+  6. Apply FR-010 11-row group-atomic decision (`noop` writes zero target & zero ledger bytes and exits `0`), stage `0600` `.sheba-tmp-<key8>-<txid>` + `fsync`, persist `pending`, `os.replace`, advance `B` + identity, clear `pending`.
 - **`sheba recover [--host pi|codex] [--cwd <dir>]`**:
-  - Inside `state.lock` and active verified write window:
-    - **Boundary 1 / Boundary 4 (no `pending`)**: No-op (`exit 0`, zero writes; preserves old or committed target and `B`).
-    - **Boundary 2 (Rule 1 — pre-state match)**: Parent `(st_dev, st_ino)` + target pre-identity/digest match -> unlink `temp_name` only if matching `staged_identity`, keep old `B`, clear `pending` (`exit 0`).
-    - **Boundary 3 (Rule 2 — post-state match)**: Parent `(st_dev, st_ino)` + target `staged_identity` + `expected_digest` match -> advance `B`, update target identity, clear `pending` (`exit 0`).
-    - **Rule 3 (conflict / third state / mismatched identity / lost window)**: Preserve disk, old `B`, **and `pending`**, exit `4`.
+  1. Acquire per-operation host write window + `state.lock`, and **re-read inputs, grants, ALL affected `models.json`, target physical identity + whole-file digest, and `v1/ledger.json`** before applying any recovery rule.
+  2. If inputs, grants, affected `models.json` (including multi-instance endpoint mismatch), or the active exclusive write window changed or failed -> abort immediately (`exit 4`, zero host writes, preserving disk, old `B`, and `pending`; Rule 2 MUST NOT advance `B` or clear `pending` when grants or affected `models.json` drifted).
+  3. When the in-lock re-read and exclusive write window hold:
+     - **Boundary 1 / Boundary 4 (no `pending`)**: No-op (`exit 0`, zero writes; preserves old or committed target and `B`).
+     - **Boundary 2 (Rule 1 — pre-state match)**: Parent `(st_dev, st_ino)` + target pre-identity/digest match -> unlink `temp_name` only if matching `staged_identity`, keep old `B`, clear `pending` (`exit 0`).
+     - **Boundary 3 (Rule 2 — post-state match)**: Parent `(st_dev, st_ino)` + target `staged_identity` + `expected_digest` match -> advance `B`, update target identity, clear `pending` (`exit 0`).
+     - **Rule 3 (conflict / third state / mismatched identity)**: Preserve disk, old `B`, **and `pending`**, exit `4`.

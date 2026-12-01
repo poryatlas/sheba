@@ -157,7 +157,7 @@ Machine-local private per-clone preference override winning over `<worktree>/she
 - `WriteTargetAdmission.admitted`: `bool` (`True` ONLY when BOTH states above are `"passed"`).
 - `HostAdapterCapability.host`: `HostId`.
 - `HostAdapterCapability.pinned_version`: `str | None`.
-- `HostAdapterCapability.subcommand_matrix`: `dict[str, str]` (subcommand -> `"single_session"` | `"reused_daemon"` | `"probe"`).
+- `HostAdapterCapability.subcommand_matrix`: `dict[str, str]` (subcommand -> `"standalone_verified"` | `"requires_no_daemon"` | `"reused_daemon"` | `"probe"`; any `--remote` invocation or unclassified subcommand fails closed for `granted-projects` private profiles).
 - `HostAdapterCapability.launch_projection_state`: `CapabilityState`.
 - `HostAdapterCapability.plugin_toggle_state`: `CapabilityState`.
 - `HostAdapterCapability.write_targets`: `dict[str, WriteTargetAdmission]` keyed by `target_relpath`.
