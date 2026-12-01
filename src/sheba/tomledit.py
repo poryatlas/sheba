@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from sheba.safeio import atomic_write_bytes, ensure_private_dir, safe_read_bytes
-from sheba.types import HEX32_RE, InvalidInputError, PathError
+from sheba.types import HEX32_RE, InvalidInputError
 
 _SECTIONS = {"grants", "clone_identities"}
 _COORDINATES = re.compile(r"line ([0-9]+), column ([0-9]+)\)?\Z")
@@ -34,6 +34,18 @@ _BASIC_ESCAPES = str.maketrans(
 )
 
 
+def _toml_parse_error(line: int | str = 1, column: int | str = 1) -> InvalidInputError:
+    return InvalidInputError(f"local.line.{line}.column.{column}", code="toml_parse_error")
+
+
+def decode_host_toml_bytes(raw_bytes: bytes) -> str:
+    """Decode host.toml as UTF-8 with a redacted error for invalid bytes."""
+    try:
+        return raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        raise _toml_parse_error() from None
+
+
 def parse_toml_redacted(text: str, *, redact_coords_only: bool = True) -> dict[str, object]:
     """Parse TOML with coordinate-only syntax errors for either value of the keyword."""
     try:
@@ -49,13 +61,9 @@ def parse_toml_redacted(text: str, *, redact_coords_only: bool = True) -> dict[s
                 # Older tomllib versions omit coordinates at the end of the document.
                 line = text.count("\n") + 1
                 column = len(text) - text.rfind("\n")
-        raise InvalidInputError(
-            f"local.line.{line}.column.{column}", code="toml_parse_error"
-        ) from None
+        raise _toml_parse_error(line, column) from None
     except (ValueError, RecursionError):
-        raise InvalidInputError(
-            "TOML document exceeds parser limits", code="toml_parse_error"
-        ) from None
+        raise _toml_parse_error() from None
 
 
 class _Statement(NamedTuple):
@@ -408,10 +416,7 @@ def commit_host_toml_edits(
             raise
         old_bytes = b"schema_version = 1\n"
 
-    try:
-        text = old_bytes.decode("utf-8")
-    except UnicodeDecodeError:
-        raise PathError("file is not valid UTF-8") from None
+    text = decode_host_toml_bytes(old_bytes)
     new_bytes = apply_host_toml_edits(
         text, set_tables=set_tables, remove_tables=remove_tables
     ).encode("utf-8")

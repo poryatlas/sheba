@@ -36,6 +36,7 @@ _PROBES = ("--version", "-V", "--help", "-h")
 _NATIVE_STDOUT = '{"type":"native","ok":true}\n'
 _PINNED_CODEX = "codex-cli 0.172.0"
 _PUBLIC_REMOTE = "fast-v2"
+_PUBLIC_URL = "https://public.example.invalid/v1"
 _CORP_REMOTE = "corp-fast-v2"
 _CORP_ORIGIN = "https://corp.example.invalid"
 _CORP_URL = f"{_CORP_ORIGIN}/v1"
@@ -519,6 +520,11 @@ def codex_host(isolated_cli: HermeticEnv) -> FakeHost:
     return _fake_host(isolated_cli, "codex", _PINNED_CODEX)
 
 
+def _write_pi_models(agent_dir: Path) -> None:
+    providers = {"corp": {"baseUrl": _CORP_URL}, "public_default": {"baseUrl": _PUBLIC_URL}}
+    (agent_dir / "models.json").write_text(json.dumps({"providers": providers}), encoding="utf-8")
+
+
 @pytest.fixture
 def launch_catalog(isolated_cli: HermeticEnv) -> HermeticEnv:
     henv = isolated_cli
@@ -541,7 +547,7 @@ remote_id = "{_PUBLIC_REMOTE}"
 [providers.public_default]
 protocol = "openai-compatible"
 auth_kind = "none"
-base_url = "https://public.example.invalid/v1"
+base_url = "{_PUBLIC_URL}"
 visibility = "public"
 
 [models.public-fast]
@@ -573,6 +579,7 @@ plugins_disable = ["public-extra"]
     codex_corp = henv.root / "codex-corp-home"
     for directory in (pi_public, codex_corp):
         directory.mkdir(mode=0o700)
+    _write_pi_models(pi_public)
     henv.write_host_toml(
         _CONFIG_V1
         + f"""
@@ -888,6 +895,7 @@ def test_pi_profile_projects_rpc_args_and_real_single_extension_toggle(
     agent_dir = henv.root / "pi-corp-agent"
     toggle = create_pi_fixture_extension(agent_dir / "extensions" / "toggle", "toggle-ping")
     sibling = create_pi_fixture_extension(agent_dir / "extensions" / "sibling", "sibling-ping")
+    _write_pi_models(agent_dir)
     caller = create_pi_fixture_extension(henv.root / "caller extension", "caller-ping")
     plugin_field = "plugins_enable" if enabled else "plugins_disable"
     _append_host_toml(
@@ -932,6 +940,119 @@ instance_id = "corp"
     assert final_env["PI_CODING_AGENT_DIR"] == str(agent_dir)
     assert final_env["CORP_API_KEY"] == henv.env["CORP_API_KEY"]
     _assert_t3_session_env(henv, final_env)
+
+
+@pytest.mark.parametrize(
+    "models",
+    [
+        pytest.param(None, id="missing-file"),
+        pytest.param('{"providers": {}}', id="missing-provider"),
+        pytest.param('{"providers": {"corp": {}}}', id="missing-base-url"),
+    ],
+)
+def test_pi_locked_provider_requires_native_endpoint_before_handoff(
+    launch_catalog: HermeticEnv, clone_a: Path, pi_host: FakeHost, models: str | None
+) -> None:
+    henv = launch_catalog
+    _grant_clone(henv, clone_a)
+    path = henv.root / "pi-public-agent" / "models.json"
+    if models is None:
+        path.unlink()
+    else:
+        path.write_text(models, encoding="utf-8")
+    _assert_exit(_export(henv), 0)
+
+    result = _run_shim(henv, "pi-corp", clone_a)
+    _assert_no_handoff(henv, pi_host, result, 2)
+    assert (
+        b"native Pi provider endpoint could not be verified against allowed_origins"
+        in result.stderr
+    )
+
+
+def test_pi_locked_project_route_cannot_mask_unverified_agent_endpoint(
+    launch_catalog: HermeticEnv, clone_a: Path, pi_host: FakeHost
+) -> None:
+    henv = launch_catalog
+    _grant_clone(henv, clone_a)
+    project_dir = clone_a / ".pi"
+    project_dir.mkdir()
+    _write_pi_models(project_dir)
+    (henv.root / "pi-public-agent" / "models.json").write_text(
+        '{"providers": {"corp": {"baseUrl": "https://unexpected.example.invalid/v1"}}}',
+        encoding="utf-8",
+    )
+    _assert_exit(_export(henv), 0)
+
+    result = _run_shim(henv, "pi-corp", clone_a)
+    _assert_no_handoff(henv, pi_host, result, 2)
+    assert (
+        b"native Pi provider endpoint could not be verified against allowed_origins"
+        in result.stderr
+    )
+
+
+@pytest.mark.parametrize("ref_kind", ["file", "directory", "identifier"])
+def test_pi_rejects_caller_extension_with_blocked_inode(
+    launch_catalog: HermeticEnv, clone_a: Path, pi_host: FakeHost, ref_kind: str
+) -> None:
+    henv = launch_catalog
+    extension = create_pi_fixture_extension(henv.root / "pi-public-agent" / "extensions" / "toggle")
+    alias = henv.root / "alias.mjs"
+    if ref_kind == "identifier":
+        ref = "ext:toggle"
+    elif ref_kind == "directory":
+        ref = str(extension.parent)
+    else:
+        ref = str(extension)
+    if ref_kind == "directory":
+        alias = henv.root / "alias"
+        alias.mkdir()
+        (alias / "index.ts").hardlink_to(extension)
+    else:
+        alias.hardlink_to(extension)
+    _append_host_toml(
+        henv,
+        f"""
+[plugins.pi-private]
+host = "pi"
+native_ref = {json.dumps(ref)}
+visibility = "granted-projects"
+""",
+    )
+    _assert_exit(_export(henv), 0)
+
+    result = _run_shim(henv, "sheba-pi", clone_a, "--extension", str(alias))
+    _assert_no_handoff(henv, pi_host, result, 4)
+    assert b"caller extension matches an unauthorized or disabled Sheba plugin" in result.stderr
+
+
+@pytest.mark.parametrize("host", ["pi", "codex"])
+def test_check_observes_configured_native_root_and_redacts_labels(
+    launch_catalog: HermeticEnv, clone_a: Path, host: str
+) -> None:
+    henv = launch_catalog
+    provider, model = "/etc/x", "ghp_" + "synthetic-test"
+    if host == "pi":
+        henv.env["PI_CODING_AGENT_DIR"] = str(henv.root / "ambient-pi")
+        root = henv.root / "pi-public-agent"
+        (root / "settings.json").write_text(
+            json.dumps({"defaultProvider": provider, "defaultModel": model}), encoding="utf-8"
+        )
+    else:
+        henv.env["CODEX_HOME"] = str(henv.root / "ambient-codex")
+        root = henv.codex_home
+        (root / "config.toml").write_text(
+            f"model_provider = {json.dumps(provider)}\nmodel = {json.dumps(model)}\n",
+            encoding="utf-8",
+        )
+
+    result = _run(
+        henv.root / "tools" / "sheba", henv, "check", "--host", host, "--json", cwd=clone_a
+    )
+    on_disk = _report(result)["on_disk"]
+    assert str(root) in on_disk["affected_instances"]
+    assert (on_disk["provider"], on_disk["model"]) == ("<redacted>", "<redacted>")
 
 
 @pytest.mark.parametrize(
@@ -1025,6 +1146,7 @@ def test_codex_aliases_have_equivalent_selection_and_security_verdicts(
         argv = capture["argv"]
         config = _codex_config(argv)
         assert (config["model_provider"], config["model"]) == ("corp", "corp-next-v3")
+        assert config["model_providers.corp.base_url"] == _CORP_URL
         assert capture["cwd"] == str(to_dir.resolve())
         assert capture["env"]["CODEX_HOME"] == str(henv.root / "codex-corp-home")
         assert _codex_plugins(config, argv)[_CORP_PLUGIN] is True
@@ -1121,6 +1243,35 @@ plugins_disable = ["public-tools"]
     assert {ref for ref, enabled in plugins.items() if enabled} == {_PUBLIC_PLUGIN, _TOGGLE_PLUGIN}
     assert _CLONE_PLUGIN not in plugins
     assert _CORP_PLUGIN not in plugins
+
+
+@pytest.mark.parametrize("conflict", ["ambient-home", "implicit-home", "disabled-plugin"])
+def test_codex_foreground_app_server_refuses_private_discovery_config(
+    launch_catalog: HermeticEnv, clone_a: Path, codex_host: FakeHost, conflict: str
+) -> None:
+    henv = launch_catalog
+    if conflict == "ambient-home":
+        henv.env["CODEX_HOME"] = str(henv.codex_public_home)
+    elif conflict == "implicit-home":
+        henv.env.pop("CODEX_HOME")
+        home = henv.root / "alternate-home"
+        home.mkdir()
+        (home / ".codex").symlink_to(henv.codex_public_home, target_is_directory=True)
+        henv.env["HOME"] = str(home)
+    else:
+        (henv.codex_public_home / "config.toml").write_text(
+            f'[plugins."{_CORP_PLUGIN}"]\nenabled = false\n', encoding="utf-8"
+        )
+    _assert_exit(_export(henv), 0)
+
+    result = _run_shim(henv, "sheba-codex", clone_a, "app-server", "--stdio")
+    _assert_no_handoff(henv, codex_host, result, 4)
+    expected_message = (
+        b"Codex public discovery config contains settings outside public scope"
+        if conflict == "disabled-plugin"
+        else b"Codex public discovery root overlaps a private Codex directory"
+    )
+    assert expected_message in result.stderr
 
 
 @pytest.mark.parametrize(

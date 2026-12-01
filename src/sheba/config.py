@@ -9,7 +9,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path, PureWindowsPath
 from urllib.parse import urlsplit
 
-from sheba.safeio import reject_path_interpolation, safe_read_text, safe_stat
+from sheba.safeio import reject_path_interpolation, safe_read_bytes, safe_read_text, safe_stat
 from sheba.types import (
     ENV_VAR_RE,
     HEX32_RE,
@@ -160,8 +160,9 @@ def _defaults(table: TomlTable) -> tuple[HostId | None, str | None]:
     return host, _optional_id(defaults, "model")
 
 
-def _visibility(table: TomlTable) -> Visibility:
-    return _enum(table.get("visibility", Visibility.GRANTED_PROJECTS), Visibility, "visibility")
+def _visibility(table: TomlTable, layer: SourceLayer) -> Visibility:
+    default = Visibility.PUBLIC if layer is SourceLayer.GLOBAL else Visibility.GRANTED_PROJECTS
+    return _enum(table.get("visibility", default), Visibility, "visibility")
 
 
 def _hosts(table: TomlTable, *, nonempty: bool = False) -> tuple[HostId, ...]:
@@ -254,7 +255,7 @@ def _providers(data: TomlTable, layer: SourceLayer) -> dict[str, ProviderRoute]:
             base_url=base_url,
             allowed_origins=origins,
             env_var=_env_var(table["env_var"]) if "env_var" in table else None,
-            visibility=_visibility(table),
+            visibility=_visibility(table, layer),
             hosts=_hosts(table, nonempty=True),
             source_layer=layer,
         )
@@ -320,7 +321,7 @@ def _models(data: TomlTable, layer: SourceLayer) -> dict[str, ModelBinding]:
             template=template,
             remote_id=remote_id,
             provider=_identifier(table["provider"], "provider"),
-            visibility=_visibility(table),
+            visibility=_visibility(table, layer),
             hosts=_hosts(table),
             native=_native_compat(table),
             source_layer=layer,
@@ -346,7 +347,7 @@ def _plugins(data: TomlTable, layer: SourceLayer) -> dict[str, PluginDeclaration
             id=name,
             host=host,
             native_ref=ref,
-            visibility=_visibility(table),
+            visibility=_visibility(table, layer),
             enabled_by_default=_boolean(
                 table.get("enabled_by_default", False), "enabled_by_default"
             ),
@@ -444,6 +445,16 @@ def _parse_global(data: TomlTable) -> GlobalConfig:
     )
 
 
+def _same_codex_root(public_home: str, private_home: str) -> bool:
+    try:
+        same_path = os.path.realpath(public_home) == os.path.realpath(private_home)
+        return same_path or os.path.samefile(public_home, private_home)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        raise PathError("cannot inspect Codex directory identity") from None
+
+
 def _machine_hosts(data: TomlTable) -> dict[HostId, HostHostConfig]:
     hosts = {}
     for key, value in _table(data.get("hosts", {}), "machine hosts", {"pi", "codex"}).items():
@@ -462,18 +473,28 @@ def _machine_hosts(data: TomlTable) -> dict[HostId, HostHostConfig]:
                 id=name,
                 host=host,
                 root_dir=_path(instance.get("root_dir"), "root_dir", canonical=True),
-                visibility=_visibility(instance),
+                visibility=_visibility(instance, SourceLayer.MACHINE),
             )
+        codex_home = _optional_path(table, "codex_home")
         public_home = None
         if "public" in table:
             public = _table(table["public"], "hosts.codex.public", {"codex_home"})
             public_home = _path(public.get("codex_home"), "public codex_home", canonical=True)
+            private_homes = [instance.root_dir for instance in instances.values()]
+            if codex_home is not None:
+                private_homes.append(codex_home)
+            if any(_same_codex_root(public_home, private_home) for private_home in private_homes):
+                raise InvalidInputError(
+                    "[hosts.codex.public].codex_home must be distinct from "
+                    "private Codex directories",
+                    code="codex_public_root_overlap",
+                )
             instances["public"] = HostInstance("public", host, public_home, Visibility.PUBLIC)
         hosts[host] = HostHostConfig(
             binary=_optional_path(table, "binary"),
             agent_dir=_optional_path(table, "agent_dir"),
             offline=_boolean(table.get("offline", True), "offline"),
-            codex_home=_optional_path(table, "codex_home"),
+            codex_home=codex_home,
             public_codex_home=public_home,
             instances=instances,
         )
@@ -561,7 +582,7 @@ def _parse_machine(data: TomlTable) -> MachineConfig:
             name: McpEnvBinding(
                 id=name,
                 env_var=_env_var(table.get("env_var")),
-                visibility=_visibility(table),
+                visibility=_visibility(table, SourceLayer.MACHINE),
                 hosts=_hosts(table),
             )
             for name, table in _entries(data, "mcp_env", {"env_var", "visibility", "hosts"})
@@ -585,21 +606,21 @@ def _parse_toml(contents: str, layer: SourceLayer) -> TomlTable:
         return tomllib.loads(contents)
     except (ValueError, RecursionError) as exc:
         if layer is SourceLayer.MACHINE:
+            if not isinstance(exc, tomllib.TOMLDecodeError):
+                raise InvalidInputError("local.line.1.column.1", code="toml_parse_error") from None
             line = getattr(exc, "lineno", None)
             column = getattr(exc, "colno", None)
             if line is None or column is None:
                 # Python 3.12 and 3.13 expose scanner coordinates only in the message suffix.
-                match = (
-                    _TOML_LOCATION.search(str(exc))
-                    if isinstance(exc, tomllib.TOMLDecodeError)
-                    else None
-                )
+                match = _TOML_LOCATION.search(str(exc))
                 if match:
                     line, column = match.groups()
                 else:
                     line = contents.count("\n") + 1
                     column = len(contents.rsplit("\n", 1)[-1]) + 1
-            raise InvalidInputError(f"local.line.{line}.column.{column}") from None
+            raise InvalidInputError(
+                f"local.line.{line}.column.{column}", code="toml_parse_error"
+            ) from None
         label = "global config" if layer is SourceLayer.GLOBAL else "sheba.toml"
         raise InvalidInputError(f"invalid TOML in {label}") from None
 
@@ -640,13 +661,17 @@ def _read_config(path: Path, layer: SourceLayer, *, required: bool = False) -> T
                 except PathError:
                     # The private reader can diagnose a root mode or owner mismatch.
                     pass
-            contents, _ = safe_read_text(
+            data, _ = safe_read_bytes(
                 path.parent,
                 path.name,
                 require_owner=True,
                 required_mode=0o600,
                 require_root_mode=0o700,
             )
+            try:
+                contents = data.decode("utf-8")
+            except UnicodeDecodeError:
+                raise InvalidInputError("local.line.1.column.1", code="toml_parse_error") from None
         else:
             contents, _ = safe_read_text(path.parent, path.name)
     except FileNotFoundError:

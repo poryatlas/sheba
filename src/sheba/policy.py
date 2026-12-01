@@ -161,6 +161,7 @@ def _env_vars_to_scrub(
     policy: _VisibilityPolicy,
     provider: ProviderRoute | None,
     *,
+    host: HostId,
     provider_opted_in: bool,
 ) -> frozenset[str]:
     # Inspect all declarations. A single unauthorized binding is enough to scrub a name.
@@ -168,16 +169,23 @@ def _env_vars_to_scrub(
         route.env_var
         for route in config.providers.values()
         if route.env_var
-        and not policy.allows(
-            f"provider:{route.id}",
-            route.visibility,
-            opted_in=route is provider and provider_opted_in,
+        and (
+            (route.hosts and host not in route.hosts)
+            or not policy.allows(
+                f"provider:{route.id}",
+                route.visibility,
+                opted_in=route is provider and provider_opted_in,
+            )
         )
     }
     names.update(
         binding.env_var
         for binding in config.mcp_env.values()
-        if binding.env_var and not policy.allows(f"mcp_env:{binding.id}", binding.visibility)
+        if binding.env_var
+        and (
+            (binding.hosts and host not in binding.hosts)
+            or not policy.allows(f"mcp_env:{binding.id}", binding.visibility)
+        )
     )
     return frozenset(names)
 
@@ -316,7 +324,9 @@ def resolve_effective(
                 denial = policy.denial(scope, item.visibility)
                 break
 
-    scrubbed = _env_vars_to_scrub(config, policy, provider, provider_opted_in=provider_opted_in)
+    scrubbed = _env_vars_to_scrub(
+        config, policy, provider, host=merged.host, provider_opted_in=provider_opted_in
+    )
     if denial is not None and raise_on_denied:
         raise denial
     if denial is None and enforce_required_env_vars and provider is not None:

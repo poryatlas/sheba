@@ -7,7 +7,7 @@ import secrets
 import stat
 from pathlib import Path
 
-from sheba.safeio import atomic_write_bytes, safe_read_text, safe_stat
+from sheba.safeio import atomic_write_bytes, reject_protected_path, safe_read_text, safe_stat
 from sheba.types import (
     HEX32_RE,
     CloneGrant,
@@ -41,15 +41,19 @@ def _resolve_pointer(directory: Path, contents: str) -> Path | None:
     target = contents.rstrip("\r\n")
     if not target or "\0" in target:
         return None
+    reject_protected_path(directory, target)
     try:
-        return Path(os.path.realpath(os.path.join(directory, target), strict=True))
+        resolved = Path(os.path.realpath(os.path.join(directory, target), strict=True))
     except (FileNotFoundError, NotADirectoryError):
         return None
     except OSError:
         raise PathError("Git path target is inaccessible") from None
+    reject_protected_path(resolved)
+    return resolved
 
 
 def _gitfile_target(worktree_root: Path) -> Path | None:
+    reject_protected_path(worktree_root, ".git")
     contents, _ = safe_read_text(worktree_root, ".git")
     prefix = "gitdir: "
     if not contents.startswith(prefix):
@@ -58,6 +62,7 @@ def _gitfile_target(worktree_root: Path) -> Path | None:
 
 
 def _common_dir(git_dir: Path) -> Path | None:
+    reject_protected_path(git_dir, "commondir")
     try:
         contents, _ = safe_read_text(git_dir, "commondir")
     except FileNotFoundError:
@@ -66,6 +71,7 @@ def _common_dir(git_dir: Path) -> Path | None:
 
 
 def _reverse_gitdir_matches(git_dir: Path, dot_git: Path) -> bool:
+    reject_protected_path(git_dir, "gitdir")
     try:
         contents, _ = safe_read_text(git_dir, "gitdir")
         return _resolve_pointer(git_dir, contents) == dot_git
@@ -84,6 +90,7 @@ def resolve_worktree_details(cwd: str | Path) -> tuple[WorktreeIdentity, str] | 
 
     for worktree_root in (cwd_real, *cwd_real.parents):
         dot_git = worktree_root / ".git"
+        reject_protected_path(dot_git)
         info = _lstat(dot_git)
         if info is None:
             continue
@@ -95,6 +102,7 @@ def resolve_worktree_details(cwd: str | Path) -> tuple[WorktreeIdentity, str] | 
         # Git's HEAD and common metadata distinguish a repository from an empty .git directory.
         common_dir = _common_dir(git_dir)
         common_info = _directory_stat(common_dir) if common_dir is not None else None
+        reject_protected_path(git_dir, "HEAD")
         if (
             common_dir is None
             or common_info is None
@@ -142,7 +150,9 @@ def resolve_worktree_identity(cwd: str | Path) -> WorktreeIdentity | None:
 def read_clone_id(identity: WorktreeIdentity) -> str | None:
     """Read and validate the clone ID without creating it."""
     try:
-        contents, _ = safe_read_text(identity.common_dir_realpath, CLONE_ID_FILENAME)
+        contents, _ = safe_read_text(
+            identity.common_dir_realpath, CLONE_ID_FILENAME, require_owner=True, required_mode=0o600
+        )
     except FileNotFoundError:
         return None
     clone_id = contents.strip()

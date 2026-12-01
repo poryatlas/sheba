@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Collection
-from contextlib import nullcontext, suppress
+from contextlib import ExitStack, suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import NoReturn, TypedDict
@@ -22,13 +22,18 @@ from sheba.hosts import get_adapter
 from sheba.policy import resolve_effective
 from sheba.safeio import (
     acquire_state_lock,
+    atomic_write_at,
     atomic_write_bytes,
     ensure_private_dir,
+    is_protected_segment,
+    open_publish_dir,
     reject_path_interpolation,
+    reject_protected_path,
     safe_read_bytes,
-    safe_stat,
+    safe_read_bytes_at,
+    safe_stat_at,
     sha256_bytes,
-    unlink_matching_file,
+    unlink_at,
 )
 from sheba.state import resolve_state_dir
 from sheba.types import (
@@ -37,7 +42,6 @@ from sheba.types import (
     RESERVED_DEFAULT_SHIM_NAMES,
     SHIM_MARKER,
     ConflictOrDeniedError,
-    ExitCode,
     HostId,
     HostUnavailableError,
     InvalidInputError,
@@ -95,7 +99,13 @@ def _is_canonical_absolute_path(path: object) -> bool:
     )
 
 
+def _reject_protected_shim_name(name: str) -> None:
+    if is_protected_segment(name):
+        raise InvalidInputError("shim name targets protected storage", code="invalid_shim_name")
+
+
 def _parse_record(name: str, data: object) -> ShimRecord:
+    _reject_protected_shim_name(name)
     if not isinstance(data, dict) or data.keys() != {
         "name",
         "host",
@@ -168,13 +178,16 @@ def _resolve_bin_dir(env: dict[str, str], configured: str | None) -> Path:
         configured = os.path.join(data_home, "sheba", "bin")
     if not configured:
         raise InvalidInputError("export directory must be non-empty", code="invalid_bin_dir")
-    return Path(os.path.realpath(os.path.abspath(reject_path_interpolation(configured))))
+    raw = reject_path_interpolation(configured)
+    directory = Path(os.path.normpath(os.path.abspath(raw)))
+    reject_protected_path(directory)
+    return directory
 
 
 def resolve_bin_dir(
     env: dict[str, str], loaded_config: LoadedConfig | None, cli_bin_dir: str | None = None
 ) -> Path:
-    """Resolve the requested export directory, including existing symlink prefixes."""
+    """Resolve the requested export directory without following symlinks."""
     if cli_bin_dir is not None:
         return _resolve_bin_dir(env, cli_bin_dir)
     machine = loaded_config.machine_config if loaded_config is not None else None
@@ -197,11 +210,15 @@ def resolve_sheba_bin(env: dict[str, str]) -> str:
     )
 
 
-def render_shim_script(sheba_bin: str, host: HostId, profile: str | None) -> bytes:
+def render_shim_script(
+    sheba_bin: str, host: HostId, profile: str | None, *, shim_dir: str | None = None
+) -> bytes:
     profile_arg = f" --profile {shlex.quote(profile)}" if profile is not None else ""
+    directory_arg = f" --shim-dir {shlex.quote(shim_dir)}" if shim_dir is not None else ""
     return os.fsencode(
         f"#!/bin/sh\n{SHIM_MARKER}\n"
-        f'exec {shlex.quote(sheba_bin)} _launch --host {host.value}{profile_arg} -- "$@"\n'
+        f"exec {shlex.quote(sheba_bin)} _launch --host {host.value}"
+        f'{profile_arg}{directory_arg} -- "$@"\n'
     )
 
 
@@ -219,13 +236,15 @@ def _owns_shim(record: ShimRecord | None, data: bytes | None) -> bool:
 
 
 def _read_existing_shim(
-    directory: Path, name: str, record: ShimRecord | None
+    dir_fd: int | None, name: str, record: ShimRecord | None
 ) -> tuple[bytes | None, os.stat_result | None]:
+    if dir_fd is None:
+        return None, None
     # An unrecorded file cannot be owned, so its contents need not be opened.
     if record is None:
-        return None, safe_stat(directory, name)
+        return None, safe_stat_at(dir_fd, name)
     try:
-        return safe_read_bytes(directory, name)
+        return safe_read_bytes_at(dir_fd, name, require_owner=True)
     except FileNotFoundError:
         return None, None
 
@@ -238,14 +257,18 @@ def inspect_shim_status_readonly(
     profile: ProfileConfig | None,
 ) -> dict[str, str]:
     """Report an exported shim's ownership and freshness without mutating state."""
-    directory = resolve_bin_dir(env, loaded_config)
     name = profile.shim_name if profile is not None else f"sheba-{host.value}"
+    _reject_protected_shim_name(name)
+    directory = resolve_bin_dir(env, loaded_config)
     manifest = load_shim_manifest_readonly(resolve_state_dir(env))
     record = manifest.directories.get(str(directory), {}).get(name) if manifest else None
     status = "conflict"
     try:
-        contents, info = _read_existing_shim(directory, name, record)
-    except PathError:
+        with open_publish_dir(directory) as dir_fd:
+            contents, info = _read_existing_shim(dir_fd, name, record)
+    except FileNotFoundError:
+        status = "missing"
+    except (PathError, InvalidInputError):
         pass
     else:
         if info is None:
@@ -260,7 +283,8 @@ def inspect_shim_status_readonly(
                     and record.profile == profile_name
                     and record.sheba_bin == sheba_bin
                     and stat.S_IMODE(info.st_mode) == 0o700
-                    and contents == render_shim_script(sheba_bin, host, profile_name)
+                    and contents
+                    == render_shim_script(sheba_bin, host, profile_name, shim_dir=str(directory))
                 ):
                     status = "current"
     return {"name": name, "path": str(directory / name), "status": status}
@@ -272,15 +296,14 @@ def _load_worktree_config(cwd: str | Path, env: dict[str, str]) -> LoadedConfig 
 
 
 def _check_existing_shim(
-    directory: Path, name: str, record: ShimRecord | None, *, force: bool
+    dir_fd: int | None, name: str, record: ShimRecord | None, *, force: bool
 ) -> tuple[bytes | None, os.stat_result | None]:
     try:
-        contents, info = _read_existing_shim(directory, name, record)
-    except PathError as exc:
-        if exc.exit_code is ExitCode.IO_OR_CORRUPT_STATE:
-            raise
-        raise PathError(
-            exc.message, exit_code=ExitCode.CONFLICT_OR_DENIED, code="shim_conflict"
+        contents, info = _read_existing_shim(dir_fd, name, record)
+    except (PathError, InvalidInputError):
+        raise ConflictOrDeniedError(
+            "existing shim file is unmanaged, wrong owner, or unsafe; pass --force to overwrite",
+            code="shim_conflict",
         ) from None
 
     if info is not None and not force and not _owns_shim(record, contents):
@@ -317,6 +340,7 @@ def export_shims(
     if config is not None:
         for profile in sorted(config.profiles.values(), key=lambda item: item.name):
             name = profile.shim_name
+            _reject_protected_shim_name(name)
             if not ID_RE.fullmatch(name):
                 raise InvalidInputError("invalid profile shim name", code="invalid_shim_name")
             if name in RESERVED_DEFAULT_SHIM_NAMES or name in desired:
@@ -327,7 +351,8 @@ def export_shims(
     dir_key = str(directory)
     sheba_bin = resolve_sheba_bin(env)
     scripts = {
-        name: render_shim_script(sheba_bin, *selection) for name, selection in desired.items()
+        name: render_shim_script(sheba_bin, *selection, shim_dir=dir_key)
+        for name, selection in desired.items()
     }
     records = {
         name: ShimRecord(name, host, profile, sha256_bytes(scripts[name]), sheba_bin)
@@ -336,13 +361,28 @@ def export_shims(
 
     state_dir = resolve_state_dir(env)
     _check_state_overlap(directory, records, state_dir)
+    # Reject protected names from older exports before creating the state lock.
+    manifest = load_shim_manifest_readonly(state_dir) or ShimManifest()
     entries: list[ExportEntry] = []
-    pruned: dict[str, os.stat_result] = {}
-    with nullcontext() if dry_run else acquire_state_lock(state_dir):
-        manifest = load_shim_manifest_readonly(state_dir) or ShimManifest()
+    preflight_identities: dict[str, tuple[int, int] | None] = {}
+    pruned: dict[str, tuple[int, int]] = {}
+    with ExitStack() as stack:
+        dir_fd = None
+        # Pin an existing directory before taking the lock so an unsafe path leaves no writes.
+        with suppress(FileNotFoundError):
+            dir_fd = stack.enter_context(open_publish_dir(directory, create=False))
+        if not dry_run:
+            stack.enter_context(acquire_state_lock(state_dir))
+            manifest = load_shim_manifest_readonly(state_dir) or ShimManifest()
         existing = manifest.directories.get(dir_key, {})
+        retired = sorted(existing.keys() - records.keys()) if prune else []
+        _check_state_overlap(directory, retired, state_dir)
+        if dir_fd is None and not dry_run:
+            dir_fd = stack.enter_context(open_publish_dir(directory, create=True))
+
         for name, record in records.items():
-            contents, info = _check_existing_shim(directory, name, existing.get(name), force=force)
+            contents, info = _check_existing_shim(dir_fd, name, existing.get(name), force=force)
+            preflight_identities[name] = _file_identity(info) if info is not None else None
             if info is None:
                 action = "create"
             elif contents == scripts[name] and stat.S_IMODE(info.st_mode) == 0o700:
@@ -359,28 +399,31 @@ def export_shims(
                 }
             )
 
-        retired = sorted(existing.keys() - records.keys()) if prune else []
-        _check_state_overlap(directory, retired, state_dir)
         for name in retired:
-            _, info = _check_existing_shim(directory, name, existing[name], force=force)
+            _, info = _check_existing_shim(dir_fd, name, existing[name], force=force)
             if info is not None:
-                pruned[name] = info
+                pruned[name] = _file_identity(info)
 
         if not dry_run:
+            assert dir_fd is not None
             manifest.directories[dir_key] = records if prune else existing | records
             payload = serialize_shim_manifest(manifest)
 
             ensure_private_dir(state_dir / "v1")
-            if not directory.exists():
-                ensure_private_dir(directory)
             for entry in entries:
                 if entry["action"] != "unchanged":
                     name = entry["name"]
-                    atomic_write_bytes(directory, name, scripts[name], mode=0o700)
-            for name, info in pruned.items():
-                if not unlink_matching_file(
-                    directory, name, expected_dev=info.st_dev, expected_ino=info.st_ino
-                ):
+                    identity = preflight_identities[name]
+                    atomic_write_at(
+                        dir_fd,
+                        name,
+                        scripts[name],
+                        mode=0o700,
+                        allow_existing=force or identity is not None,
+                        expected_identity=None if force else identity,
+                    )
+            for name, identity in pruned.items():
+                if not unlink_at(dir_fd, name, expected_identity=identity):
                     raise ConflictOrDeniedError(
                         "retired shim changed during export", code="shim_conflict"
                     )
@@ -393,26 +436,13 @@ def _shim_loop() -> InvalidInputError:
     return InvalidInputError("shim recursion loop detected", code="shim_loop")
 
 
-def _is_credential_path(path: Path) -> bool:
-    return (
-        path.name.casefold() == "auth.json"
-        or path.suffix.casefold() in {".keyring", ".keychain", ".keychain-db"}
-        or any(part.casefold() in {"sessions", "keychains", "keyrings"} for part in path.parts)
-    )
-
-
 def _shim_directories(
-    env: dict[str, str], machine: MachineConfig | None, manifest: ShimManifest
+    env: dict[str, str], machine: MachineConfig | None, manifest: ShimManifest, shim_dir: str | None
 ) -> set[Path]:
     active = _resolve_bin_dir(env, machine.export_bin_dir if machine is not None else None)
     directories = {active, *(Path(path) for path in manifest.directories)}
-    # Some shells preserve the path of the invoked shim across exec.
-    hint = Path(env.get("_", ""))
-    if hint.is_absolute() and hint.parent not in directories and not _is_credential_path(hint):
-        with suppress(FileNotFoundError, PathError):
-            data, _ = safe_read_bytes(hint.parent, hint.name, max_bytes=4096)
-            if _has_shim_marker(data):
-                directories.add(hint.parent)
+    if shim_dir is not None:
+        directories.add(_resolve_bin_dir(env, shim_dir))
     return directories
 
 
@@ -436,23 +466,34 @@ def _matches_shim_inode(binary_info: os.stat_result, manifest: ShimManifest) -> 
 
 
 def _read_binary_header(binary: Path, info: os.stat_result) -> bytes:
-    # The executable may be a native hardlink. Verify the opened inode before reading.
+    ambiguous = "ambiguous multi-link executable candidate on PATH"
+    if info.st_nlink != 1:
+        raise InvalidInputError(ambiguous, code="shim_loop")
     fd = os.open(binary, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     try:
-        if _file_identity(os.fstat(fd)) != _file_identity(info):
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode) or _file_identity(opened) != _file_identity(info):
             raise HostUnavailableError(
                 "native host binary changed during resolution", code="invalid_host_binary"
             )
+        if opened.st_nlink != 1:
+            raise InvalidInputError(ambiguous, code="shim_loop")
         return os.read(fd, 4096)
     finally:
         os.close(fd)
 
 
 def _resolve_native_binary(
-    host: HostId, binary_name: str, cwd: str, env: dict[str, str], machine: MachineConfig | None
+    host: HostId,
+    binary_name: str,
+    cwd: str,
+    env: dict[str, str],
+    machine: MachineConfig | None,
+    *,
+    shim_dir: str | None = None,
 ) -> str:
     manifest = load_shim_manifest_readonly(resolve_state_dir(env)) or ShimManifest()
-    directories = _shim_directories(env, machine, manifest)
+    directories = _shim_directories(env, machine, manifest, shim_dir)
     host_config = machine.hosts.get(host) if machine is not None else None
     configured = host_config.binary if host_config is not None else None
     if configured is not None:
@@ -470,10 +511,15 @@ def _resolve_native_binary(
     if candidate is None:
         raise HostUnavailableError(missing, code="missing_host_binary")
 
+    reject_protected_path(candidate)
     entry = Path(os.path.abspath(candidate))
     try:
+        info = os.lstat(candidate)
+        # A PATH directory can also be a symlink, so check the resolved path in either case.
         binary = Path(os.path.realpath(candidate, strict=True))
-        info = binary.stat()
+        reject_protected_path(binary)
+        if binary != entry or stat.S_ISLNK(info.st_mode):
+            info = binary.lstat()
         if not stat.S_ISREG(info.st_mode) or not os.access(binary, os.X_OK):
             raise HostUnavailableError(missing, code="missing_host_binary")
     except (OSError, ValueError):
@@ -486,10 +532,6 @@ def _resolve_native_binary(
         raise _shim_loop()
     if _matches_shim_inode(info, manifest):
         raise _shim_loop()
-    if _is_credential_path(entry) or _is_credential_path(binary):
-        raise HostUnavailableError(
-            "native host path points to credential or session storage", code="invalid_host_binary"
-        )
     try:
         if _MARKER_LINE in _read_binary_header(binary, info):
             raise _shim_loop()
@@ -506,31 +548,65 @@ def _probe_env(env: dict[str, str]) -> dict[str, str]:
     }
 
 
-def _require_codex_pin(
-    binary: str, pinned_version: str | None, env: dict[str, str], cwd: str
-) -> None:
-    if pinned_version is not None:
-        expected = pinned_version.encode("ascii")
+def _codex_package_version(binary: str) -> str | None:
+    executable = Path(binary)
+    for directory in executable.parents[:2]:
         try:
-            with tempfile.TemporaryDirectory(
-                prefix="sheba-codex-probe-", dir=env.get("TMPDIR") or None
-            ) as root:
-                result = subprocess.run(
-                    [binary, "--version"],
-                    cwd=cwd,
-                    env=_probe_env(env) | {"HOME": root, "CODEX_HOME": root, "TMPDIR": root},
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    check=False,
-                    timeout=5,
-                )
-            if result.returncode == 0 and result.stdout.strip() in (
-                expected,
-                b"codex-cli " + expected,
-            ):
-                return
-        except (OSError, subprocess.TimeoutExpired):
-            pass
+            data, _ = safe_read_bytes(directory, "package.json")
+            package = json.loads(data, object_pairs_hook=_unique_object)
+        except FileNotFoundError:
+            continue
+        except (PathError, ValueError, RecursionError):
+            return None
+        if not isinstance(package, dict) or package.get("name") not in ("@openai/codex", "codex"):
+            return None
+        entry = package.get("bin")
+        if isinstance(entry, dict):
+            entry = entry.get("codex")
+        relpath = executable.relative_to(directory).as_posix()
+        adjacent_sidecar = directory == executable.parent and "bin" not in package
+        if not adjacent_sidecar and entry not in (relpath, f"./{relpath}"):
+            return None
+        version = package.get("version")
+        return version if isinstance(version, str) else None
+    return None
+
+
+def _require_codex_pin(binary: str, pinned_version: str | None, env: dict[str, str]) -> None:
+    if pinned_version is not None:
+        version = _codex_package_version(binary)
+        if version == pinned_version:
+            return
+        if version is None:
+            expected = pinned_version.encode("ascii")
+            try:
+                with tempfile.TemporaryDirectory(
+                    prefix="sheba-codex-probe-", dir=env.get("TMPDIR") or None
+                ) as root:
+                    result = subprocess.run(
+                        [binary, "--version"],
+                        cwd=root,
+                        env={
+                            "PATH": env.get("PATH", ""),
+                            "HOME": root,
+                            "CODEX_HOME": root,
+                            "XDG_CONFIG_HOME": root,
+                            "XDG_STATE_HOME": root,
+                            "TMPDIR": root,
+                            "LC_ALL": "C",
+                        },
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        check=False,
+                        timeout=5,
+                    )
+                if result.returncode == 0 and result.stdout.strip() in (
+                    expected,
+                    b"codex-cli " + expected,
+                ):
+                    return
+            except (OSError, subprocess.TimeoutExpired):
+                pass
     raise ConflictOrDeniedError(
         "Codex binary version does not have verified standalone isolation",
         code="unsupported_codex_backend",
@@ -557,6 +633,8 @@ def launch_host(
     host_args: list[str],
     env: dict[str, str],
     cwd: str | Path,
+    *,
+    shim_dir: str | None = None,
 ) -> NoReturn:
     """Resolve the final launch context and replace Sheba with the native process."""
     try:
@@ -575,7 +653,7 @@ def launch_host(
     adapter = get_adapter(host)
     machine, _ = load_machine_config(env)
     real_binary = _resolve_native_binary(
-        adapter.host_id, adapter.binary_name, initial_cwd, env, machine
+        adapter.host_id, adapter.binary_name, initial_cwd, env, machine, shim_dir=shim_dir
     )
 
     if len(host_args) == 1 and host_args[0] in _PROBES:
@@ -587,14 +665,11 @@ def launch_host(
             "--oss and --local-provider are disallowed by Sheba policy",
             code="unmanaged_provider_override",
         )
-    if adapter.host_id is HostId.CODEX:
-        if parsed.subcommand_kind == "fail_closed_unverified":
-            raise ConflictOrDeniedError(
-                "Codex backend mode lacks verified isolation and is blocked by Sheba",
-                code="unsupported_codex_backend",
-            )
-        if parsed.subcommand_kind == "requires_no_daemon":
-            _require_codex_pin(real_binary, adapter.capability().pinned_version, env, initial_cwd)
+    if adapter.host_id is HostId.CODEX and parsed.subcommand_kind == "fail_closed_unverified":
+        raise ConflictOrDeniedError(
+            "Codex backend mode lacks verified isolation and is blocked by Sheba",
+            code="unsupported_codex_backend",
+        )
 
     config = _load_worktree_config(parsed.effective_cwd, env)
     resolution = resolve_effective(
@@ -632,4 +707,6 @@ def launch_host(
             "required provider environment variable is missing after sanitization",
             code="missing_env_var",
         )
+    if adapter.host_id is HostId.CODEX and parsed.subcommand_kind == "requires_no_daemon":
+        _require_codex_pin(real_binary, adapter.capability().pinned_version, env)
     _exec_host(list(projection.argv), final_env, projection.effective_cwd)

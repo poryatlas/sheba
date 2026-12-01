@@ -14,7 +14,7 @@ from sheba.config import load_config
 from sheba.git_identity import resolve_worktree_details, resolve_worktree_identity
 from sheba.hosts import get_adapter
 from sheba.policy import grant_clone, resolve_effective, revoke_clone
-from sheba.safeio import atomic_write_bytes, safe_stat
+from sheba.safeio import exclusive_create_bytes
 from sheba.shims import export_shims, inspect_shim_status_readonly, launch_host
 from sheba.state import (
     BaselineEvaluation,
@@ -74,6 +74,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     launch = commands.add_parser("_launch", add_help=False, allow_abbrev=False)
     launch.add_argument("--host", type=HostId, choices=list(HostId), required=True)
     launch.add_argument("--profile", metavar="NAME")
+    launch.add_argument("--shim-dir", metavar="DIR")
     for command in (check, grant):
         command.add_argument("--cwd", "-C", metavar="DIR")
     init.add_argument("--cwd", metavar="DIR")
@@ -86,7 +87,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         end = 1
         while end < len(argv):
             option, equals, _ = argv[end].partition("=")
-            if option not in {"--host", "--profile"}:
+            if option not in {"--host", "--profile", "--shim-dir"}:
                 break
             end += 1 if equals else 2
         args = parser.parse_args(argv[:end])
@@ -164,9 +165,10 @@ def _read_evidence(source: str | None) -> dict[str, Any] | None:
         or not isinstance(trust, str)
         or trust not in VALID_TRUST_STATUSES
         or type(supported) is not bool
+        or (supported and "unmet_reason" in evidence)
         or (
             reason is not None
-            and (supported or not isinstance(reason, str) or reason not in VALID_UNMET_REASONS)
+            and (not isinstance(reason, str) or reason not in VALID_UNMET_REASONS)
         )
     ):
         raise InvalidInputError("invalid evidence fields", code="invalid_evidence")
@@ -282,6 +284,7 @@ def _check(args: argparse.Namespace) -> dict[str, Any]:
     declared = None
     provider = None
     selected_profile = None
+    observation_env = env
     if loaded_config is not None:
         resolution = resolve_effective(
             loaded_config,
@@ -298,10 +301,13 @@ def _check(args: argparse.Namespace) -> dict[str, Any]:
         profile = selected_profile.name if selected_profile is not None else None
         declared = _declared_report(resolution)
         provider = resolution.provider
+        if resolution.instance is not None:
+            instance_var = "PI_CODING_AGENT_DIR" if host is HostId.PI else "CODEX_HOME"
+            observation_env = env | {instance_var: resolution.instance.root_dir}
 
     default_shim_name = f"sheba-{host.value}"
     entry = default_shim_name if args.entry is None else args.entry
-    observation = get_adapter(host).observe_readonly(cwd, env, loaded_config)
+    observation = get_adapter(host).observe_readonly(cwd, observation_env, loaded_config)
     ledger = load_ledger_readonly(resolve_state_dir(env))
     target_relpath = observation.observed_target_relpath
     if target_relpath is None and host is HostId.PI:
@@ -421,10 +427,8 @@ def _init(cwd: str | None) -> dict[str, Any]:
     cwd_real = _resolve_cwd(cwd)
     identity = resolve_worktree_identity(cwd_real)
     root = cwd_real if identity is None else identity.worktree_root
-    status = "preserved"
-    if safe_stat(root, _PROJECT_CONFIG) is None:
-        atomic_write_bytes(root, _PROJECT_CONFIG, b"schema_version = 1\n", mode=0o644)
-        status = "created"
+    created = exclusive_create_bytes(root, _PROJECT_CONFIG, b"schema_version = 1\n", mode=0o644)
+    status = "preserved" if created is None else "created"
     return {"schema_version": 1, "status": status, "path": str(Path(root) / _PROJECT_CONFIG)}
 
 
@@ -465,7 +469,14 @@ def main(argv: list[str] | None = None) -> int:
     try:
         args = _parse_args(arguments)
         if args.command == "_launch":
-            launch_host(args.host, args.profile, args.host_args, _environment(), os.getcwd())
+            launch_host(
+                args.host,
+                args.profile,
+                args.host_args,
+                _environment(),
+                os.getcwd(),
+                shim_dir=args.shim_dir,
+            )
             return int(ExitCode.SUCCESS)
         if args.command == "export-bin":
             report = asdict(

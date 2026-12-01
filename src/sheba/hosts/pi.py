@@ -10,6 +10,7 @@ import stat
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 
+from sheba.config import normalize_origin
 from sheba.hosts.base import (
     HostAdapter,
     LaunchProjection,
@@ -20,7 +21,7 @@ from sheba.hosts.base import (
     ParsedHostArgs,
     validate_host_adapter_capability,
 )
-from sheba.safeio import _directory_fd, safe_read_text
+from sheba.safeio import _directory_fd, is_protected_segment, safe_read_text
 from sheba.types import (
     CapabilityState,
     ConflictOrDeniedError,
@@ -32,8 +33,10 @@ from sheba.types import (
     LoadedConfig,
     PathError,
     PiModelNativeCompat,
+    ProviderRoute,
     SourceLayer,
     TargetPurpose,
+    Visibility,
     WriteTargetAdmission,
 )
 
@@ -123,6 +126,62 @@ def _read_settings(
     return settings, _PROJECT_SETTINGS, info
 
 
+def _check_pi_endpoint_lock(provider: ProviderRoute, agent_dir: str, cwd: str) -> None:
+    # Pi 0.85.1 uses the agent registry even when the project declares a provider.
+    try:
+        for root, path in ((cwd, ".pi/models.json"), (agent_dir, "models.json")):
+            try:
+                config, _ = _read_json_object(root, path)
+            except FileNotFoundError:
+                continue
+            providers = config.get("providers")
+            if not isinstance(providers, dict) or provider.id not in providers:
+                continue
+            route = providers[provider.id]
+            endpoint = route.get("baseUrl") if isinstance(route, dict) else None
+            if (
+                not isinstance(endpoint, str)
+                or normalize_origin(endpoint) not in provider.allowed_origins
+            ):
+                break
+            if path == "models.json":
+                return
+    except (PathError, ValueError, RecursionError, InvalidInputError):
+        pass
+    raise InvalidInputError(
+        "native Pi provider endpoint could not be verified against allowed_origins",
+        code="endpoint_lock_violation",
+    )
+
+
+def _sanitize_native_label(value: object) -> str | None:
+    if value is None:
+        return None
+    if (
+        not isinstance(value, str)
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}", value)
+        or "://" in value
+        or re.match(r"[A-Za-z]:", value)
+        or value.lower().startswith(
+            (
+                "sk-",
+                "ghp_",
+                "gho_",
+                "ghu_",
+                "ghs_",
+                "ghr_",
+                "github_pat_",
+                "akia",
+                "xox",
+                "aiza",
+                "bearer",
+            )
+        )
+    ):
+        return "<redacted>"
+    return value
+
+
 def _observe_binary(binary: str, path: str) -> tuple[str, str | None]:
     executable = shutil.which(binary, path=path)
     if executable is None:
@@ -201,7 +260,8 @@ def _extension_entries(directory: str, *, index_only: bool = False) -> list[str]
     try:
         with _directory_fd(directory) as directory_fd, os.scandir(directory_fd) as entries:
             for entry in entries:
-                if entry.name.startswith(".") or entry.name in {"node_modules", "sessions"}:
+                name = entry.name.lower()
+                if name.startswith(".") or name == "node_modules" or is_protected_segment(name):
                     continue
                 try:
                     info = entry.stat(follow_symlinks=False)
@@ -237,16 +297,27 @@ def _local_path(path: str, cwd: str, home: str) -> str:
 
 
 def _project_extensions(
-    parsed: ParsedHostArgs, resolution: EffectiveResolution, agent_dir: str, home: str
+    parsed: ParsedHostArgs,
+    resolution: EffectiveResolution,
+    loaded_config: LoadedConfig | None,
+    agent_dir: str,
+    home: str,
 ) -> tuple[list[str], tuple[str, ...]]:
     enabled = [plugin for plugin in resolution.plugins_enabled if plugin.host is HostId.PI]
-    disabled = [
+    blocked_refs = {
         plugin.native_ref for plugin in resolution.plugins_disabled if plugin.host is HostId.PI
-    ]
-    if not enabled and not disabled:
+    }
+    if loaded_config is not None:
+        authorized_ids = {plugin.id for plugin in enabled}
+        blocked_refs.update(
+            plugin.native_ref
+            for plugin in loaded_config.plugins.values()
+            if plugin.host is HostId.PI and plugin.id not in authorized_ids
+        )
+    if not enabled and not blocked_refs:
         return [], parsed.passthrough_args
 
-    restrict_discovery = bool(disabled) or any(
+    restrict_discovery = bool(blocked_refs) or any(
         (source := resolution.provenance.get(f"plugin:{plugin.id}")) is not None
         and source.source_layer
         in (SourceLayer.PROJECT, SourceLayer.MACHINE_CLONE, SourceLayer.PROFILE)
@@ -258,10 +329,15 @@ def _project_extensions(
     keep_discovered = restrict_discovery and not any(
         flag in _NO_EXTENSIONS for flag, _, _ in groups
     )
+    available: list[str] = []
     discovered: list[str] = []
-    if keep_discovered or any(ref.startswith("ext:") for ref in (*enabled_refs, *disabled)):
-        discovered = _extension_entries(os.path.join(agent_dir, "extensions"))
-        project_entries = _extension_entries(os.path.join(cwd, ".pi", "extensions"))
+    agent_extensions = os.path.join(agent_dir, "extensions")
+    project_extensions = os.path.join(cwd, ".pi", "extensions")
+    if keep_discovered or any(ref.startswith("ext:") for ref in (*enabled_refs, *blocked_refs)):
+        discovered = _extension_entries(agent_extensions)
+        project_entries = _extension_entries(project_extensions)
+        # A caller can explicitly load a project extension even without native project trust.
+        available = discovered + project_entries
         if project_entries:
             trust_override = next(
                 (
@@ -277,55 +353,102 @@ def _project_extensions(
             ):
                 discovered.extend(project_entries)
 
-    def resolve_ref(ref: str) -> str:
+    def resolve_refs(ref: str, entries: list[str]) -> list[str]:
         if not ref.startswith("ext:"):
-            return ref
+            return [ref]
         name = ref.removeprefix("ext:")
         matches = [
             entry
-            for entry in discovered
+            for entry in entries
             if (path := Path(entry)).stem == name
             or (path.name in _EXTENSION_INDEXES and path.parent.name == name)
         ]
-        if len(matches) > 1:
-            raise ConflictOrDeniedError("Pi extension identifier matches multiple entries")
-        return matches[0] if matches else name
+        return matches or [name]
+
+    def canonical_path(ref: str) -> Path:
+        return Path(os.path.realpath(_local_path(ref, cwd, home)))
 
     indexed = {
-        path.parent: path
-        for entry in discovered
-        if (path := Path(entry)).name in _EXTENSION_INDEXES
+        (path := canonical_path(entry)).parent: path
+        for entry in available
+        if Path(entry).name in _EXTENSION_INDEXES
     }
 
     def path_key(ref: str) -> Path:
-        path = Path(os.path.realpath(_local_path(ref, cwd, home)))
+        path = canonical_path(ref)
         return indexed.get(path, path)
 
-    disabled_paths = {path_key(resolve_ref(ref)) for ref in disabled}
+    blocked_paths = {
+        path_key(entry) for ref in blocked_refs for entry in resolve_refs(ref, available)
+    }
+    # Probe identifier candidates that discovery skips, including hardlinks to managed entries.
+    for ref in blocked_refs:
+        if not ref.startswith("ext:"):
+            continue
+        name = ref.removeprefix("ext:")
+        if not name or name == ".." or Path(name).name != name:
+            continue
+        blocked_paths.update(
+            path_key(os.path.join(directory, name + suffix))
+            for directory in (agent_extensions, project_extensions)
+            for suffix in ("", *_EXTENSION_SUFFIXES, ".mjs")
+        )
+    index_names = (*_EXTENSION_INDEXES, "index.mjs")
+    blocked_paths |= {path.parent for path in blocked_paths if path.name in index_names}
+
+    def extension_stat(path: Path) -> os.stat_result | None:
+        try:
+            return path.stat()
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        except (OSError, ValueError):
+            raise ConflictOrDeniedError("Pi extension identity cannot be verified") from None
+
+    def identities(path: Path) -> Iterator[tuple[int, int]]:
+        info = extension_stat(path)
+        if info is None:
+            return
+        yield info.st_dev, info.st_ino
+        if stat.S_ISDIR(info.st_mode):
+            for name in index_names:
+                if (index_info := extension_stat(path / name)) is not None:
+                    yield index_info.st_dev, index_info.st_ino
+
+    blocked_identities = {identity for path in blocked_paths for identity in identities(path)}
+
+    def _is_blocked_extension(ref: str) -> bool:
+        key = path_key(ref)
+        return (
+            key in blocked_paths
+            or not blocked_paths.isdisjoint(key.parents)
+            or (
+                bool(blocked_identities)
+                and not blocked_identities.isdisjoint(identities(canonical_path(ref)))
+            )
+        )
+
+    if any(_is_blocked_extension(ref) for ref in parsed.caller_extensions):
+        raise ConflictOrDeniedError(
+            "caller extension matches an unauthorized or disabled Sheba plugin",
+            code="unauthorized_plugin_override",
+        )
+
+    seen = {path_key(ref) for ref in parsed.caller_extensions}
     refs = enabled_refs + (discovered if keep_discovered else [])
-    seen: set[Path] = set()
     argv = ["--no-extensions"] if restrict_discovery else []
     passthrough = parsed.passthrough_args
     if restrict_discovery:
-        kept = []
-        for flag, value, raw in groups:
-            if flag in _NO_EXTENSIONS:
-                continue
-            if disabled and flag == "--extension" and value is not None:
-                key = path_key(value)
-                if key not in seen:
-                    seen.add(key)
-                    argv.extend(("-e", value))
-                continue
-            kept.extend(raw)
-        passthrough = tuple(kept)
-    if not disabled:
-        seen.update(path_key(ref) for ref in parsed.caller_extensions)
+        passthrough = tuple(
+            arg for flag, _, raw in groups if flag not in _NO_EXTENSIONS for arg in raw
+        )
 
     for ref in refs:
-        ref = resolve_ref(ref)
+        matches = resolve_refs(ref, discovered)
+        if len(matches) > 1:
+            raise ConflictOrDeniedError("Pi extension identifier matches multiple entries")
+        ref = matches[0]
         key = path_key(ref)
-        if key in seen or key in disabled_paths or any(p in disabled_paths for p in key.parents):
+        if key in seen or _is_blocked_extension(ref):
             continue
         argv.extend(("-e", ref))
         seen.add(key)
@@ -362,29 +485,33 @@ class PiAdapter(HostAdapter):
     def observe_readonly(
         self, cwd: str, env: dict[str, str], loaded_config: LoadedConfig | None
     ) -> NativeObservation:
-        agent_dir = env.get("PI_CODING_AGENT_DIR") or os.path.join(
-            env.get("HOME", ""), ".pi", "agent"
-        )
-        binary = self.binary_name
-        instance_dirs = [agent_dir]
-        if loaded_config is not None:
-            machine = loaded_config.machine_config
-            host = machine.hosts.get(self.host_id) if machine is not None else None
-            if host is not None:
-                binary = host.binary or binary
-                if host.agent_dir:
-                    instance_dirs.append(host.agent_dir)
-                instance_dirs.extend(instance.root_dir for instance in host.instances.values())
-            instance_dirs.extend(
-                instance.root_dir
-                for instance in loaded_config.instances.values()
-                if instance.host is self.host_id
+        machine = loaded_config.machine_config if loaded_config is not None else None
+        host = machine.hosts.get(self.host_id) if machine is not None else None
+        instances = loaded_config.instances.values() if loaded_config is not None else ()
+        agent_dir = env.get("PI_CODING_AGENT_DIR")
+        if (
+            host is not None
+            and host.agent_dir is not None
+            and not any(
+                instance.host is self.host_id and instance.root_dir == agent_dir
+                for instance in instances
             )
+        ):
+            agent_dir = host.agent_dir
+        home = env.get("HOME") or os.path.expanduser("~")
+        agent_dir = _local_path(agent_dir or os.path.join(home, ".pi", "agent"), cwd, home)
+        binary = host.binary if host is not None and host.binary else self.binary_name
+        instance_dirs = [agent_dir]
+        instance_dirs.extend(
+            instance.root_dir
+            for instance in instances
+            if instance.host is self.host_id and instance.visibility is Visibility.PUBLIC
+        )
         affected_instances = []
         for path in instance_dirs:
             if path:
                 try:
-                    affected_instances.append(os.path.realpath(path))
+                    affected_instances.append(os.path.abspath(path))
                 except (OSError, ValueError):
                     continue
 
@@ -403,18 +530,17 @@ class PiAdapter(HostAdapter):
             status = CapabilityState.FAILED
             blockers = ("Invalid Pi settings JSON",)
 
+        # Keep native values for the internal baseline comparison.
         fields = {
             field.pointer: settings[field.pointer[1:]]
             for field in _MANAGED_FIELDS
             if field.pointer[1:] in settings
         }
-        provider = fields.get("/defaultProvider")
-        model = fields.get("/defaultModel")
         binary_status, version = _observe_binary(binary, env.get("PATH", ""))
         trust_verdict, trust_source = _observe_trust(cwd, agent_dir)
         return NativeObservation(
-            provider=provider if isinstance(provider, str) else None,
-            model=model if isinstance(model, str) else None,
+            provider=_sanitize_native_label(fields.get("/defaultProvider")),
+            model=_sanitize_native_label(fields.get("/defaultModel")),
             source=source,
             config_observe_status=status,
             affected_instances=tuple(dict.fromkeys(affected_instances)),
@@ -490,9 +616,18 @@ class PiAdapter(HostAdapter):
         if agent_dir is not None:
             env_updates["PI_CODING_AGENT_DIR"] = agent_dir
 
+        cwd = parsed_args.effective_cwd
+        home = env.get("HOME") or os.path.expanduser("~")
+        effective_agent_dir = _local_path(
+            agent_dir or os.path.join(home, ".pi", "agent"), cwd, home
+        )
+        route = resolution.provider
+        if route is not None and route.allowed_origins:
+            _check_pi_endpoint_lock(route, effective_agent_dir, cwd)
+
         argv = [real_binary]
         model = resolution.model
-        provider = resolution.provider.id if resolution.provider is not None else None
+        provider = route.id if route is not None else None
         model_id = (resolution.remote_model_id or model.id) if model is not None else None
         if loaded_config is None and model_id is None and provider is None:
             provider, model_id = parsed_args.cli_provider, parsed_args.cli_model
@@ -501,13 +636,8 @@ class PiAdapter(HostAdapter):
         if model_id is not None:
             argv.extend(("--model", model_id))
 
-        cwd = parsed_args.effective_cwd
-        home = env.get("HOME") or os.path.expanduser("~")
-        discovery_root = os.path.normpath(
-            _local_path(agent_dir or os.path.join(home, ".pi", "agent"), cwd, home)
-        )
         extension_args, passthrough = _project_extensions(
-            parsed_args, resolution, discovery_root, home
+            parsed_args, resolution, loaded_config, effective_agent_dir, home
         )
         argv.extend(extension_args)
         compat = model.native.get(self.host_id) if model is not None else None

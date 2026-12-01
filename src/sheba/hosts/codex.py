@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import tomllib
+from pathlib import Path
 
+from sheba.config import normalize_origin
 from sheba.hosts.base import (
     HostAdapter,
     LaunchProjection,
@@ -17,7 +20,7 @@ from sheba.hosts.base import (
     ParsedHostArgs,
     validate_host_adapter_capability,
 )
-from sheba.safeio import safe_read_text
+from sheba.safeio import _directory_fd, safe_read_text
 from sheba.types import (
     CapabilityState,
     CodexModelNativeCompat,
@@ -28,11 +31,23 @@ from sheba.types import (
     InvalidInputError,
     LoadedConfig,
     PathError,
+    ProviderRoute,
     Visibility,
 )
 
 _CONFIG_PATH = "config.toml"
 _CONFIG_SOURCE = "CODEX_HOME/config.toml"
+_REUSED_CONFIG_ROOTS = {
+    "model",
+    "model_provider",
+    "model_reasoning_effort",
+    "model_verbosity",
+    "hide_agent_reasoning",
+    "approval_policy",
+    "web_search",
+    "check_for_update_on_startup",
+}
+_ENV_NAME = re.compile(r"\b[A-Z_][A-Z0-9_]*\b")
 _SHORT_VALUE_OPTIONS = {
     "-p": "--profile",
     "-m": "--model",
@@ -84,6 +99,63 @@ _VALUE_OPTIONS = (
 def _read_toml(codex_home: str, relpath: str) -> dict[str, object]:
     text, _ = safe_read_text(codex_home, relpath)
     return tomllib.loads(text)
+
+
+def _check_native_home(codex_home: str) -> None:
+    try:
+        with _directory_fd(codex_home):
+            pass
+    except FileNotFoundError:
+        return
+    except (OSError, PathError, ValueError):
+        raise InvalidInputError(
+            "Codex home cannot be verified safely", code="unsafe_codex_home"
+        ) from None
+
+
+def _read_launch_config(codex_home: str, *, reused: bool) -> dict[str, object]:
+    try:
+        return _read_toml(codex_home, _CONFIG_PATH)
+    except FileNotFoundError:
+        return {}
+    except (PathError, ValueError, RecursionError):
+        if reused:
+            raise ConflictOrDeniedError(
+                "Codex public discovery config could not be verified",
+                code="codex_public_config_unverified",
+            ) from None
+        raise InvalidInputError(
+            "native Codex provider endpoint could not be verified",
+            code="endpoint_lock_violation",
+        ) from None
+
+
+def _sanitize_native_label(value: object) -> str | None:
+    if value is None:
+        return None
+    if (
+        not isinstance(value, str)
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}", value)
+        or "://" in value
+        or re.match(r"[A-Za-z]:", value)
+        or value.lower().startswith(
+            (
+                "sk-",
+                "ghp_",
+                "gho_",
+                "ghu_",
+                "ghs_",
+                "ghr_",
+                "github_pat_",
+                "akia",
+                "xox",
+                "aiza",
+                "bearer",
+            )
+        )
+    ):
+        return "<redacted>"
+    return value
 
 
 def _native_trust_verdict(projects: object, cwd: str) -> str:
@@ -175,8 +247,155 @@ def _check_endpoint_overrides(overrides: dict[str, str], resolution: EffectiveRe
             )
 
 
+def _locked_endpoint_override(config: dict[str, object], provider: ProviderRoute) -> str | None:
+    providers = config.get("model_providers")
+    route = providers.get(provider.id) if isinstance(providers, dict) else None
+    endpoints = []
+    if isinstance(route, dict) and "base_url" in route:
+        endpoints.append(route["base_url"])
+    if provider.id == "openai" and "openai_base_url" in config:
+        endpoints.append(config["openai_base_url"])
+    for endpoint in endpoints:
+        try:
+            if isinstance(endpoint, str) and normalize_origin(endpoint) in provider.allowed_origins:
+                continue
+        except InvalidInputError:
+            pass
+        raise InvalidInputError(
+            "native Codex provider endpoint violates allowed_origins",
+            code="endpoint_lock_violation",
+        )
+
+    if provider.id == "openai" and isinstance(providers, dict) and provider.id in providers:
+        raise InvalidInputError(
+            "native Codex config redefines the built-in OpenAI provider",
+            code="endpoint_lock_violation",
+        )
+    if provider.base_url is None and endpoints:
+        return None
+    try:
+        if (
+            provider.base_url is not None
+            and normalize_origin(provider.base_url) in provider.allowed_origins
+        ):
+            return provider.base_url
+    except InvalidInputError:
+        pass
+    raise InvalidInputError(
+        "cannot establish verified native Codex endpoint origin", code="endpoint_lock_violation"
+    )
+
+
+def _default_codex_home(env: dict[str, str]) -> str:
+    return os.path.join(env.get("HOME") or os.path.expanduser("~"), ".codex")
+
+
+def _directories_overlap(first: str, second: str) -> bool:
+    first_path = Path(os.path.realpath(first))
+    second_path = Path(os.path.realpath(second))
+    if first_path.is_relative_to(second_path) or second_path.is_relative_to(first_path):
+        return True
+    try:
+        return os.path.samefile(first, second)
+    except FileNotFoundError:
+        return False
+
+
+def _check_public_codex_root(
+    codex_home: str, cwd: str, loaded_config: LoadedConfig, env: dict[str, str]
+) -> None:
+    machine = loaded_config.machine_config
+    host = machine.hosts.get(HostId.CODEX) if machine is not None else None
+    private_roots = {
+        instance.root_dir
+        for instance in loaded_config.instances.values()
+        if instance.host is HostId.CODEX and instance.visibility is not Visibility.PUBLIC
+    }
+    private_roots.add(env.get("CODEX_HOME") or _default_codex_home(env))
+    if host is not None and host.codex_home is not None:
+        private_roots.add(host.codex_home)
+    try:
+        overlaps = any(
+            _directories_overlap(codex_home, os.path.join(cwd, root)) for root in private_roots
+        )
+    except (OSError, ValueError):
+        raise ConflictOrDeniedError(
+            "Codex public discovery root could not be verified", code="codex_public_root_unverified"
+        ) from None
+    if overlaps:
+        raise ConflictOrDeniedError(
+            "Codex public discovery root overlaps a private Codex directory",
+            code="codex_public_root_overlap",
+        )
+
+
+def _references_env(value: object, names: set[str]) -> bool:
+    pending = [value]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            pending.extend(value)
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+        elif isinstance(value, str) and any(
+            match.group() in names for match in _ENV_NAME.finditer(value)
+        ):
+            return True
+    return False
+
+
+def _check_public_config(config: dict[str, object], loaded_config: LoadedConfig) -> None:
+    providers = config.get("model_providers")
+    plugins = config.get("plugins")
+    mcp_servers = config.get("mcp_servers")
+    private_mcp_vars = {
+        binding.env_var
+        for binding in loaded_config.mcp_env.values()
+        if binding.visibility is not Visibility.PUBLIC
+    }
+    if (
+        "profile" in config
+        or (
+            isinstance(providers, dict)
+            and any(
+                provider.id in providers
+                for provider in loaded_config.providers.values()
+                if provider.visibility is not Visibility.PUBLIC
+            )
+        )
+        or (
+            isinstance(plugins, dict)
+            and any(
+                plugin.native_ref in plugins
+                for plugin in loaded_config.plugins.values()
+                if plugin.visibility is not Visibility.PUBLIC
+            )
+        )
+        or (
+            private_mcp_vars
+            and isinstance(mcp_servers, dict)
+            and any(_references_env(server, private_mcp_vars) for server in mcp_servers.values())
+        )
+    ):
+        raise ConflictOrDeniedError(
+            "Codex public discovery config contains settings outside public scope",
+            code="codex_public_config_not_public",
+        )
+
+
 def _toml_str(value: str) -> str:
     return json.dumps(value, ensure_ascii=False)
+
+
+def _endpoint_config_override(provider_id: str, endpoint: str) -> str:
+    value = _toml_str(endpoint)
+    if provider_id == "openai":
+        return f"openai_base_url={value}"
+    if "." in provider_id:
+        # Codex splits dotted override keys literally, including within provider IDs.
+        return f"model_providers={{{_toml_str(provider_id)}={{base_url={value}}}}}"
+    return f"model_providers.{provider_id}.base_url={value}"
 
 
 class CodexAdapter(HostAdapter):
@@ -220,9 +439,18 @@ class CodexAdapter(HostAdapter):
         # Even --version may initialize Codex state. Only check executable presence.
         binary_found = shutil.which(binary, path=env.get("PATH", "")) is not None
 
-        codex_home = os.path.realpath(
-            env.get("CODEX_HOME") or os.path.join(env.get("HOME", ""), ".codex")
-        )
+        codex_home = env.get("CODEX_HOME")
+        if (
+            loaded_config is not None
+            and host_config is not None
+            and host_config.codex_home is not None
+            and not any(
+                instance.host is self.host_id and instance.root_dir == codex_home
+                for instance in loaded_config.instances.values()
+            )
+        ):
+            codex_home = host_config.codex_home
+        codex_home = os.path.join(cwd, codex_home or _default_codex_home(env))
         config: dict[str, object] = {}
         source = None
         blockers: tuple[str, ...] = ()
@@ -241,16 +469,14 @@ class CodexAdapter(HostAdapter):
             status = CapabilityState.PASSED
             source = _CONFIG_SOURCE
 
-        provider = config.get("model_provider")
-        model = config.get("model")
         trust_verdict = _native_trust_verdict(config.get("projects"), cwd)
         policy_source = _managed_policy_source(codex_home)
         return NativeObservation(
-            provider=provider if isinstance(provider, str) else None,
-            model=model if isinstance(model, str) else None,
+            provider=_sanitize_native_label(config.get("model_provider")),
+            model=_sanitize_native_label(config.get("model")),
             source=source,
             config_observe_status=status,
-            affected_instances=(codex_home,),
+            affected_instances=(os.path.abspath(codex_home),),
             host_binary_status="unverified" if binary_found else "missing",
             native_trust_verdict=trust_verdict,
             native_trust_source=_CONFIG_SOURCE if trust_verdict != "unverified" else None,
@@ -313,13 +539,8 @@ class CodexAdapter(HostAdapter):
                         )
                     selections["--model" if root == "model" else "model_provider"] = selection
                     continue
-                if root == "plugins":
-                    raise InvalidInputError(
-                        "caller config override cannot modify managed Codex plugins",
-                        code="unmanaged_plugin_override",
-                    )
-                if root in {"model_providers", "openai_base_url"}:
-                    # Validate against the selected provider in the final projection.
+                if root in {"model_providers", "openai_base_url", "plugins"}:
+                    # These overrides are checked according to the subcommand and provider.
                     continue
             elif option in _MANAGED_VALUE_OPTIONS:
                 selections[option] = value
@@ -352,6 +573,13 @@ class CodexAdapter(HostAdapter):
         else:
             kind = self.capability().subcommand_matrix.get(
                 subcommand or "", "fail_closed_unverified"
+            )
+        if kind != "spawned_reused_daemon" and any(
+            _config_root(key) == "plugins" for key in overrides
+        ):
+            raise InvalidInputError(
+                "caller config override cannot modify managed Codex plugins",
+                code="unmanaged_plugin_override",
             )
         return ParsedHostArgs(
             subcommand=subcommand,
@@ -402,6 +630,14 @@ class CodexAdapter(HostAdapter):
         extra_scrub_vars: frozenset[str] = frozenset()
         if reused:
             if any(
+                _config_root(key) not in _REUSED_CONFIG_ROOTS
+                for key in parsed_args.cli_config_overrides
+            ):
+                raise ConflictOrDeniedError(
+                    "caller Codex config override is not permitted on reused app-server",
+                    code="reused_daemon_disallowed_config",
+                )
+            if any(
                 item is not None and item.visibility is not Visibility.PUBLIC
                 for item in (provider, model, instance, *resolution.plugins_enabled)
             ):
@@ -418,6 +654,9 @@ class CodexAdapter(HostAdapter):
                     code="missing_public_codex_home",
                 )
             codex_home = public_instance.root_dir
+            _check_public_codex_root(codex_home, parsed_args.effective_cwd, loaded_config, env)
+            native_config = _read_launch_config(codex_home, reused=True)
+            _check_public_config(native_config, loaded_config)
             extra_scrub_vars = frozenset(
                 item.env_var
                 for item in (*loaded_config.providers.values(), *loaded_config.mcp_env.values())
@@ -433,12 +672,24 @@ class CodexAdapter(HostAdapter):
                 codex_home = host.codex_home
 
         _check_endpoint_overrides(parsed_args.cli_config_overrides, resolution)
+        if not reused:
+            home = codex_home or _default_codex_home(env)
+            native_home = os.path.join(parsed_args.effective_cwd, home)
+            if provider is not None and provider.allowed_origins:
+                native_config = _read_launch_config(native_home, reused=False)
+            else:
+                _check_native_home(native_home)
+        locked_endpoint = None
+        if provider is not None and provider.allowed_origins:
+            locked_endpoint = _locked_endpoint_override(native_config, provider)
 
         argv = [real_binary]
         if standalone and not parsed_args.has_no_daemon:
             argv.append("--no-daemon")
         if provider is not None:
             argv.extend(("-c", f"model_provider={_toml_str(provider.id)}"))
+            if locked_endpoint is not None:
+                argv.extend(("-c", _endpoint_config_override(provider.id, locked_endpoint)))
         if model is not None:
             argv.extend(("-c", f"model={_toml_str(resolution.remote_model_id or model.id)}"))
             compat = model.native.get(self.host_id)

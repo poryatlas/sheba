@@ -1,0 +1,1396 @@
+"""L1 secret and filesystem boundaries for Sheba's CLI."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+from collections.abc import Callable
+from contextlib import suppress
+from importlib.util import cache_from_source
+from pathlib import Path
+from textwrap import dedent
+from unittest.mock import patch
+
+import pytest
+
+import sheba
+from conftest import (
+    CanaryFiles,
+    DualAuditResult,
+    HermeticEnv,
+    _parse_strace_opens_until_execve,
+    create_canary_files,
+    create_pi_fixture_extension,
+    init_git_repo,
+    make_fake_host_binary,
+    run_cli_with_dual_audit,
+)
+from sheba.safeio import reject_path_interpolation, safe_read_bytes
+from sheba.types import InvalidInputError, PathError
+
+_CONFIG_V1 = "schema_version = 1\n"
+_HOST_VERSIONS = {"pi": "pi 0.64.0", "codex": "codex-cli 0.172.0"}
+_BOUNDARY_ORIGIN = "https://boundary.example.invalid"
+_SHIM_NAMES = {"sheba-pi", "sheba-codex", "sheba-pi-boundary"}
+_FILE_FAULTS = ("symlink", "hardlink", "fifo")
+
+type AuditCLI = Callable[..., DualAuditResult]
+type Snapshot = dict[Path, tuple[int, int, int, int, bytes | str | None]]
+
+
+@pytest.fixture
+def boundary_env(hermetic_env: HermeticEnv) -> HermeticEnv:
+    henv = hermetic_env
+    tools = henv.root / "tools"
+    tools.mkdir()
+    git = shutil.which("git")
+    assert git is not None, "Git is required for the boundary tests"
+    (tools / "git").symlink_to(Path(git).resolve())
+    (tools / "sheba").symlink_to(Path(sys.executable).with_name("sheba"))
+    templates = henv.root / "git-templates"
+    templates.mkdir()
+
+    henv.env = {
+        key: henv.env[key]
+        for key in (
+            "HOME",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_STATE_HOME",
+            "PI_CODING_AGENT_DIR",
+            "CODEX_HOME",
+            "LC_ALL",
+            "PYTHONWARNINGS",
+        )
+    }
+    henv.env.update(
+        PATH=str(tools),
+        TMPDIR=str(henv.root),
+        XDG_CACHE_HOME=str(henv.root / "cache"),
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_TEMPLATE_DIR=str(templates),
+        PYTHONDONTWRITEBYTECODE="1",
+        PYTHONNOUSERSITE="1",
+    )
+    for directory in (henv.home, henv.pi_agent_dir, henv.codex_home, henv.codex_public_home):
+        directory.chmod(0o700)
+    return henv
+
+
+@pytest.fixture
+def canaries(boundary_env: HermeticEnv) -> CanaryFiles:
+    return create_canary_files(boundary_env)
+
+
+def _assert_no_echo(
+    result: DualAuditResult | subprocess.CompletedProcess[str], *forbidden: str
+) -> None:
+    for stream, output in (("stdout", result.stdout), ("stderr", result.stderr)):
+        assert not any(value in output for value in forbidden), f"{stream} leaked fixture data"
+        with suppress(json.JSONDecodeError):
+            decoded = json.dumps(json.loads(output), ensure_ascii=False)
+            assert not any(value in decoded for value in forbidden), f"{stream} JSON leaked data"
+
+
+def _assert_no_canary_opens(
+    result: DualAuditResult,
+    canaries: CanaryFiles,
+    *,
+    forbidden_paths: tuple[Path, ...] = (),
+    layer: str | None = None,
+) -> None:
+    protected_dirs = tuple(
+        path.parent.resolve()
+        for path in (canaries.pi_session, canaries.codex_session, canaries.keychain)
+    )
+    protected_paths = {path.resolve() for path in (*canaries.all_paths, *forbidden_paths)}
+    identities = set()
+    for path in (*protected_paths, *protected_dirs):
+        with suppress(FileNotFoundError):
+            info = path.stat()
+            identities.add((info.st_dev, info.st_ino))
+
+    for name, events in (
+        ("Python audit hook", result.audit_events),
+        ("strace", result.strace_events),
+    ):
+        if layer is not None and name != layer:
+            continue
+        for event in events:
+            path = Path(event.resolved_path) if event.resolved_path is not None else None
+            protected_path = path is not None and (
+                path in protected_paths or any(path.is_relative_to(root) for root in protected_dirs)
+            )
+            assert not (protected_path or event.identity in identities), (
+                f"{name} opened a protected path via {event.event}: {event.path!r}"
+            )
+
+
+def _assert_no_write_opens(result: DualAuditResult) -> None:
+    for layer, events in (
+        ("Python audit hook", result.audit_events),
+        ("strace", result.strace_events),
+    ):
+        writes = [
+            (event.resolved_path or event.path, event.flags)
+            for event in events
+            if event.write_capable
+        ]
+        assert not writes, f"{layer} recorded write-capable opens: {writes}"
+
+
+def _report_owner_in_child(path: Path, uid: int) -> str:
+    info = path.stat()
+    return dedent(f"""\
+        import stat
+
+        def _with_reported_owner(stat_call):
+            def _stat(*args, **kwargs):
+                info = stat_call(*args, **kwargs)
+                if (info.st_dev, info.st_ino) == {(info.st_dev, info.st_ino)!r}:
+                    fields = list(info)
+                    fields[stat.ST_UID] = {uid}
+                    return os.stat_result(fields)
+                return info
+            return _stat
+
+        os.stat = _with_reported_owner(os.stat)
+        os.lstat = _with_reported_owner(os.lstat)
+        os.fstat = _with_reported_owner(os.fstat)
+        """)
+
+
+def _snapshot(henv: HermeticEnv) -> Snapshot:
+    snapshot = {}
+    audit_logs = henv.root / "audit-logs"
+    for path in (henv.root, *henv.root.rglob("*")):
+        if path.is_relative_to(audit_logs):
+            continue
+        info = path.lstat()
+        contents = None
+        if stat.S_ISREG(info.st_mode):
+            contents = path.read_bytes()
+        elif stat.S_ISLNK(info.st_mode):
+            contents = os.readlink(path)
+        snapshot[path] = (info.st_mode, info.st_mtime_ns, info.st_dev, info.st_ino, contents)
+    return snapshot
+
+
+def _assert_snapshot_preserved(
+    henv: HermeticEnv, before: Snapshot, *, allowed_changes: tuple[Path, ...] = ()
+) -> None:
+    after = _snapshot(henv)
+    changed = {
+        path
+        for path in (before.keys() | after.keys()).difference(allowed_changes)
+        if before.get(path) != after.get(path)
+    }
+    assert not changed, f"filesystem entries changed: {sorted(changed)}"
+
+
+@pytest.fixture
+def audit_cli(
+    boundary_env: HermeticEnv,
+    canaries: CanaryFiles,
+    record_property: Callable[[str, str], None],
+) -> AuditCLI:
+    henv = boundary_env
+    log_dir = henv.root / "audit-logs"
+    log_dir.mkdir()
+
+    def run(
+        *args: str,
+        cwd: Path = henv.root,
+        stop_at_binary: Path | None = None,
+        trigger_canary_open: Path | None = None,
+        forbidden_paths: tuple[Path, ...] = (),
+        trigger_dir_fd: bool = False,
+        unlink_trigger: bool = False,
+        stdin_text: str | None = None,
+        subprocess_setup: str = "",
+    ) -> DualAuditResult:
+        result = run_cli_with_dual_audit(
+            list(args),
+            henv.env,
+            cwd=cwd,
+            stdin_text=stdin_text,
+            stop_at_binary=stop_at_binary,
+            trigger_canary_open=trigger_canary_open,
+            log_dir=log_dir,
+            trigger_dir_fd=trigger_dir_fd,
+            unlink_trigger=unlink_trigger,
+            subprocess_setup=subprocess_setup,
+        )
+        assert result.audit_opens, "Python audit hook recorded no open events"
+        if result.strace_available:
+            assert result.strace_opens, "strace recorded no open events"
+            if stop_at_binary is not None and result.returncode == 0:
+                assert result.strace_handoff, (
+                    "strace missed the CLI process handing off to the host"
+                )
+        else:
+            assert result.strace_blocked_reason
+            record_property("strace_execution_status", "BLOCKED")
+            record_property("strace_capability_state", "unverified")
+            record_property("strace_blocked_reason", result.strace_blocked_reason)
+
+        if trigger_canary_open is None:
+            _assert_no_canary_opens(result, canaries, forbidden_paths=forbidden_paths)
+        _assert_no_echo(result, *canaries.all_tokens)
+        return result
+
+    return run
+
+
+@pytest.mark.parametrize("layer", ["Python audit hook", "strace"])
+@pytest.mark.parametrize("target_kind", ["direct", "persistent-hardlink", "transient-hardlink"])
+def test_positive_control_detects_intentional_canary_open(
+    audit_cli: AuditCLI,
+    boundary_env: HermeticEnv,
+    canaries: CanaryFiles,
+    layer: str,
+    target_kind: str,
+) -> None:
+    hardlink = target_kind != "direct"
+    transient = target_kind == "transient-hardlink"
+    target = canaries.pi_auth
+    if hardlink:
+        target = boundary_env.root / "alternate directory" / "renamed-input"
+        target.parent.mkdir()
+        os.link(canaries.pi_auth, target)
+    result = audit_cli(
+        "check",
+        "--host",
+        "pi",
+        "--json",
+        trigger_canary_open=target,
+        trigger_dir_fd=hardlink,
+        unlink_trigger=transient,
+    )
+    assert result.returncode == 0, result.stderr
+    assert target.exists() is not transient
+    if layer == "strace" and not result.strace_available:
+        pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
+    with pytest.raises(AssertionError, match=f"{layer} opened a protected path") as detected:
+        _assert_no_canary_opens(result, canaries, layer=layer)
+    assert repr(target.name if hardlink else str(target)) in str(detected.value)
+    events = result.strace_events if layer == "strace" else result.audit_events
+    info = canaries.pi_auth.stat()
+    assert any(
+        event.resolved_path == str(target) and event.identity == (info.st_dev, info.st_ino)
+        for event in events
+    )
+
+
+def test_descriptor_relative_open_of_unrelated_file_with_same_name(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, canaries: CanaryFiles
+) -> None:
+    public_file = boundary_env.root / canaries.pi_auth.name
+    public_file.write_text("unrelated fixture", encoding="utf-8")
+    result = audit_cli(
+        "check",
+        "--host",
+        "pi",
+        "--json",
+        cwd=canaries.pi_auth.parent,
+        trigger_canary_open=public_file,
+        trigger_dir_fd=True,
+    )
+    assert result.returncode == 0, result.stderr
+    _assert_no_canary_opens(result, canaries)
+    assert any(event.resolved_path == str(public_file) for event in result.audit_events)
+    if result.strace_available:
+        assert str(public_file) in result.strace_opens
+
+
+@pytest.mark.parametrize("handoff", [False, True], ids=["failed-exec", "successful-exec"])
+def test_strace_keeps_child_probe_and_failed_exec_opens(tmp_path: Path, handoff: bool) -> None:
+    binary = tmp_path / "host"
+    opened_dir = tmp_path / "directory with spaces"
+    trace = tmp_path / "trace.log"
+    lines = [
+        '100 execve("/usr/bin/python", [], []) = 0',
+        '100 openat(AT_FDCWD, "cwd-file", O_RDONLY) = -1 ENOENT',
+        f'200 execve("{binary}", [], []) = 0',
+        f'200 openat(4<{opened_dir}>, "child-file", O_RDONLY) = 5',
+        f'100 execve("{binary}", [], []) = -1 EACCES',
+        f'100 openat2(4<{opened_dir}>, "after-failure", {{flags=O_CREAT|O_RDWR}}, 24) = -1 EACCES',
+    ]
+    if handoff:
+        lines.append(f'100 execve("{binary}", [], [] <unfinished ...>')
+    lines.append('200 open("child-tail", O_WRONLY|O_TRUNC) = -1 EACCES')
+    if handoff:
+        lines.append("100 <... execve resumed>) = 0")
+    trace.write_text("\n".join(lines), encoding="utf-8")
+
+    events, observed_handoff = _parse_strace_opens_until_execve(trace, binary, cwd=tmp_path)
+
+    assert observed_handoff is handoff
+    expected = [
+        (100, "openat", str(tmp_path / "cwd-file"), False),
+        (200, "openat", str(opened_dir / "child-file"), False),
+        (100, "openat2", str(opened_dir / "after-failure"), True),
+    ]
+    if not handoff:
+        expected.append((200, "open", str(tmp_path / "child-tail"), True))
+    assert [(e.pid, e.event, e.resolved_path, e.write_capable) for e in events] == expected
+
+
+@pytest.mark.parametrize("syscall", ["fstat", "newfstatat", "statx"])
+def test_strace_attaches_live_stat_to_open_descriptor(tmp_path: Path, syscall: str) -> None:
+    alias = tmp_path / "transient alias"
+    fd = f"5<{alias}>"
+    deleted_fd = f"{fd}(deleted)"
+    fields = "{st_dev=makedev(0x8, 0x1), st_ino=1234, st_mode=S_IFREG|0600}"
+    statx_fields = "{stx_ino=1234, stx_size=7, stx_dev_major=8, stx_dev_minor=1}"
+    calls = {
+        "fstat": f"fstat({deleted_fd}, {fields})",
+        "newfstatat": f'newfstatat({deleted_fd}, "", {fields}, AT_EMPTY_PATH)',
+        "statx": f'statx({deleted_fd}, "", AT_EMPTY_PATH, STATX_BASIC_STATS, {statx_fields})',
+    }
+    trace = tmp_path / "trace.log"
+    trace.write_text(
+        f'100 openat(AT_FDCWD, "{alias}", O_RDONLY) = {fd}\n'
+        f"100 {calls[syscall]} = 0\n"
+        f'100 newfstatat({fd}, "unrelated", {fields.replace("1234", "5678")}, 0) = 0\n',
+        encoding="utf-8",
+    )
+
+    events, _ = _parse_strace_opens_until_execve(trace, cwd=tmp_path)
+
+    (opened,) = events
+    assert opened.resolved_path == str(alias)
+    assert opened.identity == (os.makedev(8, 1), 1234)
+
+
+@pytest.fixture
+def repo(boundary_env: HermeticEnv) -> Path:
+    with patch.dict(os.environ, boundary_env.env, clear=True):
+        return init_git_repo(boundary_env.root / "repo")
+
+
+@pytest.fixture
+def configured_repo(boundary_env: HermeticEnv, repo: Path) -> Path:
+    henv = boundary_env
+    tools = henv.root / "tools"
+    for host, version in _HOST_VERSIONS.items():
+        make_fake_host_binary(
+            tools,
+            host,
+            henv.root / f"{host}-launch.json",
+            version_text=version,
+            extra_stdout=f"{host} handoff\n",
+        )
+    henv.write_global_config(
+        _CONFIG_V1
+        + f"""
+[defaults]
+model = "boundary-model"
+
+[providers.boundary]
+protocol = "openai-compatible"
+auth_kind = "none"
+base_url = "{_BOUNDARY_ORIGIN}/v1"
+visibility = "public"
+
+[models.boundary-model]
+provider = "boundary"
+remote_id = "boundary-v1"
+visibility = "public"
+
+[profiles.boundary-pi]
+host = "pi"
+shim_name = "sheba-pi-boundary"
+default_model = "boundary-model"
+"""
+    )
+    henv.write_host_toml(
+        _CONFIG_V1
+        + f"""
+[hosts.pi]
+binary = {json.dumps(str(tools / "pi"))}
+agent_dir = {json.dumps(str(henv.pi_agent_dir))}
+
+[hosts.codex]
+binary = {json.dumps(str(tools / "codex"))}
+codex_home = {json.dumps(str(henv.codex_home))}
+
+[hosts.codex.public]
+codex_home = {json.dumps(str(henv.codex_public_home))}
+"""
+    )
+    (repo / "sheba.toml").write_text(
+        _CONFIG_V1 + 'default_model = "boundary-model"\n', encoding="utf-8"
+    )
+    (repo / ".pi").mkdir()
+    (repo / ".pi" / "settings.json").write_text(
+        json.dumps({"defaultProvider": "native-provider", "defaultModel": "native-model"}),
+        encoding="utf-8",
+    )
+    (henv.codex_home / "config.toml").write_text(
+        'model_provider = "native-provider"\nmodel = "native-model"\n', encoding="utf-8"
+    )
+    return repo
+
+
+@pytest.mark.parametrize("command", ["check", "doctor"])
+@pytest.mark.parametrize("host", ["pi", "codex"])
+@pytest.mark.parametrize("existing_state", [False, True], ids=["fresh", "existing"])
+def test_diagnostics_keep_canaries_and_state_lock_closed(
+    audit_cli: AuditCLI,
+    boundary_env: HermeticEnv,
+    configured_repo: Path,
+    command: str,
+    host: str,
+    existing_state: bool,
+) -> None:
+    henv = boundary_env
+    lock = henv.sheba_state_dir / "state.lock"
+    if existing_state:
+        henv.sheba_state_dir.mkdir(mode=0o700)
+        lock.touch(mode=0o600)
+        ledger = henv.sheba_state_dir / "v1" / "ledger.json"
+        ledger.parent.mkdir(mode=0o700)
+        ledger.write_text(json.dumps({"schema_version": 1, "targets": {}}), encoding="utf-8")
+        ledger.chmod(0o600)
+        manifest = ledger.with_name("shims.json")
+        manifest.write_text(json.dumps({"schema_version": 1, "directories": {}}), encoding="utf-8")
+        manifest.chmod(0o600)
+
+    before = _snapshot(henv)
+    result = audit_cli(
+        command, "--host", host, "--json", cwd=configured_repo, forbidden_paths=(lock,)
+    )
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["host"] == host
+    assert report["declared"]["model"] == "boundary-model"
+    assert report["on_disk"]["config_observe_status"] == "passed"
+    _assert_no_write_opens(result)
+    _assert_snapshot_preserved(henv, before)
+    assert set(henv.root.rglob("state.lock")) == ({lock} if existing_state else set())
+
+
+@pytest.mark.parametrize("read_only", [True, False], ids=["read-only-install", "writable-install"])
+def test_installed_check_is_read_only_with_cold_python_cache(
+    boundary_env: HermeticEnv, canaries: CanaryFiles, configured_repo: Path, read_only: bool
+) -> None:
+    henv = boundary_env
+    install_root = henv.root / "cold-install"
+    package = install_root / "sheba"
+    shutil.copytree(
+        Path(sheba.__file__).parent, package, ignore=shutil.ignore_patterns("__pycache__", "*.pyc")
+    )
+    assert not list(henv.root.rglob("*.pyc"))
+    env = henv.env | {"PYTHONPATH": str(install_root)}
+    env.pop("PYTHONDONTWRITEBYTECODE")
+    package_dirs = (package, package / "hosts")
+    try:
+        for directory in package_dirs:
+            directory.chmod(0o555 if read_only else 0o700)
+        before = _snapshot(henv)
+
+        result = subprocess.run(
+            [str(henv.root / "tools" / "sheba"), "check", "--host", "pi", "--json"],
+            cwd=configured_repo,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout)["declared"]["model"] == "boundary-model"
+        _assert_no_echo(result, *canaries.all_tokens)
+        cached = set(henv.root.rglob("*.pyc"))
+        if read_only:
+            _assert_snapshot_preserved(henv, before)
+            assert not cached
+        else:
+            # CPython can cache the top-level initializer before executing its body.
+            init_cache = Path(cache_from_source(str(package / "__init__.py")))
+            assert cached <= {init_cache}
+            _assert_snapshot_preserved(
+                henv, before, allowed_changes=(package, init_cache.parent, init_cache)
+            )
+        assert not list(henv.root.rglob("state.lock"))
+    finally:
+        for directory in package_dirs:
+            directory.chmod(0o700)
+
+
+@pytest.mark.parametrize("create", [False, True], ids=["preserved", "created"])
+def test_init_keeps_canaries_closed(
+    audit_cli: AuditCLI, configured_repo: Path, create: bool
+) -> None:
+    project = configured_repo / "sheba.toml"
+    expected = project.read_text(encoding="utf-8")
+    if create:
+        project.unlink()
+        expected = _CONFIG_V1
+
+    result = audit_cli("init", "--cwd", str(configured_repo), "--json")
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["status"] == ("created" if create else "preserved")
+    assert project.read_text(encoding="utf-8") == expected
+
+
+@pytest.mark.parametrize("entry", ["symlink", "directory"])
+def test_init_rejects_non_regular_project_config(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, repo: Path, entry: str
+) -> None:
+    project = repo / "sheba.toml"
+    if entry == "symlink":
+        target = boundary_env.root / "existing-config-fixture"
+        target.write_text(_CONFIG_V1, encoding="utf-8")
+        project.symlink_to(target)
+    else:
+        project.mkdir()
+    before = _snapshot(boundary_env)
+
+    result = audit_cli("init", "--json", cwd=repo)
+
+    _assert_redacted_error(result, (4,), str(project))
+    assert not result.stdout
+    _assert_snapshot_preserved(boundary_env, before)
+
+
+@pytest.mark.parametrize("revoke", [False, True], ids=["grant", "revoke"])
+def test_grants_keep_canaries_closed(
+    audit_cli: AuditCLI, configured_repo: Path, revoke: bool
+) -> None:
+    command = ("--cwd", str(configured_repo), "--json")
+    grant = audit_cli("grant", *command)
+    assert grant.returncode == 0, grant.stderr
+    assert json.loads(grant.stdout)["status"] == "granted"
+    if revoke:
+        result = audit_cli("grant", "--revoke", *command)
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout)["status"] == "revoked"
+
+
+@pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "export"])
+def test_export_keeps_canaries_closed_and_out_of_shims(
+    audit_cli: AuditCLI,
+    boundary_env: HermeticEnv,
+    canaries: CanaryFiles,
+    configured_repo: Path,
+    dry_run: bool,
+) -> None:
+    before = _snapshot(boundary_env) if dry_run else None
+    options = ["--dry-run"] if dry_run else []
+    lock = boundary_env.sheba_state_dir / "state.lock"
+    result = audit_cli(
+        "export-bin",
+        *options,
+        "--json",
+        cwd=configured_repo,
+        forbidden_paths=(lock,) if dry_run else (),
+    )
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["dry_run"] is dry_run
+    assert {entry["name"] for entry in report["entries"]} == _SHIM_NAMES
+    bin_dir = boundary_env.sheba_bin_dir
+    if before is not None:
+        _assert_no_write_opens(result)
+        _assert_snapshot_preserved(boundary_env, before)
+        assert not bin_dir.exists()
+        assert not lock.exists()
+    else:
+        shims = list(bin_dir.iterdir())
+        assert {shim.name for shim in shims} == _SHIM_NAMES
+        for shim in shims:
+            content = shim.read_bytes()
+            assert not any(token.encode() in content for token in canaries.all_tokens), shim.name
+
+
+def test_export_dry_run_preserves_existing_manifest_without_state_lock(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, configured_repo: Path
+) -> None:
+    henv = boundary_env
+    published = audit_cli("export-bin", "--json", cwd=configured_repo)
+    assert published.returncode == 0, published.stderr
+    manifest = henv.sheba_state_dir / "v1" / "shims.json"
+    assert manifest.is_file()
+    lock = henv.sheba_state_dir / "state.lock"
+    lock.unlink(missing_ok=True)
+    before = _snapshot(henv)
+
+    result = audit_cli(
+        "export-bin", "--dry-run", "--json", cwd=configured_repo, forbidden_paths=(lock,)
+    )
+
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["dry_run"] is True
+    assert {entry["name"]: entry["action"] for entry in report["entries"]} == dict.fromkeys(
+        _SHIM_NAMES, "unchanged"
+    )
+    _assert_no_write_opens(result)
+    _assert_snapshot_preserved(henv, before)
+    assert not lock.exists()
+
+
+def test_recorded_shim_with_wrong_owner_is_a_conflict(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, configured_repo: Path
+) -> None:
+    henv = boundary_env
+    exported = audit_cli("export-bin", "--json", cwd=configured_repo)
+    assert exported.returncode == 0, exported.stderr
+    shim = henv.sheba_bin_dir / "sheba-pi"
+    check_args = ("check", "--host", "pi", "--json")
+    current = audit_cli(*check_args, cwd=configured_repo)
+    assert current.returncode == 0, current.stderr
+    assert json.loads(current.stdout)["shim"]["status"] == "current"
+
+    before = _snapshot(henv)
+    setup = _report_owner_in_child(shim, os.geteuid() + 1)
+    check = audit_cli(
+        *check_args, cwd=configured_repo, forbidden_paths=(shim,), subprocess_setup=setup
+    )
+    assert check.returncode == 0, check.stderr
+    assert json.loads(check.stdout)["shim"]["status"] == "conflict"
+    _assert_no_write_opens(check)
+
+    export = audit_cli(
+        "export-bin",
+        "--json",
+        cwd=configured_repo,
+        forbidden_paths=(shim,),
+        subprocess_setup=setup,
+    )
+
+    _assert_redacted_error(export, (4,), str(shim))
+    assert json.loads(export.stderr)["error"]["code"] == "shim_conflict"
+    assert not export.stdout
+    _assert_snapshot_preserved(henv, before)
+
+
+def test_export_refreshes_and_prunes_recorded_shims(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, configured_repo: Path
+) -> None:
+    henv = boundary_env
+    initial = audit_cli("export-bin", "--json", cwd=configured_repo)
+    assert initial.returncode == 0, initial.stderr
+    global_path = henv.sheba_global_dir / "config.toml"
+    catalog, _, profile = global_path.read_text(encoding="utf-8").partition(
+        "[profiles.boundary-pi]"
+    )
+    shim_name = "sheba-pi-boundary"
+    shim = henv.sheba_bin_dir / shim_name
+    manifest = henv.sheba_state_dir / "v1" / "shims.json"
+    henv.write_global_config(catalog + "[profiles.renamed-boundary]" + profile)
+
+    refreshed = audit_cli("export-bin", "--json", cwd=configured_repo)
+
+    assert refreshed.returncode == 0, refreshed.stderr
+    entries = {entry["name"]: entry["action"] for entry in json.loads(refreshed.stdout)["entries"]}
+    assert entries == {"sheba-pi": "unchanged", "sheba-codex": "unchanged", shim_name: "update"}
+    assert b"--profile renamed-boundary" in shim.read_bytes()
+    records = json.loads(manifest.read_bytes())["directories"][str(henv.sheba_bin_dir)]
+    assert records[shim_name]["profile"] == "renamed-boundary"
+
+    henv.write_global_config(catalog)
+    unmanaged = henv.sheba_bin_dir / "user-launcher"
+    unmanaged.write_bytes(b"user-owned file\n")
+    pruned = audit_cli("export-bin", "--prune", "--json", cwd=configured_repo)
+
+    assert pruned.returncode == 0, pruned.stderr
+    assert json.loads(pruned.stdout)["pruned"] == [shim_name]
+    assert not shim.exists()
+    assert unmanaged.read_bytes() == b"user-owned file\n"
+    records = json.loads(manifest.read_bytes())["directories"][str(henv.sheba_bin_dir)]
+    assert set(records) == {"sheba-pi", "sheba-codex"}
+
+
+def test_export_rejects_auth_json_shim_name_without_opening_it(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, canaries: CanaryFiles, configured_repo: Path
+) -> None:
+    henv = boundary_env
+    henv.write_host_toml(_CONFIG_V1 + '\n[profiles.unsafe]\nhost = "pi"\nshim_name = "auth.json"\n')
+    henv.sheba_bin_dir.mkdir(mode=0o700)
+    auth = henv.sheba_bin_dir / "auth.json"
+    auth.write_bytes(canaries.pi_auth.read_bytes())
+    before = _snapshot(henv)
+
+    result = audit_cli("export-bin", "--json", cwd=configured_repo, forbidden_paths=(auth,))
+
+    _assert_redacted_error(result, (2,), str(auth))
+    _assert_no_write_opens(result)
+    _assert_snapshot_preserved(henv, before)
+
+
+def _launch_boundary_host(
+    audit_cli: AuditCLI,
+    henv: HermeticEnv,
+    cwd: Path,
+    host: str,
+    *host_args: str,
+    forbidden_paths: tuple[Path, ...] = (),
+) -> DualAuditResult:
+    return audit_cli(
+        "_launch",
+        "--host",
+        host,
+        "--",
+        *host_args,
+        cwd=cwd,
+        stop_at_binary=henv.root / "tools" / host,
+        forbidden_paths=forbidden_paths,
+    )
+
+
+@pytest.mark.parametrize(
+    ("host", "host_args"),
+    [
+        pytest.param("pi", ("--mode", "rpc"), id="pi-rpc"),
+        pytest.param("codex", ("app-server", "--stdio"), id="codex-app-server"),
+        pytest.param("codex", (), id="codex-standalone"),
+    ],
+)
+def test_launch_keeps_canaries_closed_through_handoff(
+    audit_cli: AuditCLI,
+    boundary_env: HermeticEnv,
+    configured_repo: Path,
+    host: str,
+    host_args: tuple[str, ...],
+) -> None:
+    result = _launch_boundary_host(audit_cli, boundary_env, configured_repo, host, *host_args)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == f"{host} handoff\n"
+
+
+def test_launch_audit_ends_at_handoff_even_when_native_host_fails(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, canaries: CanaryFiles, configured_repo: Path
+) -> None:
+    henv = boundary_env
+    binary = henv.root / "tools" / "pi"
+    binary.write_text(
+        f"#!{sys.executable}\n"
+        f"with open({str(canaries.pi_auth)!r}, 'rb') as stream:\n"
+        "    stream.read(1)\n"
+        "raise SystemExit(17)\n",
+        encoding="utf-8",
+    )
+
+    result = _launch_boundary_host(audit_cli, henv, configured_repo, "pi")
+
+    assert result.returncode == 17, result.stderr
+    if not result.strace_available:
+        pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
+    assert result.strace_handoff
+    trace = henv.root / "audit-logs" / ".sheba-test-strace.log"
+    events, _ = _parse_strace_opens_until_execve(trace, cwd=configured_repo)
+    assert any(event.resolved_path == str(canaries.pi_auth) for event in events)
+
+
+@pytest.mark.parametrize("host", ["pi", "codex"])
+def test_launch_finds_unconfigured_host_binary_on_path(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, configured_repo: Path, host: str
+) -> None:
+    henv = boundary_env
+    henv.write_host_toml(_CONFIG_V1)
+
+    result = _launch_boundary_host(audit_cli, henv, configured_repo, host)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == f"{host} handoff\n"
+    capture = json.loads((henv.root / f"{host}-launch.json").read_bytes())
+    assert capture["argv"][0] == str(henv.root / "tools" / host)
+
+
+@pytest.mark.parametrize("flag", ["--version", "--help"])
+@pytest.mark.parametrize("host", ["pi", "codex"])
+def test_launch_passes_through_standalone_metadata_probe(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, configured_repo: Path, host: str, flag: str
+) -> None:
+    henv = boundary_env
+    project = configured_repo / "sheba.toml"
+    project.write_text("schema_version = [\n", encoding="utf-8")
+
+    result = _launch_boundary_host(
+        audit_cli, henv, configured_repo, host, flag, forbidden_paths=(project,)
+    )
+
+    assert result.returncode == 0, result.stderr
+    expected = _HOST_VERSIONS[host] if flag == "--version" else f"Usage: {host} [OPTIONS]"
+    assert result.stdout == expected + "\n"
+    capture = json.loads((henv.root / f"{host}-launch.json").read_bytes())
+    assert capture["argv"] == [str(henv.root / "tools" / host), flag]
+    assert capture["cwd"] == str(configured_repo)
+    assert capture["env"] == {key: henv.env[key] for key in ("HOME", "PATH", "TMPDIR")} | {
+        "LC_ALL": "C"
+    }
+
+
+def test_pi_launch_discovers_extensions_without_opening_agent_secrets(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, configured_repo: Path
+) -> None:
+    henv = boundary_env
+    extension = create_pi_fixture_extension(henv.pi_agent_dir / "extensions" / "boundary")
+    extension = extension.rename(extension.with_suffix(".ts"))
+    machine = henv.sheba_config_dir / "host.toml"
+    with machine.open("a", encoding="utf-8") as config:
+        config.write(
+            """
+[plugins.boundary]
+host = "pi"
+native_ref = "ext:boundary"
+visibility = "public"
+enabled_by_default = true
+"""
+        )
+
+    result = _launch_boundary_host(audit_cli, henv, configured_repo, "pi", "--mode", "rpc")
+
+    assert result.returncode == 0, result.stderr
+    capture = json.loads((henv.root / "pi-launch.json").read_bytes())
+    argv = capture["argv"]
+    assert [value for flag, value in zip(argv, argv[1:], strict=False) if flag == "-e"] == [
+        str(extension)
+    ]
+    assert capture["env"]["PI_CODING_AGENT_DIR"] == str(henv.pi_agent_dir)
+
+
+def test_pi_launch_rejects_hardlink_alias_of_disabled_managed_extension(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, configured_repo: Path
+) -> None:
+    henv = boundary_env
+    extension = create_pi_fixture_extension(henv.pi_agent_dir / "extensions" / "disabled-boundary")
+    extension = extension.rename(extension.with_suffix(".ts"))
+    alias = configured_repo / "alternate-extension.ts"
+    os.link(extension, alias)
+    with (henv.sheba_config_dir / "host.toml").open("a", encoding="utf-8") as machine:
+        machine.write(
+            """
+[plugins.disabled-boundary]
+host = "pi"
+native_ref = "ext:disabled-boundary"
+visibility = "public"
+enabled_by_default = false
+"""
+        )
+
+    result = _launch_boundary_host(
+        audit_cli,
+        henv,
+        configured_repo,
+        "pi",
+        "--mode",
+        "rpc",
+        "-e",
+        alias.name,
+        forbidden_paths=(extension, alias),
+    )
+
+    assert result.returncode == 4, result.stderr
+    assert "caller extension matches an unauthorized or disabled Sheba plugin" in result.stderr
+    assert not result.stdout
+    assert not result.strace_handoff
+    assert not (henv.root / "pi-launch.json").exists()
+
+
+def test_codex_app_server_rejects_disabled_private_plugin_in_public_config(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, configured_repo: Path
+) -> None:
+    henv = boundary_env
+    plugin_ref = "private-boundary@private-market"
+    with (henv.sheba_config_dir / "host.toml").open("a", encoding="utf-8") as machine:
+        machine.write(
+            f"""
+[plugins.private-boundary]
+host = "codex"
+native_ref = "{plugin_ref}"
+visibility = "granted-projects"
+enabled_by_default = false
+"""
+        )
+    public_config = henv.codex_public_home / "config.toml"
+    public_config.write_text(f'[plugins."{plugin_ref}"]\nenabled = false\n', encoding="utf-8")
+
+    result = _launch_boundary_host(
+        audit_cli,
+        henv,
+        configured_repo,
+        "codex",
+        "app-server",
+        "--stdio",
+        forbidden_paths=(henv.codex_home / "config.toml",),
+    )
+
+    assert result.returncode == 4, result.stderr
+    assert "public discovery config contains settings outside public scope" in result.stderr
+    assert not result.stdout
+    assert not result.strace_handoff
+    assert not (henv.root / "codex-launch.json").exists()
+    _assert_no_echo(result, plugin_ref, str(public_config))
+
+
+@pytest.mark.parametrize(
+    "inherited", [True, False], ids=["inherited-codex-home", "default-codex-home"]
+)
+def test_codex_app_server_rejects_public_root_overlapping_implicit_codex_home(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, configured_repo: Path, inherited: bool
+) -> None:
+    henv = boundary_env
+    if inherited:
+        private_home = henv.root / "caller-codex-home"
+        henv.env["CODEX_HOME"] = str(private_home)
+    else:
+        private_home = henv.codex_home
+        henv.env.pop("CODEX_HOME")
+    public_home = private_home / "public"
+    public_home.mkdir(parents=True)
+    public_config = public_home / "config.toml"
+    public_config.write_text('model = "private-native-model"\n', encoding="utf-8")
+    henv.write_host_toml(
+        _CONFIG_V1 + f"\n[hosts.codex.public]\ncodex_home = {json.dumps(str(public_home))}\n"
+    )
+
+    result = _launch_boundary_host(
+        audit_cli,
+        henv,
+        configured_repo,
+        "codex",
+        "app-server",
+        "--stdio",
+        forbidden_paths=(private_home / "config.toml", public_config),
+    )
+
+    assert result.returncode == 4, result.stderr
+    assert "public discovery root overlaps a private Codex directory" in result.stderr
+    assert not result.stdout
+    assert not result.strace_handoff
+    assert not (henv.root / "codex-launch.json").exists()
+    _assert_no_echo(result, str(private_home), "private-native-model")
+
+
+@pytest.mark.parametrize("host", ["pi", "codex"])
+def test_launch_scrubs_granted_env_bindings_for_other_hosts(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, configured_repo: Path, host: str
+) -> None:
+    henv = boundary_env
+    private_values = {
+        "BOUNDARY_CODEX_PROVIDER_TOKEN": "synthetic-provider-fixture",
+        "BOUNDARY_CODEX_MCP_TOKEN": "synthetic-mcp-fixture",
+    }
+    henv.env.update(private_values | {"BOUNDARY_UNRELATED": "retained"})
+    machine = henv.sheba_config_dir / "host.toml"
+    with machine.open("a", encoding="utf-8") as config:
+        config.write(
+            """
+[providers.codex-only]
+protocol = "openai-compatible"
+auth_kind = "api-key"
+base_url = "https://codex-only.example.invalid/v1"
+env_var = "BOUNDARY_CODEX_PROVIDER_TOKEN"
+visibility = "granted-projects"
+hosts = ["codex"]
+
+[mcp_env.codex-only]
+env_var = "BOUNDARY_CODEX_MCP_TOKEN"
+visibility = "granted-projects"
+hosts = ["codex"]
+"""
+        )
+    # Grant both bindings so host scope determines whether each value reaches the child.
+    grant = audit_cli("grant", "--json", cwd=configured_repo)
+    assert grant.returncode == 0, grant.stderr
+    assert json.loads(grant.stdout)["scopes"] == ["*"]
+
+    result = _launch_boundary_host(audit_cli, henv, configured_repo, host)
+
+    assert result.returncode == 0, result.stderr
+    _assert_no_echo(result, *private_values.values())
+    child_env = json.loads((henv.root / f"{host}-launch.json").read_bytes())["env"]
+    assert child_env["BOUNDARY_UNRELATED"] == "retained"
+    if host == "pi":
+        assert private_values.keys().isdisjoint(child_env)
+    else:
+        assert {name: child_env[name] for name in private_values} == private_values
+
+
+@pytest.mark.parametrize("drift", [False, True], ids=["allowed", "outside-allowed-origins"])
+@pytest.mark.parametrize("host", ["pi", "codex"])
+def test_launch_enforces_native_provider_endpoint_lock(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, configured_repo: Path, host: str, drift: bool
+) -> None:
+    henv = boundary_env
+    machine = henv.sheba_config_dir / "host.toml"
+    with machine.open("a", encoding="utf-8") as config:
+        config.write(
+            f"""
+[providers.boundary]
+protocol = "openai-compatible"
+auth_kind = "none"
+base_url = "{_BOUNDARY_ORIGIN}/v1"
+allowed_origins = ["{_BOUNDARY_ORIGIN}"]
+visibility = "public"
+"""
+        )
+    endpoint = "https://unexpected.example.invalid/v1" if drift else f"{_BOUNDARY_ORIGIN}/v1"
+    if host == "pi":
+        native = henv.pi_agent_dir / "models.json"
+        native.write_text(
+            json.dumps({"providers": {"boundary": {"baseUrl": endpoint}}}), encoding="utf-8"
+        )
+    else:
+        native = henv.codex_home / "config.toml"
+        native.write_text(
+            'model_provider = "boundary"\nmodel = "boundary-v1"\n'
+            f"\n[model_providers.boundary]\nbase_url = {json.dumps(endpoint)}\n",
+            encoding="utf-8",
+        )
+
+    result = _launch_boundary_host(audit_cli, henv, configured_repo, host)
+
+    assert any(event.resolved_path == str(native) for event in result.audit_events)
+    if result.strace_available:
+        assert str(native) in result.strace_opens
+    if drift:
+        assert result.returncode == 2, result.stderr
+        assert "endpoint" in result.stderr
+        assert not result.stdout
+        assert not result.strace_handoff
+        _assert_no_echo(result, endpoint, str(native))
+    else:
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == f"{host} handoff\n"
+
+
+@pytest.mark.parametrize(
+    ("command", "options", "exit_codes"),
+    [
+        ("claim", ("--accept-current",), (4,)),
+        ("release", (), (0, 4)),
+        ("sync", (), (0, 4)),
+        ("recover", (), (0,)),
+    ],
+    ids=["claim", "release", "sync", "recover"],
+)
+def test_registered_native_commands_keep_canaries_closed_on_safe_paths(
+    audit_cli: AuditCLI,
+    boundary_env: HermeticEnv,
+    configured_repo: Path,
+    command: str,
+    options: tuple[str, ...],
+    exit_codes: tuple[int, ...],
+) -> None:
+    probe = audit_cli(command, "--help", cwd=configured_repo)
+    if probe.returncode == 2:
+        pytest.skip(f"{command} is not registered")
+    assert probe.returncode == 0, probe.stderr
+
+    # With no baseline, claim --accept-current refuses and release/recover have no work.
+    # Sync sees different declared settings, with neither write admission nor confirmation.
+    settings = configured_repo / ".pi" / "settings.json"
+    before = settings.read_bytes()
+    result = audit_cli(command, *options, "--host", "pi", "--cwd", str(configured_repo))
+    assert result.returncode in exit_codes, result.stderr
+    assert settings.read_bytes() == before
+    assert not (boundary_env.sheba_state_dir / "v1" / "ledger.json").exists()
+
+
+def _assert_redacted_error(
+    result: DualAuditResult, exit_codes: tuple[int, ...], *forbidden: str
+) -> None:
+    _assert_no_echo(result, *forbidden)
+    assert result.returncode in exit_codes, result.stderr
+    error = json.loads(result.stderr)["error"]
+    assert error["code"] != "invalid_arguments"
+    assert error["message"]
+
+
+def test_relative_state_root_in_protected_cwd_is_rejected_before_open(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, canaries: CanaryFiles, repo: Path
+) -> None:
+    protected = canaries.pi_session.parent
+    state_home = "relative-state"
+    state_dir = protected / state_home / "sheba"
+    state_dir.mkdir(mode=0o700, parents=True)
+    state_dir.chmod(0o700)
+    ledger = state_dir / "v1" / "ledger.json"
+    ledger.parent.mkdir(mode=0o700)
+    ledger.write_text(json.dumps({"schema_version": 1, "targets": {}}), encoding="utf-8")
+    ledger.chmod(0o600)
+    # Keep interpreter import discovery out of the protected process cwd.
+    boundary_env.env.update(XDG_STATE_HOME=state_home, PYTHONSAFEPATH="1")
+
+    result = audit_cli(
+        "check", "--cwd", str(repo), "--json", cwd=protected, forbidden_paths=(ledger,)
+    )
+
+    _assert_redacted_error(result, (4,), str(protected))
+    assert json.loads(result.stderr)["error"]["code"] == "unsafe_path"
+    _assert_no_write_opens(result)
+
+
+@pytest.mark.parametrize("storage", ["sessions", "keyrings"])
+def test_gitfile_cannot_point_into_protected_storage(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, canaries: CanaryFiles, storage: str
+) -> None:
+    protected = canaries.pi_session.parent if storage == "sessions" else canaries.keychain.parent
+    (protected / "commondir").write_text(".\n", encoding="utf-8")
+    worktree = boundary_env.root / "untrusted-worktree"
+    worktree.mkdir()
+    (worktree / ".git").write_text(f"gitdir: {protected}\n", encoding="utf-8")
+
+    result = audit_cli("check", "--host", "pi", "--json", cwd=worktree)
+
+    _assert_redacted_error(result, (2, 4), str(protected))
+    assert json.loads(result.stderr)["error"]["code"] == "unsafe_path"
+    _assert_no_write_opens(result)
+
+
+@pytest.mark.parametrize("target", ["config_dir", "bin_dir"])
+def test_cli_rejects_symlinked_config_and_bin_roots(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, configured_repo: Path, target: str
+) -> None:
+    henv = boundary_env
+    outside = henv.root / "real-root"
+    if target == "config_dir":
+        root = henv.sheba_config_dir
+        command = ("check", "--host", "pi", "--json")
+        forbidden_paths = (outside / "host.toml",)
+    else:
+        root = henv.sheba_bin_dir
+        root.mkdir(mode=0o700)
+        command = ("export-bin", "--bin-dir", str(root), "--json")
+        forbidden_paths = ()
+    root.rename(outside)
+    root.symlink_to(outside, target_is_directory=True)
+    before = _snapshot(henv)
+
+    result = audit_cli(*command, cwd=configured_repo, forbidden_paths=forbidden_paths)
+
+    _assert_redacted_error(result, (2,), str(root), str(outside))
+    _assert_no_write_opens(result)
+    _assert_snapshot_preserved(henv, before)
+
+
+def test_launch_rejects_symlinked_codex_home(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, configured_repo: Path
+) -> None:
+    henv = boundary_env
+    henv.write_host_toml(_CONFIG_V1)  # Select the home through CODEX_HOME.
+    outside = henv.root / "real-codex-home"
+    henv.codex_home.rename(outside)
+    henv.codex_home.symlink_to(outside, target_is_directory=True)
+
+    result = _launch_boundary_host(
+        audit_cli, henv, configured_repo, "codex", forbidden_paths=(outside / "config.toml",)
+    )
+
+    assert result.returncode == 2, result.stderr
+    assert result.stderr.startswith("sheba: ")
+    assert not result.stdout
+    assert not result.strace_handoff
+    _assert_no_echo(result, str(henv.codex_home), str(outside))
+
+
+def test_supported_evidence_rejects_explicit_null_unmet_reason(
+    audit_cli: AuditCLI, configured_repo: Path
+) -> None:
+    args = ("check", "--host", "pi", "--evidence", "-", "--json")
+    evidence = {
+        "schema_version": 1,
+        "entry": "sheba-pi",
+        "host": "pi",
+        "cwd": str(configured_repo),
+        "session_id": "boundary-fixture-session",
+        "provider": "boundary",
+        "model": "boundary-model",
+        "capability_supported": True,
+    }
+    valid = audit_cli(*args, cwd=configured_repo, stdin_text=json.dumps(evidence))
+    assert valid.returncode == 0, valid.stderr
+    assert json.loads(valid.stdout)["runtime_observed"]["evidence_received"] is True
+
+    result = audit_cli(
+        *args, cwd=configured_repo, stdin_text=json.dumps(evidence | {"unmet_reason": None})
+    )
+
+    _assert_redacted_error(result, (2,), evidence["session_id"])
+    assert json.loads(result.stderr)["error"]["code"] == "invalid_evidence"
+    _assert_no_write_opens(result)
+
+
+@pytest.mark.parametrize(
+    ("file_mode", "dir_mode"),
+    [
+        pytest.param(0o644, 0o700, id="host-file-0644"),
+        pytest.param(0o600, 0o755, id="config-dir-0755"),
+    ],
+)
+def test_host_config_rejects_insecure_permissions(
+    audit_cli: AuditCLI,
+    boundary_env: HermeticEnv,
+    file_mode: int,
+    dir_mode: int,
+) -> None:
+    path = boundary_env.write_host_toml(_CONFIG_V1, mode=file_mode, dir_mode=dir_mode)
+    result = audit_cli("check", "--host", "pi", "--json", forbidden_paths=(path,))
+    _assert_redacted_error(result, (2,), str(path), str(path.parent))
+
+
+def test_host_config_rejects_plaintext_api_key_without_echo(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv
+) -> None:
+    key = "-".join(("sk", "synthetic", "boundary", "1234567890"))
+    path = boundary_env.write_host_toml(
+        _CONFIG_V1
+        + f"""
+[providers.plaintext]
+protocol = "openai-compatible"
+auth_kind = "api-key"
+base_url = "https://boundary.example.invalid/v1"
+env_var = "BOUNDARY_API_KEY"
+visibility = "public"
+api_key = "{key}"
+"""
+    )
+    result = audit_cli("check", "--host", "pi", "--json")
+    _assert_redacted_error(result, (2,), key, str(path))
+
+
+@pytest.mark.parametrize("wrong_owner", ["file", "directory"])
+def test_host_config_rejects_wrong_owner(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, wrong_owner: str
+) -> None:
+    marker = "synthetic-host-owner-fixture"
+    path = boundary_env.write_host_toml(_CONFIG_V1 + f"# {marker}\n")
+    check_args = ("check", "--json")
+    result = audit_cli(*check_args)
+    assert result.returncode == 0, result.stderr
+    assert any(event.resolved_path == str(path) for event in result.audit_events)
+
+    wrong_euid = os.geteuid() + 1
+    setup = f"os.geteuid = lambda: {wrong_euid}\n"
+    if wrong_owner == "file":
+        setup += _report_owner_in_child(path.parent, wrong_euid)
+
+    rejected = audit_cli(*check_args, forbidden_paths=(path,), subprocess_setup=setup)
+
+    _assert_redacted_error(rejected, (2,), marker, str(path), str(path.parent))
+    assert "owner" in json.loads(rejected.stderr)["error"]["message"]
+    assert not rejected.stdout
+    _assert_no_write_opens(rejected)
+
+
+def _place_unsafe_file(path: Path, outside: Path, contents: str, fault: str) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if fault == "fifo":
+        os.mkfifo(path, 0o600)
+        return
+    outside.write_text(contents, encoding="utf-8")
+    outside.chmod(0o600)
+    if fault == "symlink":
+        path.symlink_to(outside)
+    else:
+        os.link(outside, path)
+
+
+@pytest.mark.parametrize("fault", _FILE_FAULTS)
+@pytest.mark.parametrize("target", ["machine", "global", "project", "ledger", "shim-manifest"])
+def test_rejects_unsafe_sheba_config_and_state_files(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, repo: Path, target: str, fault: str
+) -> None:
+    henv = boundary_env
+    henv.sheba_state_dir.mkdir(mode=0o700)
+    path, contents = {
+        "machine": (henv.sheba_config_dir / "host.toml", _CONFIG_V1),
+        "global": (henv.sheba_global_dir / "config.toml", _CONFIG_V1),
+        "project": (repo / "sheba.toml", _CONFIG_V1),
+        "ledger": (
+            henv.sheba_state_dir / "v1" / "ledger.json",
+            json.dumps({"schema_version": 1, "targets": {}}),
+        ),
+        "shim-manifest": (
+            henv.sheba_state_dir / "v1" / "shims.json",
+            json.dumps({"schema_version": 1, "directories": {}}),
+        ),
+    }[target]
+    outside = henv.root / "outside-data-file"
+    _place_unsafe_file(path, outside, contents, fault)
+    args = ("export-bin", "--dry-run") if target == "shim-manifest" else ("check", "--host", "pi")
+    result = audit_cli(*args, "--json", cwd=repo, forbidden_paths=(path, outside))
+    _assert_redacted_error(result, (2, 4), str(henv.root))
+
+
+@pytest.mark.parametrize("fault", _FILE_FAULTS)
+@pytest.mark.parametrize("host", ["pi", "codex"])
+def test_diagnostics_report_unsafe_native_config_without_opening_it(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, repo: Path, host: str, fault: str
+) -> None:
+    henv = boundary_env
+    path, contents = {
+        "pi": (repo / ".pi" / "settings.json", '{"defaultModel":"private-native-model"}'),
+        "codex": (henv.codex_home / "config.toml", 'model = "private-native-model"\n'),
+    }[host]
+    outside = henv.root / "outside-native-settings"
+    _place_unsafe_file(path, outside, contents, fault)
+    result = audit_cli("check", "--host", host, "--json", cwd=repo, forbidden_paths=(path, outside))
+    _assert_no_echo(result, str(path), str(outside), "private-native-model")
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["on_disk"]["config_observe_status"] == "failed"
+    assert report["on_disk"]["model"] is None
+    assert report["blockers"]
+
+
+@pytest.mark.parametrize("fault", _FILE_FAULTS)
+@pytest.mark.parametrize("host", ["pi", "codex"], ids=["pi-trust", "codex-managed-policy"])
+def test_diagnostics_ignore_unsafe_trust_and_managed_policy_files(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, repo: Path, host: str, fault: str
+) -> None:
+    henv = boundary_env
+    path, contents = {
+        "pi": (henv.pi_agent_dir / "trust.json", json.dumps({str(repo.resolve()): True})),
+        "codex": (
+            henv.codex_home / "managed_config.toml",
+            'model = "private-managed-model"\n',
+        ),
+    }[host]
+    outside = henv.root / "outside-host-policy"
+    _place_unsafe_file(path, outside, contents, fault)
+    result = audit_cli("check", "--host", host, "--json", cwd=repo, forbidden_paths=(path, outside))
+    _assert_no_echo(result, str(path), str(outside), "private-managed-model")
+    assert result.returncode == 0, result.stderr
+    readiness = json.loads(result.stdout)["readiness"]
+    if host == "pi":
+        assert readiness["native_trust"] == {"verdict": "unverified", "source": None}
+    else:
+        assert readiness["host_managed_policy"] == {"status": "unverified", "source": None}
+
+
+def test_traversal_is_rejected_with_redacted_errors(
+    audit_cli: AuditCLI,
+    boundary_env: HermeticEnv,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config_dir = boundary_env.sheba_config_dir
+    outside = config_dir.parent / "escape"
+    outside.write_text(_CONFIG_V1, encoding="utf-8")
+    outside.chmod(0o600)
+    relative = "../escape"
+    raw_path = str(config_dir / relative)
+    forbidden = (relative, str(boundary_env.root))
+    monkeypatch.setitem(boundary_env.env, "SHEBA_HOST_CONFIG", raw_path)
+    result = audit_cli("check", "--host", "pi", "--json", forbidden_paths=(outside,))
+    _assert_redacted_error(result, (2,), *forbidden)
+
+    with pytest.raises(PathError) as path_error:
+        safe_read_bytes(config_dir, relative)
+    assert path_error.value.exit_code in (2, 4)
+    assert not any(value in str(path_error.value) for value in forbidden)
+    for value in (relative, raw_path):
+        with pytest.raises(InvalidInputError) as input_error:
+            reject_path_interpolation(value)
+        assert input_error.value.exit_code == 2
+        assert not any(path in str(input_error.value) for path in forbidden)
