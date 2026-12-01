@@ -5,31 +5,27 @@ from __future__ import annotations
 import json
 import os
 import re
-import secrets
 import sys
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path, PureWindowsPath
-from typing import Literal
 
 from sheba.config import load_config
 from sheba.git_identity import read_clone_id, resolve_worktree_details
-from sheba.hosts import get_adapter
+from sheba.hosts import get_adapter, list_adapters
 from sheba.hosts.base import HostAdapter, ManagedFieldSpec
-from sheba.jsonedit import (
-    apply_pointer_updates,
-    json_pointer_get,
-    parse_json_object,
-    parse_json_pointer,
-)
 from sheba.safeio import (
+    MAX_DATA_FILE_BYTES,
     _directory_fd,
     acquire_state_lock,
     atomic_write_bytes,
     normalize_json_sha256,
+    read_staged_link_at,
     replace_staged_file,
+    resolve_state_dir,
     safe_read_bytes,
+    safe_stat_at,
     sha256_bytes,
     stage_temp_file,
     unlink_matching_file,
@@ -54,6 +50,12 @@ from sheba.types import (
     WriteTargetAdmission,
 )
 
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Literal
+
+    from sheba.jsonedit import JsonDocument
+
 _LEDGER_PATH = "v1/ledger.json"
 
 
@@ -64,12 +66,6 @@ class BaselineEvaluation:
     has_pending: bool
     drifted_pointers: tuple[str, ...] = ()
     target_key: str | None = None
-
-
-def resolve_state_dir(env: dict[str, str]) -> Path:
-    """Find the Sheba state root without touching the filesystem."""
-    state_home = env.get("XDG_STATE_HOME") or os.path.join(env["HOME"], ".local", "state")
-    return Path(state_home) / "sheba"
 
 
 def compute_target_key(worktree_root: str, git_dir: str, relative_path: str) -> str:
@@ -303,6 +299,16 @@ def json_value_type(value: object) -> JsonValueType:
     raise TypeError("expected a JSON value")
 
 
+def _inode_invalidated(target: LedgerTarget, observed_identity: tuple[int, int] | None) -> bool:
+    return (
+        bool(target.fields)
+        and target.target_dev is not None
+        and target.target_ino is not None
+        and observed_identity is not None
+        and observed_identity != (target.target_dev, target.target_ino)
+    )
+
+
 def evaluate_baseline_readonly(
     ledger: dict[str, LedgerTarget] | None,
     *,
@@ -314,10 +320,7 @@ def evaluate_baseline_readonly(
     observed_dev: int | None = None,
     observed_ino: int | None = None,
 ) -> BaselineEvaluation:
-    """Compare recorded field types and digests, with pending recovery taking priority.
-
-    The physical identity arguments are reserved for claim invalidation in the write workflow.
-    """
+    """Compare the recorded inode and field baselines, giving pending recovery priority."""
     if ledger is None:
         return BaselineEvaluation(baseline_status="missing", drifted=False, has_pending=False)
 
@@ -330,6 +333,15 @@ def evaluate_baseline_readonly(
     if target is None or not target.fields:
         return BaselineEvaluation(
             baseline_status="missing", drifted=False, has_pending=False, target_key=key
+        )
+    if (
+        observed_exists
+        and observed_dev is not None
+        and observed_ino is not None
+        and _inode_invalidated(target, (observed_dev, observed_ino))
+    ):
+        return BaselineEvaluation(
+            baseline_status="invalidated", drifted=True, has_pending=False, target_key=key
         )
 
     drifted_pointers = []
@@ -359,6 +371,13 @@ def evaluate_baseline_readonly(
     )
 
 
+def _require_supported_size(data: bytes) -> None:
+    if len(data) > MAX_DATA_FILE_BYTES:
+        raise ConflictOrDeniedError(
+            "serialized file exceeds maximum supported size", code="file_too_large"
+        )
+
+
 def save_ledger_locked(state_dir: str | Path, ledger: dict[str, LedgerTarget]) -> None:
     """Validate and atomically save the v1 ledger while state.lock is held."""
     serialized = json.dumps(
@@ -366,11 +385,13 @@ def save_ledger_locked(state_dir: str | Path, ledger: dict[str, LedgerTarget]) -
         sort_keys=True,
         separators=(",", ":"),
     )
+    data = (serialized + "\n").encode("utf-8")
+    _require_supported_size(data)
     parse_ledger_json(serialized)
     atomic_write_bytes(
         state_dir,
         _LEDGER_PATH,
-        (serialized + "\n").encode("utf-8"),
+        data,
         mode=0o600,
         create_parents=True,
     )
@@ -431,6 +452,7 @@ def evaluate_11_row_decisions(
 ) -> dict[str, FieldDecisionState]:
     """Evaluate FR-010 by JSON value type and normalized digest, including JSON null."""
     baselines = _valid_baselines(target, observed_identity)
+    inode_invalidated = _inode_invalidated(target, observed_identity)
     current = {
         pointer: _field_baseline(pointer, value) for pointer, value in observed_fields.items()
     }
@@ -438,10 +460,15 @@ def evaluate_11_row_decisions(
         pointer: _field_baseline(pointer, value) for pointer, value in desired_fields.items()
     }
     pointers = target.fields.keys() | current.keys() | desired.keys() | set(managed_pointers)
-    return {
-        pointer: _field_decision(baselines.get(pointer), current.get(pointer), desired.get(pointer))
-        for pointer in sorted(pointers)
-    }
+    decisions = {}
+    for pointer in sorted(pointers):
+        decision = _field_decision(
+            baselines.get(pointer), current.get(pointer), desired.get(pointer)
+        )
+        if inode_invalidated and pointer in target.fields and decision is FieldDecisionState.CREATE:
+            decision = FieldDecisionState.NEEDS_CLAIM_DIFFERS
+        decisions[pointer] = decision
+    return decisions
 
 
 @dataclass(frozen=True)
@@ -472,6 +499,19 @@ def _require_worktree(cwd: str | Path) -> WorktreeIdentity:
     return details[0]
 
 
+def _target_for_path(identity: WorktreeIdentity, relative_path: str) -> LedgerTarget:
+    if not _is_safe_relative_path(relative_path):
+        raise ConflictOrDeniedError("invalid native target path", code="unsafe_native_target")
+    return LedgerTarget(
+        compute_target_key(identity.worktree_root, identity.git_dir, relative_path),
+        identity.worktree_root,
+        identity.git_dir,
+        relative_path,
+        None,
+        None,
+    )
+
+
 def _select_target(
     cwd: str | Path,
     env: dict[str, str],
@@ -480,7 +520,6 @@ def _select_target(
     *,
     check_version: bool = False,
 ) -> _TargetContext:
-    # Policy uses resolve_state_dir from this module for its own ledger-independent mutations.
     from sheba.policy import resolve_effective
 
     root = identity.worktree_root
@@ -512,19 +551,14 @@ def _select_target(
                 observed.host_binary_status == "available"
                 and observed.host_binary_version == pinned_version
             )
-    if not _is_safe_relative_path(relative_path):
-        raise ConflictOrDeniedError("invalid native target path", code="unsafe_native_target")
-
-    empty = LedgerTarget(
-        compute_target_key(root, identity.git_dir, relative_path),
-        root,
-        identity.git_dir,
-        relative_path,
-        None,
-        None,
-    )
     return _TargetContext(
-        identity, empty, adapter, config, resolution, targets[relative_path], version_matches
+        identity,
+        _target_for_path(identity, relative_path),
+        adapter,
+        config,
+        resolution,
+        targets[relative_path],
+        version_matches,
     )
 
 
@@ -536,6 +570,18 @@ def _read_native(target: LedgerTarget) -> tuple[bytes | None, os.stat_result | N
     except PathError as exc:
         if exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
             raise
+        pending = target.pending
+        if pending is not None and not pending.pre_exists:
+            with _verified_recovery_parent(target, pending) as fd:
+                linked = read_staged_link_at(
+                    fd,
+                    Path(target.relative_path).name,
+                    pending.temp_name,
+                    expected_identity=(pending.staged_dev, pending.staged_ino),
+                    expected_digest=pending.expected_digest,
+                )
+            if linked is not None:
+                return linked
         raise ConflictOrDeniedError(
             "native target cannot be read safely", code="unsafe_native_target"
         ) from None
@@ -546,6 +592,8 @@ def _identity(info: os.stat_result | None) -> tuple[int, int] | None:
 
 
 def _managed_specs(context: _TargetContext) -> tuple[ManagedFieldSpec, ...]:
+    from sheba.jsonedit import parse_json_pointer
+
     specs = context.adapter.managed_fields(context.target.relative_path)
     for spec in specs:
         parse_json_pointer(spec.pointer)
@@ -565,6 +613,17 @@ def _desired_fields(
     return {spec.pointer: projected[spec.pointer] for spec in specs if spec.pointer in projected}
 
 
+def _guarded_native_document(
+    adapter: HostAdapter, relative_path: str, raw: bytes | None
+) -> JsonDocument | None:
+    from sheba.jsonedit import parse_json_object
+    from sheba.policy import check_native_auth_credential_refs
+
+    doc = parse_json_object(raw) if raw is not None else None
+    check_native_auth_credential_refs(doc, adapter.native_auth_fields(relative_path))
+    return doc
+
+
 def _managed_values(
     context: _TargetContext,
     target: LedgerTarget,
@@ -572,11 +631,9 @@ def _managed_values(
     specs: tuple[ManagedFieldSpec, ...],
     desired: dict[str, object],
 ) -> dict[str, object]:
-    from sheba.policy import check_native_auth_credential_refs
+    from sheba.jsonedit import json_pointer_get
 
-    doc = parse_json_object(raw) if raw is not None else None
-    check_native_auth_credential_refs(doc, context.adapter.native_auth_fields(target.relative_path))
-
+    doc = _guarded_native_document(context.adapter, target.relative_path, raw)
     current = {}
     for pointer in target.fields.keys() | {spec.pointer for spec in specs}:
         exists, value = json_pointer_get(doc.value if doc is not None else None, pointer)
@@ -602,13 +659,36 @@ def _require_authorized(resolution: EffectiveResolution) -> None:
         )
 
 
-def _require_no_pending(target: LedgerTarget) -> None:
-    if target.pending is not None:
+def _require_no_pending(target: LedgerTarget | None) -> None:
+    if target is not None and target.pending is not None:
         raise ConflictOrDeniedError(
             "target has an unresolved write transaction",
             code="pending_write",
             hint="Run `sheba recover` first.",
         )
+
+
+def _candidate_write_targets(host: HostId | str | None) -> Iterator[tuple[HostAdapter, str]]:
+    # Without an explicit host, config resolution can select any registered adapter.
+    adapters = (get_adapter(host),) if host is not None else list_adapters().values()
+    for adapter in adapters:
+        for path in adapter.capability().write_targets:
+            yield adapter, path
+
+
+def _find_pending_target(
+    ledger: dict[str, LedgerTarget],
+    identity: WorktreeIdentity,
+    candidates: Iterable[tuple[HostAdapter, str]],
+) -> LedgerTarget | None:
+    if not ledger:
+        return None
+    for _, path in candidates:
+        key = compute_target_key(identity.worktree_root, identity.git_dir, path)
+        target = ledger.get(key)
+        if target is not None and target.pending is not None:
+            return target
+    return None
 
 
 def claim_target(
@@ -620,9 +700,19 @@ def claim_target(
 ) -> TargetOperationResult:
     """Record or explicitly advance baselines without editing native settings."""
     state_dir = resolve_state_dir(env)
+    ledger = load_ledger_readonly(state_dir) or {}
+    worktree = _require_worktree(cwd)
+    candidates = tuple(_candidate_write_targets(host))
+    _require_no_pending(_find_pending_target(ledger, worktree, candidates))
+    for adapter, path in candidates:
+        raw, _ = _read_native(_target_for_path(worktree, path))
+        _guarded_native_document(adapter, path, raw)
+
     with acquire_state_lock(state_dir):
         ledger = load_ledger_readonly(state_dir) or {}
-        context = _select_target(cwd, env, host, _require_worktree(cwd))
+        worktree = _require_worktree(cwd)
+        _require_no_pending(_find_pending_target(ledger, worktree, _candidate_write_targets(host)))
+        context = _select_target(cwd, env, host, worktree)
         target = ledger.get(context.target.target_key, context.target)
         _require_no_pending(target)
         _require_authorized(context.resolution)
@@ -671,10 +761,11 @@ def claim_target(
                 "no claim can be applied to this field group", code="claim_conflict"
             )
 
+        # Claiming a replacement acknowledges missing fields without recording a value for them.
         fields = baselines | {
             pointer: _field_baseline(pointer, current[pointer])
             for pointer, decision in decisions.items()
-            if decision in claimable
+            if decision in claimable and pointer in current
         }
         ledger[target.target_key] = replace(
             target, fields=fields, target_dev=info.st_dev, target_ino=info.st_ino
@@ -688,9 +779,15 @@ def release_target(
 ) -> TargetOperationResult:
     """Drop orphaned ownership using the ledger and declarations alone."""
     state_dir = resolve_state_dir(env)
+    ledger = load_ledger_readonly(state_dir) or {}
+    worktree = _require_worktree(cwd)
+    _require_no_pending(_find_pending_target(ledger, worktree, _candidate_write_targets(host)))
+
     with acquire_state_lock(state_dir):
         ledger = load_ledger_readonly(state_dir) or {}
-        context = _select_target(cwd, env, host, _require_worktree(cwd))
+        worktree = _require_worktree(cwd)
+        _require_no_pending(_find_pending_target(ledger, worktree, _candidate_write_targets(host)))
+        context = _select_target(cwd, env, host, worktree)
         target = ledger.get(context.target.target_key, context.target)
         _require_no_pending(target)
         desired = _desired_fields(context.resolution, _managed_specs(context))
@@ -813,11 +910,27 @@ def _verify_write_window(
 
 @contextmanager
 def _acquire_write_window(
-    adapter: HostAdapter, worktree_root: str, target_relpath: str, env: dict[str, str]
+    adapter: HostAdapter,
+    worktree_root: str,
+    target_relpath: str,
+    env: dict[str, str],
+    *,
+    recovering: bool,
 ) -> Iterator[None]:
     acquire = getattr(adapter, "acquire_write_window", None)
     if acquire is not None:
-        with acquire(worktree_root, target_relpath, env):
+        options = {}
+        if recovering:
+            from inspect import Parameter, signature
+
+            parameters = signature(acquire).parameters
+            accepts_kwargs = any(p.kind is Parameter.VAR_KEYWORD for p in parameters.values())
+            options = {
+                name: value
+                for name, value in {"create_parent": False, "reclaim_stale": True}.items()
+                if accepts_kwargs or name in parameters
+            }
+        with acquire(worktree_root, target_relpath, env, **options):
             yield
     else:
         _verify_write_window(adapter, worktree_root, target_relpath, env)
@@ -840,7 +953,12 @@ def _locked_snapshot(
         context.target.worktree_root,
         context.target.relative_path,
     )
-    with _acquire_write_window(adapter, root, relative_path, env), acquire_state_lock(state_dir):
+    with (
+        _acquire_write_window(
+            adapter, root, relative_path, env, recovering=preflight.pending_txid is not None
+        ),
+        acquire_state_lock(state_dir),
+    ):
         try:
             raw_ledger = _read_ledger_bytes(state_dir)
             ledger_digest = _digest(raw_ledger)
@@ -951,8 +1069,10 @@ def _commit_sync(
     fields: dict[str, FieldBaseline],
     check_window: Callable[[], None] | None,
 ) -> None:
+    from secrets import token_hex
+
     path = Path(target.worktree_root) / target.relative_path
-    txid = secrets.token_hex(8)
+    txid = token_hex(8)
     temp_name = f".sheba-tmp-{target.target_key[:8]}-{txid}"
     try:
         parent, staged = stage_temp_file(path.parent, temp_name, edited, mode=0o600)
@@ -976,18 +1096,34 @@ def _commit_sync(
         next_fields=fields,
     )
     ledger[target.target_key] = replace(target, pending=pending)
-    save_ledger_locked(state_dir, ledger)
+    try:
+        save_ledger_locked(state_dir, ledger)
+    except ConflictOrDeniedError as exc:
+        if exc.code == "file_too_large":
+            # The oversized intent was rejected before saving. Discard only our staged file.
+            with suppress(OSError, PathError):
+                unlink_matching_file(
+                    path.parent,
+                    pending.temp_name,
+                    expected_dev=pending.staged_dev,
+                    expected_ino=pending.staged_ino,
+                )
+        raise
 
     if check_window is not None:
         check_window()
     replace_staged_file(
         path.parent,
-        temp_name,
+        pending.temp_name,
         path.name,
         expected_parent_dev=pending.parent_dev,
         expected_parent_ino=pending.parent_ino,
         expected_staged_dev=pending.staged_dev,
         expected_staged_ino=pending.staged_ino,
+        pre_exists=pending.pre_exists,
+        expected_pre_dev=pending.pre_dev,
+        expected_pre_ino=pending.pre_ino,
+        expected_pre_digest=pending.pre_digest,
     )
     ledger[target.target_key] = _committed_target(target, pending)
     save_ledger_locked(state_dir, ledger)
@@ -1001,16 +1137,15 @@ def sync_target(
     yes: bool = False,
 ) -> TargetOperationResult:
     """Plan, authorize, and commit one group of native JSON field updates."""
-    from sheba.policy import (
-        check_native_auth_credential_refs,
-        check_private_write_fence,
-        references_private_item,
-    )
+    from sheba.jsonedit import apply_pointer_updates
+    from sheba.policy import check_private_write_fence, references_private_item
 
     state_dir = resolve_state_dir(env)
     raw_ledger = _read_ledger_bytes(state_dir)
     ledger = _parse_ledger_bytes(raw_ledger) if raw_ledger is not None else {}
-    context = _select_target(cwd, env, host, _require_worktree(cwd), check_version=True)
+    worktree = _require_worktree(cwd)
+    _require_no_pending(_find_pending_target(ledger, worktree, _candidate_write_targets(host)))
+    context = _select_target(cwd, env, host, worktree, check_version=True)
     target = ledger.get(context.target.target_key, context.target)
     _require_no_pending(target)
     raw, info = _read_native(target)
@@ -1047,20 +1182,21 @@ def sync_target(
     if updates:
         check_private_write_fence(context.admission.purpose, context.resolution)
     preflight = _snapshot(context, env, target, _digest(raw_ledger), native_read=(raw, info))
-    if updates and not yes:
-        _confirm_sync(diff_lines)
+    edited = None
+    if updates:
+        edited = apply_pointer_updates(raw, updates)
+        _require_supported_size(edited)
+        _guarded_native_document(context.adapter, target.relative_path, edited)
+        if not yes:
+            _confirm_sync(diff_lines)
 
     with _locked_snapshot(cwd, env, host, state_dir, context, preflight, check_version=True) as (
         ledger,
         target,
         check_window,
     ):
-        if not updates:
+        if edited is None:
             return TargetOperationResult("noop")
-        edited = apply_pointer_updates(raw, updates)
-        check_native_auth_credential_refs(
-            parse_json_object(edited), context.adapter.native_auth_fields(target.relative_path)
-        )
         fields = _valid_baselines(target, identity) | {
             pointer: _field_baseline(pointer, value) for pointer, value in updates.items()
         }
@@ -1074,34 +1210,51 @@ def _recovery_conflict() -> ConflictOrDeniedError:
     )
 
 
-def _recover_pending(
-    target: LedgerTarget, pending: PendingIntent, native: _NativeFingerprint
-) -> tuple[LedgerTarget, TargetOperationResult]:
+@contextmanager
+def _verified_recovery_parent(target: LedgerTarget, pending: PendingIntent) -> Iterator[int]:
     parent = (Path(target.worktree_root) / target.relative_path).parent
-    pre_state = (
-        (pending.pre_dev, pending.pre_ino, pending.pre_digest) if pending.pre_exists else None
-    )
-    post_state = (pending.staged_dev, pending.staged_ino, pending.expected_digest)
     try:
         with _directory_fd(parent) as fd:
             if _identity(os.fstat(fd)) != (pending.parent_dev, pending.parent_ino):
                 raise _recovery_conflict()
-            if native == pre_state:
-                # A different entry at the recorded name is outside this transaction.
-                with suppress(FileNotFoundError):
-                    staged = os.stat(pending.temp_name, dir_fd=fd, follow_symlinks=False)
-                    if _identity(staged) == (pending.staged_dev, pending.staged_ino):
-                        unlink_matching_file(
-                            parent,
-                            pending.temp_name,
-                            expected_dev=pending.staged_dev,
-                            expected_ino=pending.staged_ino,
-                        )
-                return replace(target, pending=None), TargetOperationResult("rolled_back")
-            if native == post_state:
-                return _committed_target(target, pending), TargetOperationResult("committed")
+            yield fd
     except (OSError, PathError):
         raise _recovery_conflict() from None
+
+
+def _recover_pending(
+    target: LedgerTarget, pending: PendingIntent, native: _NativeFingerprint
+) -> tuple[LedgerTarget, TargetOperationResult]:
+    pre_state = (
+        (pending.pre_dev, pending.pre_ino, pending.pre_digest) if pending.pre_exists else None
+    )
+    post_state = (pending.staged_dev, pending.staged_ino, pending.expected_digest)
+    with _verified_recovery_parent(target, pending) as fd:
+        if native == pre_state:
+            # A different entry at the recorded name is outside this transaction.
+            with suppress(FileNotFoundError):
+                staged = os.stat(pending.temp_name, dir_fd=fd, follow_symlinks=False)
+                if _identity(staged) == (pending.staged_dev, pending.staged_ino):
+                    unlink_matching_file(
+                        fd,
+                        pending.temp_name,
+                        expected_dev=pending.staged_dev,
+                        expected_ino=pending.staged_ino,
+                    )
+            return replace(target, pending=None), TargetOperationResult("rolled_back")
+        if native == post_state:
+            if not pending.pre_exists:
+                name = Path(target.relative_path).name
+                unlink_matching_file(
+                    fd,
+                    pending.temp_name,
+                    expected_dev=pending.staged_dev,
+                    expected_ino=pending.staged_ino,
+                    linked_target=name,
+                )
+                if _identity(safe_stat_at(fd, name)) != (pending.staged_dev, pending.staged_ino):
+                    raise _recovery_conflict()
+            return _committed_target(target, pending), TargetOperationResult("committed")
     raise _recovery_conflict()
 
 
@@ -1112,17 +1265,21 @@ def recover_target(
     state_dir = resolve_state_dir(env)
     raw_ledger = _read_ledger_bytes(state_dir)
     ledger = _parse_ledger_bytes(raw_ledger) if raw_ledger is not None else {}
-    pending_targets = [target for target in ledger.values() if target.pending is not None]
-    if not pending_targets:
+    if not any(target.pending is not None for target in ledger.values()):
+        return TargetOperationResult("noop")
+    candidates = tuple(_candidate_write_targets(host))
+    if not candidates:
         return TargetOperationResult("noop")
     worktree = resolve_worktree_details(cwd)
-    if worktree is None or not any(
-        (target.worktree_root, target.git_dir) == (worktree[0].worktree_root, worktree[1])
-        for target in pending_targets
-    ):
+    if worktree is None or _find_pending_target(ledger, worktree[0], candidates) is None:
         return TargetOperationResult("noop")
 
-    context = _select_target(cwd, env, host, worktree[0], check_version=True)
+    try:
+        context = _select_target(cwd, env, host, worktree[0], check_version=True)
+    except ConflictOrDeniedError as exc:
+        if exc.code == "no_sync_target":
+            return TargetOperationResult("noop")
+        raise
     target = ledger.get(context.target.target_key, context.target)
     if target.pending is None:
         return TargetOperationResult("noop")
@@ -1131,6 +1288,9 @@ def recover_target(
             "native settings recovery requires an admitted host version and target",
             code="write_window_unavailable",
         )
+    # A missing or replaced parent is a recovery conflict before a host lock is attempted.
+    with _verified_recovery_parent(target, target.pending):
+        pass
     preflight = _snapshot(context, env, target, _digest(raw_ledger))
 
     with _locked_snapshot(cwd, env, host, state_dir, context, preflight, check_version=True) as (

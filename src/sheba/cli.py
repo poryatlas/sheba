@@ -2,30 +2,9 @@
 
 from __future__ import annotations
 
-import argparse
-import json
 import os
 import sys
-from dataclasses import asdict
-from pathlib import Path
-from typing import Any, NoReturn
 
-from sheba.config import load_config
-from sheba.git_identity import resolve_worktree_details, resolve_worktree_identity
-from sheba.hosts import get_adapter
-from sheba.policy import grant_clone, resolve_effective, revoke_clone
-from sheba.safeio import exclusive_create_bytes
-from sheba.shims import export_shims, inspect_shim_status_readonly, launch_host
-from sheba.state import (
-    BaselineEvaluation,
-    claim_target,
-    evaluate_baseline_readonly,
-    load_ledger_readonly,
-    recover_target,
-    release_target,
-    resolve_state_dir,
-    sync_target,
-)
 from sheba.types import (
     ID_RE,
     VALID_TRUST_STATUSES,
@@ -38,6 +17,10 @@ from sheba.types import (
     ShebaError,
     StateIOError,
 )
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import NoReturn
 
 _PROJECT_CONFIG = "sheba.toml"
 _NATIVE_COMMANDS = {
@@ -55,13 +38,18 @@ _EVIDENCE_ALLOWED = _EVIDENCE_REQUIRED | {
 }
 
 
-class _ArgumentParser(argparse.ArgumentParser):
-    def error(self, _message: str) -> NoReturn:
-        # Argparse's default messages can include arbitrary argv values.
-        raise InvalidInputError("invalid command line arguments", code="invalid_arguments")
+def _invalid_arguments() -> InvalidInputError:
+    return InvalidInputError("invalid command line arguments", code="invalid_arguments")
 
 
-def _parse_args(argv: list[str]) -> argparse.Namespace:
+def _parse_args(argv: list[str]):
+    import argparse
+
+    class _ArgumentParser(argparse.ArgumentParser):
+        def error(self, _message: str) -> NoReturn:
+            # Argparse's default messages can include arbitrary argv values.
+            raise _invalid_arguments()
+
     parser = _ArgumentParser(prog="sheba", allow_abbrev=False)
     commands = parser.add_subparsers(dest="command", required=True)
     check = commands.add_parser(
@@ -81,10 +69,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     export.add_argument("--bin-dir", metavar="DIR")
     for flag in ("--dry-run", "--prune", "--force"):
         export.add_argument(flag, action="store_true")
-    launch = commands.add_parser("_launch", add_help=False, allow_abbrev=False)
-    launch.add_argument("--host", type=HostId, choices=list(HostId), required=True)
-    launch.add_argument("--profile", metavar="NAME")
-    launch.add_argument("--shim-dir", metavar="DIR")
+    commands.add_parser("_launch", add_help=False, allow_abbrev=False)
     for command in (check, grant):
         command.add_argument("--cwd", "-C", metavar="DIR")
     init.add_argument("--cwd", metavar="DIR")
@@ -100,19 +85,53 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         elif name == "sync":
             command.add_argument("--yes", action="store_true")
 
-    if argv[:1] == ["_launch"]:
-        # Only the leading Sheba options belong to argparse. Native options and
-        # any separators within the host arguments must reach the adapter intact.
-        end = 1
-        while end < len(argv):
-            option, equals, _ = argv[end].partition("=")
-            if option not in {"--host", "--profile", "--shim-dir"}:
-                break
-            end += 1 if equals else 2
-        args = parser.parse_args(argv[:end])
-        args.host_args = argv[end + 1 :] if argv[end : end + 1] == ["--"] else argv[end:]
-        return args
     return parser.parse_args(argv)
+
+
+def _cmd_launch(argv: list[str]) -> int:
+    # Consume only leading shim options. Transport the remaining native argv intact.
+    host = None
+    options = {}
+    index = 0
+    while index < len(argv):
+        option, equals, value = argv[index].partition("=")
+        if option not in {"--host", "--profile", "--shim-dir"}:
+            break
+        index += 1
+        if not equals:
+            if index == len(argv):
+                raise _invalid_arguments()
+            value = argv[index]
+            if value.startswith("-") and value != "-" and " " not in value:
+                # Preserve argparse's acceptance of negative numeric option values.
+                import re
+
+                if re.match(r"^-(?:\d+|\d*\.\d+)$", value) is None:
+                    raise _invalid_arguments()
+            index += 1
+        if option == "--host":
+            try:
+                host = HostId(value)
+            except ValueError:
+                raise _invalid_arguments() from None
+        else:
+            options[option] = value
+    if host is None:
+        raise _invalid_arguments()
+    if index < len(argv) and argv[index] == "--":
+        index += 1
+
+    from sheba.shims import launch_host
+
+    launch_host(
+        host,
+        options.get("--profile"),
+        argv[index:],
+        _environment(),
+        os.getcwd(),
+        shim_dir=options.get("--shim-dir"),
+    )
+    return int(ExitCode.SUCCESS)
 
 
 def _resolve_cwd(cwd: str | None) -> str:
@@ -129,6 +148,8 @@ def _resolve_cwd(cwd: str | None) -> str:
 def _environment() -> dict[str, str]:
     env = dict(os.environ)
     if "HOME" not in env:
+        from pathlib import Path
+
         env["HOME"] = str(Path.home())
     return env
 
@@ -140,15 +161,17 @@ def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
-def _reject_constant(_value: str) -> NoReturn:
+def _reject_constant(_value: str) -> None:
     raise ValueError("non-finite JSON constant")
 
 
-def _read_evidence(source: str | None) -> dict[str, Any] | None:
+def _read_evidence(source: str | None) -> dict | None:
     if source is None:
         return None
     if source != "-":
         raise InvalidInputError("unsupported evidence source", code="invalid_evidence")
+    import json
+
     try:
         evidence = json.loads(
             sys.stdin.read(), object_pairs_hook=_unique_object, parse_constant=_reject_constant
@@ -200,7 +223,7 @@ def _read_evidence(source: str | None) -> dict[str, Any] | None:
 
 
 def _runtime_readout(
-    evidence: dict[str, Any] | None,
+    evidence: dict | None,
     *,
     entry: str,
     host: HostId,
@@ -288,7 +311,17 @@ def _declared_report(resolution: EffectiveResolution) -> dict[str, object] | Non
     }
 
 
-def _check(args: argparse.Namespace) -> dict[str, Any]:
+def _check(args) -> dict:
+    from inspect import Parameter, signature
+
+    from sheba.config import load_config
+    from sheba.git_identity import resolve_worktree_details
+    from sheba.hosts import get_adapter
+    from sheba.policy import resolve_effective
+    from sheba.safeio import resolve_state_dir
+    from sheba.shim_state import inspect_shim_status_readonly
+    from sheba.state import BaselineEvaluation, evaluate_baseline_readonly, load_ledger_readonly
+
     cwd = _resolve_cwd(args.cwd)
     profile = args.profile
     if profile is not None and not ID_RE.fullmatch(profile):
@@ -303,7 +336,7 @@ def _check(args: argparse.Namespace) -> dict[str, Any]:
     declared = None
     provider = None
     selected_profile = None
-    observation_env = env
+    authorized_instance = None
     if loaded_config is not None:
         resolution = resolve_effective(
             loaded_config,
@@ -320,13 +353,22 @@ def _check(args: argparse.Namespace) -> dict[str, Any]:
         profile = selected_profile.name if selected_profile is not None else None
         declared = _declared_report(resolution)
         provider = resolution.provider
-        if resolution.instance is not None:
-            instance_var = "PI_CODING_AGENT_DIR" if host is HostId.PI else "CODEX_HOME"
-            observation_env = env | {instance_var: resolution.instance.root_dir}
+        authorized_instance = resolution.instance
 
     default_shim_name = f"sheba-{host.value}"
     entry = default_shim_name if args.entry is None else args.entry
-    observation = get_adapter(host).observe_readonly(cwd, observation_env, loaded_config)
+    observe = get_adapter(host).observe_readonly
+    parameters = signature(observe).parameters
+    if "authorized_instance" in parameters or any(
+        p.kind is Parameter.VAR_KEYWORD for p in parameters.values()
+    ):
+        observation = observe(cwd, env, loaded_config, authorized_instance=authorized_instance)
+    else:
+        observation_env = env
+        if authorized_instance is not None:
+            instance_var = "PI_CODING_AGENT_DIR" if host is HostId.PI else "CODEX_HOME"
+            observation_env = env | {instance_var: authorized_instance.root_dir}
+        observation = observe(cwd, observation_env, loaded_config)
     ledger = load_ledger_readonly(resolve_state_dir(env))
     target_relpath = observation.observed_target_relpath
     if target_relpath is None and host is HostId.PI:
@@ -342,6 +384,8 @@ def _check(args: argparse.Namespace) -> dict[str, Any]:
             relative_path=target_relpath,
             observed_fields=observation.observed_managed_fields,
             observed_exists=observation.observed_target_relpath is not None,
+            observed_dev=observation.observed_target_dev,
+            observed_ino=observation.observed_target_ino,
         )
 
     blockers = list(observation.blockers)
@@ -408,7 +452,7 @@ def _check(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
-def _print_check(report: dict[str, Any]) -> None:
+def _print_check(report: dict) -> None:
     on_disk, readiness, runtime = (
         report[key] for key in ("on_disk", "readiness", "runtime_observed")
     )
@@ -442,16 +486,21 @@ def _print_check(report: dict[str, Any]) -> None:
     print(report["next_action"])
 
 
-def _init(cwd: str | None) -> dict[str, Any]:
+def _init(cwd: str | None) -> dict[str, object]:
+    from sheba.git_identity import resolve_worktree_identity
+    from sheba.safeio import exclusive_create_bytes
+
     cwd_real = _resolve_cwd(cwd)
     identity = resolve_worktree_identity(cwd_real)
     root = cwd_real if identity is None else identity.worktree_root
     created = exclusive_create_bytes(root, _PROJECT_CONFIG, b"schema_version = 1\n", mode=0o644)
     status = "preserved" if created is None else "created"
-    return {"schema_version": 1, "status": status, "path": str(Path(root) / _PROJECT_CONFIG)}
+    return {"schema_version": 1, "status": status, "path": os.path.join(root, _PROJECT_CONFIG)}
 
 
-def _grant(args: argparse.Namespace) -> dict[str, Any]:
+def _grant(args) -> dict[str, object]:
+    from sheba.policy import grant_clone, revoke_clone
+
     cwd = _resolve_cwd(args.cwd)
     env = _environment()
     result = revoke_clone(cwd, env) if args.revoke else grant_clone(cwd, env, raw_scopes=args.scope)
@@ -465,7 +514,9 @@ def _grant(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
-def _native_target(args: argparse.Namespace) -> int:
+def _native_target(args) -> int:
+    from sheba.state import claim_target, recover_target, release_target, sync_target
+
     cwd, env, host = _resolve_cwd(args.cwd), _environment(), args.host
     if args.command == "claim":
         result = claim_target(cwd, env, host=host, accept_current=args.accept_current)
@@ -477,6 +528,9 @@ def _native_target(args: argparse.Namespace) -> int:
         result = recover_target(cwd, env, host=host)
 
     if args.json:
+        import json
+        from dataclasses import asdict
+
         print(json.dumps({"schema_version": 1, **asdict(result)}))
     elif result.status == "preview":
         print("Native settings are read-only for this host version and target.")
@@ -508,6 +562,8 @@ def _print_error(exc: ShebaError, as_json: bool) -> int:
     elif exc.hint is not None:
         message = f"{message}. {exc.hint}"
     if as_json:
+        import json
+
         print(json.dumps({"error": {"code": exc.code, "message": message}}), file=sys.stderr)
     else:
         print(f"sheba: {message}", file=sys.stderr)
@@ -517,22 +573,19 @@ def _print_error(exc: ShebaError, as_json: bool) -> int:
 def main(argv: list[str] | None = None) -> int:
     """Parse and execute a Sheba command, returning its semantic exit code."""
     arguments = sys.argv[1:] if argv is None else argv
-    errors_as_json = arguments[:1] != ["_launch"] and "--json" in arguments
+    is_launch = bool(arguments and arguments[0] == "_launch")
+    errors_as_json = not is_launch and "--json" in arguments
     try:
+        if is_launch:
+            return _cmd_launch(arguments[1:])
         args = _parse_args(arguments)
-        if args.command == "_launch":
-            launch_host(
-                args.host,
-                args.profile,
-                args.host_args,
-                _environment(),
-                os.getcwd(),
-                shim_dir=args.shim_dir,
-            )
-            return int(ExitCode.SUCCESS)
         if args.command in _NATIVE_COMMANDS:
             return _native_target(args)
         if args.command == "export-bin":
+            from dataclasses import asdict
+
+            from sheba.shims import export_shims
+
             report = asdict(
                 export_shims(
                     os.getcwd(),
@@ -558,6 +611,8 @@ def main(argv: list[str] | None = None) -> int:
         return int(exc.code)
 
     if args.json:
+        import json
+
         print(json.dumps(report))
     elif args.command == "export-bin":
         for entry in report["entries"]:

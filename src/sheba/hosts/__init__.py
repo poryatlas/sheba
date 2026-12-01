@@ -25,26 +25,30 @@ def register_adapter(adapter: HostAdapter) -> None:
     _ADAPTERS[adapter.host_id] = adapter
 
 
+def _ensure_builtin_adapter(host: HostId) -> None:
+    if host in _ADAPTERS:
+        return
+
+    module_name = f"{__name__}.{host.value}"
+    try:
+        module = import_module(module_name)
+    except ModuleNotFoundError as exc:
+        if exc.name != module_name:
+            raise
+        return
+
+    adapter: HostAdapter = module.ADAPTER
+    if adapter.host_id is not host:
+        raise InvalidInputError(
+            "built-in adapter host_id does not match its module", code="invalid_host_adapter"
+        )
+    _ADAPTERS.setdefault(host, adapter)
+
+
 def ensure_builtin_adapters() -> None:
     """Register each available built-in module's ADAPTER for an unregistered host."""
     for host in HostId:
-        if host in _ADAPTERS:
-            continue
-
-        module_name = f"{__name__}.{host.value}"
-        try:
-            module = import_module(module_name)
-        except ModuleNotFoundError as exc:
-            if exc.name != module_name:
-                raise
-            continue
-
-        adapter: HostAdapter = module.ADAPTER
-        if adapter.host_id is not host:
-            raise InvalidInputError(
-                "built-in adapter host_id does not match its module", code="invalid_host_adapter"
-            )
-        _ADAPTERS.setdefault(host, adapter)
+        _ensure_builtin_adapter(host)
 
 
 def get_adapter(host: HostId | str) -> HostAdapter:
@@ -54,7 +58,7 @@ def get_adapter(host: HostId | str) -> HostAdapter:
     except ValueError:
         raise InvalidInputError("unknown adapter host ID", code="invalid_host_id") from None
 
-    ensure_builtin_adapters()
+    _ensure_builtin_adapter(host_id)
     try:
         return _ADAPTERS[host_id]
     except KeyError:

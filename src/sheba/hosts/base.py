@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import PureWindowsPath
-from types import TracebackType
-from typing import Protocol
 
 from sheba.types import (
     VALID_SUBCOMMAND_KINDS,
@@ -21,6 +19,13 @@ from sheba.types import (
     TargetPurpose,
     WriteTargetAdmission,
 )
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from types import TracebackType
+    from typing import Protocol
+else:
+    Protocol = object
 
 
 def _is_subcommand_kind(kind: object) -> bool:

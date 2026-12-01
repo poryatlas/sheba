@@ -19,6 +19,7 @@ _INDENT = re.compile(r"[ \t]*")
 _LINE_BREAK = re.compile(r"\r\n|[\r\n]")
 _SURROGATE = re.compile(r"[\ud800-\udfff]")
 _INVALID_ESCAPE = re.compile(r"~(?![01])")
+_ARRAY_INDEX = re.compile(r"0|[1-9][0-9]*")
 _SCALAR_DECODER = json.JSONDecoder()
 
 
@@ -79,7 +80,7 @@ def _invalid_update() -> ConflictOrDeniedError:
 
 
 def parse_json_pointer(pointer: str) -> tuple[str, ...]:
-    """Decode a non-root RFC 6901 pointer into object member names."""
+    """Decode a non-root RFC 6901 pointer into reference tokens."""
     if (
         not isinstance(pointer, str)
         or not pointer.startswith("/")
@@ -90,17 +91,28 @@ def parse_json_pointer(pointer: str) -> tuple[str, ...]:
     return tuple(token.replace("~1", "/").replace("~0", "~") for token in pointer[1:].split("/"))
 
 
-def _get_path(value: object, path: tuple[str, ...]) -> tuple[bool, object]:
+def _get_path(
+    value: object, path: tuple[str, ...], *, allow_arrays: bool = False
+) -> tuple[bool, object]:
     for key in path:
-        if not isinstance(value, dict) or key not in value:
+        if isinstance(value, dict) and key in value:
+            value = value[key]
+        elif allow_arrays and isinstance(value, list):
+            # Bound the conversion before calling int on an untrusted token.
+            if len(key) > len(str(len(value))) or _ARRAY_INDEX.fullmatch(key) is None:
+                return False, None
+            index = int(key)
+            if index >= len(value):
+                return False, None
+            value = value[index]
+        else:
             return False, None
-        value = value[key]
     return True, value
 
 
 def json_pointer_get(value: object, pointer: str) -> tuple[bool, object]:
-    """Look up a pointer through JSON objects, distinguishing null from absence."""
-    return _get_path(value, parse_json_pointer(pointer))
+    """Look up a pointer through JSON objects and arrays, distinguishing null from absence."""
+    return _get_path(value, parse_json_pointer(pointer), allow_arrays=True)
 
 
 class _Parser:

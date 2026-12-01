@@ -7,10 +7,11 @@ import fcntl
 import hashlib
 import json
 import os
-import secrets
 import stat
-from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager, suppress
+import sys
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
+from functools import cache
 from pathlib import Path
 
 from sheba.types import ExitCode, InvalidInputError, LockBusyError, PathError
@@ -18,8 +19,10 @@ from sheba.types import ExitCode, InvalidInputError, LockBusyError, PathError
 _PRIVATE_DIR_MODE = 0o700
 _PRIVATE_FILE_MODE = 0o600
 _MAX_READ_BYTES = 4 * 1024 * 1024
+MAX_DATA_FILE_BYTES = _MAX_READ_BYTES
 _NOFOLLOW_FLAGS = os.O_NOFOLLOW | os.O_CLOEXEC
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW_FLAGS
+_RENAME_NOREPLACE = 1
 _PROTECTED_SEGMENTS = {
     "auth.json",
     "sessions",
@@ -33,6 +36,35 @@ _PROTECTED_SEGMENTS = {
     ".netrc",
     "login.keychain-db",
 }
+
+
+def resolve_state_dir(env: dict[str, str]) -> Path:
+    """Find the Sheba state root without touching the filesystem."""
+    state_home = env.get("XDG_STATE_HOME") or os.path.join(env["HOME"], ".local", "state")
+    return Path(state_home) / "sheba"
+
+
+def find_executable_in_path(name: str, path_value: str | None) -> str | None:
+    """Find a POSIX executable in PATH or at an explicit path."""
+    directory, basename = os.path.split(name)
+    if directory:
+        directories = [directory]
+    else:
+        if path_value is None:
+            path_value = os.environ.get("PATH")
+            if path_value is None:
+                try:
+                    path_value = os.confstr("CS_PATH")
+                except (AttributeError, ValueError):
+                    path_value = os.defpath
+        if not path_value:
+            return None
+        directories = path_value.split(os.pathsep)
+    for directory in directories:
+        candidate = os.path.join(directory, basename)
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
 
 
 def is_protected_segment(name: str) -> bool:
@@ -347,17 +379,21 @@ def safe_read_bytes_at(
             dir_fd, name, os.O_RDONLY, require_owner=require_owner, required_mode=required_mode
         ) as (fd, info),
     ):
-        if info.st_size > max_bytes:
-            raise PathError("file exceeds the read size limit")
-        data = bytearray()
-        while len(data) < max_bytes:
-            chunk = os.read(fd, min(64 * 1024, max_bytes - len(data)))
-            if not chunk:
-                break
-            data.extend(chunk)
-        if len(data) == max_bytes and os.fstat(fd).st_size > max_bytes:
-            raise PathError("file exceeds the read size limit")
-        return bytes(data), info
+        return _read_file_contents(fd, info, max_bytes), info
+
+
+def _read_file_contents(fd: int, info: os.stat_result, max_bytes: int) -> bytes:
+    if info.st_size > max_bytes:
+        raise PathError("file exceeds the read size limit")
+    data = bytearray()
+    while len(data) < max_bytes:
+        chunk = os.read(fd, min(64 * 1024, max_bytes - len(data)))
+        if not chunk:
+            break
+        data.extend(chunk)
+    if len(data) == max_bytes and os.fstat(fd).st_size > max_bytes:
+        raise PathError("file exceeds the read size limit")
+    return bytes(data)
 
 
 def safe_read_text(
@@ -405,6 +441,57 @@ def _identity(info: os.stat_result) -> tuple[int, int]:
     return info.st_dev, info.st_ino
 
 
+def _is_staged_link(info: os.stat_result, expected_identity: tuple[int, int]) -> bool:
+    return (
+        _identity(info) == expected_identity
+        and stat.S_ISREG(info.st_mode)
+        and info.st_nlink == 2
+        and info.st_uid == os.geteuid()
+    )
+
+
+def _matches_staged_links_at(
+    dir_fd: int, target_name: str, temp_name: str, expected_identity: tuple[int, int]
+) -> bool:
+    _check_filename(target_name)
+    _check_filename(temp_name)
+    if target_name == temp_name:
+        return False
+    for name in (target_name, temp_name):
+        try:
+            info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        if not _is_staged_link(info, expected_identity):
+            return False
+    return True
+
+
+def read_staged_link_at(
+    dir_fd: int,
+    target_name: str,
+    temp_name: str,
+    *,
+    expected_identity: tuple[int, int],
+    expected_digest: str,
+) -> tuple[bytes, os.stat_result] | None:
+    """Read a staged inode still linked at both recorded names in a verified parent."""
+    with _redact_os_errors():
+        if not _matches_staged_links_at(dir_fd, target_name, temp_name, expected_identity):
+            return None
+        fd = os.open(target_name, os.O_RDONLY | os.O_NONBLOCK | _NOFOLLOW_FLAGS, dir_fd=dir_fd)
+        try:
+            info = os.fstat(fd)
+            if not _is_staged_link(info, expected_identity):
+                raise PathError("staged file changed", exit_code=ExitCode.CONFLICT_OR_DENIED)
+            data = _read_file_contents(fd, info, _MAX_READ_BYTES)
+            if sha256_bytes(data) != expected_digest:
+                raise PathError("staged file changed", exit_code=ExitCode.CONFLICT_OR_DENIED)
+            return data, info
+        finally:
+            os.close(fd)
+
+
 def _unlink_regular_at(dir_fd: int, name: str, expected: tuple[int, int] | None) -> bool:
     info = _stat_file_at(dir_fd, name)
     if info is None or (expected is not None and _identity(info) != expected):
@@ -425,8 +512,16 @@ def _write_all(fd: int, data: bytes, *, error_message: str) -> None:
         remaining = remaining[written:]
 
 
+def _check_write_size(data: bytes) -> None:
+    if len(data) > _MAX_READ_BYTES:
+        raise PathError(
+            "file exceeds maximum supported size", exit_code=ExitCode.CONFLICT_OR_DENIED
+        )
+
+
 @contextmanager
 def _staged_file(dir_fd: int, name: str, data: bytes, mode: int) -> Iterator[os.stat_result]:
+    _check_write_size(data)
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW_FLAGS
     fd = os.open(name, flags, mode, dir_fd=dir_fd)
     initial_info = None
@@ -464,6 +559,7 @@ def exclusive_create_bytes(
 ) -> os.stat_result | None:
     """Create and synchronize a new file, returning None for an existing regular file."""
     reject_protected_path(root, relpath)
+    _check_write_size(data)
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW_FLAGS
     with _redact_os_errors(), _parent_fd(root, relpath) as (dir_fd, name):
         try:
@@ -514,6 +610,39 @@ def _check_target_at(
         )
 
 
+@cache
+def _load_renameat2() -> Callable[[int, bytes, int, bytes, int], int] | None:
+    if sys.platform != "linux":
+        return None
+    try:
+        from ctypes import CDLL, c_char_p, c_int, c_uint
+
+        renameat2 = CDLL(None, use_errno=True).renameat2
+    except (ImportError, AttributeError, OSError):
+        return None
+    renameat2.argtypes = [c_int, c_char_p, c_int, c_char_p, c_uint]
+    renameat2.restype = c_int
+    return renameat2
+
+
+def _rename_noreplace_at(dir_fd: int, temp_name: str, target_name: str) -> bool:
+    renameat2 = _load_renameat2()
+    if renameat2 is None:
+        return False
+    rc = renameat2(
+        dir_fd, os.fsencode(temp_name), dir_fd, os.fsencode(target_name), _RENAME_NOREPLACE
+    )
+    if rc == 0:
+        return True
+
+    from ctypes import get_errno
+
+    err = get_errno()
+    if err in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
+        return False
+    raise OSError(err, os.strerror(err))
+
+
 def _publish_staged_at(
     dir_fd: int,
     temp_name: str,
@@ -522,23 +651,37 @@ def _publish_staged_at(
     *,
     allow_existing: bool = True,
     expected_identity: tuple[int, int] | None = None,
+    target_conflict_message: str | None = None,
 ) -> None:
     info = _stat_file_at(dir_fd, temp_name)
     if info is None or _identity(info) != expected_staged:
         raise PathError("staged file changed", exit_code=ExitCode.CONFLICT_OR_DENIED)
     if allow_existing:
-        _check_target_at(dir_fd, target_name, expected_identity=expected_identity)
+        try:
+            _check_target_at(dir_fd, target_name, expected_identity=expected_identity)
+        except PathError:
+            if target_conflict_message is None:
+                raise
+            raise PathError(
+                target_conflict_message, exit_code=ExitCode.CONFLICT_OR_DENIED
+            ) from None
         os.replace(temp_name, target_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
     else:
         try:
-            os.link(
-                temp_name, target_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd, follow_symlinks=False
-            )
+            if not _rename_noreplace_at(dir_fd, temp_name, target_name):
+                os.link(
+                    temp_name,
+                    target_name,
+                    src_dir_fd=dir_fd,
+                    dst_dir_fd=dir_fd,
+                    follow_symlinks=False,
+                )
+                os.unlink(temp_name, dir_fd=dir_fd)
         except FileExistsError:
             raise PathError(
-                "unexpected file exists at target", exit_code=ExitCode.CONFLICT_OR_DENIED
+                target_conflict_message or "unexpected file exists at target",
+                exit_code=ExitCode.CONFLICT_OR_DENIED,
             ) from None
-        os.unlink(temp_name, dir_fd=dir_fd)
     _fsync_directory(dir_fd)
 
 
@@ -552,8 +695,10 @@ def atomic_write_at(
     expected_identity: tuple[int, int] | None = None,
 ) -> os.stat_result:
     """Publish synchronized file contents within an already authorized directory."""
+    from secrets import token_hex
+
     _check_filename(name)
-    temp_name = f".sheba-tmp-{secrets.token_hex(8)}"
+    temp_name = f".sheba-tmp-{token_hex(8)}"
     if temp_name == name:
         raise PathError("temporary name must differ from the target name")
     with _redact_os_errors():
@@ -584,7 +729,9 @@ def atomic_write_bytes(
 ) -> os.stat_result:
     """Replace a file with synchronized content staged in the same directory."""
     if temp_name is None:
-        temp_name = f"{temp_prefix}{secrets.token_hex(8)}"
+        from secrets import token_hex
+
+        temp_name = f"{temp_prefix}{token_hex(8)}"
     reject_protected_path(root, relpath, temp_name)
     _check_filename(temp_name)
     if temp_name == relpath.rsplit("/", 1)[-1]:
@@ -613,6 +760,46 @@ def stage_temp_file(
             return parent_info, info
 
 
+def _verify_target_pre_state_at(
+    dir_fd: int,
+    name: str,
+    *,
+    pre_exists: bool,
+    expected_dev: int | None,
+    expected_ino: int | None,
+    expected_digest: str | None,
+    conflict_message: str,
+) -> tuple[int, int] | None:
+    conflict = PathError(conflict_message, exit_code=ExitCode.CONFLICT_OR_DENIED)
+    try:
+        target = _stat_file_at(dir_fd, name)
+    except PathError:
+        raise conflict from None
+    if not pre_exists and target is None:
+        return None
+    if (
+        not pre_exists
+        or target is None
+        or (expected_dev is not None and target.st_dev != expected_dev)
+        or (expected_ino is not None and target.st_ino != expected_ino)
+    ):
+        raise conflict
+
+    identity = _identity(target)
+    if expected_digest is not None:
+        try:
+            data, read_info = safe_read_bytes_at(dir_fd, name)
+        except FileNotFoundError:
+            raise conflict from None
+        except PathError as exc:
+            if exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
+                raise
+            raise conflict from None
+        if _identity(read_info) != identity or sha256_bytes(data) != expected_digest:
+            raise conflict
+    return identity
+
+
 def replace_staged_file(
     parent_dir: str | Path,
     temp_name: str,
@@ -622,8 +809,12 @@ def replace_staged_file(
     expected_parent_ino: int,
     expected_staged_dev: int,
     expected_staged_ino: int,
+    pre_exists: bool | None = None,
+    expected_pre_dev: int | None = None,
+    expected_pre_ino: int | None = None,
+    expected_pre_digest: str | None = None,
 ) -> None:
-    """Publish a staged file after verifying the recorded parent and file identities."""
+    """Publish a staged file after verifying its identity and optional target pre-state."""
     reject_protected_path(parent_dir, temp_name, target_name)
     _check_filename(temp_name)
     _check_filename(target_name)
@@ -633,8 +824,32 @@ def replace_staged_file(
         with _redact_os_errors(), _directory_fd(parent_dir) as dir_fd:
             if _identity(os.fstat(dir_fd)) != (expected_parent_dev, expected_parent_ino):
                 raise PathError("staging directory changed", exit_code=ExitCode.CONFLICT_OR_DENIED)
+
+            expected_target = None
+            target_conflict_message = None
+            if pre_exists is not None:
+                target_conflict_message = (
+                    "target file changed during staging"
+                    if pre_exists
+                    else "target file appeared during staging"
+                )
+                expected_target = _verify_target_pre_state_at(
+                    dir_fd,
+                    target_name,
+                    pre_exists=pre_exists,
+                    expected_dev=expected_pre_dev,
+                    expected_ino=expected_pre_ino,
+                    expected_digest=expected_pre_digest,
+                    conflict_message=target_conflict_message,
+                )
             _publish_staged_at(
-                dir_fd, temp_name, target_name, (expected_staged_dev, expected_staged_ino)
+                dir_fd,
+                temp_name,
+                target_name,
+                (expected_staged_dev, expected_staged_ino),
+                allow_existing=pre_exists is not False,
+                expected_identity=expected_target,
+                target_conflict_message=target_conflict_message,
             )
     except FileNotFoundError:
         raise PathError(
@@ -653,14 +868,28 @@ def unlink_at(dir_fd: int, name: str, *, expected_identity: tuple[int, int] | No
 
 
 def unlink_matching_file(
-    parent_dir: str | Path, name: str, *, expected_dev: int, expected_ino: int
+    parent_dir: str | Path | int,
+    name: str,
+    *,
+    expected_dev: int,
+    expected_ino: int,
+    linked_target: str | None = None,
 ) -> bool:
-    """Unlink a regular file only if its identity matches the recorded identity."""
-    reject_protected_path(parent_dir, name)
+    """Unlink a recorded inode, or remove its staged link beside a verified target."""
     _check_filename(name)
+    expected = (expected_dev, expected_ino)
+    directory = (
+        nullcontext(parent_dir) if isinstance(parent_dir, int) else _directory_fd(parent_dir)
+    )
     try:
-        with _redact_os_errors(), _directory_fd(parent_dir) as dir_fd:
-            return _unlink_regular_at(dir_fd, name, (expected_dev, expected_ino))
+        with _redact_os_errors(), directory as dir_fd:
+            if linked_target is None:
+                return _unlink_regular_at(dir_fd, name, expected)
+            if not _matches_staged_links_at(dir_fd, linked_target, name, expected):
+                return False
+            os.unlink(name, dir_fd=dir_fd)
+            _fsync_directory(dir_fd)
+            return True
     except FileNotFoundError:
         return False
 

@@ -18,11 +18,12 @@ from sheba.git_identity import (
     verify_clone_for_authorization,
     write_clone_id,
 )
-from sheba.hosts.base import NativeAuthFieldSpec
-from sheba.jsonedit import JsonDocument, json_pointer_get
-from sheba.safeio import acquire_state_lock, ensure_private_dir, reject_path_interpolation
-from sheba.state import resolve_state_dir
-from sheba.tomledit import commit_host_toml_edits
+from sheba.safeio import (
+    acquire_state_lock,
+    ensure_private_dir,
+    reject_path_interpolation,
+    resolve_state_dir,
+)
 from sheba.types import (
     ENV_VAR_RE,
     ArgPrecedence,
@@ -42,6 +43,11 @@ from sheba.types import (
     Visibility,
     WorktreeIdentity,
 )
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from sheba.hosts.base import NativeAuthFieldSpec
+    from sheba.jsonedit import JsonDocument
 
 _AUTHORIZED_OPT_IN = frozenset(
     {SourceLayer.PROJECT, SourceLayer.MACHINE_CLONE, SourceLayer.PROFILE}
@@ -378,10 +384,12 @@ def check_native_auth_credential_refs(
     """Reject unsafe native auth values before generating diffs or recording baselines."""
     if doc is None or not auth_specs:
         return
+    from sheba.jsonedit import JsonDocument, json_pointer_get
+
     root_data = doc.value if isinstance(doc, JsonDocument) else doc
     for spec in auth_specs:
         exists, value = json_pointer_get(root_data, spec.pointer)
-        if exists and value is not None and not is_approved_cred_ref(value):
+        if exists and not is_approved_cred_ref(value):
             raise ConflictOrDeniedError(
                 "native auth field contains plaintext credential instead of an approved "
                 "$VAR or ${VAR} reference",
@@ -467,6 +475,8 @@ def grant_clone(
     raw_scopes: list[str] | tuple[str, ...] | None = None,
 ) -> GrantResult:
     """Grant or replace the verified clone's scopes under the state lock."""
+    from sheba.tomledit import commit_host_toml_edits
+
     scopes = normalize_scopes(raw_scopes)
     identity = _grant_worktree(cwd)
     common_dir_realpath = reject_path_interpolation(identity.common_dir_realpath)
@@ -526,6 +536,8 @@ def grant_clone(
 
 def revoke_clone(cwd: str | Path, env: dict[str, str]) -> GrantResult:
     """Revoke only this clone's active grant under the state lock."""
+    from sheba.tomledit import commit_host_toml_edits
+
     identity = _grant_worktree(cwd, revoke=True)
     with acquire_state_lock(resolve_state_dir(env)):
         machine, host_toml_path = load_machine_config(env)

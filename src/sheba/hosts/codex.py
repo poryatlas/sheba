@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import tomllib
 from pathlib import Path
 
@@ -20,7 +19,7 @@ from sheba.hosts.base import (
     ParsedHostArgs,
     validate_host_adapter_capability,
 )
-from sheba.safeio import _directory_fd, safe_read_text
+from sheba.safeio import _directory_fd, find_executable_in_path, safe_read_text
 from sheba.types import (
     CapabilityState,
     CodexModelNativeCompat,
@@ -28,6 +27,7 @@ from sheba.types import (
     EffectiveResolution,
     HostAdapterCapability,
     HostId,
+    HostInstance,
     InvalidInputError,
     LoadedConfig,
     PathError,
@@ -37,6 +37,38 @@ from sheba.types import (
 
 _CONFIG_PATH = "config.toml"
 _CONFIG_SOURCE = "CODEX_HOME/config.toml"
+_SECRET_LABEL_PREFIXES = (
+    "aiza",
+    "akia",
+    "asia",
+    "bearer",
+    "eaab",
+    "eyj",
+    "gho_",
+    "ghp_",
+    "ghr_",
+    "ghs_",
+    "ghu_",
+    "github_pat_",
+    "gldt-",
+    "gloas-",
+    "glpat-",
+    "glrt-",
+    "hf_",
+    "key-",
+    "npm_",
+    "pat-",
+    "pk-",
+    "pypi-",
+    "rk-",
+    "sec-",
+    "sk-",
+    "sq0",
+    "tok-",
+    "whsec_",
+    "xai-",
+    "xox",
+)
 _REUSED_CONFIG_ROOTS = {
     "model",
     "model_provider",
@@ -138,23 +170,16 @@ def _sanitize_native_label(value: object) -> str | None:
         or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}", value)
         or "://" in value
         or re.match(r"[A-Za-z]:", value)
-        or value.lower().startswith(
-            (
-                "sk-",
-                "ghp_",
-                "gho_",
-                "ghu_",
-                "ghs_",
-                "ghr_",
-                "github_pat_",
-                "akia",
-                "xox",
-                "aiza",
-                "bearer",
-            )
-        )
     ):
         return "<redacted>"
+    for segment in re.split(r"[./:]", value):
+        if segment.lower().startswith(_SECRET_LABEL_PREFIXES) or (
+            len(segment) >= 32
+            and re.search(r"[A-Z]", segment)
+            and re.search(r"[a-z]", segment)
+            and re.search(r"[0-9]", segment)
+        ):
+            return "<redacted>"
     return value
 
 
@@ -302,8 +327,12 @@ def _directories_overlap(first: str, second: str) -> bool:
 
 
 def _check_public_codex_root(
-    codex_home: str, cwd: str, loaded_config: LoadedConfig, env: dict[str, str]
-) -> None:
+    codex_home: str,
+    cwd: str,
+    loaded_config: LoadedConfig,
+    env: dict[str, str],
+    resolution: EffectiveResolution,
+) -> dict[str, object]:
     machine = loaded_config.machine_config
     host = machine.hosts.get(HostId.CODEX) if machine is not None else None
     private_roots = {
@@ -327,6 +356,40 @@ def _check_public_codex_root(
             "Codex public discovery root overlaps a private Codex directory",
             code="codex_public_root_overlap",
         )
+
+    config = _read_launch_config(codex_home, reused=True)
+    native_provider = config.get("model_provider")
+    if resolution.provider is None and isinstance(native_provider, str):
+        route = loaded_config.providers.get(native_provider)
+        if route is not None and route.visibility is not Visibility.PUBLIC:
+            raise ConflictOrDeniedError(
+                "public Codex config defaults to a non-public provider",
+                code="reused_daemon_requires_public",
+            )
+
+    native_model = config.get("model")
+    if resolution.model is None and isinstance(native_model, str):
+        matches = [
+            model
+            for model in loaded_config.models.values()
+            if native_model in (model.id, model.remote_id)
+        ]
+        public_remote_ids = {
+            model.remote_id
+            for model in matches
+            if model.visibility is Visibility.PUBLIC
+            and (route := loaded_config.providers.get(model.provider)) is not None
+            and route.visibility is Visibility.PUBLIC
+        }
+        if any(
+            model.visibility is not Visibility.PUBLIC and model.remote_id not in public_remote_ids
+            for model in matches
+        ):
+            raise ConflictOrDeniedError(
+                "public Codex config defaults to a non-public model",
+                code="reused_daemon_requires_public",
+            )
+    return config
 
 
 def _references_env(value: object, names: set[str]) -> bool:
@@ -431,26 +494,26 @@ class CodexAdapter(HostAdapter):
         return ()
 
     def observe_readonly(
-        self, cwd: str, env: dict[str, str], loaded_config: LoadedConfig | None
+        self,
+        cwd: str,
+        env: dict[str, str],
+        loaded_config: LoadedConfig | None,
+        *,
+        authorized_instance: HostInstance | None = None,
     ) -> NativeObservation:
         machine_config = loaded_config.machine_config if loaded_config else None
         host_config = machine_config.hosts.get(self.host_id) if machine_config else None
         binary = host_config.binary if host_config and host_config.binary else self.binary_name
         # Even --version may initialize Codex state. Only check executable presence.
-        binary_found = shutil.which(binary, path=env.get("PATH", "")) is not None
+        binary_found = find_executable_in_path(binary, env.get("PATH", "")) is not None
 
-        codex_home = env.get("CODEX_HOME")
-        if (
-            loaded_config is not None
-            and host_config is not None
-            and host_config.codex_home is not None
-            and not any(
-                instance.host is self.host_id and instance.root_dir == codex_home
-                for instance in loaded_config.instances.values()
-            )
-        ):
+        if authorized_instance is not None:
+            codex_home = authorized_instance.root_dir
+        elif host_config is not None and host_config.codex_home is not None:
             codex_home = host_config.codex_home
-        codex_home = os.path.join(cwd, codex_home or _default_codex_home(env))
+        else:
+            codex_home = env.get("CODEX_HOME") or os.path.join(env.get("HOME", ""), ".codex")
+        codex_home = os.path.join(cwd, codex_home)
         config: dict[str, object] = {}
         source = None
         blockers: tuple[str, ...] = ()
@@ -654,8 +717,9 @@ class CodexAdapter(HostAdapter):
                     code="missing_public_codex_home",
                 )
             codex_home = public_instance.root_dir
-            _check_public_codex_root(codex_home, parsed_args.effective_cwd, loaded_config, env)
-            native_config = _read_launch_config(codex_home, reused=True)
+            native_config = _check_public_codex_root(
+                codex_home, parsed_args.effective_cwd, loaded_config, env, resolution
+            )
             _check_public_config(native_config, loaded_config)
             extra_scrub_vars = frozenset(
                 item.env_var

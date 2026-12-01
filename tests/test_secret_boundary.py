@@ -10,7 +10,6 @@ import subprocess
 import sys
 from collections.abc import Callable
 from contextlib import suppress
-from importlib.util import cache_from_source
 from pathlib import Path
 from textwrap import dedent
 from unittest.mock import patch
@@ -22,6 +21,7 @@ from conftest import (
     CanaryFiles,
     DualAuditResult,
     HermeticEnv,
+    _assert_no_canary_opens,
     _parse_strace_opens_until_execve,
     create_canary_files,
     create_pi_fixture_extension,
@@ -97,40 +97,6 @@ def _assert_no_echo(
             assert not any(value in decoded for value in forbidden), f"{stream} JSON leaked data"
 
 
-def _assert_no_canary_opens(
-    result: DualAuditResult,
-    canaries: CanaryFiles,
-    *,
-    forbidden_paths: tuple[Path, ...] = (),
-    layer: str | None = None,
-) -> None:
-    protected_dirs = tuple(
-        path.parent.resolve()
-        for path in (canaries.pi_session, canaries.codex_session, canaries.keychain)
-    )
-    protected_paths = {path.resolve() for path in (*canaries.all_paths, *forbidden_paths)}
-    identities = set()
-    for path in (*protected_paths, *protected_dirs):
-        with suppress(FileNotFoundError):
-            info = path.stat()
-            identities.add((info.st_dev, info.st_ino))
-
-    for name, events in (
-        ("Python audit hook", result.audit_events),
-        ("strace", result.strace_events),
-    ):
-        if layer is not None and name != layer:
-            continue
-        for event in events:
-            path = Path(event.resolved_path) if event.resolved_path is not None else None
-            protected_path = path is not None and (
-                path in protected_paths or any(path.is_relative_to(root) for root in protected_dirs)
-            )
-            assert not (protected_path or event.identity in identities), (
-                f"{name} opened a protected path via {event.event}: {event.path!r}"
-            )
-
-
 def _assert_no_write_opens(result: DualAuditResult) -> None:
     for layer, events in (
         ("Python audit hook", result.audit_events),
@@ -181,14 +147,10 @@ def _snapshot(henv: HermeticEnv) -> Snapshot:
     return snapshot
 
 
-def _assert_snapshot_preserved(
-    henv: HermeticEnv, before: Snapshot, *, allowed_changes: tuple[Path, ...] = ()
-) -> None:
+def _assert_snapshot_preserved(henv: HermeticEnv, before: Snapshot) -> None:
     after = _snapshot(henv)
     changed = {
-        path
-        for path in (before.keys() | after.keys()).difference(allowed_changes)
-        if before.get(path) != after.get(path)
+        path for path in (before.keys() | after.keys()) if before.get(path) != after.get(path)
     }
     assert not changed, f"filesystem entries changed: {sorted(changed)}"
 
@@ -211,6 +173,7 @@ def audit_cli(
         forbidden_paths: tuple[Path, ...] = (),
         trigger_dir_fd: bool = False,
         unlink_trigger: bool = False,
+        trigger_fstat: bool = False,
         stdin_text: str | None = None,
         subprocess_setup: str = "",
     ) -> DualAuditResult:
@@ -224,6 +187,7 @@ def audit_cli(
             log_dir=log_dir,
             trigger_dir_fd=trigger_dir_fd,
             unlink_trigger=unlink_trigger,
+            trigger_fstat=trigger_fstat,
             subprocess_setup=subprocess_setup,
         )
         assert result.audit_opens, "Python audit hook recorded no open events"
@@ -271,6 +235,9 @@ def test_positive_control_detects_intentional_canary_open(
         trigger_canary_open=target,
         trigger_dir_fd=hardlink,
         unlink_trigger=transient,
+        # The Python hook stats the live alias on open. strace needs the file
+        # descriptor stat that safeio performs when the path has disappeared.
+        trigger_fstat=transient and layer == "strace",
     )
     assert result.returncode == 0, result.stderr
     assert target.exists() is not transient
@@ -281,8 +248,11 @@ def test_positive_control_detects_intentional_canary_open(
     assert repr(target.name if hardlink else str(target)) in str(detected.value)
     events = result.strace_events if layer == "strace" else result.audit_events
     info = canaries.pi_auth.stat()
+    opened_path = target.name if hardlink else str(target)
     assert any(
-        event.resolved_path == str(target) and event.identity == (info.st_dev, info.st_ino)
+        event.path == opened_path
+        and event.resolved_path == str(target)
+        and event.identity == (info.st_dev, info.st_ino)
         for event in events
     )
 
@@ -476,6 +446,29 @@ def test_diagnostics_keep_canaries_and_state_lock_closed(
     assert set(henv.root.rglob("state.lock")) == ({lock} if existing_state else set())
 
 
+@pytest.mark.parametrize("host", ["pi", "codex"])
+def test_check_redacts_token_shaped_native_labels(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, configured_repo: Path, host: str
+) -> None:
+    provider = "glpat-" + "x" * 20
+    model = "npm_" + "x" * 36
+    if host == "pi":
+        native = configured_repo / ".pi" / "settings.json"
+        config = json.dumps({"defaultProvider": provider, "defaultModel": model})
+    else:
+        native = boundary_env.codex_home / "config.toml"
+        config = f'model_provider = "{provider}"\nmodel = "{model}"\n'
+    native.write_text(config, encoding="utf-8")
+
+    result = audit_cli("check", "--host", host, "--json", cwd=configured_repo)
+
+    assert result.returncode == 0, result.stderr
+    on_disk = json.loads(result.stdout)["on_disk"]
+    assert on_disk["config_observe_status"] == "passed"
+    assert on_disk["provider"] == on_disk["model"] == "<redacted>"
+    _assert_no_echo(result, provider, model)
+
+
 @pytest.mark.parametrize("read_only", [True, False], ids=["read-only-install", "writable-install"])
 def test_installed_check_is_read_only_with_cold_python_cache(
     boundary_env: HermeticEnv, canaries: CanaryFiles, configured_repo: Path, read_only: bool
@@ -487,8 +480,9 @@ def test_installed_check_is_read_only_with_cold_python_cache(
         Path(sheba.__file__).parent, package, ignore=shutil.ignore_patterns("__pycache__", "*.pyc")
     )
     assert not list(henv.root.rglob("*.pyc"))
-    env = henv.env | {"PYTHONPATH": str(install_root)}
-    env.pop("PYTHONDONTWRITEBYTECODE")
+    env = henv.env | {"PYTHONPATH": str(install_root), "PYTHONDONTWRITEBYTECODE": "1"}
+    if read_only:
+        env.pop("PYTHONDONTWRITEBYTECODE")
     package_dirs = (package, package / "hosts")
     try:
         for directory in package_dirs:
@@ -507,17 +501,8 @@ def test_installed_check_is_read_only_with_cold_python_cache(
         assert result.returncode == 0, result.stderr
         assert json.loads(result.stdout)["declared"]["model"] == "boundary-model"
         _assert_no_echo(result, *canaries.all_tokens)
-        cached = set(henv.root.rglob("*.pyc"))
-        if read_only:
-            _assert_snapshot_preserved(henv, before)
-            assert not cached
-        else:
-            # CPython can cache the top-level initializer before executing its body.
-            init_cache = Path(cache_from_source(str(package / "__init__.py")))
-            assert cached <= {init_cache}
-            _assert_snapshot_preserved(
-                henv, before, allowed_changes=(package, init_cache.parent, init_cache)
-            )
+        _assert_snapshot_preserved(henv, before)
+        assert not list(henv.root.rglob("*.pyc"))
         assert not list(henv.root.rglob("state.lock"))
     finally:
         for directory in package_dirs:
@@ -746,6 +731,17 @@ def _launch_boundary_host(
     )
 
 
+def _assert_host_not_executed(result: DualAuditResult, henv: HermeticEnv, host: str) -> None:
+    assert not result.strace_handoff
+    assert not (henv.root / f"{host}-launch.json").exists()
+    if result.strace_available:
+        binary = henv.root / "tools" / host
+        trace = henv.root / "audit-logs" / ".sheba-test-strace.log"
+        assert f"execve({json.dumps(str(binary))}," not in trace.read_text(
+            encoding="utf-8", errors="replace"
+        )
+
+
 @pytest.mark.parametrize(
     ("host", "host_args"),
     [
@@ -829,6 +825,40 @@ def test_launch_passes_through_standalone_metadata_probe(
     }
 
 
+@pytest.mark.parametrize(
+    "bin_metadata",
+    [
+        pytest.param({}, id="missing-bin"),
+        pytest.param({"bin": {"codex": "./other-codex"}}, id="unrelated-bin"),
+    ],
+)
+def test_codex_standalone_checks_version_without_matching_package_bin(
+    audit_cli: AuditCLI,
+    boundary_env: HermeticEnv,
+    configured_repo: Path,
+    bin_metadata: dict[str, object],
+) -> None:
+    henv = boundary_env
+    capture = henv.root / "codex-launch.json"
+    binary = make_fake_host_binary(
+        henv.root / "tools", "codex", capture, version_text="codex-cli 0.0.1"
+    )
+    binary.with_name("package.json").write_text(
+        json.dumps(
+            {"name": "@openai/codex", "version": _HOST_VERSIONS["codex"].split()[-1]} | bin_metadata
+        ),
+        encoding="utf-8",
+    )
+
+    result = _launch_boundary_host(audit_cli, henv, configured_repo, "codex")
+
+    assert result.returncode == 4, result.stderr
+    assert "version does not have verified standalone isolation" in result.stderr
+    assert not result.stdout
+    assert not result.strace_handoff
+    assert json.loads(capture.read_bytes())["argv"] == [str(binary), "--version"]
+
+
 def test_pi_launch_discovers_extensions_without_opening_agent_secrets(
     audit_cli: AuditCLI, boundary_env: HermeticEnv, configured_repo: Path
 ) -> None:
@@ -896,6 +926,49 @@ enabled_by_default = false
     assert not (henv.root / "pi-launch.json").exists()
 
 
+@pytest.mark.parametrize(
+    ("visibility", "enabled"),
+    [
+        pytest.param("public", False, id="disabled"),
+        pytest.param("granted-projects", True, id="unauthorized"),
+    ],
+)
+def test_pi_launch_rejects_package_directory_loading_blocked_extension(
+    audit_cli: AuditCLI,
+    boundary_env: HermeticEnv,
+    configured_repo: Path,
+    visibility: str,
+    enabled: bool,
+) -> None:
+    henv = boundary_env
+    package = configured_repo / "extension-package"
+    extension = create_pi_fixture_extension(package / "src")
+    extension = extension.rename(extension.with_suffix(".ts"))
+    (package / "package.json").write_text(
+        json.dumps({"name": "boundary-extension", "pi": {"extensions": ["./src/index.ts"]}}),
+        encoding="utf-8",
+    )
+    with (henv.sheba_config_dir / "host.toml").open("a", encoding="utf-8") as machine:
+        machine.write(
+            f"""
+[plugins.package-extension]
+host = "pi"
+native_ref = {json.dumps(str(extension))}
+visibility = "{visibility}"
+enabled_by_default = {json.dumps(enabled)}
+"""
+        )
+
+    result = _launch_boundary_host(
+        audit_cli, henv, configured_repo, "pi", "-e", package.name, forbidden_paths=(extension,)
+    )
+
+    assert result.returncode == 4, result.stderr
+    assert "caller extension matches an unauthorized or disabled Sheba plugin" in result.stderr
+    assert not result.stdout
+    _assert_host_not_executed(result, henv, "pi")
+
+
 def test_codex_app_server_rejects_disabled_private_plugin_in_public_config(
     audit_cli: AuditCLI, boundary_env: HermeticEnv, configured_repo: Path
 ) -> None:
@@ -930,6 +1003,43 @@ enabled_by_default = false
     assert not result.strace_handoff
     assert not (henv.root / "codex-launch.json").exists()
     _assert_no_echo(result, plugin_ref, str(public_config))
+
+
+def test_codex_app_server_rejects_private_native_provider_default(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, configured_repo: Path
+) -> None:
+    henv = boundary_env
+    henv.write_global_config(_CONFIG_V1)
+    (configured_repo / "sheba.toml").write_text(_CONFIG_V1, encoding="utf-8")
+    provider = "private-native-provider"
+    with (henv.sheba_config_dir / "host.toml").open("a", encoding="utf-8") as machine:
+        machine.write(
+            f"""
+[providers.{provider}]
+protocol = "openai-compatible"
+auth_kind = "none"
+base_url = "https://private.example.invalid/v1"
+visibility = "granted-projects"
+"""
+        )
+    public_config = henv.codex_public_home / "config.toml"
+    public_config.write_text(f'model_provider = "{provider}"\n', encoding="utf-8")
+
+    result = _launch_boundary_host(
+        audit_cli,
+        henv,
+        configured_repo,
+        "codex",
+        "app-server",
+        "--stdio",
+        forbidden_paths=(henv.codex_home / "config.toml",),
+    )
+
+    assert result.returncode == 4, result.stderr
+    assert "public Codex config defaults to a non-public provider" in result.stderr
+    assert not result.stdout
+    _assert_host_not_executed(result, henv, "codex")
+    _assert_no_echo(result, provider, str(public_config))
 
 
 @pytest.mark.parametrize(
@@ -1017,9 +1127,21 @@ hosts = ["codex"]
 
 
 @pytest.mark.parametrize("drift", [False, True], ids=["allowed", "outside-allowed-origins"])
-@pytest.mark.parametrize("host", ["pi", "codex"])
+@pytest.mark.parametrize(
+    ("host", "model_override"),
+    [
+        pytest.param("pi", False, id="pi"),
+        pytest.param("pi", True, id="pi-model-override"),
+        pytest.param("codex", False, id="codex"),
+    ],
+)
 def test_launch_enforces_native_provider_endpoint_lock(
-    audit_cli: AuditCLI, boundary_env: HermeticEnv, configured_repo: Path, host: str, drift: bool
+    audit_cli: AuditCLI,
+    boundary_env: HermeticEnv,
+    configured_repo: Path,
+    host: str,
+    model_override: bool,
+    drift: bool,
 ) -> None:
     henv = boundary_env
     machine = henv.sheba_config_dir / "host.toml"
@@ -1034,12 +1156,14 @@ allowed_origins = ["{_BOUNDARY_ORIGIN}"]
 visibility = "public"
 """
         )
-    endpoint = "https://unexpected.example.invalid/v1" if drift else f"{_BOUNDARY_ORIGIN}/v1"
+    allowed = f"{_BOUNDARY_ORIGIN}/v1"
+    endpoint = "https://unexpected.example.invalid/v1" if drift else allowed
     if host == "pi":
         native = henv.pi_agent_dir / "models.json"
-        native.write_text(
-            json.dumps({"providers": {"boundary": {"baseUrl": endpoint}}}), encoding="utf-8"
-        )
+        route: dict[str, object] = {"baseUrl": allowed if model_override else endpoint}
+        if model_override:
+            route["models"] = [{"id": "boundary-v1", "baseUrl": endpoint}]
+        native.write_text(json.dumps({"providers": {"boundary": route}}), encoding="utf-8")
     else:
         native = henv.codex_home / "config.toml"
         native.write_text(
@@ -1057,7 +1181,7 @@ visibility = "public"
         assert result.returncode == 2, result.stderr
         assert "endpoint" in result.stderr
         assert not result.stdout
-        assert not result.strace_handoff
+        _assert_host_not_executed(result, henv, host)
         _assert_no_echo(result, endpoint, str(native))
     else:
         assert result.returncode == 0, result.stderr

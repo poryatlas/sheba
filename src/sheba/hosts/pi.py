@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import stat
 import time
 from collections.abc import Callable, Iterator, Sequence
@@ -27,6 +26,7 @@ from sheba.hosts.base import (
 )
 from sheba.safeio import (
     _directory_fd,
+    find_executable_in_path,
     is_protected_segment,
     safe_read_bytes,
     safe_read_text,
@@ -38,12 +38,12 @@ from sheba.types import (
     EffectiveResolution,
     HostAdapterCapability,
     HostId,
+    HostInstance,
     InvalidInputError,
     JsonValueType,
     LoadedConfig,
     PathError,
     PiModelNativeCompat,
-    ProviderRoute,
     ShebaError,
     SourceLayer,
     TargetPurpose,
@@ -105,6 +105,38 @@ _NO_EXTENSIONS = ("--no-extensions", "-ne")
 _PROJECT_TRUST_FLAGS = {"--approve": True, "-a": True, "--no-approve": False, "-na": False}
 _EXTENSION_SUFFIXES = (".ts", ".js")
 _EXTENSION_INDEXES = ("index.ts", "index.js")
+_SECRET_LABEL_PREFIXES = (
+    "aiza",
+    "akia",
+    "asia",
+    "bearer",
+    "eaab",
+    "eyj",
+    "gho_",
+    "ghp_",
+    "ghr_",
+    "ghs_",
+    "ghu_",
+    "github_pat_",
+    "gldt-",
+    "gloas-",
+    "glpat-",
+    "glrt-",
+    "hf_",
+    "key-",
+    "npm_",
+    "pat-",
+    "pk-",
+    "pypi-",
+    "rk-",
+    "sec-",
+    "sk-",
+    "sq0",
+    "tok-",
+    "whsec_",
+    "xai-",
+    "xox",
+)
 
 
 def _reject_constant(_value: str) -> None:
@@ -148,7 +180,14 @@ def _read_settings(
     return settings, _PROJECT_SETTINGS, info
 
 
-def _check_pi_endpoint_lock(provider: ProviderRoute, agent_dir: str, cwd: str) -> None:
+def _check_pi_endpoint_lock(cwd: str, agent_dir: str, resolution: EffectiveResolution) -> None:
+    provider = resolution.provider
+    if provider is None or not provider.allowed_origins:
+        return
+    target_model_id = resolution.remote_model_id or (
+        resolution.model.id if resolution.model is not None else None
+    )
+
     # Pi 0.85.1 uses the agent registry even when the project declares a provider.
     try:
         for root, path in ((cwd, ".pi/models.json"), (agent_dir, "models.json")):
@@ -159,11 +198,25 @@ def _check_pi_endpoint_lock(provider: ProviderRoute, agent_dir: str, cwd: str) -
             providers = config.get("providers")
             if not isinstance(providers, dict) or provider.id not in providers:
                 continue
-            route = providers[provider.id]
-            endpoint = route.get("baseUrl") if isinstance(route, dict) else None
-            if (
+            entry = providers[provider.id]
+            if not isinstance(entry, dict):
+                break
+            base_url = entry.get("baseUrl")
+            models = entry.get("models")
+            endpoints = []
+            if isinstance(models, list):
+                for model in models:
+                    if not isinstance(model, dict) or (
+                        target_model_id is not None and model.get("id") != target_model_id
+                    ):
+                        continue
+                    # A model-specific URL takes precedence over the provider URL.
+                    endpoint = model.get("baseUrl")
+                    endpoints.append(base_url if endpoint is None else endpoint)
+            if any(
                 not isinstance(endpoint, str)
                 or normalize_origin(endpoint) not in provider.allowed_origins
+                for endpoint in endpoints or [base_url]
             ):
                 break
             if path == "models.json":
@@ -182,7 +235,7 @@ def _normalize_endpoint(value: object) -> str:
     return normalize_origin(value) + urlsplit(value).path.rstrip("/")
 
 
-def _registry_endpoints(registry: dict[str, object]) -> dict[str, dict[str | None, str]]:
+def _registry_endpoints(registry: dict[str, object]) -> dict[str, set[str]]:
     providers = registry.get("providers", {})
     if not isinstance(providers, dict):
         raise ValueError("expected a Pi providers object")
@@ -191,30 +244,32 @@ def _registry_endpoints(registry: dict[str, object]) -> dict[str, dict[str | Non
     for provider_id, route in providers.items():
         if not isinstance(route, dict):
             raise ValueError("expected a Pi provider object")
-        urls: dict[str | None, str] = {}
-        if "baseUrl" in route:
-            urls[None] = _normalize_endpoint(route["baseUrl"])
+        urls = {_normalize_endpoint(route["baseUrl"]) if "baseUrl" in route else "<native-default>"}
         models = route.get("models", [])
         if not isinstance(models, list):
             raise ValueError("expected a Pi models array")
         for model in models:
             if not isinstance(model, dict):
                 raise ValueError("expected a Pi model object")
-            if "baseUrl" in model:
-                model_id = model.get("id")
-                if not isinstance(model_id, str):
+            if (endpoint := model.get("baseUrl")) is not None:
+                if not isinstance(model.get("id"), str):
                     raise ValueError("expected a Pi model ID")
-                endpoint = _normalize_endpoint(model["baseUrl"])
-                if endpoint != urls.get(None):
-                    urls[model_id] = endpoint
-        if urls:
-            endpoints[provider_id] = urls
+                urls.add(_normalize_endpoint(endpoint))
+        endpoints[provider_id] = urls
     return endpoints
 
 
 def _write_window_unavailable() -> ConflictOrDeniedError:
     return ConflictOrDeniedError(
         "host exclusive write window unavailable", code="write_window_unavailable"
+    )
+
+
+def _is_stale_owned_lock(info: os.stat_result) -> bool:
+    return (
+        stat.S_ISDIR(info.st_mode)
+        and info.st_uid == os.geteuid()
+        and time.time_ns() - info.st_mtime_ns >= _LOCK_STALE_NS
     )
 
 
@@ -235,28 +290,21 @@ def _sanitize_native_label(value: object) -> str | None:
         or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}", value)
         or "://" in value
         or re.match(r"[A-Za-z]:", value)
-        or value.lower().startswith(
-            (
-                "sk-",
-                "ghp_",
-                "gho_",
-                "ghu_",
-                "ghs_",
-                "ghr_",
-                "github_pat_",
-                "akia",
-                "xox",
-                "aiza",
-                "bearer",
-            )
-        )
     ):
         return "<redacted>"
+    for segment in re.split(r"[./:]", value):
+        if segment.lower().startswith(_SECRET_LABEL_PREFIXES) or (
+            len(segment) >= 32
+            and re.search(r"[A-Z]", segment)
+            and re.search(r"[a-z]", segment)
+            and re.search(r"[0-9]", segment)
+        ):
+            return "<redacted>"
     return value
 
 
 def _observe_binary(binary: str, path: str) -> tuple[str, str | None]:
-    executable = shutil.which(binary, path=path)
+    executable = find_executable_in_path(binary, path)
     if executable is None:
         return "missing", None
     resolved = Path(os.path.realpath(executable))
@@ -358,6 +406,40 @@ def _extension_entries(directory: str, *, index_only: bool = False) -> list[str]
     paths = [os.path.join(directory, name) for name in sorted(files)]
     for name in sorted(subdirectories):
         paths.extend(_extension_entries(os.path.join(directory, name), index_only=True))
+    return paths
+
+
+def _package_manifest_entries(directory: Path) -> list[Path]:
+    try:
+        package, _ = _read_json_object(directory, "package.json")
+    except (FileNotFoundError, PathError, ValueError, RecursionError):
+        return []
+
+    entries = [package.get("main"), package.get("module")]
+    pi = package.get("pi")
+    if isinstance(pi, dict):
+        extensions = pi.get("extensions")
+        entries.extend(extensions if isinstance(extensions, list) else [extensions])
+    exports = package.get("exports")
+    pending = [exports.get(".") if isinstance(exports, dict) else exports]
+    while pending:
+        entry = pending.pop()
+        if isinstance(entry, dict):
+            pending.extend(entry.values())
+        elif isinstance(entry, str):
+            entries.append(entry)
+
+    directory = directory.absolute()
+    paths = []
+    for entry in entries:
+        if not isinstance(entry, str) or not entry or Path(entry).is_absolute():
+            continue
+        try:
+            candidate = (directory / entry).resolve(strict=True)
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if candidate.is_relative_to(directory):
+            paths.append(candidate)
     return paths
 
 
@@ -477,26 +559,37 @@ def _project_extensions(
         except (OSError, ValueError):
             raise ConflictOrDeniedError("Pi extension identity cannot be verified") from None
 
-    def identities(path: Path) -> Iterator[tuple[int, int]]:
+    def extension_members(path: Path) -> Iterator[tuple[Path, os.stat_result | None]]:
         info = extension_stat(path)
-        if info is None:
-            return
-        yield info.st_dev, info.st_ino
-        if stat.S_ISDIR(info.st_mode):
+        yield path, info
+        if info is not None and stat.S_ISDIR(info.st_mode):
             for name in index_names:
-                if (index_info := extension_stat(path / name)) is not None:
-                    yield index_info.st_dev, index_info.st_ino
+                index = canonical_path(str(path / name))
+                if (index_info := extension_stat(index)) is not None:
+                    yield index, index_info
+            for entry in _package_manifest_entries(path):
+                yield entry, extension_stat(entry)
 
-    blocked_identities = {identity for path in blocked_paths for identity in identities(path)}
+    blocked_identities = {
+        (info.st_dev, info.st_ino)
+        for path in blocked_paths
+        for _, info in extension_members(path)
+        if info is not None
+    }
 
     def _is_blocked_extension(ref: str) -> bool:
-        key = path_key(ref)
+        if not blocked_paths:
+            return False
+        path = canonical_path(ref)
+        key = indexed.get(path, path)
         return (
             key in blocked_paths
             or not blocked_paths.isdisjoint(key.parents)
-            or (
-                bool(blocked_identities)
-                and not blocked_identities.isdisjoint(identities(canonical_path(ref)))
+            or any(
+                member in blocked_paths
+                or not blocked_paths.isdisjoint(member.parents)
+                or (info is not None and (info.st_dev, info.st_ino) in blocked_identities)
+                for member, info in extension_members(path)
             )
         )
 
@@ -562,23 +655,24 @@ class PiAdapter(HostAdapter):
         return ()
 
     def observe_readonly(
-        self, cwd: str, env: dict[str, str], loaded_config: LoadedConfig | None
+        self,
+        cwd: str,
+        env: dict[str, str],
+        loaded_config: LoadedConfig | None,
+        *,
+        authorized_instance: HostInstance | None = None,
     ) -> NativeObservation:
         machine = loaded_config.machine_config if loaded_config is not None else None
         host = machine.hosts.get(self.host_id) if machine is not None else None
         instances = loaded_config.instances.values() if loaded_config is not None else ()
-        agent_dir = env.get("PI_CODING_AGENT_DIR")
-        if (
-            host is not None
-            and host.agent_dir is not None
-            and not any(
-                instance.host is self.host_id and instance.root_dir == agent_dir
-                for instance in instances
-            )
-        ):
+        home = env.get("HOME", "")
+        if authorized_instance is not None:
+            agent_dir = authorized_instance.root_dir
+        elif host is not None and host.agent_dir is not None:
             agent_dir = host.agent_dir
-        home = env.get("HOME") or os.path.expanduser("~")
-        agent_dir = _local_path(agent_dir or os.path.join(home, ".pi", "agent"), cwd, home)
+        else:
+            agent_dir = env.get("PI_CODING_AGENT_DIR") or os.path.join(home, ".pi", "agent")
+        agent_dir = _local_path(agent_dir, cwd, home)
         binary = host.binary if host is not None and host.binary else self.binary_name
         instance_dirs = [agent_dir]
         instance_dirs.extend(
@@ -700,14 +794,13 @@ class PiAdapter(HostAdapter):
         effective_agent_dir = _local_path(
             agent_dir or os.path.join(home, ".pi", "agent"), cwd, home
         )
+        _check_pi_endpoint_lock(cwd, effective_agent_dir, resolution)
         route = resolution.provider
-        if route is not None and route.allowed_origins:
-            _check_pi_endpoint_lock(route, effective_agent_dir, cwd)
 
         argv = [real_binary]
         model = resolution.model
         provider = route.id if route is not None else None
-        model_id = (resolution.remote_model_id or model.id) if model is not None else None
+        model_id = resolution.remote_model_id or (model.id if model is not None else None)
         if loaded_config is None and model_id is None and provider is None:
             provider, model_id = parsed_args.cli_provider, parsed_args.cli_model
         if provider is not None:
@@ -757,16 +850,15 @@ class PiAdapter(HostAdapter):
             )
 
         digests = {}
-        providers: dict[str, dict[str | None, str]] = {}
-        unreadable = conflict = False
+        providers: dict[str, set[str]] = {}
+        unreadable = False
         for root in dict.fromkeys(_local_path(path, cwd, home) for path in roots):
             try:
                 raw, _ = safe_read_bytes(root, "models.json")
                 digests[os.path.abspath(os.path.join(root, "models.json"))] = sha256_bytes(raw)
                 registry = _parse_json_object(raw.decode("utf-8"))
                 for provider_id, endpoints in _registry_endpoints(registry).items():
-                    if providers.setdefault(provider_id, endpoints) != endpoints:
-                        conflict = True
+                    providers.setdefault(provider_id, set()).update(endpoints)
             except FileNotFoundError:
                 continue
             except (PathError, InvalidInputError, ValueError, RecursionError):
@@ -774,7 +866,7 @@ class PiAdapter(HostAdapter):
 
         if unreadable:
             reason = "affected Pi models.json cannot be read safely"
-        elif conflict:
+        elif any(len(endpoints) > 1 for endpoints in providers.values()):
             reason = (
                 "multi-instance models.json defines conflicting endpoints for the same provider"
             )
@@ -784,7 +876,14 @@ class PiAdapter(HostAdapter):
             ok=reason is None, reason=reason, models_json_digests=digests
         )
 
-    def verify_write_window(self, cwd: str, target_relpath: str, env: dict[str, str]) -> bool:
+    def verify_write_window(
+        self,
+        cwd: str,
+        target_relpath: str,
+        env: dict[str, str],
+        *,
+        reclaim_stale: bool = False,
+    ) -> bool:
         if target_relpath != _PROJECT_SETTINGS:
             return False
         try:
@@ -794,7 +893,8 @@ class PiAdapter(HostAdapter):
             if _observe_binary(binary, env.get("PATH", "")) == ("available", _PINNED_VERSION):
                 try:
                     with _directory_fd(cwd, (_PROJECT_DIR,)) as parent_fd:
-                        os.lstat(_SETTINGS_LOCK, dir_fd=parent_fd)
+                        lock = os.stat(_SETTINGS_LOCK, dir_fd=parent_fd, follow_symlinks=False)
+                        return reclaim_stale and _is_stale_owned_lock(lock)
                 except FileNotFoundError:
                     return True
         except (OSError, ValueError, ShebaError):
@@ -803,25 +903,56 @@ class PiAdapter(HostAdapter):
 
     @contextmanager
     def acquire_write_window(
-        self, cwd: str, target_relpath: str, env: dict[str, str]
+        self,
+        cwd: str,
+        target_relpath: str,
+        env: dict[str, str],
+        *,
+        create_parent: bool = True,
+        reclaim_stale: bool = False,
     ) -> Iterator[None]:
         def check_available() -> None:
-            if not self.verify_write_window(cwd, target_relpath, env):
+            verified = (
+                self.verify_write_window(cwd, target_relpath, env, reclaim_stale=True)
+                if reclaim_stale and type(self) is PiAdapter
+                else self.verify_write_window(cwd, target_relpath, env)
+            )
+            if not verified:
                 raise _write_window_unavailable()
 
-        check_available()
         if type(self) is not PiAdapter:
+            check_available()
             with _active_window_check(check_available):
                 yield
             return
 
         with ExitStack() as stack:
+            if create_parent:
+                check_available()
             try:
                 parent_fd = stack.enter_context(
-                    _directory_fd(cwd, (_PROJECT_DIR,), create_parents=True)
+                    _directory_fd(cwd, (_PROJECT_DIR,), create_parents=create_parent)
                 )
+            except (OSError, PathError, ValueError) as exc:
+                if not create_parent and isinstance(exc, FileNotFoundError):
+                    raise ConflictOrDeniedError(
+                        "target parent directory is missing", code="write_window_unavailable"
+                    ) from None
+                raise _write_window_unavailable() from None
+
+            if not create_parent:
+                check_available()
+            try:
                 parent = os.fstat(parent_fd)
-                os.mkdir(_SETTINGS_LOCK, 0o700, dir_fd=parent_fd)
+                try:
+                    os.mkdir(_SETTINGS_LOCK, 0o700, dir_fd=parent_fd)
+                except FileExistsError:
+                    if not reclaim_stale or not _is_stale_owned_lock(
+                        os.stat(_SETTINGS_LOCK, dir_fd=parent_fd, follow_symlinks=False)
+                    ):
+                        raise
+                    os.rmdir(_SETTINGS_LOCK, dir_fd=parent_fd)
+                    os.mkdir(_SETTINGS_LOCK, 0o700, dir_fd=parent_fd)
                 lock = os.lstat(_SETTINGS_LOCK, dir_fd=parent_fd)
             except FileExistsError:
                 raise ConflictOrDeniedError(

@@ -12,6 +12,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -24,8 +25,10 @@ import conftest
 from conftest import (
     DualAuditResult,
     HermeticEnv,
+    _assert_no_canary_opens,
     create_canary_files,
     init_git_repo,
+    make_fake_host_binary,
     run_cli_with_dual_audit,
     run_sheba_subprocess,
 )
@@ -350,8 +353,8 @@ def cli(work: _Workspace, capsys: pytest.CaptureFixture[str]) -> Iterator[CLI]:
     adapters = list_adapters()
     register_adapter(work.adapter)
 
-    def run(*args: str) -> subprocess.CompletedProcess[str]:
-        argv = [*args, "--host", "pi", "--cwd", str(work.repo)]
+    def run(*args: str, host: str = "pi") -> subprocess.CompletedProcess[str]:
+        argv = [*args, "--host", host, "--cwd", str(work.repo)]
         with (
             patch.dict(os.environ, work.env.env, clear=True),
             patch.object(sys, "stdin", io.StringIO()),
@@ -367,6 +370,27 @@ def cli(work: _Workspace, capsys: pytest.CaptureFixture[str]) -> Iterator[CLI]:
         clear_adapters()
         for adapter in adapters.values():
             register_adapter(adapter)
+
+
+@pytest.fixture
+def production_pi_cli(work: _Workspace, cli: CLI) -> CLI:
+    adapter = PiAdapter()
+    version = adapter.capability().pinned_version
+    assert version is not None
+    package = work.env.root / "pi-package"
+    executable = make_fake_host_binary(package, "cli.js", version_text=f"pi {version}")
+    (package / "package.json").write_bytes(
+        _json_bytes(
+            {
+                "name": "@earendil-works/pi-coding-agent",
+                "version": version,
+                "bin": {"pi": "./cli.js"},
+            }
+        )
+    )
+    (work.env.root / "tools" / "pi").symlink_to(executable)
+    register_adapter(adapter)
+    return cli
 
 
 def _output(result: subprocess.CompletedProcess[str] | DualAuditResult) -> str:
@@ -402,13 +426,18 @@ def _select_private(work: _Workspace, model: str = "corp-fast") -> None:
 
 @pytest.mark.parametrize("target", [_A, _B], ids=["admitted-A", "unadmitted-B"])
 @pytest.mark.parametrize("command", ["claim", "sync"])
-@pytest.mark.parametrize("form", ["plaintext", "partial-ref"])
+@pytest.mark.parametrize(
+    "credential",
+    [
+        pytest.param("-".join(("sk", "synthetic", "plaintext", "1234567890")), id="plaintext"),
+        pytest.param(f"{_CRED_REFS[1]}:suffix", id="partial-ref"),
+        pytest.param(None, id="json-null"),
+    ],
+)
 def test_credential_guard_precedes_diff_and_ledger(
-    work: _Workspace, cli: CLI, target: str, command: str, form: str
+    work: _Workspace, cli: CLI, target: str, command: str, credential: str | None
 ) -> None:
     work.adapter.active_target = target
-    raw = "-".join(("sk", "synthetic", "plaintext", "1234567890"))
-    credential = raw if form == "plaintext" else f"{_CRED_REFS[1]}:suffix"
     work.target.write_bytes(_json_bytes({**_settings(), "apiKey": credential}))
     if command == "sync":
         work.save(work.entry(_settings()))
@@ -417,7 +446,8 @@ def test_credential_guard_precedes_diff_and_ledger(
     result = cli(command, *(("--yes",) if command == "sync" else ()))
 
     output = _output(result)
-    _assert_no_echo(output, raw, credential)
+    if credential is not None:
+        _assert_no_echo(output, credential)
     _assert_exit(result, 4)
     assert not _DIFF_LINE.search(output), "credential failure emitted a diff"
     assert re.search(r"credential|api.?key|auth\b|plaintext|reference", output, re.I)
@@ -735,25 +765,24 @@ def test_invalid_rfc6901_pointer_fails_closed(work: _Workspace, cli: CLI, pointe
     assert work.snapshot() == before
 
 
-def _models_file(agent_dir: Path, endpoint: str) -> Path:
+def _models_file(agent_dir: Path, endpoint: str | None) -> Path:
     agent_dir.mkdir(mode=0o700, exist_ok=True)
     path = agent_dir / "models.json"
-    models = {
-        "providers": {
-            _PROVIDER: {
-                "baseUrl": endpoint,
-                "api": "openai-completions",
-                "apiKey": _CRED_REFS[0],
-                "models": [{"id": _OLD, "name": _OLD}, {"id": _NEW, "name": _NEW}],
-            }
-        }
+    route: dict[str, object] = {
+        "api": "openai-completions",
+        "apiKey": _CRED_REFS[0],
+        "models": [{"id": _OLD, "name": _OLD}, {"id": _NEW, "name": _NEW}],
     }
-    path.write_bytes(_json_bytes(models))
+    if endpoint is not None:
+        route["baseUrl"] = endpoint
+    path.write_bytes(_json_bytes({"providers": {_PROVIDER: route}}))
     path.chmod(0o600)
     return path
 
 
-def _affected_models(work: _Workspace, secondary_url: str = _PUBLIC_URL) -> tuple[Path, Path]:
+def _affected_models(
+    work: _Workspace, secondary_url: str | None = _PUBLIC_URL
+) -> tuple[Path, Path]:
     secondary = work.env.root / "secondary-pi"
     config = work.env.sheba_config_dir / "host.toml"
     with config.open("a", encoding="utf-8") as stream:
@@ -765,13 +794,25 @@ def _affected_models(work: _Workspace, secondary_url: str = _PUBLIC_URL) -> tupl
     return _models_file(work.env.pi_agent_dir, _PUBLIC_URL), _models_file(secondary, secondary_url)
 
 
-def test_multi_instance_provider_endpoint_mismatch_blocks_sync(work: _Workspace, cli: CLI) -> None:
+@pytest.mark.parametrize(
+    "secondary_url",
+    [
+        pytest.param("https://other.sync-fixture.invalid/v1", id="different-endpoint"),
+        pytest.param(None, id="native-default-endpoint"),
+    ],
+)
+def test_multi_instance_provider_endpoint_mismatch_blocks_sync(
+    work: _Workspace, cli: CLI, secondary_url: str | None
+) -> None:
     work.seed_owned()
-    primary, secondary = _affected_models(work, "https://other.sync-fixture.invalid/v1")
+    primary, secondary = _affected_models(work, secondary_url)
     before = work.snapshot()
     models_before = (_fingerprint(primary), _fingerprint(secondary))
 
-    _assert_exit(cli("sync", "--yes"), 4)
+    result = cli("sync", "--yes", "--json")
+
+    _assert_exit(result, 4)
+    assert json.loads(result.stderr)["error"]["code"] == "multi_instance_models_mismatch"
     assert work.snapshot() == before
     assert (_fingerprint(primary), _fingerprint(secondary)) == models_before
 
@@ -805,14 +846,38 @@ def test_non_tty_planned_writes_require_yes(work: _Workspace, cli: CLI, plan: st
     _assert_committed(work, _settings(_NEW))
 
 
-@pytest.mark.parametrize(
-    "fault", ["replaced-inode", "missing-ledger", "invalid-json", "bad-schema"]
-)
+@pytest.mark.parametrize("same_content", [True, False], ids=["same-content", "missing-owned-model"])
+def test_inode_replacement_invalidates_claim_and_check(
+    work: _Workspace, cli: CLI, same_content: bool
+) -> None:
+    # A sole managed model leaves no sibling field that could independently block creation.
+    fields = {"defaultModel": _OLD}
+    work.target.write_bytes(_json_bytes(fields))
+    work.save(work.entry(fields))
+    _replace_inode(work.target, work.target.read_bytes() if same_content else _json_bytes({}))
+    before = work.snapshot()
+
+    check = cli("check", "--json")
+
+    _assert_exit(check, 0)
+    on_disk = json.loads(check.stdout)["on_disk"]
+    assert on_disk["baseline_status"] == "invalidated"
+    assert on_disk["drifted"] is True
+    assert work.snapshot() == before
+
+    result = cli("sync", "--yes", "--json")
+
+    _assert_exit(result, 4)
+    assert json.loads(result.stderr)["error"]["code"] == "needs_claim"
+    assert not result.stdout
+    assert not work.adapter.window_requests
+    assert work.snapshot() == before
+
+
+@pytest.mark.parametrize("fault", ["missing-ledger", "invalid-json", "bad-schema"])
 def test_claim_invalidation_vs_corrupt_ledger(work: _Workspace, cli: CLI, fault: str) -> None:
     work.seed_owned()
-    if fault == "replaced-inode":
-        _replace_inode(work.target, work.target.read_bytes())
-    elif fault == "missing-ledger":
+    if fault == "missing-ledger":
         work.ledger.unlink()
     else:
         bad_schema = b'{"schema_version":2,"targets":{}}'
@@ -821,7 +886,7 @@ def test_claim_invalidation_vs_corrupt_ledger(work: _Workspace, cli: CLI, fault:
 
     result = cli("sync", "--yes")
 
-    if fault in ("replaced-inode", "missing-ledger"):
+    if fault == "missing-ledger":
         _assert_exit(result, 4)
         assert "claim" in _output(result).lower()
     else:
@@ -961,19 +1026,24 @@ def test_pending_blocks_ledger_mutations_and_sync_retry(
         assert not work.adapter.window_requests
 
 
-@pytest.mark.parametrize("boundary", ["missing-ledger", "before-intent", "after-commit"])
+@pytest.mark.parametrize(
+    "boundary", ["missing-ledger", "before-intent", "after-commit", "other-host-pending"]
+)
 def test_recover_no_pending_is_read_only_without_write_window(
     work: _Workspace, cli: CLI, monkeypatch: pytest.MonkeyPatch, boundary: str
 ) -> None:
+    host = "codex" if boundary == "other-host-pending" else "pi"
     if boundary == "missing-ledger":
         work.target.write_bytes(_json_bytes(_settings()))
         entry = work.entry({})
     elif boundary == "before-intent":
         entry = work.seed_owned()
         _stage(work, entry)  # Crash before persisting the intent.
-    else:
+    elif boundary == "after-commit":
         entry = _committed(_interrupted_write(work, published=True))
         work.save(entry)
+    else:
+        entry = _interrupted_write(work)
     _unknown_temp(work, entry)
     work.adapter.window_available = False
     before = work.snapshot()
@@ -984,8 +1054,10 @@ def test_recover_no_pending_is_read_only_without_write_window(
         pytest.fail("recover tried to lock with no pending transaction")
 
     monkeypatch.setattr(fcntl, "flock", reject_lock)
-    _assert_exit(cli("recover"), 0)
+    result = cli("recover", "--json", host=host)
 
+    _assert_exit(result, 0)
+    assert json.loads(result.stdout)["status"] == "noop"
     assert not work.adapter.window_requests
     assert not work.lock.exists()
     assert _fingerprint(work.env.sheba_state_dir) == state_before
@@ -1037,6 +1109,70 @@ def test_recover_boundary_3_commits_baseline_and_staged_identity(
     assert work.read() == {entry.target_key: _committed(entry)}
 
 
+@pytest.mark.parametrize("fault", [None, "wrong-temp", "extra-link", "wrong-inode", "wrong-digest"])
+def test_recover_interrupted_no_overwrite_fallback(
+    work: _Workspace, cli: CLI, monkeypatch: pytest.MonkeyPatch, fault: str | None
+) -> None:
+    unlink = os.unlink
+
+    def interrupt_after_link(name: str | Path, *, dir_fd: int | None = None) -> None:
+        if (
+            dir_fd is not None
+            and Path(name).name.startswith(".sheba-tmp-")
+            and os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_nlink == 2
+        ):
+            raise SystemExit(99)
+        unlink(name, dir_fd=dir_fd)
+
+    with monkeypatch.context() as crash:
+        crash.setattr("sheba.safeio._load_renameat2", lambda: None)
+        crash.setattr(os, "unlink", interrupt_after_link)
+        _assert_exit(cli("sync", "--yes"), 99)
+
+    (entry,) = work.read().values()
+    pending = _intent(entry)
+    assert not pending.pre_exists
+    staged = work.target.with_name(pending.temp_name)
+    data = staged.read_bytes()
+    assert _sha256(data) == pending.expected_digest
+    for path in (staged, work.target):
+        info = path.stat()
+        assert _identity(info) == (pending.staged_dev, pending.staged_ino)
+        assert info.st_nlink == 2
+
+    unrelated = work.target.with_name("unrelated-link")
+    if fault == "wrong-temp":
+        staged.rename(unrelated)
+    elif fault == "extra-link":
+        os.link(staged, unrelated)
+    elif fault == "wrong-inode":
+        staged.unlink()
+        _replace_inode(work.target, data)
+        os.link(work.target, staged)
+    elif fault == "wrong-digest":
+        work.target.write_bytes(data + b"\n")
+
+    before = work.snapshot()
+    if fault is not None:
+        _assert_exit(cli("recover"), 4)
+        assert work.snapshot() == before
+        assert work.read() == {entry.target_key: entry}
+        return
+
+    work.adapter.window_available = False
+    blocked = cli("recover", "--json")
+    _assert_exit(blocked, 4)
+    assert json.loads(blocked.stderr)["error"]["code"] == "write_window_unavailable"
+    assert work.snapshot() == before
+
+    work.adapter.window_available = True
+    _assert_exit(cli("recover"), 0)
+    assert not staged.exists()
+    assert work.target.stat().st_nlink == 1
+    assert work.target.read_bytes() == data
+    assert work.read() == {entry.target_key: _committed(entry)}
+
+
 @pytest.mark.parametrize("conflict", ["third-state", "recreated-parent", "same-digest-new-inode"])
 def test_recover_rule_3_preserves_disk_old_baseline_and_intent(
     work: _Workspace, cli: CLI, conflict: str
@@ -1065,6 +1201,54 @@ def test_recover_rule_3_preserves_disk_old_baseline_and_intent(
 
     assert work.snapshot() == before
     assert work.read() == {entry.target_key: entry}
+
+
+def test_recover_does_not_recreate_missing_pi_parent(
+    work: _Workspace, production_pi_cli: CLI
+) -> None:
+    entry = _interrupted_write(work)
+    shutil.rmtree(work.target.parent)
+    before = work.snapshot()
+    repo_before = _fingerprint(work.repo)
+
+    result = production_pi_cli("recover", "--json")
+
+    _assert_exit(result, 4)
+    assert not result.stdout
+    assert not work.target.parent.exists()
+    assert _fingerprint(work.repo) == repo_before
+    assert work.snapshot() == before
+    assert work.read() == {entry.target_key: entry}
+
+
+@pytest.mark.parametrize("published", [False, True], ids=["boundary-2", "boundary-3"])
+@pytest.mark.parametrize("stale", [False, True], ids=["fresh-lock", "stale-lock"])
+def test_recover_with_production_pi_lock(
+    work: _Workspace, production_pi_cli: CLI, published: bool, stale: bool
+) -> None:
+    entry = _interrupted_write(work, published=published)
+    native_lock = work.target.with_name("settings.json.lock")
+    native_lock.mkdir(mode=0o700)
+    if stale:
+        stale_time = time.time_ns() - 30_000_000_000
+        os.utime(native_lock, ns=(stale_time, stale_time))
+    before = work.snapshot()
+
+    result = production_pi_cli("recover", "--json")
+
+    if stale:
+        _assert_exit(result, 0)
+        assert json.loads(result.stdout)["status"] == ("committed" if published else "rolled_back")
+        expected = _committed(entry) if published else replace(entry, pending=None)
+        assert work.read() == {entry.target_key: expected}
+        assert _fingerprint(work.target) == before[work.target]
+        assert not native_lock.exists()
+        assert not _temp_path(work, entry, _TXID).exists()
+    else:
+        _assert_exit(result, 4)
+        assert json.loads(result.stderr)["error"]["code"] == "write_window_unavailable"
+        assert not work.lock.exists()
+        assert work.snapshot() == before
 
 
 @pytest.mark.parametrize("command", ["sync", "recover"])
@@ -1242,18 +1426,14 @@ def test_admitted_write_has_zero_secret_opens_and_no_canary_leaks(
 
     _assert_no_echo(_output(result), *canaries.all_tokens)
     _assert_exit(result, 0)
-    forbidden_names = {path.name for path in canaries.all_paths}
-    for layer, events in (("Python", result.audit_opens), ("strace", result.strace_opens)):
+    _assert_no_canary_opens(result, canaries)
+    observed_paths = {str(path.resolve()) for path in (work.target, work.ledger)}
+    for layer, events in (("Python", result.audit_events), ("strace", result.strace_events)):
         if layer == "strace" and not result.strace_available:
             continue
-        opened = {Path(event).name for event in events}
-        # safeio can open by a leaf name relative to a directory descriptor.
-        assert opened & {work.target.name, work.ledger.name}, f"{layer} missed native/state opens"
-        assert not opened & forbidden_names, f"{layer} opened a canary file"
-        assert not any(
-            {"keyrings", "keychains", "sessions"}.intersection(Path(event).parts)
-            for event in events
-        ), f"{layer} opened a protected path"
+        assert any(event.resolved_path in observed_paths for event in events), (
+            f"{layer} missed native/state opens"
+        )
 
     if result.strace_available:
         trace = work.env.xdg_state / ".sheba-test-strace.log"

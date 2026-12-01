@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import secrets
 import stat
 from pathlib import Path
 
@@ -181,8 +180,10 @@ def write_clone_id(identity: WorktreeIdentity, clone_id: str) -> None:
 
 def generate_clone_id(existing_ids: set[str] | frozenset[str] = frozenset()) -> str:
     """Generate a 32-hex ID distinct from every known ID."""
+    from secrets import token_hex
+
     while True:
-        clone_id = secrets.token_hex(16)
+        clone_id = token_hex(16)
         if clone_id not in existing_ids:
             return clone_id
 

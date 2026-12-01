@@ -118,6 +118,40 @@ class DualAuditResult:
     strace_handoff: bool = False
 
 
+def _assert_no_canary_opens(
+    result: DualAuditResult,
+    canaries: CanaryFiles,
+    *,
+    forbidden_paths: tuple[Path, ...] = (),
+    layer: str | None = None,
+) -> None:
+    protected_dirs = tuple(
+        path.parent.resolve()
+        for path in (canaries.pi_session, canaries.codex_session, canaries.keychain)
+    )
+    protected_paths = {path.resolve() for path in (*canaries.all_paths, *forbidden_paths)}
+    identities = set()
+    for path in (*protected_paths, *protected_dirs):
+        with suppress(FileNotFoundError):
+            info = path.stat()
+            identities.add((info.st_dev, info.st_ino))
+
+    for name, events in (
+        ("Python audit hook", result.audit_events),
+        ("strace", result.strace_events),
+    ):
+        if layer is not None and name != layer:
+            continue
+        for event in events:
+            path = Path(event.resolved_path) if event.resolved_path is not None else None
+            protected_path = path is not None and (
+                path in protected_paths or any(path.is_relative_to(root) for root in protected_dirs)
+            )
+            assert not (protected_path or event.identity in identities), (
+                f"{name} opened a protected path via {event.event}: {event.path!r}"
+            )
+
+
 def build_clean_env(
     home: Path,
     xdg_config: Path,
@@ -587,7 +621,7 @@ def _hook(event, args):
         except (OSError, ValueError):
             pass
         try:
-            # Sample the target now, while a transient alias still exists.
+            # The open audit event fires before os.open returns, while the alias is live.
             info = os.stat(resolved) if resolved is not None else os.stat(path, dir_fd=dir_fd)
             identity = (info.st_dev, info.st_ino)
         except (OSError, ValueError):
@@ -600,27 +634,25 @@ def _hook(event, args):
 os.open = _open
 sys.addaudithook(_hook)
 
-def _read_canary(fd):
-    if unlink_trigger:
-        os.unlink(canary_trigger)
-    os.fstat(fd)
-    os.read(fd, 1)
-
 if canary_trigger is not None:
+    path = canary_trigger
+    dir_fd = None
     if trigger_dir_fd:
-        directory, name = os.path.split(canary_trigger)
+        directory, path = os.path.split(canary_trigger)
         dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fd = os.open(path, os.O_RDONLY, dir_fd=dir_fd)
         try:
-            fd = os.open(name, os.O_RDONLY, dir_fd=dir_fd)
-            try:
-                _read_canary(fd)
-            finally:
-                os.close(fd)
+            if unlink_trigger:
+                os.unlink(canary_trigger)
+            if trigger_fstat:
+                # Mirror safeio's descriptor check to give strace the live inode.
+                os.fstat(fd)
         finally:
+            os.close(fd)
+    finally:
+        if dir_fd is not None:
             os.close(dir_fd)
-    else:
-        with open(canary_trigger, 'rb') as stream:
-            _read_canary(stream.fileno())
 
 from sheba.cli import main
 try:
@@ -643,6 +675,7 @@ def run_cli_with_dual_audit(
     log_dir: Path | None = None,
     trigger_dir_fd: bool = False,
     unlink_trigger: bool = False,
+    trigger_fstat: bool = False,
     subprocess_setup: str = "",
 ) -> DualAuditResult:
     """Run Sheba CLI under in-process Python audit hook + OS-level strace."""
@@ -664,6 +697,7 @@ def run_cli_with_dual_audit(
             f"canary_trigger = {canary_trigger!r}\n"
             f"trigger_dir_fd = {trigger_dir_fd!r}\n"
             f"unlink_trigger = {unlink_trigger!r}\n"
+            f"trigger_fstat = {trigger_fstat!r}\n"
             f"subprocess_setup = {subprocess_setup!r}\n" + _AUDIT_BOOTSTRAP
         )
         py_cmd = [sys.executable, "-c", bootstrap]
