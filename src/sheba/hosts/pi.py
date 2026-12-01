@@ -1,4 +1,4 @@
-"""Pi launch projection and read-only observation of native settings."""
+"""Pi launch projection, native settings observation, and write admission."""
 
 from __future__ import annotations
 
@@ -7,10 +7,14 @@ import os
 import re
 import shutil
 import stat
-from collections.abc import Iterator, Sequence
+import time
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import ExitStack, contextmanager, suppress
+from contextvars import ContextVar
 from pathlib import Path
+from urllib.parse import urlsplit
 
-from sheba.config import normalize_origin
+from sheba.config import load_machine_config, normalize_origin
 from sheba.hosts.base import (
     HostAdapter,
     LaunchProjection,
@@ -21,7 +25,13 @@ from sheba.hosts.base import (
     ParsedHostArgs,
     validate_host_adapter_capability,
 )
-from sheba.safeio import _directory_fd, is_protected_segment, safe_read_text
+from sheba.safeio import (
+    _directory_fd,
+    is_protected_segment,
+    safe_read_bytes,
+    safe_read_text,
+    sha256_bytes,
+)
 from sheba.types import (
     CapabilityState,
     ConflictOrDeniedError,
@@ -34,13 +44,21 @@ from sheba.types import (
     PathError,
     PiModelNativeCompat,
     ProviderRoute,
+    ShebaError,
     SourceLayer,
     TargetPurpose,
     Visibility,
     WriteTargetAdmission,
 )
 
-_PROJECT_SETTINGS = ".pi/settings.json"
+_PINNED_VERSION = "0.85.1"
+_PROJECT_DIR = ".pi"
+_PROJECT_SETTINGS = f"{_PROJECT_DIR}/settings.json"
+_SETTINGS_LOCK = "settings.json.lock"
+_LOCK_STALE_NS = 10_000_000_000  # Pi 0.85.1 uses proper-lockfile's ten-second default.
+_ACTIVE_WINDOW_CHECK: ContextVar[Callable[[], None] | None] = ContextVar(
+    "pi_settings_write_window", default=None
+)
 _MANAGED_FIELDS = (
     ManagedFieldSpec("/defaultProvider", JsonValueType.STRING),
     ManagedFieldSpec("/defaultModel", JsonValueType.STRING),
@@ -100,8 +118,7 @@ def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
-def _read_json_object(root: str | Path, path: str) -> tuple[dict[str, object], os.stat_result]:
-    text, info = safe_read_text(root, path)
+def _parse_json_object(text: str) -> dict[str, object]:
     data = json.loads(
         text.removeprefix("\ufeff"),
         parse_constant=_reject_constant,
@@ -109,7 +126,12 @@ def _read_json_object(root: str | Path, path: str) -> tuple[dict[str, object], o
     )
     if not isinstance(data, dict):
         raise ValueError("expected a JSON object")
-    return data, info
+    return data
+
+
+def _read_json_object(root: str | Path, path: str) -> tuple[dict[str, object], os.stat_result]:
+    text, info = safe_read_text(root, path)
+    return _parse_json_object(text), info
 
 
 def _read_settings(
@@ -152,6 +174,57 @@ def _check_pi_endpoint_lock(provider: ProviderRoute, agent_dir: str, cwd: str) -
         "native Pi provider endpoint could not be verified against allowed_origins",
         code="endpoint_lock_violation",
     )
+
+
+def _normalize_endpoint(value: object) -> str:
+    if not isinstance(value, str):
+        raise ValueError("expected a Pi endpoint URL")
+    return normalize_origin(value) + urlsplit(value).path.rstrip("/")
+
+
+def _registry_endpoints(registry: dict[str, object]) -> dict[str, dict[str | None, str]]:
+    providers = registry.get("providers", {})
+    if not isinstance(providers, dict):
+        raise ValueError("expected a Pi providers object")
+
+    endpoints = {}
+    for provider_id, route in providers.items():
+        if not isinstance(route, dict):
+            raise ValueError("expected a Pi provider object")
+        urls: dict[str | None, str] = {}
+        if "baseUrl" in route:
+            urls[None] = _normalize_endpoint(route["baseUrl"])
+        models = route.get("models", [])
+        if not isinstance(models, list):
+            raise ValueError("expected a Pi models array")
+        for model in models:
+            if not isinstance(model, dict):
+                raise ValueError("expected a Pi model object")
+            if "baseUrl" in model:
+                model_id = model.get("id")
+                if not isinstance(model_id, str):
+                    raise ValueError("expected a Pi model ID")
+                endpoint = _normalize_endpoint(model["baseUrl"])
+                if endpoint != urls.get(None):
+                    urls[model_id] = endpoint
+        if urls:
+            endpoints[provider_id] = urls
+    return endpoints
+
+
+def _write_window_unavailable() -> ConflictOrDeniedError:
+    return ConflictOrDeniedError(
+        "host exclusive write window unavailable", code="write_window_unavailable"
+    )
+
+
+@contextmanager
+def _active_window_check(check: Callable[[], None]) -> Iterator[None]:
+    token = _ACTIVE_WINDOW_CHECK.set(check)
+    try:
+        yield
+    finally:
+        _ACTIVE_WINDOW_CHECK.reset(token)
 
 
 def _sanitize_native_label(value: object) -> str | None:
@@ -463,12 +536,18 @@ class PiAdapter(HostAdapter):
         return validate_host_adapter_capability(
             HostAdapterCapability(
                 host=self.host_id,
-                pinned_version=None,
+                pinned_version=_PINNED_VERSION,
                 subcommand_matrix={"": _STANDALONE_KIND},
+                launch_projection_state=CapabilityState.PASSED,
+                plugin_toggle_state=CapabilityState.PASSED,
                 config_observe_state=CapabilityState.PASSED,
                 write_targets={
                     _PROJECT_SETTINGS: WriteTargetAdmission(
-                        target_relpath=_PROJECT_SETTINGS, purpose=TargetPurpose.SHARED_HOST_CONFIG
+                        target_relpath=_PROJECT_SETTINGS,
+                        purpose=TargetPurpose.SHARED_HOST_CONFIG,
+                        version_write_window_state=CapabilityState.PASSED,
+                        real_state_changing_write_state=CapabilityState.PASSED,
+                        admitted=True,
                     )
                 },
             )
@@ -658,10 +737,141 @@ class PiAdapter(HostAdapter):
     def check_multi_instance_models(
         self, cwd: str, env: dict[str, str], loaded_config: LoadedConfig | None
     ) -> MultiInstanceModelsCheck:
-        raise NotImplementedError
+        machine = loaded_config.machine_config if loaded_config is not None else None
+        host = machine.hosts.get(self.host_id) if machine is not None else None
+        configured_agent_dir = host.agent_dir if host is not None else None
+        home = env.get("HOME") or os.path.expanduser("~")
+        agent_dir = (
+            env.get("PI_CODING_AGENT_DIR")
+            or configured_agent_dir
+            or os.path.join(home, ".pi", "agent")
+        )
+        roots = [agent_dir, _PROJECT_DIR]
+        if configured_agent_dir is not None:
+            roots.append(configured_agent_dir)
+        if loaded_config is not None:
+            roots.extend(
+                instance.root_dir
+                for instance in loaded_config.instances.values()
+                if instance.host is self.host_id
+            )
+
+        digests = {}
+        providers: dict[str, dict[str | None, str]] = {}
+        unreadable = conflict = False
+        for root in dict.fromkeys(_local_path(path, cwd, home) for path in roots):
+            try:
+                raw, _ = safe_read_bytes(root, "models.json")
+                digests[os.path.abspath(os.path.join(root, "models.json"))] = sha256_bytes(raw)
+                registry = _parse_json_object(raw.decode("utf-8"))
+                for provider_id, endpoints in _registry_endpoints(registry).items():
+                    if providers.setdefault(provider_id, endpoints) != endpoints:
+                        conflict = True
+            except FileNotFoundError:
+                continue
+            except (PathError, InvalidInputError, ValueError, RecursionError):
+                unreadable = True
+
+        if unreadable:
+            reason = "affected Pi models.json cannot be read safely"
+        elif conflict:
+            reason = (
+                "multi-instance models.json defines conflicting endpoints for the same provider"
+            )
+        else:
+            reason = None
+        return MultiInstanceModelsCheck(
+            ok=reason is None, reason=reason, models_json_digests=digests
+        )
 
     def verify_write_window(self, cwd: str, target_relpath: str, env: dict[str, str]) -> bool:
+        if target_relpath != _PROJECT_SETTINGS:
+            return False
+        try:
+            machine, _ = load_machine_config(env)
+            host = machine.hosts.get(self.host_id) if machine is not None else None
+            binary = host.binary if host is not None and host.binary else self.binary_name
+            if _observe_binary(binary, env.get("PATH", "")) == ("available", _PINNED_VERSION):
+                try:
+                    with _directory_fd(cwd, (_PROJECT_DIR,)) as parent_fd:
+                        os.lstat(_SETTINGS_LOCK, dir_fd=parent_fd)
+                except FileNotFoundError:
+                    return True
+        except (OSError, ValueError, ShebaError):
+            pass
         return False
+
+    @contextmanager
+    def acquire_write_window(
+        self, cwd: str, target_relpath: str, env: dict[str, str]
+    ) -> Iterator[None]:
+        def check_available() -> None:
+            if not self.verify_write_window(cwd, target_relpath, env):
+                raise _write_window_unavailable()
+
+        check_available()
+        if type(self) is not PiAdapter:
+            with _active_window_check(check_available):
+                yield
+            return
+
+        with ExitStack() as stack:
+            try:
+                parent_fd = stack.enter_context(
+                    _directory_fd(cwd, (_PROJECT_DIR,), create_parents=True)
+                )
+                parent = os.fstat(parent_fd)
+                os.mkdir(_SETTINGS_LOCK, 0o700, dir_fd=parent_fd)
+                lock = os.lstat(_SETTINGS_LOCK, dir_fd=parent_fd)
+            except FileExistsError:
+                raise ConflictOrDeniedError(
+                    "Pi native settings.json.lock is already held", code="write_window_unavailable"
+                ) from None
+            except (OSError, PathError, ValueError):
+                raise _write_window_unavailable() from None
+            if not stat.S_ISDIR(lock.st_mode):
+                raise _write_window_unavailable()
+
+            try:
+                # Keep the inode allocated even if the lock directory is removed or replaced.
+                try:
+                    lock_fd = os.open(
+                        _SETTINGS_LOCK,
+                        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                        dir_fd=parent_fd,
+                    )
+                    stack.callback(os.close, lock_fd)
+                    if not os.path.samestat(lock, os.fstat(lock_fd)):
+                        raise _write_window_unavailable()
+                except OSError:
+                    raise _write_window_unavailable() from None
+
+                def check_active() -> None:
+                    try:
+                        with _directory_fd(cwd, (_PROJECT_DIR,)) as live_fd:
+                            current = os.lstat(_SETTINGS_LOCK, dir_fd=live_fd)
+                            if (
+                                not os.path.samestat(parent, os.fstat(live_fd))
+                                or not os.path.samestat(lock, current)
+                                or time.time_ns() - current.st_mtime_ns >= _LOCK_STALE_NS
+                            ):
+                                raise _write_window_unavailable()
+                        os.utime(lock_fd, None)
+                    except (OSError, PathError):
+                        raise _write_window_unavailable() from None
+
+                with _active_window_check(check_active):
+                    yield
+            finally:
+                with suppress(FileNotFoundError):
+                    if os.path.samestat(lock, os.lstat(_SETTINGS_LOCK, dir_fd=parent_fd)):
+                        os.rmdir(_SETTINGS_LOCK, dir_fd=parent_fd)
+
+    def require_active_write_window(self) -> None:
+        check = _ACTIVE_WINDOW_CHECK.get()
+        if check is None:
+            raise _write_window_unavailable()
+        check()
 
 
 ADAPTER = PiAdapter()

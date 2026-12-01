@@ -1,4 +1,4 @@
-"""L2 launch evidence from pinned native hosts in disposable homes."""
+"""L2 launch and write evidence from pinned native hosts in disposable homes."""
 
 from __future__ import annotations
 
@@ -30,6 +30,7 @@ from conftest import (
     init_git_repo,
     run_sheba_subprocess,
 )
+from sheba.hosts import get_adapter
 from sheba.types import CapabilityState, ExecutionStatus
 
 _TIMEOUT = 20
@@ -51,11 +52,16 @@ class _EvidenceUnavailable(Exception):
     """A prerequisite for observing the native capability is unavailable."""
 
 
+class _CapabilityUnmet(Exception):
+    """The native probe ran and found that the target does not support the capability."""
+
+
 @dataclass
 class _HostEvidence:
     host: str
     version: str | None = None
     binary_sha256: str | None = None
+    target: str | None = None
 
 
 def record_host_evidence(
@@ -64,41 +70,41 @@ def record_host_evidence(
     capability_state: CapabilityState,
     reason: str,
 ) -> None:
-    print(
-        json.dumps(
-            {
-                "host": evidence.host,
-                "execution_status": execution_status,
-                "capability_state": capability_state,
-                "version": evidence.version,
-                "binary_sha256": evidence.binary_sha256,
-                "reason": reason,
-            }
-        ),
-        flush=True,
-    )
+    record = {
+        "host": evidence.host,
+        "execution_status": execution_status,
+        "capability_state": capability_state,
+        "version": evidence.version,
+        "binary_sha256": evidence.binary_sha256,
+        "reason": reason,
+    }
+    if evidence.target is not None:
+        record["target"] = evidence.target
+    print(json.dumps(record), flush=True)
 
 
 @contextmanager
-def _host_evidence(host: str) -> Iterator[_HostEvidence]:
-    evidence = _HostEvidence(host)
+def _host_evidence(host: str, *, target: str | None = None) -> Iterator[_HostEvidence]:
+    evidence = _HostEvidence(host, target=target)
     try:
         yield evidence
     except _EvidenceUnavailable as exc:
         reason = str(exc)
         record_host_evidence(evidence, ExecutionStatus.BLOCKED, CapabilityState.UNVERIFIED, reason)
         pytest.skip(f"BLOCKED/unverified: {reason}")
+    except _CapabilityUnmet as exc:
+        record_host_evidence(evidence, ExecutionStatus.PASS, CapabilityState.UNMET, str(exc))
     except (Exception, pytest.fail.Exception) as exc:
         reason = str(exc).strip().partition("\n")[0] or type(exc).__name__
         record_host_evidence(evidence, ExecutionStatus.FAIL, CapabilityState.FAILED, reason)
         raise
     else:
-        record_host_evidence(
-            evidence,
-            ExecutionStatus.PASS,
-            CapabilityState.PASSED,
-            "Verified launch and plugin toggle",
+        reason = (
+            "Verified exclusive write window, state-changing sync and native reload"
+            if target is not None
+            else "Verified launch and plugin toggle"
         )
+        record_host_evidence(evidence, ExecutionStatus.PASS, CapabilityState.PASSED, reason)
 
 
 def _host_binary(host: str) -> Path:
@@ -491,6 +497,169 @@ enabled_by_default = true
             f'"-e", {json.dumps(str(caller))}',
         )
         assert any(all(flag in line for flag in expected_flags) for line in execs), execs
+
+
+def _pi_settings_bytes(selection: tuple[str, str]) -> bytes:
+    provider, model = map(json.dumps, selection)
+    return (
+        "{\n"
+        f'  "defaultProvider": {provider},\n'
+        f'  "defaultModel": {model},\n'
+        '  "customNote" \t:  "preserve-me"\n'
+        "}\n"
+    ).encode()
+
+
+@contextmanager
+def _hold_pi_settings_lock(settings: Path) -> Iterator[Path]:
+    # Pi's native lock directory is reclaimable after ten seconds without an update.
+    lock = settings.with_suffix(".json.lock")
+    fresh_until = time.monotonic() + 9
+    lock.mkdir()
+    try:
+        yield lock
+        if time.monotonic() >= fresh_until:
+            raise _EvidenceUnavailable("Pi lock contention probe exceeded the fresh lock interval")
+    finally:
+        with suppress(FileNotFoundError):
+            lock.rmdir()
+
+
+def _probe_pi_settings_lock(
+    native: Sequence[str | Path],
+    env: dict[str, str],
+    probe_settings: Path,
+    package: Path,
+    before: bytes,
+) -> bool:
+    probe_settings.parent.mkdir(parents=True)
+    probe_settings.write_bytes(before)
+    package.mkdir()
+    writer = [*native, "install", "-l", "--approve", package]
+    cwd = probe_settings.parent.parent
+    with _hold_pi_settings_lock(probe_settings) as lock:
+        contended = _run(writer, env, cwd)
+        exclusive = (
+            lock.is_dir()
+            and probe_settings.read_bytes() == before
+            and "Lock file is already being held" in contended.stderr
+        )
+
+    # The same native writer must actually change the file when the lock is released.
+    probe_settings.write_bytes(before)
+    unblocked = _run(writer, env, cwd)
+    assert unblocked.returncode == 0, unblocked.stderr
+    assert json.loads(probe_settings.read_bytes()).get("packages"), unblocked.stderr
+    return exclusive
+
+
+def test_pi_settings_write_window(hermetic_env: HermeticEnv) -> None:
+    henv = hermetic_env
+    target = ".pi/settings.json"
+    with _host_evidence("pi", target=target) as evidence:
+        binary = _host_binary("pi")
+        expected_version = os.environ.get("SHEBA_TEST_PI_EXPECTED_VERSION") or None
+        expected_sha256 = os.environ.get("SHEBA_TEST_PI_SHA256")
+        if not (expected_version or expected_sha256):
+            raise _EvidenceUnavailable("pi binary unpinned")
+        env = _host_env(henv) | {"PI_OFFLINE": "1", "PI_FIXTURE_API_KEY": _synthetic_secret("pi")}
+        offline = _offline_prefix(env, henv.root)
+        _verify_pin(
+            evidence,
+            binary,
+            offline,
+            env,
+            henv.root,
+            expected_version,
+            expected_sha256=expected_sha256,
+        )
+
+        capability = get_adapter("pi").capability()
+        admitted = {path for path, entry in capability.write_targets.items() if entry.admitted}
+        assert admitted <= {target}
+
+        repo = _git_repo(henv.root / "pi-repo", env).resolve()
+        settings = repo / target
+        settings.parent.mkdir()
+        initial = ("project-decoy", "project-default")
+        global_default = ("native-decoy", "native-default")
+        desired = (_PUBLIC_PROVIDER, _MODEL)
+        before = _pi_settings_bytes(initial)
+        settings.write_bytes(before)
+        (henv.pi_agent_dir / "settings.json").write_bytes(_pi_settings_bytes(global_default))
+        # RPC mode loads project settings only after native trust is established.
+        (henv.pi_agent_dir / "trust.json").write_text(
+            json.dumps({str(repo): True}), encoding="utf-8"
+        )
+        providers = {
+            provider: {
+                "api": "openai-completions",
+                "baseUrl": _PUBLIC_URL,
+                "apiKey": "$PI_FIXTURE_API_KEY",
+                "models": [{"id": model}],
+            }
+            for provider, model in (global_default, initial, desired)
+        }
+        (henv.pi_agent_dir / "models.json").write_text(
+            json.dumps({"providers": providers}), encoding="utf-8"
+        )
+
+        native = [*offline, binary]
+        launch = [*native, "--mode", "rpc"]
+        with _rpc_process(launch, env, repo) as rpc:
+            model = rpc.pi("get_state")["model"]
+            observed = (model["provider"], model["id"])
+
+        reason = None
+        if observed != initial:
+            reason = f"Trusted Pi RPC selected {observed!r} with {target} set to {initial!r}"
+        elif not settings.is_file() or settings.read_bytes() != before:
+            reason = f"Pi changed {target} during a trusted RPC session"
+        elif not _probe_pi_settings_lock(
+            native, env, henv.root / "lock-probe" / target, henv.root / "local-package", before
+        ):
+            reason = f"Pi's native writer did not respect the exclusive lock for {target}"
+        if reason is not None:
+            if capability.pinned_version in (None, evidence.version):
+                assert target not in admitted, reason
+            raise _CapabilityUnmet(reason)
+
+        henv.write_global_config(_public_catalog("pi"))
+        henv.write_host_toml(
+            f"""schema_version = 1
+
+[hosts.pi]
+binary = {json.dumps(str(binary))}
+agent_dir = {json.dumps(str(henv.pi_agent_dir))}
+"""
+        )
+        cli = [*offline, sys.executable, "-m", "sheba"]
+        claimed = _run([*cli, "claim", "--host", "pi"], env, repo)
+        assert claimed.returncode == 0, (
+            f"sheba claim exited {claimed.returncode}: {claimed.stderr or claimed.stdout}"
+        )
+        assert settings.read_bytes() == before
+
+        sync = [*cli, "sync", "--host", "pi", "--yes"]
+        with _hold_pi_settings_lock(settings) as lock:
+            denied = _run(sync, env, repo)
+            lock_held = lock.is_dir()
+        assert denied.returncode == 4, denied.stderr or denied.stdout
+        assert lock_held
+        assert settings.read_bytes() == before
+
+        synced = _run(sync, env, repo)
+        assert synced.returncode == 0, synced.stderr or synced.stdout
+        expected = _pi_settings_bytes(desired)
+        assert settings.read_bytes() == expected
+
+        # A fresh native process selects the synced defaults without model flags.
+        with _rpc_process(launch, env, repo) as rpc:
+            model = rpc.pi("get_state")["model"]
+            assert (model["provider"], model["id"]) == desired
+            assert settings.read_bytes() == expected
+        assert settings.read_bytes() == expected
+        assert admitted == {target} and capability.pinned_version == evidence.version
 
 
 def _codex_catalog(public_ref: str, corp_ref: str, optin_ref: str) -> str:

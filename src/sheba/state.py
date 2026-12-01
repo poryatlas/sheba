@@ -1,24 +1,60 @@
-"""Read-only access to the persisted native-field ownership ledger."""
+"""Native-field ownership, atomic sync, and recovery for the v1 ledger."""
 
 from __future__ import annotations
 
 import json
 import os
 import re
-from dataclasses import dataclass
+import secrets
+import sys
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager, suppress
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path, PureWindowsPath
 from typing import Literal
 
-from sheba.safeio import normalize_json_sha256, safe_read_bytes, sha256_bytes
+from sheba.config import load_config
+from sheba.git_identity import read_clone_id, resolve_worktree_details
+from sheba.hosts import get_adapter
+from sheba.hosts.base import HostAdapter, ManagedFieldSpec
+from sheba.jsonedit import (
+    apply_pointer_updates,
+    json_pointer_get,
+    parse_json_object,
+    parse_json_pointer,
+)
+from sheba.safeio import (
+    _directory_fd,
+    acquire_state_lock,
+    atomic_write_bytes,
+    normalize_json_sha256,
+    replace_staged_file,
+    safe_read_bytes,
+    sha256_bytes,
+    stage_temp_file,
+    unlink_matching_file,
+)
 from sheba.types import (
     HEX16_RE,
     HEX64_RE,
+    ConflictOrDeniedError,
+    EffectiveResolution,
+    ExitCode,
     FieldBaseline,
+    FieldDecisionState,
+    HostId,
     JsonValueType,
     LedgerTarget,
+    LoadedConfig,
+    PathError,
     PendingIntent,
+    ShebaError,
     StateIOError,
+    WorktreeIdentity,
+    WriteTargetAdmission,
 )
+
+_LEDGER_PATH = "v1/ledger.json"
 
 
 @dataclass(frozen=True)
@@ -221,25 +257,33 @@ def parse_ledger_json(raw_text: str) -> dict[str, LedgerTarget]:
     return {key: _parse_target(key, target) for key, target in data["targets"].items()}
 
 
-def load_ledger_readonly(state_dir: str | Path) -> dict[str, LedgerTarget] | None:
-    """Read the private ledger without creating state directories or taking a lock."""
+def _read_ledger_bytes(state_dir: str | Path) -> bytes | None:
     try:
         data, _ = safe_read_bytes(
             state_dir,
-            "v1/ledger.json",
+            _LEDGER_PATH,
             require_owner=True,
             required_mode=0o600,
             require_root_mode=0o700,
         )
     except FileNotFoundError:
         return None
+    return data
 
+
+def _parse_ledger_bytes(data: bytes) -> dict[str, LedgerTarget]:
     # Invalid UTF-8 is corrupt ledger content and uses the same error as invalid JSON.
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
         raise _corrupt_ledger() from None
     return parse_ledger_json(text)
+
+
+def load_ledger_readonly(state_dir: str | Path) -> dict[str, LedgerTarget] | None:
+    """Read the private ledger without creating state directories or taking a lock."""
+    data = _read_ledger_bytes(state_dir)
+    return _parse_ledger_bytes(data) if data is not None else None
 
 
 def json_value_type(value: object) -> JsonValueType:
@@ -313,3 +357,791 @@ def evaluate_baseline_readonly(
         drifted_pointers=tuple(sorted(drifted_pointers)),
         target_key=key,
     )
+
+
+def save_ledger_locked(state_dir: str | Path, ledger: dict[str, LedgerTarget]) -> None:
+    """Validate and atomically save the v1 ledger while state.lock is held."""
+    serialized = json.dumps(
+        {"schema_version": 1, "targets": {key: asdict(entry) for key, entry in ledger.items()}},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    parse_ledger_json(serialized)
+    atomic_write_bytes(
+        state_dir,
+        _LEDGER_PATH,
+        (serialized + "\n").encode("utf-8"),
+        mode=0o600,
+        create_parents=True,
+    )
+
+
+_NEEDS_CLAIM = frozenset(
+    {FieldDecisionState.NEEDS_CLAIM_MATCHED, FieldDecisionState.NEEDS_CLAIM_DIFFERS}
+)
+_WRITABLE = frozenset({FieldDecisionState.CREATE, FieldDecisionState.UPDATE})
+_PI_DEFAULT_FIELDS = ("/defaultProvider", "/defaultModel")
+
+
+def _field_baseline(pointer: str, value: object) -> FieldBaseline:
+    return FieldBaseline(pointer, json_value_type(value), normalize_json_sha256(value))
+
+
+def _valid_baselines(
+    target: LedgerTarget, observed_identity: tuple[int, int] | None
+) -> dict[str, FieldBaseline]:
+    # A missing file is drift. A replacement inode invalidates ownership of its contents.
+    if observed_identity is not None and observed_identity != (
+        target.target_dev,
+        target.target_ino,
+    ):
+        return {}
+    return target.fields
+
+
+def _field_decision(
+    baseline: FieldBaseline | None, current: FieldBaseline | None, desired: FieldBaseline | None
+) -> FieldDecisionState:
+    if baseline is None:
+        if desired is None:
+            return FieldDecisionState.IGNORE if current is None else FieldDecisionState.UNMANAGED
+        if current is None:
+            return FieldDecisionState.CREATE
+        if current == desired:
+            return FieldDecisionState.NEEDS_CLAIM_MATCHED
+        return FieldDecisionState.NEEDS_CLAIM_DIFFERS
+    if desired is None:
+        return FieldDecisionState.ORPHANED
+    if current == baseline:
+        return FieldDecisionState.NOOP if desired == baseline else FieldDecisionState.UPDATE
+    if desired == baseline:
+        return FieldDecisionState.DRIFTED
+    if current == desired:
+        return FieldDecisionState.CONVERGED_UNRECORDED
+    return FieldDecisionState.CONFLICT
+
+
+def evaluate_11_row_decisions(
+    target: LedgerTarget,
+    observed_fields: dict[str, object],
+    desired_fields: dict[str, object],
+    *,
+    observed_identity: tuple[int, int] | None,
+    managed_pointers: Iterable[str] = (),
+) -> dict[str, FieldDecisionState]:
+    """Evaluate FR-010 by JSON value type and normalized digest, including JSON null."""
+    baselines = _valid_baselines(target, observed_identity)
+    current = {
+        pointer: _field_baseline(pointer, value) for pointer, value in observed_fields.items()
+    }
+    desired = {
+        pointer: _field_baseline(pointer, value) for pointer, value in desired_fields.items()
+    }
+    pointers = target.fields.keys() | current.keys() | desired.keys() | set(managed_pointers)
+    return {
+        pointer: _field_decision(baselines.get(pointer), current.get(pointer), desired.get(pointer))
+        for pointer in sorted(pointers)
+    }
+
+
+@dataclass(frozen=True)
+class TargetOperationResult:
+    status: Literal["claimed", "released", "noop", "preview", "committed", "rolled_back"]
+    exit_code: ExitCode = ExitCode.SUCCESS
+    diff_lines: tuple[str, ...] = ()
+    guidance: str | None = None
+
+
+@dataclass(frozen=True)
+class _TargetContext:
+    identity: WorktreeIdentity
+    target: LedgerTarget
+    adapter: HostAdapter
+    config: LoadedConfig | None
+    resolution: EffectiveResolution
+    admission: WriteTargetAdmission
+    version_matches: bool
+
+
+def _require_worktree(cwd: str | Path) -> WorktreeIdentity:
+    details = resolve_worktree_details(cwd)
+    if details is None:
+        raise ConflictOrDeniedError(
+            "native settings operations require a Git worktree", code="not_in_git_repo"
+        )
+    return details[0]
+
+
+def _select_target(
+    cwd: str | Path,
+    env: dict[str, str],
+    host: HostId | str | None,
+    identity: WorktreeIdentity,
+    *,
+    check_version: bool = False,
+) -> _TargetContext:
+    # Policy uses resolve_state_dir from this module for its own ledger-independent mutations.
+    from sheba.policy import resolve_effective
+
+    root = identity.worktree_root
+    config = load_config(cwd, env, worktree_root=root)
+    resolution = resolve_effective(
+        config, effective_cwd=str(cwd), env=env, host=host, raise_on_denied=False
+    )
+    adapter = get_adapter(resolution.host)
+    capability = adapter.capability()
+    targets = capability.write_targets
+    if not targets:
+        raise ConflictOrDeniedError("host has no syncable native target", code="no_sync_target")
+
+    relative_path = next(iter(targets))
+    pinned_version = capability.pinned_version if check_version else None
+    version_matches = True
+    if len(targets) > 1 or pinned_version is not None:
+        try:
+            observed = adapter.observe_readonly(root, env, config)
+        except (OSError, ValueError, RecursionError, PathError):
+            raise ConflictOrDeniedError(
+                "native target cannot be observed safely", code="unsafe_native_target"
+            ) from None
+        observed_path = observed.observed_target_relpath
+        if observed_path is not None and observed_path in targets:
+            relative_path = observed_path
+        if pinned_version is not None:
+            version_matches = (
+                observed.host_binary_status == "available"
+                and observed.host_binary_version == pinned_version
+            )
+    if not _is_safe_relative_path(relative_path):
+        raise ConflictOrDeniedError("invalid native target path", code="unsafe_native_target")
+
+    empty = LedgerTarget(
+        compute_target_key(root, identity.git_dir, relative_path),
+        root,
+        identity.git_dir,
+        relative_path,
+        None,
+        None,
+    )
+    return _TargetContext(
+        identity, empty, adapter, config, resolution, targets[relative_path], version_matches
+    )
+
+
+def _read_native(target: LedgerTarget) -> tuple[bytes | None, os.stat_result | None]:
+    try:
+        return safe_read_bytes(target.worktree_root, target.relative_path)
+    except FileNotFoundError:
+        return None, None
+    except PathError as exc:
+        if exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
+            raise
+        raise ConflictOrDeniedError(
+            "native target cannot be read safely", code="unsafe_native_target"
+        ) from None
+
+
+def _identity(info: os.stat_result | None) -> tuple[int, int] | None:
+    return (info.st_dev, info.st_ino) if info is not None else None
+
+
+def _managed_specs(context: _TargetContext) -> tuple[ManagedFieldSpec, ...]:
+    specs = context.adapter.managed_fields(context.target.relative_path)
+    for spec in specs:
+        parse_json_pointer(spec.pointer)
+    return specs
+
+
+def _desired_fields(
+    resolution: EffectiveResolution, specs: tuple[ManagedFieldSpec, ...]
+) -> dict[str, object]:
+    if resolution.model is None or resolution.provider is None:
+        return {}
+    # Pi's project settings are the v0.1 JSON target. Only declared pointers are projected.
+    projected = {
+        "/defaultProvider": resolution.provider.id,
+        "/defaultModel": resolution.remote_model_id or resolution.model.id,
+    }
+    return {spec.pointer: projected[spec.pointer] for spec in specs if spec.pointer in projected}
+
+
+def _managed_values(
+    context: _TargetContext,
+    target: LedgerTarget,
+    raw: bytes | None,
+    specs: tuple[ManagedFieldSpec, ...],
+    desired: dict[str, object],
+) -> dict[str, object]:
+    from sheba.policy import check_native_auth_credential_refs
+
+    doc = parse_json_object(raw) if raw is not None else None
+    check_native_auth_credential_refs(doc, context.adapter.native_auth_fields(target.relative_path))
+
+    current = {}
+    for pointer in target.fields.keys() | {spec.pointer for spec in specs}:
+        exists, value = json_pointer_get(doc.value if doc is not None else None, pointer)
+        if exists:
+            current[pointer] = value
+    for spec in specs:
+        if any(
+            spec.pointer in fields and json_value_type(fields[spec.pointer]) != spec.expected_type
+            for fields in (current, desired)
+        ):
+            raise ConflictOrDeniedError(
+                "managed field JSON type mismatch", code="managed_field_type_mismatch"
+            )
+    return current
+
+
+def _require_authorized(resolution: EffectiveResolution) -> None:
+    if resolution.authorization_verdict == "denied":
+        raise ConflictOrDeniedError(
+            "declared native settings are not authorized",
+            code="native_settings_denied",
+            hint=resolution.recovery_hint,
+        )
+
+
+def _require_no_pending(target: LedgerTarget) -> None:
+    if target.pending is not None:
+        raise ConflictOrDeniedError(
+            "target has an unresolved write transaction",
+            code="pending_write",
+            hint="Run `sheba recover` first.",
+        )
+
+
+def claim_target(
+    cwd: str | Path,
+    env: dict[str, str],
+    *,
+    host: HostId | str | None = None,
+    accept_current: bool = False,
+) -> TargetOperationResult:
+    """Record or explicitly advance baselines without editing native settings."""
+    state_dir = resolve_state_dir(env)
+    with acquire_state_lock(state_dir):
+        ledger = load_ledger_readonly(state_dir) or {}
+        context = _select_target(cwd, env, host, _require_worktree(cwd))
+        target = ledger.get(context.target.target_key, context.target)
+        _require_no_pending(target)
+        _require_authorized(context.resolution)
+        raw, info = _read_native(target)
+        if info is None:
+            raise ConflictOrDeniedError("native target is missing", code="no_claimable_fields")
+        specs = _managed_specs(context)
+        desired = _desired_fields(context.resolution, specs)
+        current = _managed_values(context, target, raw, specs, desired)
+        identity = (info.st_dev, info.st_ino)
+        baselines = _valid_baselines(target, identity)
+        decisions = evaluate_11_row_decisions(
+            target,
+            current,
+            desired,
+            observed_identity=identity,
+            managed_pointers=(spec.pointer for spec in specs),
+        )
+        states = set(decisions.values())
+        if accept_current:
+            claimable = {FieldDecisionState.CONVERGED_UNRECORDED}
+            # Unchanged siblings need no baseline action.
+            blocked = bool(
+                states - claimable - {FieldDecisionState.NOOP, FieldDecisionState.IGNORE}
+            )
+        else:
+            claimable = _NEEDS_CLAIM
+            blocked = bool(
+                states
+                & {
+                    FieldDecisionState.UNMANAGED,
+                    FieldDecisionState.DRIFTED,
+                    FieldDecisionState.CONFLICT,
+                    FieldDecisionState.CONVERGED_UNRECORDED,
+                }
+            ) or any(
+                decision is FieldDecisionState.ORPHANED
+                and (
+                    pointer not in current
+                    or _field_baseline(pointer, current[pointer]) != baselines[pointer]
+                )
+                for pointer, decision in decisions.items()
+            )
+        if blocked or not states & claimable:
+            raise ConflictOrDeniedError(
+                "no claim can be applied to this field group", code="claim_conflict"
+            )
+
+        fields = baselines | {
+            pointer: _field_baseline(pointer, current[pointer])
+            for pointer, decision in decisions.items()
+            if decision in claimable
+        }
+        ledger[target.target_key] = replace(
+            target, fields=fields, target_dev=info.st_dev, target_ino=info.st_ino
+        )
+        save_ledger_locked(state_dir, ledger)
+    return TargetOperationResult("claimed")
+
+
+def release_target(
+    cwd: str | Path, env: dict[str, str], *, host: HostId | str | None = None
+) -> TargetOperationResult:
+    """Drop orphaned ownership using the ledger and declarations alone."""
+    state_dir = resolve_state_dir(env)
+    with acquire_state_lock(state_dir):
+        ledger = load_ledger_readonly(state_dir) or {}
+        context = _select_target(cwd, env, host, _require_worktree(cwd))
+        target = ledger.get(context.target.target_key, context.target)
+        _require_no_pending(target)
+        desired = _desired_fields(context.resolution, _managed_specs(context))
+        retained = {
+            pointer: field for pointer, field in target.fields.items() if pointer in desired
+        }
+        if len(retained) == len(target.fields):
+            raise ConflictOrDeniedError(
+                "no orphaned managed fields to release", code="no_orphaned_fields"
+            )
+        if retained:
+            ledger[target.target_key] = replace(target, fields=retained)
+        else:
+            del ledger[target.target_key]
+        save_ledger_locked(state_dir, ledger)
+    return TargetOperationResult("released")
+
+
+type _NativeFingerprint = tuple[int, int, str] | None
+
+
+@dataclass(frozen=True)
+class _WriteSnapshot:
+    ledger_digest: str | None
+    pending_txid: str | None
+    inputs_digest: str
+    grants_digest: str
+    models_digests: dict[str, str]
+    native: _NativeFingerprint
+
+
+def _digest(raw: bytes | None) -> str | None:
+    return sha256_bytes(raw) if raw is not None else None
+
+
+def _snapshot_changed() -> ConflictOrDeniedError:
+    return ConflictOrDeniedError(
+        "native write inputs changed while acquiring the write window",
+        code="write_snapshot_changed",
+    )
+
+
+def _inputs_digest(config: LoadedConfig | None) -> str:
+    inputs = {}
+    if config is not None:
+        for label, path in (
+            ("global", config.global_path),
+            ("machine", config.machine_path),
+            ("project", config.project_path),
+        ):
+            if path is None:
+                continue
+            file = Path(path)
+            private = label == "machine"
+            try:
+                raw, _ = safe_read_bytes(
+                    file.parent,
+                    file.name,
+                    require_owner=private,
+                    required_mode=0o600 if private else None,
+                    require_root_mode=0o700 if private else None,
+                )
+            except FileNotFoundError:
+                raise _snapshot_changed() from None
+            inputs[label] = (path, sha256_bytes(raw))
+    return normalize_json_sha256(inputs)
+
+
+def _snapshot(
+    context: _TargetContext,
+    env: dict[str, str],
+    target: LedgerTarget,
+    ledger_digest: str | None,
+    *,
+    native_read: tuple[bytes | None, os.stat_result | None] | None = None,
+) -> _WriteSnapshot:
+    inputs_digest = _inputs_digest(context.config)
+    grant = context.resolution.grant
+    clone_id = None
+    if context.identity.reverse_gitdir_valid:
+        with suppress(ConflictOrDeniedError):
+            clone_id = read_clone_id(context.identity)
+    grants_digest = normalize_json_sha256(
+        {
+            "worktree": asdict(context.identity),
+            "clone_id": clone_id,
+            "grant": asdict(grant) if grant is not None else None,
+        }
+    )
+    models = context.adapter.check_multi_instance_models(target.worktree_root, env, context.config)
+    if not models.ok:
+        raise ConflictOrDeniedError(
+            "affected native model registries disagree or cannot be verified",
+            code="multi_instance_models_mismatch",
+        )
+    raw_native, info = _read_native(target) if native_read is None else native_read
+    native = (
+        (info.st_dev, info.st_ino, sha256_bytes(raw_native))
+        if info is not None and raw_native is not None
+        else None
+    )
+    return _WriteSnapshot(
+        ledger_digest,
+        target.pending.txid if target.pending is not None else None,
+        inputs_digest,
+        grants_digest,
+        models.models_json_digests.copy(),
+        native,
+    )
+
+
+def _verify_write_window(
+    adapter: HostAdapter, worktree_root: str, target_relpath: str, env: dict[str, str]
+) -> None:
+    if not adapter.verify_write_window(worktree_root, target_relpath, env):
+        raise ConflictOrDeniedError(
+            "host exclusive write window unavailable", code="write_window_unavailable"
+        )
+
+
+@contextmanager
+def _acquire_write_window(
+    adapter: HostAdapter, worktree_root: str, target_relpath: str, env: dict[str, str]
+) -> Iterator[None]:
+    acquire = getattr(adapter, "acquire_write_window", None)
+    if acquire is not None:
+        with acquire(worktree_root, target_relpath, env):
+            yield
+    else:
+        _verify_write_window(adapter, worktree_root, target_relpath, env)
+        yield
+
+
+@contextmanager
+def _locked_snapshot(
+    cwd: str | Path,
+    env: dict[str, str],
+    host: HostId | str | None,
+    state_dir: Path,
+    context: _TargetContext,
+    preflight: _WriteSnapshot,
+    *,
+    check_version: bool = False,
+) -> Iterator[tuple[dict[str, LedgerTarget], LedgerTarget, Callable[[], None] | None]]:
+    adapter, root, relative_path = (
+        context.adapter,
+        context.target.worktree_root,
+        context.target.relative_path,
+    )
+    with _acquire_write_window(adapter, root, relative_path, env), acquire_state_lock(state_dir):
+        try:
+            raw_ledger = _read_ledger_bytes(state_dir)
+            ledger_digest = _digest(raw_ledger)
+            if ledger_digest != preflight.ledger_digest:
+                raise _snapshot_changed()
+            ledger = _parse_ledger_bytes(raw_ledger) if raw_ledger is not None else {}
+            target = ledger.get(context.target.target_key, context.target)
+
+            # Compare the parsed inputs as well as their hashes, since the config loader
+            # and the raw-byte reader open the files separately.
+            current = _select_target(
+                cwd, env, host, _require_worktree(cwd), check_version=check_version
+            )
+            if current != context:
+                raise _snapshot_changed()
+            verified = _snapshot(current, env, target, ledger_digest)
+        except (ShebaError, OSError, ValueError):
+            raise _snapshot_changed() from None
+        if verified != preflight:
+            raise _snapshot_changed()
+        if preflight.pending_txid is None:
+            _require_no_pending(target)
+        check_active = getattr(adapter, "require_active_write_window", None)
+        if check_active is not None:
+            check_active()
+        elif getattr(adapter, "acquire_write_window", None) is None:
+            _verify_write_window(adapter, root, relative_path, env)
+        yield ledger, target, check_active
+
+
+def _redacted_diff(
+    decisions: dict[str, FieldDecisionState], current: dict[str, object], desired: dict[str, object]
+) -> tuple[str, ...]:
+    lines = ["Redacted diff"]
+    for pointer, decision in decisions.items():
+        if decision in (
+            FieldDecisionState.NOOP,
+            FieldDecisionState.IGNORE,
+            FieldDecisionState.UNMANAGED,
+        ):
+            continue
+        field = pointer if pointer in _PI_DEFAULT_FIELDS else "managed field"
+        before = "<redacted>" if pointer in current else "<missing>"
+        after = "<redacted>" if pointer in desired else "<undeclared>"
+        lines.append(f"{field} ({decision.value}): {before} -> {after}")
+    if len(lines) == 1:
+        lines.append("No managed changes.")
+    return tuple(lines)
+
+
+def _confirm_sync(diff_lines: tuple[str, ...]) -> None:
+    try:
+        interactive = sys.stdin.isatty() and os.isatty(sys.stdin.fileno())
+    except (OSError, ValueError):
+        interactive = False
+    if not interactive:
+        raise ConflictOrDeniedError(
+            "native settings changes require confirmation",
+            code="confirmation_required",
+            hint="Run `sheba sync --yes` to apply the changes in a non-interactive session.",
+        )
+    print(*diff_lines, sep="\n", file=sys.stderr)
+    print("Apply native settings changes? [y/N] ", end="", file=sys.stderr, flush=True)
+    if sys.stdin.readline().strip().lower() not in {"y", "yes"}:
+        raise ConflictOrDeniedError(
+            "native settings changes declined", code="confirmation_declined"
+        )
+
+
+def _require_writable_decisions(decisions: dict[str, FieldDecisionState]) -> None:
+    states = set(decisions.values())
+    if states & {FieldDecisionState.DRIFTED, FieldDecisionState.CONFLICT}:
+        raise ConflictOrDeniedError(
+            "managed native settings have drifted",
+            code="managed_field_drift",
+            hint="Review the native edits before retrying `sheba sync`.",
+        )
+    if FieldDecisionState.CONVERGED_UNRECORDED in states:
+        raise ConflictOrDeniedError(
+            "managed native settings match the declaration with a different baseline",
+            code="converged_unrecorded",
+            hint="Run `sheba claim --accept-current` to record the current value.",
+        )
+    if states & _NEEDS_CLAIM:
+        raise ConflictOrDeniedError(
+            "existing managed native settings require a claim",
+            code="needs_claim",
+            hint="Run `sheba claim` before syncing.",
+        )
+
+
+def _committed_target(target: LedgerTarget, pending: PendingIntent) -> LedgerTarget:
+    return replace(
+        target,
+        fields=pending.next_fields,
+        target_dev=pending.staged_dev,
+        target_ino=pending.staged_ino,
+        pending=None,
+    )
+
+
+def _commit_sync(
+    state_dir: Path,
+    ledger: dict[str, LedgerTarget],
+    target: LedgerTarget,
+    native: _NativeFingerprint,
+    edited: bytes,
+    fields: dict[str, FieldBaseline],
+    check_window: Callable[[], None] | None,
+) -> None:
+    path = Path(target.worktree_root) / target.relative_path
+    txid = secrets.token_hex(8)
+    temp_name = f".sheba-tmp-{target.target_key[:8]}-{txid}"
+    try:
+        parent, staged = stage_temp_file(path.parent, temp_name, edited, mode=0o600)
+    except FileNotFoundError:
+        raise ConflictOrDeniedError(
+            "native target directory is unavailable", code="unsafe_native_target"
+        ) from None
+    pre_dev, pre_ino, pre_digest = native if native is not None else (None, None, None)
+    pending = PendingIntent(
+        txid=txid,
+        parent_dev=parent.st_dev,
+        parent_ino=parent.st_ino,
+        pre_exists=native is not None,
+        pre_dev=pre_dev,
+        pre_ino=pre_ino,
+        pre_digest=pre_digest,
+        expected_digest=sha256_bytes(edited),
+        staged_dev=staged.st_dev,
+        staged_ino=staged.st_ino,
+        temp_name=temp_name,
+        next_fields=fields,
+    )
+    ledger[target.target_key] = replace(target, pending=pending)
+    save_ledger_locked(state_dir, ledger)
+
+    if check_window is not None:
+        check_window()
+    replace_staged_file(
+        path.parent,
+        temp_name,
+        path.name,
+        expected_parent_dev=pending.parent_dev,
+        expected_parent_ino=pending.parent_ino,
+        expected_staged_dev=pending.staged_dev,
+        expected_staged_ino=pending.staged_ino,
+    )
+    ledger[target.target_key] = _committed_target(target, pending)
+    save_ledger_locked(state_dir, ledger)
+
+
+def sync_target(
+    cwd: str | Path,
+    env: dict[str, str],
+    *,
+    host: HostId | str | None = None,
+    yes: bool = False,
+) -> TargetOperationResult:
+    """Plan, authorize, and commit one group of native JSON field updates."""
+    from sheba.policy import (
+        check_native_auth_credential_refs,
+        check_private_write_fence,
+        references_private_item,
+    )
+
+    state_dir = resolve_state_dir(env)
+    raw_ledger = _read_ledger_bytes(state_dir)
+    ledger = _parse_ledger_bytes(raw_ledger) if raw_ledger is not None else {}
+    context = _select_target(cwd, env, host, _require_worktree(cwd), check_version=True)
+    target = ledger.get(context.target.target_key, context.target)
+    _require_no_pending(target)
+    raw, info = _read_native(target)
+    specs = _managed_specs(context)
+    desired = _desired_fields(context.resolution, specs)
+    current = _managed_values(context, target, raw, specs, desired)
+    identity = _identity(info)
+    decisions = evaluate_11_row_decisions(
+        target,
+        current,
+        desired,
+        observed_identity=identity,
+        managed_pointers=(spec.pointer for spec in specs),
+    )
+    diff_lines = _redacted_diff(decisions, current, desired)
+
+    if not context.admission.admitted or not context.version_matches:
+        if references_private_item(context.resolution):
+            guidance = (
+                "Shared and Git-tracked native files forbid writes of granted-projects items. "
+                "Use the host's native command for a session-level selection."
+            )
+        else:
+            guidance = "Use the host's native command or edit its settings manually."
+        return TargetOperationResult("preview", ExitCode.CONFLICT_OR_DENIED, diff_lines, guidance)
+
+    _require_authorized(context.resolution)
+    _require_writable_decisions(decisions)
+    updates = {
+        pointer: desired[pointer]
+        for pointer, decision in decisions.items()
+        if decision in _WRITABLE
+    }
+    if updates:
+        check_private_write_fence(context.admission.purpose, context.resolution)
+    preflight = _snapshot(context, env, target, _digest(raw_ledger), native_read=(raw, info))
+    if updates and not yes:
+        _confirm_sync(diff_lines)
+
+    with _locked_snapshot(cwd, env, host, state_dir, context, preflight, check_version=True) as (
+        ledger,
+        target,
+        check_window,
+    ):
+        if not updates:
+            return TargetOperationResult("noop")
+        edited = apply_pointer_updates(raw, updates)
+        check_native_auth_credential_refs(
+            parse_json_object(edited), context.adapter.native_auth_fields(target.relative_path)
+        )
+        fields = _valid_baselines(target, identity) | {
+            pointer: _field_baseline(pointer, value) for pointer, value in updates.items()
+        }
+        _commit_sync(state_dir, ledger, target, preflight.native, edited, fields, check_window)
+    return TargetOperationResult("committed")
+
+
+def _recovery_conflict() -> ConflictOrDeniedError:
+    return ConflictOrDeniedError(
+        "recovery halted due to conflicting target state", code="recovery_conflict"
+    )
+
+
+def _recover_pending(
+    target: LedgerTarget, pending: PendingIntent, native: _NativeFingerprint
+) -> tuple[LedgerTarget, TargetOperationResult]:
+    parent = (Path(target.worktree_root) / target.relative_path).parent
+    pre_state = (
+        (pending.pre_dev, pending.pre_ino, pending.pre_digest) if pending.pre_exists else None
+    )
+    post_state = (pending.staged_dev, pending.staged_ino, pending.expected_digest)
+    try:
+        with _directory_fd(parent) as fd:
+            if _identity(os.fstat(fd)) != (pending.parent_dev, pending.parent_ino):
+                raise _recovery_conflict()
+            if native == pre_state:
+                # A different entry at the recorded name is outside this transaction.
+                with suppress(FileNotFoundError):
+                    staged = os.stat(pending.temp_name, dir_fd=fd, follow_symlinks=False)
+                    if _identity(staged) == (pending.staged_dev, pending.staged_ino):
+                        unlink_matching_file(
+                            parent,
+                            pending.temp_name,
+                            expected_dev=pending.staged_dev,
+                            expected_ino=pending.staged_ino,
+                        )
+                return replace(target, pending=None), TargetOperationResult("rolled_back")
+            if native == post_state:
+                return _committed_target(target, pending), TargetOperationResult("committed")
+    except (OSError, PathError):
+        raise _recovery_conflict() from None
+    raise _recovery_conflict()
+
+
+def recover_target(
+    cwd: str | Path, env: dict[str, str], *, host: HostId | str | None = None
+) -> TargetOperationResult:
+    """Reconcile one pending transaction using only its recorded physical states."""
+    state_dir = resolve_state_dir(env)
+    raw_ledger = _read_ledger_bytes(state_dir)
+    ledger = _parse_ledger_bytes(raw_ledger) if raw_ledger is not None else {}
+    pending_targets = [target for target in ledger.values() if target.pending is not None]
+    if not pending_targets:
+        return TargetOperationResult("noop")
+    worktree = resolve_worktree_details(cwd)
+    if worktree is None or not any(
+        (target.worktree_root, target.git_dir) == (worktree[0].worktree_root, worktree[1])
+        for target in pending_targets
+    ):
+        return TargetOperationResult("noop")
+
+    context = _select_target(cwd, env, host, worktree[0], check_version=True)
+    target = ledger.get(context.target.target_key, context.target)
+    if target.pending is None:
+        return TargetOperationResult("noop")
+    if not context.admission.admitted or not context.version_matches:
+        raise ConflictOrDeniedError(
+            "native settings recovery requires an admitted host version and target",
+            code="write_window_unavailable",
+        )
+    preflight = _snapshot(context, env, target, _digest(raw_ledger))
+
+    with _locked_snapshot(cwd, env, host, state_dir, context, preflight, check_version=True) as (
+        ledger,
+        target,
+        _,
+    ):
+        if target.pending is None:
+            raise _snapshot_changed()
+        ledger[target.target_key], result = _recover_pending(
+            target, target.pending, preflight.native
+        )
+        save_ledger_locked(state_dir, ledger)
+    return result

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -17,10 +18,13 @@ from sheba.git_identity import (
     verify_clone_for_authorization,
     write_clone_id,
 )
+from sheba.hosts.base import NativeAuthFieldSpec
+from sheba.jsonedit import JsonDocument, json_pointer_get
 from sheba.safeio import acquire_state_lock, ensure_private_dir, reject_path_interpolation
 from sheba.state import resolve_state_dir
 from sheba.tomledit import commit_host_toml_edits
 from sheba.types import (
+    ENV_VAR_RE,
     ArgPrecedence,
     CloneGrant,
     CloneIdentityRecord,
@@ -34,6 +38,7 @@ from sheba.types import (
     ProvenanceField,
     ProviderRoute,
     SourceLayer,
+    TargetPurpose,
     Visibility,
     WorktreeIdentity,
 )
@@ -41,6 +46,8 @@ from sheba.types import (
 _AUTHORIZED_OPT_IN = frozenset(
     {SourceLayer.PROJECT, SourceLayer.MACHINE_CLONE, SourceLayer.PROFILE}
 )
+_ENV_VAR_NAME_PATTERN = ENV_VAR_RE.pattern.removeprefix("^").removesuffix("$")
+_CREDENTIAL_REF_RE = re.compile(rf"\$(?:{_ENV_VAR_NAME_PATTERN}|\{{{_ENV_VAR_NAME_PATTERN}\}})")
 
 
 def normalize_scopes(raw_scopes: list[str] | tuple[str, ...] | None) -> tuple[str, ...]:
@@ -357,6 +364,57 @@ def resolve_effective(
         remote_model_id=model.remote_id if model is not None else None,
         grant=grant,
     )
+
+
+def is_approved_cred_ref(value: object) -> bool:
+    """Check for a complete native environment-variable reference."""
+    return isinstance(value, str) and _CREDENTIAL_REF_RE.fullmatch(value) is not None
+
+
+def check_native_auth_credential_refs(
+    doc: JsonDocument | dict[str, object] | None,
+    auth_specs: tuple[NativeAuthFieldSpec, ...],
+) -> None:
+    """Reject unsafe native auth values before generating diffs or recording baselines."""
+    if doc is None or not auth_specs:
+        return
+    root_data = doc.value if isinstance(doc, JsonDocument) else doc
+    for spec in auth_specs:
+        exists, value = json_pointer_get(root_data, spec.pointer)
+        if exists and value is not None and not is_approved_cred_ref(value):
+            raise ConflictOrDeniedError(
+                "native auth field contains plaintext credential instead of an approved "
+                "$VAR or ${VAR} reference",
+                code="plaintext_native_auth",
+            )
+
+
+def references_private_item(resolution: EffectiveResolution) -> bool:
+    """Check the selected model, provider, instance, and enabled plugins for private items."""
+    return any(
+        item is not None and item.visibility is Visibility.GRANTED_PROJECTS
+        for item in (
+            resolution.model,
+            resolution.provider,
+            resolution.instance,
+            *resolution.plugins_enabled,
+        )
+    )
+
+
+def check_private_write_fence(
+    target_purpose: TargetPurpose, resolution: EffectiveResolution
+) -> None:
+    """Reject private items when writing shared or Git-tracked native files."""
+    if target_purpose in (
+        TargetPurpose.SHARED_HOST_CONFIG,
+        TargetPurpose.GIT_TRACKED,
+    ) and references_private_item(resolution):
+        raise ConflictOrDeniedError(
+            "private granted-projects items cannot be written to shared or Git-tracked "
+            "native files",
+            code="private_write_fenced",
+        )
 
 
 @dataclass(frozen=True)

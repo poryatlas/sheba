@@ -18,9 +18,13 @@ from sheba.safeio import exclusive_create_bytes
 from sheba.shims import export_shims, inspect_shim_status_readonly, launch_host
 from sheba.state import (
     BaselineEvaluation,
+    claim_target,
     evaluate_baseline_readonly,
     load_ledger_readonly,
+    recover_target,
+    release_target,
     resolve_state_dir,
+    sync_target,
 )
 from sheba.types import (
     ID_RE,
@@ -36,6 +40,12 @@ from sheba.types import (
 )
 
 _PROJECT_CONFIG = "sheba.toml"
+_NATIVE_COMMANDS = {
+    "claim": "record native settings baselines",
+    "release": "release orphaned native settings baselines",
+    "sync": "apply declared native settings",
+    "recover": "reconcile a pending native settings write",
+}
 _EVIDENCE_REQUIRED = {"schema_version", "entry", "host", "session_id", "cwd", "provider", "model"}
 _EVIDENCE_ALLOWED = _EVIDENCE_REQUIRED | {
     "explicit_cli_override",
@@ -80,6 +90,15 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     init.add_argument("--cwd", metavar="DIR")
     for command in (check, init, grant, export):
         command.add_argument("--json", action="store_true")
+    for name, help_text in _NATIVE_COMMANDS.items():
+        command = commands.add_parser(name, help=help_text, allow_abbrev=False)
+        command.add_argument("--host", choices=list(HostId))
+        command.add_argument("--cwd", "-C", metavar="DIR")
+        command.add_argument("--json", action="store_true")
+        if name == "claim":
+            command.add_argument("--accept-current", action="store_true")
+        elif name == "sync":
+            command.add_argument("--yes", action="store_true")
 
     if argv[:1] == ["_launch"]:
         # Only the leading Sheba options belong to argparse. Native options and
@@ -446,6 +465,39 @@ def _grant(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def _native_target(args: argparse.Namespace) -> int:
+    cwd, env, host = _resolve_cwd(args.cwd), _environment(), args.host
+    if args.command == "claim":
+        result = claim_target(cwd, env, host=host, accept_current=args.accept_current)
+    elif args.command == "release":
+        result = release_target(cwd, env, host=host)
+    elif args.command == "sync":
+        result = sync_target(cwd, env, host=host, yes=args.yes)
+    else:
+        result = recover_target(cwd, env, host=host)
+
+    if args.json:
+        print(json.dumps({"schema_version": 1, **asdict(result)}))
+    elif result.status == "preview":
+        print("Native settings are read-only for this host version and target.")
+        print(*result.diff_lines, sep="\n")
+        if result.guidance is not None:
+            print(result.guidance)
+    else:
+        print(
+            {
+                "claimed": "Recorded native settings baselines.",
+                "released": "Released orphaned native settings baselines.",
+                "noop": "No native settings changes to apply."
+                if args.command == "sync"
+                else "No pending native settings transaction.",
+                "committed": "Committed native settings transaction.",
+                "rolled_back": "Rolled back the pending native settings transaction.",
+            }[result.status]
+        )
+    return int(result.exit_code)
+
+
 def _print_error(exc: ShebaError, as_json: bool) -> int:
     message = exc.message
     if exc.code == "copied_linked_worktree":
@@ -478,6 +530,8 @@ def main(argv: list[str] | None = None) -> int:
                 shim_dir=args.shim_dir,
             )
             return int(ExitCode.SUCCESS)
+        if args.command in _NATIVE_COMMANDS:
+            return _native_target(args)
         if args.command == "export-bin":
             report = asdict(
                 export_shims(

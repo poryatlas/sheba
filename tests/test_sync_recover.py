@@ -1,0 +1,1282 @@
+"""L0/L1 contracts for capability-gated native writes and recovery."""
+
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+from collections.abc import Callable, Iterator
+from dataclasses import asdict, dataclass, replace
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+
+import conftest
+from conftest import (
+    DualAuditResult,
+    HermeticEnv,
+    create_canary_files,
+    init_git_repo,
+    run_cli_with_dual_audit,
+    run_sheba_subprocess,
+)
+from sheba.cli import main
+from sheba.config import load_config
+from sheba.hosts import clear_adapters, list_adapters, register_adapter
+from sheba.hosts.base import ManagedFieldSpec, NativeAuthFieldSpec, NativeObservation
+from sheba.hosts.pi import PiAdapter
+from sheba.policy import resolve_effective
+from sheba.state import json_value_type, load_ledger_readonly
+from sheba.types import (
+    CapabilityState,
+    FieldBaseline,
+    HostAdapterCapability,
+    LedgerTarget,
+    LoadedConfig,
+    PendingIntent,
+    TargetPurpose,
+    Visibility,
+    WriteTargetAdmission,
+)
+
+_A = ".pi/settings.json"
+_B = ".pi/other.json"
+_PROVIDER = "public_default"
+_OLD = "fast-v1"
+_NEW = "fast-v2"
+_VERSION = "0.0.1"
+_TXID = "1" * 16
+_OTHER_TXID = "2" * 16
+_PRIVATE_URL = "https://private.sync-fixture.invalid/v1"
+_PUBLIC_URL = "https://public.sync-fixture.invalid/v1"
+_CRED_REFS = ("$CORP_API_KEY", "${CORP_API_KEY}")
+_DIFF_LINE = re.compile(r"(?im)^\s*(?:diff(?:\s|:)|---\s|\+\+\+\s|@@|[+-]\s)")
+
+_PUBLIC_CONFIG = f"""schema_version = 1
+
+[providers.{_PROVIDER}]
+protocol = "openai-compatible"
+auth_kind = "none"
+base_url = "{_PUBLIC_URL}"
+visibility = "public"
+
+[models.{_OLD}]
+remote_id = "{_OLD}"
+provider = "{_PROVIDER}"
+visibility = "public"
+
+[models.{_NEW}]
+remote_id = "{_NEW}"
+provider = "{_PROVIDER}"
+visibility = "public"
+"""
+
+_MACHINE_CONFIG = f"""schema_version = 1
+
+[providers.corp]
+protocol = "openai-compatible"
+auth_kind = "api-key"
+env_var = "CORP_API_KEY"
+base_url = "{_PRIVATE_URL}"
+visibility = "granted-projects"
+
+[models.corp-fast]
+remote_id = "corp-fast"
+provider = "corp"
+visibility = "public"
+
+[models.private-fast]
+remote_id = "private-fast"
+provider = "{_PROVIDER}"
+visibility = "granted-projects"
+"""
+
+
+class _TestPiAdapter(PiAdapter):
+    """Supply synthetic admission and window evidence through the host registry."""
+
+    def __init__(self) -> None:
+        self.active_target = _A
+        self.purpose = TargetPurpose.SHARED_HOST_CONFIG
+        self.window_available = True
+        self.window_requests: list[str] = []
+        self.invalid_pointer: str | None = None
+
+    def capability(self) -> HostAdapterCapability:
+        targets = {
+            _A: WriteTargetAdmission(
+                _A, self.purpose, CapabilityState.PASSED, CapabilityState.PASSED
+            )
+        }
+        if self.active_target == _B:
+            targets[_B] = WriteTargetAdmission(
+                _B, TargetPurpose.SHARED_HOST_CONFIG, CapabilityState.PASSED
+            )
+        return replace(super().capability(), pinned_version=_VERSION, write_targets=targets)
+
+    def managed_fields(self, target_relpath: str) -> tuple[ManagedFieldSpec, ...]:
+        if target_relpath not in self.capability().write_targets:
+            return ()
+        provider, model = super().managed_fields(_A)
+        if self.invalid_pointer is not None:
+            model = replace(model, pointer=self.invalid_pointer)
+        return provider, model
+
+    def native_auth_fields(self, target_relpath: str) -> tuple[NativeAuthFieldSpec, ...]:
+        if target_relpath in self.capability().write_targets:
+            return (NativeAuthFieldSpec(target_relpath, "/apiKey"),)
+        return ()
+
+    def observe_readonly(
+        self, cwd: str, env: dict[str, str], loaded_config: LoadedConfig | None
+    ) -> NativeObservation:
+        observed = replace(
+            super().observe_readonly(cwd, env, loaded_config),
+            host_binary_status="available",
+            host_binary_version=_VERSION,
+        )
+        if self.active_target == _A:
+            return observed
+
+        # The CLI has no --target option. Identify B in the fixture's observation
+        # while keeping both paths in the same host/version capability map.
+        target = Path(cwd) / self.active_target
+        data = json.loads(target.read_bytes())
+        dev, ino = _identity(target.stat())
+        return replace(
+            observed,
+            provider=data.get("defaultProvider"),
+            model=data.get("defaultModel"),
+            source=self.active_target,
+            observed_managed_fields={
+                pointer: data[pointer[1:]]
+                for pointer in ("/defaultProvider", "/defaultModel")
+                if pointer[1:] in data
+            },
+            observed_target_relpath=self.active_target,
+            observed_target_dev=dev,
+            observed_target_ino=ino,
+        )
+
+    def verify_write_window(self, cwd: str, target_relpath: str, env: dict[str, str]) -> bool:
+        self.window_requests.append(target_relpath)
+        return self.window_available
+
+
+def _identity(info: os.stat_result) -> tuple[int, int]:
+    return info.st_dev, info.st_ino
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _json_bytes(value: object) -> bytes:
+    return (json.dumps(value, indent=2) + "\n").encode()
+
+
+def _settings(model: str | None = _OLD, provider: str = _PROVIDER) -> dict[str, object]:
+    fields: dict[str, object] = {"defaultProvider": provider}
+    if model is not None:
+        fields["defaultModel"] = model
+    return fields
+
+
+def _baselines(fields: dict[str, object]) -> dict[str, FieldBaseline]:
+    result = {}
+    for key, value in fields.items():
+        pointer = f"/{key}"
+        normalized = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        result[pointer] = FieldBaseline(
+            pointer, json_value_type(value), _sha256(normalized.encode())
+        )
+    return result
+
+
+def _fingerprint(path: Path) -> tuple[object, ...] | None:
+    """Compare physical identity, writes and bytes while ignoring read-side atime."""
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    digest = _sha256(path.read_bytes()) if stat.S_ISREG(info.st_mode) else None
+    return (*_identity(info), info.st_mode, info.st_mtime_ns, info.st_ctime_ns, digest)
+
+
+def _replace_inode(path: Path, data: bytes) -> None:
+    sibling = path.with_name(f"{path.name}.external")
+    sibling.write_bytes(data)
+    sibling.chmod(stat.S_IMODE(path.stat().st_mode))
+    old_identity = _identity(path.stat())
+    sibling.replace(path)
+    assert _identity(path.stat()) != old_identity
+
+
+@dataclass
+class _Workspace:
+    env: HermeticEnv
+    repo: Path
+    adapter: _TestPiAdapter
+
+    @property
+    def project(self) -> Path:
+        return self.repo / "sheba.toml"
+
+    @property
+    def target(self) -> Path:
+        return self.repo / self.adapter.active_target
+
+    @property
+    def ledger(self) -> Path:
+        return self.env.sheba_state_dir / "v1" / "ledger.json"
+
+    @property
+    def lock(self) -> Path:
+        return self.env.sheba_state_dir / "state.lock"
+
+    def select(self, model: str | None) -> None:
+        selection = f'default_model = "{model}"\n' if model is not None else ""
+        self.project.write_text("schema_version = 1\n" + selection, encoding="utf-8")
+
+    def grant(self) -> None:
+        result = run_sheba_subprocess(["grant"], self.env.env, cwd=self.repo)
+        _assert_exit(result, 0)
+
+    def entry(self, fields: dict[str, object], relative_path: str | None = None) -> LedgerTarget:
+        relative_path = relative_path or self.adapter.active_target
+        path = self.repo / relative_path
+        git_dir = str(self.repo / ".git")
+        encoded = json.dumps([str(self.repo), git_dir, relative_path], separators=(",", ":"))
+        dev, ino = _identity(path.stat()) if path.exists() else (None, None)
+        return LedgerTarget(
+            _sha256(encoded.encode()),
+            str(self.repo),
+            git_dir,
+            relative_path,
+            dev,
+            ino,
+            _baselines(fields),
+        )
+
+    def save(self, *entries: LedgerTarget) -> None:
+        self.env.sheba_state_dir.mkdir(mode=0o700, exist_ok=True)
+        self.ledger.parent.mkdir(mode=0o700, exist_ok=True)
+        data = {"schema_version": 1, "targets": {e.target_key: asdict(e) for e in entries}}
+        self.ledger.write_bytes(_json_bytes(data))
+        self.ledger.chmod(0o600)
+
+    def read(self) -> dict[str, LedgerTarget]:
+        entries = load_ledger_readonly(self.env.sheba_state_dir)
+        assert entries is not None
+        return entries
+
+    def seed_owned(self) -> LedgerTarget:
+        self.target.write_bytes(_json_bytes(_settings()))
+        entry = self.entry(_settings())
+        self.save(entry)
+        return entry
+
+    def sibling_entry(self) -> LedgerTarget:
+        (self.repo / _B).write_bytes(_json_bytes(_settings()))
+        return self.entry(_settings(), _B)
+
+    def snapshot(self) -> dict[Path, tuple[object, ...] | None]:
+        native_dir = self.target.parent
+        paths = (
+            native_dir,
+            *native_dir.rglob("*"),
+            self.ledger,
+            self.project,
+            self.env.sheba_global_dir / "config.toml",
+            self.env.sheba_config_dir / "host.toml",
+            self.repo / ".git" / "sheba-clone-id",
+        )
+        return {path: _fingerprint(path) for path in paths}
+
+
+@pytest.fixture
+def work(hermetic_env: HermeticEnv) -> Iterator[_Workspace]:
+    henv = hermetic_env
+    tools = henv.root / "tools"
+    tools.mkdir()
+    git = shutil.which("git")
+    assert git is not None, "Git is required to build isolated worktree fixtures"
+    (tools / "git").symlink_to(Path(git).resolve())
+    keys = (
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "PI_CODING_AGENT_DIR",
+        "CODEX_HOME",
+        "LC_ALL",
+        "PYTHONWARNINGS",
+    )
+    henv.env = {key: henv.env[key] for key in keys if key in henv.env}
+    henv.env.update(
+        PATH=str(tools),
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_CONFIG_GLOBAL=os.devnull,
+        PYTHONDONTWRITEBYTECODE="1",
+        PYTHONNOUSERSITE="1",
+        CORP_API_KEY="-".join(("sk", "synthetic", "reference", "1234567890")),
+    )
+    with patch.dict(os.environ, henv.env, clear=True):
+        repo = init_git_repo(henv.root / "repo").resolve()
+    (repo / ".pi").mkdir()
+    henv.write_global_config(_PUBLIC_CONFIG)
+    henv.write_host_toml(_MACHINE_CONFIG)
+    work = _Workspace(henv, repo, _TestPiAdapter())
+    work.select(_NEW)
+    yield work
+    assert not list(repo.rglob("*.bak.*")), "native files acquired backup litter"
+    assert not list(henv.sheba_state_dir.rglob("*.bak.*")), "state acquired backup litter"
+
+
+type CLI = Callable[..., subprocess.CompletedProcess[str]]
+
+
+@pytest.fixture
+def cli(work: _Workspace, capsys: pytest.CaptureFixture[str]) -> Iterator[CLI]:
+    adapters = list_adapters()
+    register_adapter(work.adapter)
+
+    def run(*args: str) -> subprocess.CompletedProcess[str]:
+        argv = [*args, "--host", "pi", "--cwd", str(work.repo)]
+        with (
+            patch.dict(os.environ, work.env.env, clear=True),
+            patch.object(sys, "stdin", io.StringIO()),
+            patch.object(os, "isatty", return_value=False),
+        ):
+            code = main(argv)
+        captured = capsys.readouterr()
+        return subprocess.CompletedProcess(argv, code, captured.out, captured.err)
+
+    try:
+        yield run
+    finally:
+        clear_adapters()
+        for adapter in adapters.values():
+            register_adapter(adapter)
+
+
+def _output(result: subprocess.CompletedProcess[str] | DualAuditResult) -> str:
+    return result.stdout + "\n" + result.stderr
+
+
+def _assert_exit(result: subprocess.CompletedProcess[str] | DualAuditResult, code: int) -> None:
+    assert result.returncode == code
+
+
+def _assert_no_echo(output: str, *values: str) -> None:
+    assert not any(value in output for value in values), "output disclosed fixture data"
+
+
+def _assert_committed(work: _Workspace, fields: dict[str, object]) -> None:
+    actual = work.read()[work.entry({}).target_key]
+    assert actual.fields == _baselines(fields)
+    assert (actual.target_dev, actual.target_ino) == _identity(work.target.stat())
+    assert actual.pending is None
+    assert stat.S_IMODE(work.ledger.stat().st_mode) == 0o600
+    assert not list(work.target.parent.glob(".sheba-tmp-*"))
+
+
+def _select_private(work: _Workspace, model: str = "corp-fast") -> None:
+    work.grant()
+    work.select(model)
+    config = load_config(work.repo, work.env.env)
+    resolved = resolve_effective(config, effective_cwd=str(work.repo), env=work.env.env, host="pi")
+    assert resolved.grant is not None
+    assert resolved.model is not None and resolved.provider is not None
+    assert Visibility.GRANTED_PROJECTS in (resolved.model.visibility, resolved.provider.visibility)
+
+
+@pytest.mark.parametrize("target", [_A, _B], ids=["admitted-A", "unadmitted-B"])
+@pytest.mark.parametrize("command", ["claim", "sync"])
+@pytest.mark.parametrize("form", ["plaintext", "partial-ref"])
+def test_credential_guard_precedes_diff_and_ledger(
+    work: _Workspace, cli: CLI, target: str, command: str, form: str
+) -> None:
+    work.adapter.active_target = target
+    raw = "-".join(("sk", "synthetic", "plaintext", "1234567890"))
+    credential = raw if form == "plaintext" else f"{_CRED_REFS[1]}:suffix"
+    work.target.write_bytes(_json_bytes({**_settings(), "apiKey": credential}))
+    if command == "sync":
+        work.save(work.entry(_settings()))
+    before = work.snapshot()
+
+    result = cli(command, *(("--yes",) if command == "sync" else ()))
+
+    output = _output(result)
+    _assert_no_echo(output, raw, credential)
+    _assert_exit(result, 4)
+    assert not _DIFF_LINE.search(output), "credential failure emitted a diff"
+    assert re.search(r"credential|api.?key|auth\b|plaintext|reference", output, re.I)
+    assert not work.adapter.window_requests
+    assert work.snapshot() == before
+
+
+@pytest.mark.parametrize("reference", _CRED_REFS, ids=["plain-ref", "braced-ref"])
+def test_full_credential_references_allow_admitted_claim_and_sync(
+    work: _Workspace, cli: CLI, reference: str
+) -> None:
+    work.target.write_bytes(_json_bytes({**_settings(), "apiKey": reference}))
+    before = _fingerprint(work.target)
+
+    _assert_exit(cli("claim"), 0)
+    assert _fingerprint(work.target) == before
+    _assert_committed(work, _settings())
+
+    _assert_exit(cli("sync", "--yes"), 0)
+    assert json.loads(work.target.read_bytes()) == {**_settings(_NEW), "apiKey": reference}
+    _assert_committed(work, _settings(_NEW))
+
+
+@pytest.mark.parametrize("private", [False, True], ids=["public-desired", "private-desired"])
+def test_admitting_a_keeps_b_preview_only(work: _Workspace, cli: CLI, private: bool) -> None:
+    work.seed_owned()
+    _assert_exit(cli("sync", "--yes"), 0)
+    if private:
+        _select_private(work)
+        # A is already at the selected value. B is the only planned write.
+        fields = _settings("corp-fast", "corp")
+        work.target.write_bytes(_json_bytes(fields))
+        work.save(work.entry(fields))
+    admitted_a = work.read()[work.entry({}).target_key]
+    work.adapter.active_target = _B
+    evidence = work.adapter.capability().write_targets
+    assert evidence[_A].admitted and not evidence[_B].admitted
+    unknown = "unmanaged native value should be redacted"
+    work.target.write_bytes(
+        _json_bytes({**_settings(), "apiKey": _CRED_REFS[private], "unknown": unknown})
+    )
+    work.save(admitted_a, work.entry(_settings()))
+    before = work.snapshot()
+    work.adapter.window_requests.clear()
+
+    result = cli("sync", "--yes")
+
+    output = _output(result)
+    _assert_no_echo(output, unknown, _PRIVATE_URL.removesuffix("/v1"), work.env.env["CORP_API_KEY"])
+    _assert_exit(result, 4)
+    assert _DIFF_LINE.search(output) or "diff" in output.lower()
+    assert re.search(r"default(?:Model|Provider)", output, re.I)
+    assert re.search(r"\b(?:native|manual(?:ly)?|pi)\b", output, re.I)
+    assert re.search(r"\b(?:edit|command|settings)\b", output, re.I)
+    if private:
+        assert re.search(r"private|granted-projects", output, re.I)
+        assert re.search(r"shared|git", output, re.I)
+        assert re.search(
+            r"forbid|denied|cannot|disallow|must not|not allowed|blocked", output, re.I
+        )
+    assert _B not in work.adapter.window_requests
+    assert work.snapshot() == before
+
+
+@pytest.mark.parametrize("command", ["claim", "sync"])
+def test_managed_leaf_type_mismatch_preserves_disk_and_baselines(
+    work: _Workspace, cli: CLI, command: str
+) -> None:
+    invalid = {**_settings(), "defaultModel": [_OLD]}
+    work.target.write_bytes(_json_bytes(invalid))
+    sibling = work.sibling_entry()
+    # Without the type gate, sync would update an unchanged array baseline,
+    # while plain claim would record the two unowned on-disk fields.
+    entries = (sibling, work.entry(invalid)) if command == "sync" else (sibling,)
+    work.save(*entries)
+    before = work.snapshot()
+
+    result = cli(command, *(("--yes",) if command == "sync" else ()))
+
+    _assert_exit(result, 4)
+    assert work.snapshot() == before
+
+
+@pytest.mark.parametrize("disk", ["wrong-type", "missing-field", "missing-file"])
+def test_release_removes_only_orphaned_baseline(work: _Workspace, cli: CLI, disk: str) -> None:
+    work.select(None)
+    work.target.write_bytes(_json_bytes(_settings()))
+    orphan = work.entry({"defaultModel": _OLD})
+    sibling = work.sibling_entry()
+    work.save(orphan, sibling)
+    if disk == "wrong-type":
+        work.target.write_bytes(_json_bytes({**_settings(), "defaultModel": [_OLD]}))
+    elif disk == "missing-field":
+        work.target.write_bytes(_json_bytes(_settings(None)))
+    else:
+        work.target.unlink()
+    native_before = _fingerprint(work.target)
+    sibling_before = _fingerprint(work.repo / _B)
+
+    _assert_exit(cli("release"), 0)
+
+    assert _fingerprint(work.target) == native_before
+    assert _fingerprint(work.repo / _B) == sibling_before
+    remaining = work.read()
+    if orphan.target_key in remaining:
+        assert remaining.pop(orphan.target_key) == replace(orphan, fields={})
+    assert remaining == {sibling.target_key: sibling}
+
+
+@pytest.mark.parametrize(
+    ("baseline", "current", "desired", "code", "writes"),
+    [
+        pytest.param(None, None, None, 0, False, id="01-ignore"),
+        pytest.param(None, _OLD, None, 0, False, id="02-unmanaged"),
+        pytest.param(None, None, _NEW, 0, True, id="03-create"),
+        pytest.param(None, _NEW, _NEW, 4, False, id="04-needs-claim-matched"),
+        pytest.param(None, _OLD, _NEW, 4, False, id="05-needs-claim-differs"),
+        pytest.param(_NEW, _NEW, _NEW, 0, False, id="06-noop"),
+        pytest.param(_OLD, _OLD, _NEW, 0, True, id="07-update"),
+        pytest.param(_NEW, _OLD, _NEW, 4, False, id="08-drifted"),
+        pytest.param(_NEW, None, _NEW, 4, False, id="08-drifted-deletion"),
+        pytest.param(_OLD, _NEW, _NEW, 4, False, id="09-converged-unrecorded"),
+        pytest.param(_OLD, "external", _NEW, 4, False, id="10-conflict"),
+        pytest.param(_OLD, _OLD, None, 0, False, id="11-orphaned"),
+    ],
+)
+def test_fr010_sync_decision_matrix(
+    work: _Workspace,
+    cli: CLI,
+    baseline: str | None,
+    current: str | None,
+    desired: str | None,
+    code: int,
+    writes: bool,
+) -> None:
+    work.select(desired)
+    work.target.write_bytes(_json_bytes(_settings(current)))
+    work.save(work.entry(_settings(baseline)))
+    before = work.snapshot()
+
+    if baseline == desired and baseline is not None and current != baseline:
+        check = cli("check", "--json")
+        _assert_exit(check, 0)
+        assert json.loads(check.stdout)["on_disk"]["drifted"] is True
+        assert work.snapshot() == before
+
+    _assert_exit(cli("sync", "--yes"), code)
+
+    if writes:
+        assert json.loads(work.target.read_bytes()) == _settings(desired)
+        _assert_committed(work, _settings(desired))
+    else:
+        assert work.snapshot() == before
+
+
+@pytest.mark.parametrize("current", [_NEW, _OLD], ids=["row-04-matched", "row-05-differs"])
+def test_plain_claim_records_existing_value(work: _Workspace, cli: CLI, current: str) -> None:
+    work.target.write_bytes(_json_bytes(_settings(current)))
+    before = work.snapshot()
+
+    _assert_exit(cli("claim", "--accept-current"), 4)
+    assert work.snapshot() == before
+
+    _assert_exit(cli("claim"), 0)
+
+    assert _fingerprint(work.target) == before[work.target]
+    _assert_committed(work, _settings(current))
+
+
+def test_plain_claim_rejects_unowned_undeclared_field(work: _Workspace, cli: CLI) -> None:
+    work.select(None)
+    work.target.write_bytes(_json_bytes(_settings()))
+    work.save(work.sibling_entry())
+    before = work.snapshot()
+
+    _assert_exit(cli("claim"), 4)
+
+    assert work.snapshot() == before
+
+
+@pytest.mark.parametrize("state", ["converged-unrecorded", "drifted"])
+def test_accept_current_only_advances_converged_baseline(
+    work: _Workspace, cli: CLI, state: str
+) -> None:
+    work.target.write_bytes(_json_bytes(_settings()))
+    if state == "drifted":
+        work.select(_OLD)
+        # Both adapter fields have a recorded baseline. Only the model drifted.
+        work.save(work.entry(_settings()))
+    else:
+        work.save(work.entry(_settings(provider="former_provider")))
+    work.target.write_bytes(_json_bytes(_settings(_NEW)))
+    before = work.snapshot()
+    native_before = _fingerprint(work.target)
+
+    _assert_exit(cli("claim"), 4)
+    assert work.snapshot() == before
+
+    if state == "converged-unrecorded":
+        _assert_exit(cli("claim", "--accept-current"), 0)
+        assert _fingerprint(work.target) == native_before
+        _assert_committed(work, _settings(_NEW))
+    else:
+        _assert_exit(cli("claim", "--accept-current"), 4)
+        assert work.snapshot() == before
+
+
+@pytest.mark.parametrize("sibling_state", ["drifted", "needs-claim"])
+def test_sibling_block_is_group_atomic(work: _Workspace, cli: CLI, sibling_state: str) -> None:
+    work.target.write_bytes(_json_bytes(_settings(_OLD, "former_provider")))
+    baseline_model = _NEW if sibling_state == "drifted" else None
+    work.save(work.entry(_settings(baseline_model, "former_provider")))
+    before = work.snapshot()
+
+    _assert_exit(cli("sync", "--yes"), 4)
+
+    assert work.snapshot() == before
+
+    work.save(work.entry(_settings(_OLD, "former_provider")))
+    _assert_exit(cli("sync", "--yes"), 0)
+    _assert_committed(work, _settings(_NEW))
+
+
+@pytest.mark.parametrize("purpose", [TargetPurpose.SHARED_HOST_CONFIG, TargetPurpose.GIT_TRACKED])
+@pytest.mark.parametrize("plan", ["create", "update"])
+@pytest.mark.parametrize(
+    "model", ["corp-fast", "private-fast"], ids=["private-provider", "private-model"]
+)
+def test_private_write_fence_on_admitted_target(
+    work: _Workspace, cli: CLI, purpose: TargetPurpose, plan: str, model: str
+) -> None:
+    work.adapter.purpose = purpose
+    _select_private(work, model)
+    current = _settings() if plan == "update" else {"theme": "dark"}
+    work.target.write_bytes(_json_bytes(current))
+    if plan == "update":
+        work.save(work.entry(current))
+    if purpose is TargetPurpose.GIT_TRACKED:
+        subprocess.run(["git", "add", "--", _A], cwd=work.repo, env=work.env.env, check=True)
+    before = work.snapshot()
+
+    _assert_exit(cli("sync", "--yes"), 4)
+
+    assert not work.adapter.window_requests
+    assert work.snapshot() == before
+
+    work.select(_NEW)
+    _assert_exit(cli("sync", "--yes"), 0)
+    _assert_committed(work, _settings(_NEW))
+
+
+@pytest.mark.parametrize("newline", [b"\n", b"\r\n"], ids=["lf", "crlf"])
+def test_json_edit_preserves_bytes_outside_updated_span(
+    work: _Workspace, cli: CLI, newline: bytes
+) -> None:
+    raw = newline.join(
+        [
+            b"{  ",
+            rb'  "\u0061lien" : { "defaultModel" : "fast-v1", "x": "\u4e2d" },  ',
+            b'\t"defaultModel" : "fast-v1" ,   ',
+            b'    "defaultProvider":"public_default",',
+            rb' "last" : [true, 4.50e+01, "\u0062"]',
+            b"}  ",
+            b"\t ",
+        ]
+    )
+    work.target.write_bytes(raw)
+    work.save(work.entry(_settings()))
+
+    _assert_exit(cli("sync", "--yes"), 0)
+
+    expected = raw.replace(b'\t"defaultModel" : "fast-v1"', b'\t"defaultModel" : "fast-v2"')
+    assert work.target.read_bytes() == expected
+    _assert_committed(work, _settings(_NEW))
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        pytest.param(b" // comment\n}", id="line-comment"),
+        pytest.param(b', "theme": /* comment */ "dark"}', id="block-comment"),
+        pytest.param(b",}", id="trailing-comma"),
+        pytest.param(b', "defaultModel":"fast-v1"}', id="duplicate"),
+        pytest.param(rb', "theme":{"name":"dark","\u006eame":"light"}}', id="escaped-duplicate"),
+        pytest.param(None, id="non-object-root"),
+    ],
+)
+def test_strict_json_rejection_preserves_disk_and_ledger(
+    work: _Workspace, cli: CLI, tail: bytes | None
+) -> None:
+    if tail is None:
+        raw = b'["fast-v1"]'
+    else:
+        work.seed_owned()
+        # A permissive reader would see C == B with an otherwise clean update.
+        raw = work.target.read_bytes().rstrip().removesuffix(b"}").rstrip() + tail
+    work.target.write_bytes(raw)
+    before = work.snapshot()
+
+    _assert_exit(cli("sync", "--yes"), 4)
+
+    assert work.snapshot() == before
+
+
+@pytest.mark.parametrize("pointer", ["defaultModel", "/defaultModel~2"])
+def test_invalid_rfc6901_pointer_fails_closed(work: _Workspace, cli: CLI, pointer: str) -> None:
+    work.adapter.invalid_pointer = pointer
+    fields = _settings(provider="former_provider")
+    work.target.write_bytes(_json_bytes({**fields, "defaultModel~2": _OLD}))
+    work.save(work.entry(fields))
+    before = work.snapshot()
+
+    _assert_exit(cli("sync", "--yes"), 4)
+
+    assert work.snapshot() == before
+
+
+def _models_file(agent_dir: Path, endpoint: str) -> Path:
+    agent_dir.mkdir(mode=0o700, exist_ok=True)
+    path = agent_dir / "models.json"
+    models = {
+        "providers": {
+            _PROVIDER: {
+                "baseUrl": endpoint,
+                "api": "openai-completions",
+                "apiKey": _CRED_REFS[0],
+                "models": [{"id": _OLD, "name": _OLD}, {"id": _NEW, "name": _NEW}],
+            }
+        }
+    }
+    path.write_bytes(_json_bytes(models))
+    path.chmod(0o600)
+    return path
+
+
+def _affected_models(work: _Workspace, secondary_url: str = _PUBLIC_URL) -> tuple[Path, Path]:
+    secondary = work.env.root / "secondary-pi"
+    config = work.env.sheba_config_dir / "host.toml"
+    with config.open("a", encoding="utf-8") as stream:
+        stream.write(
+            "\n[hosts.pi.instances.secondary]\n"
+            f"root_dir = {json.dumps(str(secondary))}\n"
+            'visibility = "public"\n'
+        )
+    return _models_file(work.env.pi_agent_dir, _PUBLIC_URL), _models_file(secondary, secondary_url)
+
+
+def test_multi_instance_provider_endpoint_mismatch_blocks_sync(work: _Workspace, cli: CLI) -> None:
+    work.seed_owned()
+    primary, secondary = _affected_models(work, "https://other.sync-fixture.invalid/v1")
+    before = work.snapshot()
+    models_before = (_fingerprint(primary), _fingerprint(secondary))
+
+    _assert_exit(cli("sync", "--yes"), 4)
+    assert work.snapshot() == before
+    assert (_fingerprint(primary), _fingerprint(secondary)) == models_before
+
+    _models_file(secondary.parent, _PUBLIC_URL)
+    _assert_exit(cli("sync", "--yes"), 0)
+    _assert_committed(work, _settings(_NEW))
+
+
+def test_non_tty_noop_without_yes_writes_nothing(work: _Workspace, cli: CLI) -> None:
+    work.select(_OLD)
+    work.seed_owned()
+    before = work.snapshot()
+
+    _assert_exit(cli("sync"), 0)
+
+    assert work.snapshot() == before
+
+
+@pytest.mark.parametrize("plan", ["create", "update"])
+def test_non_tty_planned_writes_require_yes(work: _Workspace, cli: CLI, plan: str) -> None:
+    if plan == "update":
+        work.seed_owned()
+    before = work.snapshot()
+
+    _assert_exit(cli("sync"), 4)
+    assert not work.adapter.window_requests
+    assert work.snapshot() == before
+
+    _assert_exit(cli("sync", "--yes"), 0)
+    assert json.loads(work.target.read_bytes()) == _settings(_NEW)
+    _assert_committed(work, _settings(_NEW))
+
+
+@pytest.mark.parametrize(
+    "fault", ["replaced-inode", "missing-ledger", "invalid-json", "bad-schema"]
+)
+def test_claim_invalidation_vs_corrupt_ledger(work: _Workspace, cli: CLI, fault: str) -> None:
+    work.seed_owned()
+    if fault == "replaced-inode":
+        _replace_inode(work.target, work.target.read_bytes())
+    elif fault == "missing-ledger":
+        work.ledger.unlink()
+    else:
+        bad_schema = b'{"schema_version":2,"targets":{}}'
+        work.ledger.write_bytes(b"{" if fault == "invalid-json" else bad_schema)
+    before = work.snapshot()
+
+    result = cli("sync", "--yes")
+
+    if fault in ("replaced-inode", "missing-ledger"):
+        _assert_exit(result, 4)
+        assert "claim" in _output(result).lower()
+    else:
+        _assert_exit(result, 6)
+        _assert_exit(cli("recover"), 6)
+        assert not work.lock.exists()
+    assert work.snapshot() == before
+
+
+def _temp_path(work: _Workspace, entry: LedgerTarget, txid: str) -> Path:
+    return work.target.parent / f".sheba-tmp-{entry.target_key[:8]}-{txid}"
+
+
+def _intent(entry: LedgerTarget) -> PendingIntent:
+    assert entry.pending is not None
+    return entry.pending
+
+
+def _stage(work: _Workspace, entry: LedgerTarget, txid: str = _TXID) -> LedgerTarget:
+    """Build the persisted Boundary 2 state using the documented v1 ledger schema."""
+    parent_dev, parent_ino = _identity(work.target.parent.stat())
+    pre_exists = work.target.exists()
+    pre_dev, pre_ino = _identity(work.target.stat()) if pre_exists else (None, None)
+    pre_digest = _sha256(work.target.read_bytes()) if pre_exists else None
+    staged = _temp_path(work, entry, txid)
+    data = _json_bytes(_settings(_NEW))
+    staged.write_bytes(data)
+    staged.chmod(0o600)
+    staged_dev, staged_ino = _identity(staged.stat())
+    return replace(
+        entry,
+        pending=PendingIntent(
+            txid=txid,
+            parent_dev=parent_dev,
+            parent_ino=parent_ino,
+            pre_exists=pre_exists,
+            pre_dev=pre_dev,
+            pre_ino=pre_ino,
+            pre_digest=pre_digest,
+            expected_digest=_sha256(data),
+            staged_dev=staged_dev,
+            staged_ino=staged_ino,
+            temp_name=staged.name,
+            next_fields=_baselines(_settings(_NEW)),
+        ),
+    )
+
+
+def _interrupted_write(work: _Workspace, *, published: bool = False) -> LedgerTarget:
+    entry = _stage(work, work.seed_owned())
+    if published:
+        _temp_path(work, entry, _TXID).replace(work.target)
+    work.save(entry)
+    return entry
+
+
+def _committed(entry: LedgerTarget) -> LedgerTarget:
+    intent = _intent(entry)
+    return replace(
+        entry,
+        fields=intent.next_fields,
+        target_dev=intent.staged_dev,
+        target_ino=intent.staged_ino,
+        pending=None,
+    )
+
+
+def _unknown_temp(work: _Workspace, entry: LedgerTarget) -> Path:
+    path = _temp_path(work, entry, "f" * 16)
+    path.write_bytes(b"unrelated temporary data\n")
+    return path
+
+
+def test_sync_persists_intent_before_publishing_target(
+    work: _Workspace, cli: CLI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    old = work.seed_owned()
+    native_before = _fingerprint(work.target)
+    publish = os.replace
+    observed: list[LedgerTarget] = []
+
+    def inspect_replace(source: str | Path, destination: str | Path, **dir_fds: int) -> None:
+        if Path(destination).name != work.target.name:
+            publish(source, destination, **dir_fds)
+            return
+
+        entry = work.read()[old.target_key]
+        intent = _intent(entry)
+        staged = work.target.with_name(Path(source).name)
+        assert replace(entry, pending=None) == old
+        assert _fingerprint(work.target) == native_before
+        assert intent.pre_exists
+        assert intent.pre_digest == _sha256(work.target.read_bytes())
+        assert (intent.pre_dev, intent.pre_ino) == _identity(work.target.stat())
+        assert (intent.parent_dev, intent.parent_ino) == _identity(work.target.parent.stat())
+        assert staged.name == intent.temp_name
+        assert (intent.staged_dev, intent.staged_ino) == _identity(staged.stat())
+        assert stat.S_IMODE(staged.stat().st_mode) == 0o600
+        assert intent.expected_digest == _sha256(staged.read_bytes())
+        assert intent.next_fields == _baselines(_settings(_NEW))
+
+        publish(source, destination, **dir_fds)
+        assert work.read()[old.target_key] == entry
+        assert _identity(work.target.stat()) == (intent.staged_dev, intent.staged_ino)
+        observed.append(_committed(entry))
+
+    monkeypatch.setattr(os, "replace", inspect_replace)
+    _assert_exit(cli("sync", "--yes"), 0)
+
+    assert observed == [work.read()[old.target_key]]
+    _assert_committed(work, _settings(_NEW))
+
+
+@pytest.mark.parametrize(
+    ("boundary", "command"),
+    [
+        (boundary, command)
+        for boundary in (2, 3)
+        for command in [("claim",), ("claim", "--accept-current"), ("release",)]
+    ]
+    + [(2, ("sync", "--yes"))],
+)
+def test_pending_blocks_ledger_mutations_and_sync_retry(
+    work: _Workspace, cli: CLI, boundary: int, command: tuple[str, ...]
+) -> None:
+    _interrupted_write(work, published=boundary == 3)
+    if command[0] == "release":
+        work.select(None)
+    before = work.snapshot()
+
+    result = cli(*command)
+
+    _assert_exit(result, 4)
+    assert "recover" in _output(result).lower()
+    assert work.snapshot() == before
+    if command[0] == "sync":
+        assert not work.adapter.window_requests
+
+
+@pytest.mark.parametrize("boundary", ["missing-ledger", "before-intent", "after-commit"])
+def test_recover_no_pending_is_read_only_without_write_window(
+    work: _Workspace, cli: CLI, monkeypatch: pytest.MonkeyPatch, boundary: str
+) -> None:
+    if boundary == "missing-ledger":
+        work.target.write_bytes(_json_bytes(_settings()))
+        entry = work.entry({})
+    elif boundary == "before-intent":
+        entry = work.seed_owned()
+        _stage(work, entry)  # Crash before persisting the intent.
+    else:
+        entry = _committed(_interrupted_write(work, published=True))
+        work.save(entry)
+    _unknown_temp(work, entry)
+    work.adapter.window_available = False
+    before = work.snapshot()
+    state_before = _fingerprint(work.env.sheba_state_dir)
+    assert not work.lock.exists()
+
+    def reject_lock(*args: object) -> None:
+        pytest.fail("recover tried to lock with no pending transaction")
+
+    monkeypatch.setattr(fcntl, "flock", reject_lock)
+    _assert_exit(cli("recover"), 0)
+
+    assert not work.adapter.window_requests
+    assert not work.lock.exists()
+    assert _fingerprint(work.env.sheba_state_dir) == state_before
+    assert work.snapshot() == before
+
+
+@pytest.mark.parametrize("pre_state", ["existing", "absent", "replaced-temp"])
+def test_recover_boundary_2_cleans_only_matching_staged_file(
+    work: _Workspace, cli: CLI, pre_state: str
+) -> None:
+    if pre_state == "absent":
+        entry = _stage(work, work.entry({}))
+        work.save(entry)
+    else:
+        entry = _interrupted_write(work)
+    staged = _temp_path(work, entry, _TXID)
+    if pre_state == "replaced-temp":
+        _replace_inode(staged, staged.read_bytes())
+    unknown = _unknown_temp(work, entry)
+    native_before = _fingerprint(work.target)
+    unknown_before = _fingerprint(unknown)
+    staged_before = _fingerprint(staged)
+
+    _assert_exit(cli("recover"), 0)
+
+    assert _fingerprint(staged) == (staged_before if pre_state == "replaced-temp" else None)
+    assert _fingerprint(unknown) == unknown_before
+    assert _fingerprint(work.target) == native_before
+    remaining = work.read()
+    if pre_state == "absent" and not remaining:
+        return
+    assert remaining == {entry.target_key: replace(entry, pending=None)}
+
+
+def test_recover_boundary_3_commits_baseline_and_staged_identity(
+    work: _Workspace, cli: CLI
+) -> None:
+    entry = _interrupted_write(work, published=True)
+    unknown = _unknown_temp(work, entry)
+    native_before = _fingerprint(work.target)
+    unknown_before = _fingerprint(unknown)
+    assert _identity(work.target.stat()) != (entry.target_dev, entry.target_ino)
+
+    _assert_exit(cli("recover"), 0)
+
+    assert _fingerprint(work.target) == native_before
+    assert _fingerprint(unknown) == unknown_before
+    assert not _temp_path(work, entry, _TXID).exists()
+    assert work.read() == {entry.target_key: _committed(entry)}
+
+
+@pytest.mark.parametrize("conflict", ["third-state", "recreated-parent", "same-digest-new-inode"])
+def test_recover_rule_3_preserves_disk_old_baseline_and_intent(
+    work: _Workspace, cli: CLI, conflict: str
+) -> None:
+    entry = _interrupted_write(work, published=conflict != "recreated-parent")
+    _unknown_temp(work, entry)
+    intent = _intent(entry)
+    if conflict == "third-state":
+        work.target.write_bytes(_json_bytes(_settings("external")))
+    elif conflict == "recreated-parent":
+        parent = work.target.parent
+        original = parent.rename(parent.with_name("original-pi"))
+        parent.mkdir()
+        for path in original.iterdir():
+            path.rename(parent / path.name)
+        assert _identity(parent.stat()) != (intent.parent_dev, intent.parent_ino)
+        assert _identity(work.target.stat()) == (intent.pre_dev, intent.pre_ino)
+        assert _sha256(work.target.read_bytes()) == intent.pre_digest
+    else:
+        _replace_inode(work.target, work.target.read_bytes())
+        assert _sha256(work.target.read_bytes()) == intent.expected_digest
+        assert _identity(work.target.stat()) != (intent.staged_dev, intent.staged_ino)
+    before = work.snapshot()
+
+    _assert_exit(cli("recover"), 4)
+
+    assert work.snapshot() == before
+    assert work.read() == {entry.target_key: entry}
+
+
+@pytest.mark.parametrize("command", ["sync", "recover"])
+def test_mutation_requires_live_host_write_window(work: _Workspace, cli: CLI, command: str) -> None:
+    if command == "recover":
+        _interrupted_write(work, published=True)
+    else:
+        work.seed_owned()
+    work.adapter.window_available = False
+    before = work.snapshot()
+
+    _assert_exit(cli(command, *(("--yes",) if command == "sync" else ())), 4)
+
+    assert _A in work.adapter.window_requests
+    assert work.snapshot() == before
+
+
+@pytest.mark.parametrize(
+    ("command", "change"),
+    [
+        (command, change)
+        for command in ("sync", "recover")
+        for change in (
+            "sibling-ledger",
+            "raw-ledger-bytes",
+            "pending-cleared",
+            "pending-replaced",
+            "grants",
+            "verified-grant",
+            "project-input",
+            "secondary-models",
+            "target",
+        )
+    ]
+    + [("sync", "pending-appeared")],
+)
+def test_preflight_snapshot_is_revalidated_under_lock(
+    work: _Workspace, cli: CLI, monkeypatch: pytest.MonkeyPatch, command: str, change: str
+) -> None:
+    if change in ("grants", "verified-grant"):
+        work.grant()
+    primary, secondary = _affected_models(work)
+    host_toml = work.env.sheba_config_dir / "host.toml"
+    if command == "recover":
+        entry = _interrupted_write(work, published=change != "target")
+    else:
+        entry = work.seed_owned()
+    sibling = work.sibling_entry()
+    work.save(entry, sibling)
+    assert work.read() == {entry.target_key: entry, sibling.target_key: sibling}
+
+    def change_state() -> None:
+        if change == "sibling-ledger":
+            other = replace(sibling, fields=_baselines(_settings(_NEW)))
+            work.save(entry, other)  # The active target and txid stay identical.
+        elif change == "raw-ledger-bytes":
+            work.ledger.write_bytes(work.ledger.read_bytes() + b"\n")
+        elif change.startswith("pending-"):
+            # Sync starts with zero pending. A competitor may stage and then
+            # replace or clear its intent before sync acquires the state lock.
+            active = entry if entry.pending is not None else _stage(work, entry)
+            work.save(active, sibling)
+            if change == "pending-cleared":
+                _temp_path(work, active, _TXID).unlink(missing_ok=True)
+                work.save(replace(active, pending=None), sibling)
+                work.ledger.write_bytes(work.ledger.read_bytes() + b"\n")
+            elif change == "pending-replaced":
+                temp = _temp_path(work, active, _OTHER_TXID)
+                if command == "sync":
+                    _temp_path(work, active, _TXID).rename(temp)
+                new_intent = replace(_intent(active), txid=_OTHER_TXID, temp_name=temp.name)
+                work.save(replace(active, pending=new_intent), sibling)
+        elif change == "grants":
+            text = host_toml.read_text(encoding="utf-8")
+            assert 'scopes = ["*"]' in text
+            host_toml.write_text(
+                text.replace('scopes = ["*"]', 'scopes = ["model:fast-v2"]'), encoding="utf-8"
+            )
+        elif change == "verified-grant":
+            # Lose the verified clone grant without changing host.toml.
+            (work.repo / ".git" / "sheba-clone-id").unlink()
+        elif change == "project-input":
+            work.select(_OLD)
+        elif change == "secondary-models":
+            models = json.loads(secondary.read_bytes())
+            models["providers"][_PROVIDER]["models"][1]["name"] = "new display name"
+            secondary.write_bytes(_json_bytes(models))
+        elif command == "recover":
+            # Both layouts can be recovered in isolation. Rule 2 must halt
+            # here because the pre-lock target was still the Rule 1 pre-state.
+            _temp_path(work, entry, _TXID).replace(work.target)
+        else:
+            # Keep the inode and managed values. Only the raw target digest changes.
+            work.target.write_bytes(work.target.read_bytes() + b"\n")
+
+    def snapshot() -> dict[Path, tuple[object, ...] | None]:
+        return work.snapshot() | {path: _fingerprint(path) for path in (primary, secondary)}
+
+    before = snapshot()
+    concurrent: list[dict[Path, tuple[object, ...] | None]] = []
+    flock = fcntl.flock
+
+    def mutate_at_lock(fd: int, operation: int) -> None:
+        if (
+            operation & fcntl.LOCK_EX
+            and not concurrent
+            and work.lock.exists()
+            and _identity(os.fstat(fd)) == _identity(work.lock.stat())
+        ):
+            change_state()
+            concurrent.append(snapshot())
+        flock(fd, operation)
+
+    monkeypatch.setattr(fcntl, "flock", mutate_at_lock)
+
+    _assert_exit(cli(command, *(("--yes",) if command == "sync" else ())), 4)
+
+    assert len(concurrent) == 1, "the concurrent edit must occur at state.lock acquisition"
+    assert concurrent[0] != before
+    assert snapshot() == concurrent[0]
+
+
+def _run_admitted_audit(
+    work: _Workspace, monkeypatch: pytest.MonkeyPatch, args: list[str]
+) -> DualAuditResult:
+    # Keep the shared audit hook and strace runner intact. Inject registration
+    # after the hook is installed, before invoking main in either child path.
+    run = subprocess.run
+    marker = "from sheba.cli import main\n"
+    setup = (
+        f"sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})\n"
+        "from test_sync_recover import _TestPiAdapter, register_adapter\n"
+        "register_adapter(_TestPiAdapter())\n"
+    )
+
+    def run_with_test_adapter(
+        argv: list[str], **kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        command = argv.copy()
+        pos = command.index(sys.executable) + 1
+        assert command[pos] == "-c" and marker in command[pos + 1]
+        command[pos + 1] = command[pos + 1].replace(marker, setup + marker, 1)
+        return run(command, **kwargs)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(conftest, "subprocess", SimpleNamespace(run=run_with_test_adapter))
+        return run_cli_with_dual_audit(args, work.env.env, cwd=work.repo, stdin_text="")
+
+
+@pytest.mark.parametrize("command", ["claim", "release", "sync", "recover"])
+def test_admitted_write_has_zero_secret_opens_and_no_canary_leaks(
+    work: _Workspace,
+    monkeypatch: pytest.MonkeyPatch,
+    record_property: Callable[[str, str], None],
+    command: str,
+) -> None:
+    canaries = create_canary_files(work.env)
+    work.target.write_bytes(_json_bytes(_settings()))
+    entry = work.entry(_settings())
+    if command == "release":
+        work.select(None)
+        sibling = work.sibling_entry()
+        work.save(entry, sibling)
+    elif command == "sync":
+        work.save(entry)
+    elif command == "recover":
+        entry = _interrupted_write(work, published=True)
+    native_before = _fingerprint(work.target)
+    ledger_before = _fingerprint(work.ledger)
+    argv = [command, "--host", "pi", "--cwd", str(work.repo)]
+    if command == "sync":
+        argv.append("--yes")
+
+    result = _run_admitted_audit(work, monkeypatch, argv)
+
+    _assert_no_echo(_output(result), *canaries.all_tokens)
+    _assert_exit(result, 0)
+    forbidden_names = {path.name for path in canaries.all_paths}
+    for layer, events in (("Python", result.audit_opens), ("strace", result.strace_opens)):
+        if layer == "strace" and not result.strace_available:
+            continue
+        opened = {Path(event).name for event in events}
+        # safeio can open by a leaf name relative to a directory descriptor.
+        assert opened & {work.target.name, work.ledger.name}, f"{layer} missed native/state opens"
+        assert not opened & forbidden_names, f"{layer} opened a canary file"
+        assert not any(
+            {"keyrings", "keychains", "sessions"}.intersection(Path(event).parts)
+            for event in events
+        ), f"{layer} opened a protected path"
+
+    if result.strace_available:
+        trace = work.env.xdg_state / ".sheba-test-strace.log"
+        assert ".bak." not in trace.read_text(encoding="utf-8", errors="replace")
+
+    assert _fingerprint(work.ledger) != ledger_before
+    for path in (work.target, work.ledger):
+        _assert_no_echo(path.read_text(encoding="utf-8"), *canaries.all_tokens)
+    if command != "sync":
+        assert _fingerprint(work.target) == native_before
+    if command == "release":
+        remaining = work.read()
+        if entry.target_key in remaining:
+            assert remaining.pop(entry.target_key) == replace(entry, fields={})
+        assert remaining == {sibling.target_key: sibling}
+    else:
+        expected = _settings() if command == "claim" else _settings(_NEW)
+        assert json.loads(work.target.read_bytes()) == expected
+        _assert_committed(work, expected)
+
+    if not result.strace_available:
+        reason = result.strace_blocked_reason
+        assert reason is not None
+        record_property("strace_execution_status", "BLOCKED")
+        record_property("strace_capability_state", "unverified")
+        pytest.skip(f"BLOCKED/unverified: {reason}")
