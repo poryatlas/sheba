@@ -945,6 +945,46 @@ visibility = "public"
     _assert_committed(work, _settings("pick-me"))
 
 
+def test_multi_instance_override_key_order_and_bundled_thinking_override(
+    work: _Workspace, cli: CLI
+) -> None:
+    work.env.write_global_config(
+        _PUBLIC_CONFIG
+        + f"""
+[models.display-high]
+remote_id = "display:high"
+provider = "{_PROVIDER}"
+visibility = "public"
+"""
+    )
+    work.select("display-high")
+    work.seed_owned()
+    primary, secondary = _affected_models(work)
+    base_registry = json.loads(primary.read_bytes())
+    route = base_registry["providers"][_PROVIDER]
+    route["models"][0] = {"id": "display", "name": "display", "baseUrl": f"{_PUBLIC_URL}/one"}
+    route["baseUrl"] = f"{_PUBLIC_URL}/two"
+
+    # Unlisted override changing display:high resolution in only one registry must block sync.
+    route["modelOverrides"] = {"bundled-model": {"name": "display:high"}}
+    primary.write_bytes(_json_bytes(base_registry))
+    route["modelOverrides"] = {}
+    secondary.write_bytes(_json_bytes(base_registry))
+    before = work.snapshot()
+    blocked = cli("sync", "--yes", "--json")
+    _assert_exit(blocked, 4)
+    assert json.loads(blocked.stderr)["error"]["code"] == "multi_instance_models_mismatch"
+    assert work.snapshot() == before
+
+    # Equivalent modelOverrides maps in different key order must be treated as compatible.
+    route["modelOverrides"] = {"alpha": {"name": "one"}, "beta": {"name": "two"}}
+    primary.write_bytes(_json_bytes(base_registry))
+    route["modelOverrides"] = {"beta": {"name": "two"}, "alpha": {"name": "one"}}
+    secondary.write_bytes(_json_bytes(base_registry))
+    _assert_exit(cli("sync", "--yes"), 0)
+    _assert_committed(work, _settings("display:high"))
+
+
 @pytest.mark.parametrize("command", ["sync", "recover"])
 def test_single_pi_registry_allows_model_endpoint_override(
     work: _Workspace, cli: CLI, command: str

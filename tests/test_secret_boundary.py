@@ -1775,6 +1775,93 @@ visibility = "public"
     _assert_no_echo(result, blocked, str(native))
 
 
+def test_pi_launch_rejects_builtin_model_inheriting_bundled_url(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, endpoint_locked_repo: Path
+) -> None:
+    henv = boundary_env
+    machine = henv.sheba_config_dir / "host.toml"
+    henv.write_host_toml(
+        machine.read_text(encoding="utf-8").replace("[providers.boundary]", "[providers.openai]")
+    )
+    henv.write_global_config(
+        _CONFIG_V1
+        + """
+[models.boundary-model]
+provider = "openai"
+remote_id = "gpt-5.5"
+visibility = "public"
+"""
+    )
+    native = henv.pi_agent_dir / "models.json"
+    native.write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "openai": {
+                        "apiKey": "BOUNDARY_FIXTURE_API_KEY",
+                        "models": [
+                            {"id": "custom-first", "baseUrl": f"{_BOUNDARY_ORIGIN}/one"},
+                            {"id": "gpt-5.5"},
+                        ],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    result = _launch_boundary_host(audit_cli, henv, endpoint_locked_repo, "pi")
+
+    assert result.returncode == 2, result.stderr
+    assert "endpoint" in result.stderr
+    assert not result.stdout
+    _assert_host_not_executed(result, henv, "pi")
+
+
+def test_pi_launch_checks_unlisted_override_before_stripping_thinking_suffix(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, endpoint_locked_repo: Path
+) -> None:
+    henv = boundary_env
+    machine = henv.sheba_config_dir / "host.toml"
+    henv.write_host_toml(
+        machine.read_text(encoding="utf-8").replace("[providers.boundary]", "[providers.openai]")
+    )
+    henv.write_global_config(
+        _CONFIG_V1
+        + """
+[models.boundary-model]
+provider = "openai"
+remote_id = "display:high"
+visibility = "public"
+"""
+    )
+    blocked = "https://unexpected.example.invalid/v1"
+    native = henv.pi_agent_dir / "models.json"
+    native.write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "openai": {
+                        "apiKey": "BOUNDARY_FIXTURE_API_KEY",
+                        "baseUrl": blocked,
+                        "models": [{"id": "display", "baseUrl": f"{_BOUNDARY_ORIGIN}/one"}],
+                        "modelOverrides": {"gpt-5.4": {"name": "display:high"}},
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    result = _launch_boundary_host(audit_cli, henv, endpoint_locked_repo, "pi")
+
+    assert result.returncode == 2, result.stderr
+    assert "endpoint" in result.stderr
+    assert not result.stdout
+    _assert_host_not_executed(result, henv, "pi")
+    _assert_no_echo(result, blocked, str(native))
+
+
 @pytest.mark.parametrize(
     ("command", "options", "exit_codes"),
     [

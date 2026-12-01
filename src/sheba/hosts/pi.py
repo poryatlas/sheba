@@ -268,11 +268,16 @@ def _model_name_overrides(route: dict[str, object]) -> dict[str, str]:
     return names
 
 
+def _has_builtin_catalog(provider_id: str, route: dict[str, object]) -> bool:
+    return provider_id in _DEFAULT_MODEL_PER_PROVIDER or route.get("oauth") == "radius"
+
+
 def _compose_route_models(
-    route: dict[str, object], raw_models: list[dict[str, object]]
+    provider_id: str, route: dict[str, object], raw_models: list[dict[str, object]]
 ) -> list[dict[str, object]]:
     composed: list[dict[str, object]] = []
     names = _model_name_overrides(route)
+    builtin_catalog = _has_builtin_catalog(provider_id, route)
     for definition in raw_models:
         model_id = definition["id"]
         existing_index = next(
@@ -294,11 +299,14 @@ def _compose_route_models(
         name = definition.get("name", model_id)
         if not isinstance(name, str):
             raise ValueError("expected a Pi model name")
+        # Built-in providers seed models from Pi's bundled catalog before models.json entries,
+        # so omitting both model and route baseUrl inherits Pi's bundled URL, not an earlier entry.
+        inherited_url = None if builtin_catalog else defaults.get("baseUrl")
         entry = {
             "id": model_id,
             "name": names.get(str(model_id), name),
             "api": definition.get("api", route.get("api", defaults.get("api"))),
-            "baseUrl": definition.get("baseUrl", route.get("baseUrl", defaults.get("baseUrl"))),
+            "baseUrl": definition.get("baseUrl", route.get("baseUrl", inherited_url)),
         }
         if existing_index >= 0:
             composed[existing_index] = entry
@@ -334,7 +342,11 @@ def _partial_models(models: list[dict[str, object]], pattern: str) -> list[dict[
 
 
 def _exact_model(
-    provider_id: str, models: list[dict[str, object]], selected_model: str | None
+    provider_id: str,
+    models: list[dict[str, object]],
+    selected_model: str | None,
+    *,
+    override_names: Iterable[str] = (),
 ) -> dict[str, object] | None:
     if selected_model is None:
         return None
@@ -342,6 +354,7 @@ def _exact_model(
     provider_id = provider_id.lower()
     qualifier = f"{provider_id}/"
     ids = [str(model["id"]).lower() for model in models]
+    lower_overrides = tuple(name.lower() for name in override_names)
     for pattern in _model_patterns(provider_id, selected_model):
         candidate = pattern.strip().lower()
         provider, _, bare_id = candidate.partition("/")
@@ -360,8 +373,12 @@ def _exact_model(
             if exact:
                 return exact[0] if len(exact) == 1 else None
 
-        # Pi tries partial ID and name matches on the full pattern before stripping a suffix.
-        if _partial_models(models, pattern):
+        # Pi tries partial ID and name matches (including modelOverrides on unlisted bundled models)
+        # on the full pattern before stripping a thinking suffix.
+        lower_pattern = pattern.lower()
+        if _partial_models(models, pattern) or any(
+            lower_pattern in name for name in lower_overrides
+        ):
             break
     return None
 
@@ -379,14 +396,15 @@ def _model_endpoint_urls(
     selected_model: str | None,
 ) -> list[object]:
     base_url = route.get("baseUrl")
-    composed = _compose_route_models(route, models)
+    composed = _compose_route_models(provider_id, route, models)
+    override_names = _model_name_overrides(route).values()
     if selected_model is None:
         urls = [model["baseUrl"] for model in composed]
         return [*urls, base_url] if "baseUrl" in route else urls
     if not composed:
         return [base_url]
 
-    exact = _exact_model(provider_id, composed, selected_model)
+    exact = _exact_model(provider_id, composed, selected_model, override_names=override_names)
     if exact is not None:
         return [exact["baseUrl"]]
 
@@ -449,29 +467,23 @@ def _normalize_endpoint(value: object) -> str:
 type _RegistrySignature = tuple[str, tuple[tuple[str, str, str], ...], tuple[tuple[str, str], ...]]
 
 
-def _registry_endpoints(
-    registry: dict[str, object], selected_model: str | None
-) -> dict[str, tuple[str | None, _RegistrySignature]]:
+def _registry_endpoints(registry: dict[str, object]) -> dict[str, _RegistrySignature]:
     endpoints = {}
     for provider_id, route in _registry_providers(registry).items():
         raw_models = _route_models(route)
         if any("baseUrl" in model and model["baseUrl"] is None for model in raw_models):
             raise ValueError("expected a Pi endpoint URL")
-        models = _compose_route_models(route, raw_models)
+        models = _compose_route_models(provider_id, route, raw_models)
         base_url = (
             _normalize_endpoint(route["baseUrl"]) if "baseUrl" in route else "<native-default>"
         )
-        exact = _exact_model(provider_id, models, selected_model)
-        exact_url = None
         model_entries = []
         for model in models:
             model_url = model["baseUrl"]
             url = base_url if model_url is None else _normalize_endpoint(model_url)
             model_entries.append((str(model["id"]), str(model["name"]), url))
-            if model is exact:
-                exact_url = url
-        override_names = tuple(_model_name_overrides(route).items())
-        endpoints[provider_id] = (exact_url, (base_url, tuple(model_entries), override_names))
+        override_names = tuple(sorted(_model_name_overrides(route).items()))
+        endpoints[provider_id] = (base_url, tuple(model_entries), override_names)
     return endpoints
 
 
@@ -1284,14 +1296,7 @@ class PiAdapter(HostAdapter):
         roots = [agent_dir, _PROJECT_DIR]
         if configured_agent_dir is not None:
             roots.append(configured_agent_dir)
-        selected_model = None
         if loaded_config is not None:
-            from sheba.policy import resolve_effective
-
-            resolution = resolve_effective(
-                loaded_config, effective_cwd=cwd, env=env, host=self.host_id, raise_on_denied=False
-            )
-            selected_model = _selected_model_id(resolution)
             roots.extend(
                 instance.root_dir
                 for instance in loaded_config.instances.values()
@@ -1313,7 +1318,7 @@ class PiAdapter(HostAdapter):
                     continue
                 registry_digests[identity] = digest
                 registry = _parse_json_object(raw.decode("utf-8"))
-                for provider_id, endpoint in _registry_endpoints(registry, selected_model).items():
+                for provider_id, endpoint in _registry_endpoints(registry).items():
                     providers.setdefault(provider_id, []).append(endpoint)
             except FileNotFoundError:
                 continue
@@ -1327,11 +1332,7 @@ class PiAdapter(HostAdapter):
             for endpoints in providers.values():
                 if len(endpoints) < 2:
                     continue
-                exact_urls = {url for url, _ in endpoints}
-                distinct = (
-                    {signature for _, signature in endpoints} if None in exact_urls else exact_urls
-                )
-                if len(distinct) > 1:
+                if len(set(endpoints)) > 1:
                     reason = (
                         "multi-instance models.json defines conflicting endpoints "
                         "for the same provider"
