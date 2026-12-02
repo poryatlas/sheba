@@ -12,6 +12,7 @@ from sheba.types import (
     ExitCode,
     HostAdapterCapability,
     HostId,
+    HostInstance,
     InvalidInputError,
     JsonValueType,
     LoadedConfig,
@@ -259,4 +260,11 @@ class HostAdapter(Protocol):
         resolution: EffectiveResolution | None = None,
     ) -> MultiInstanceModelsCheck: ...
 
-    def verify_write_window(self, cwd: str, target_relpath: str, env: dict[str, str]) -> bool: ...
+    def verify_write_window(
+        self,
+        cwd: str,
+        target_relpath: str,
+        env: dict[str, str],
+        *,
+        authorized_instance: HostInstance | None = None,
+    ) -> bool: ...

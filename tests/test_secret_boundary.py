@@ -467,6 +467,10 @@ def test_diagnostics_keep_canaries_and_state_lock_closed(
         manifest = ledger.with_name("shims.json")
         manifest.write_text(json.dumps({"schema_version": 1, "directories": {}}), encoding="utf-8")
         manifest.chmod(0o600)
+    if host == "pi":
+        (henv.pi_agent_dir / "trust.json").write_text(
+            json.dumps({str(configured_repo.resolve()): True}), encoding="utf-8"
+        )
 
     before = _snapshot(henv)
     result = audit_cli(
@@ -491,6 +495,9 @@ def test_check_redacts_token_shaped_native_labels(
     if host == "pi":
         native = configured_repo / ".pi" / "settings.json"
         config = json.dumps({"defaultProvider": provider, "defaultModel": model})
+        (boundary_env.pi_agent_dir / "trust.json").write_text(
+            json.dumps({str(configured_repo.resolve()): True}), encoding="utf-8"
+        )
     else:
         native = boundary_env.codex_home / "config.toml"
         config = f'model_provider = "{provider}"\nmodel = "{model}"\n'
@@ -2687,18 +2694,7 @@ def _seed_pending_pi_sync(henv: HermeticEnv, repo: Path, settings: Path) -> None
     ledger.chmod(0o600)
 
 
-@pytest.mark.parametrize("command", ["sync", "recover"])
-@pytest.mark.parametrize("visibility", ["granted-projects", "project-opt-in"])
-@pytest.mark.parametrize("ambient", [False, True], ids=["unselected", "ambient"])
-def test_pi_native_operations_keep_private_instance_roots_closed(
-    audit_cli: AuditCLI,
-    boundary_env: HermeticEnv,
-    configured_repo: Path,
-    command: str,
-    visibility: str,
-    ambient: bool,
-) -> None:
-    henv = boundary_env
+def _install_pinned_pi(henv: HermeticEnv) -> Path:
     tools = henv.root / "tools"
     binary = make_fake_host_binary(tools, "pi", version_text="pi 0.85.1")
     (tools / "package.json").write_text(
@@ -2711,6 +2707,93 @@ def test_pi_native_operations_keep_private_instance_roots_closed(
         ),
         encoding="utf-8",
     )
+    return binary
+
+
+@pytest.mark.parametrize("private_location", ["worktree", "cwd"])
+@pytest.mark.parametrize(
+    ("command", "target"),
+    [
+        pytest.param("check", "settings.json", id="check"),
+        pytest.param("sync", "settings.json", id="sync-settings"),
+        pytest.param("sync", "models.json", id="sync-registry-preview"),
+        pytest.param("recover", "settings.json", id="pending-recover"),
+    ],
+)
+def test_pi_commands_keep_ungranted_project_instance_roots_closed(
+    audit_cli: AuditCLI,
+    boundary_env: HermeticEnv,
+    configured_repo: Path,
+    private_location: str,
+    command: str,
+    target: str,
+) -> None:
+    henv = boundary_env
+    _install_pinned_pi(henv)
+    cwd = configured_repo / "sub"
+    cwd.mkdir()
+    worktree_pi = configured_repo / ".pi"
+    private = worktree_pi if private_location == "worktree" else cwd / ".pi"
+    private.mkdir(mode=0o700, exist_ok=True)
+    settings = worktree_pi / "settings.json"
+    registry = worktree_pi / "models.json"
+    for root in {worktree_pi, private}:
+        (root / registry.name).write_text('{"providers": {}}\n', encoding="utf-8")
+    options = ("--yes",) if command == "sync" else ()
+    args = (command, "--host", "pi", "--json", *options)
+    if target == "models.json":
+        # With only a registry in the worktree, sync ordinarily reads it for a preview.
+        settings.unlink()
+        preview = audit_cli(*args, cwd=cwd)
+        assert preview.returncode == 4, preview.stderr
+        assert json.loads(preview.stdout)["status"] == "preview"
+        assert any(event.resolved_path == str(registry) for event in preview.audit_events)
+        assert str(registry) in preview.strace_opens or not preview.strace_available
+    else:
+        if private_location == "cwd":
+            (private / settings.name).write_bytes(settings.read_bytes())
+        if command == "recover":
+            _seed_pending_pi_sync(henv, configured_repo, settings)
+
+    machine_path = henv.sheba_config_dir / "host.toml"
+    henv.write_host_toml(
+        machine_path.read_text(encoding="utf-8")
+        + f"\n[hosts.pi.instances.private]\nroot_dir = {json.dumps(str(private))}\n"
+        + 'visibility = "granted-projects"\n'
+    )
+    before = _snapshot(henv)
+
+    result = audit_cli(*args, cwd=cwd)
+
+    _assert_no_readable_opens_under(result, private)
+    _assert_no_write_opens(result)
+    _assert_snapshot_preserved(henv, before)
+    if command == "check":
+        assert result.returncode == 0, result.stderr
+        report = json.loads(result.stdout)
+        assert "private_instance_denied" in report["blockers"]
+        assert report["on_disk"]["config_observe_status"] == "unverified"
+    else:
+        assert result.returncode == 4, (result.stdout, result.stderr)
+        assert json.loads(result.stderr)["error"]["code"] == "private_instance_denied"
+        assert not result.stdout
+    if not result.strace_available:
+        pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
+
+
+@pytest.mark.parametrize("command", ["sync", "recover"])
+@pytest.mark.parametrize("visibility", ["granted-projects", "project-opt-in"])
+@pytest.mark.parametrize("ambient", [False, True], ids=["unselected", "ambient"])
+def test_pi_native_operations_keep_private_instance_roots_closed(
+    audit_cli: AuditCLI,
+    boundary_env: HermeticEnv,
+    configured_repo: Path,
+    command: str,
+    visibility: str,
+    ambient: bool,
+) -> None:
+    henv = boundary_env
+    binary = _install_pinned_pi(henv)
     private = henv.root / "private-pi"
     private.mkdir(mode=0o700)
     henv.write_host_toml(
@@ -3037,7 +3120,10 @@ def test_diagnostics_ignore_unsafe_trust_and_managed_policy_files(
     outside = henv.root / "outside-host-policy"
     _place_unsafe_file(path, outside, contents, fault)
     setup = ""
-    if host == "codex":
+    if host == "pi":
+        (repo / ".pi").mkdir(mode=0o700)
+        (repo / ".pi" / "settings.json").write_text("{}\n", encoding="utf-8")
+    else:
         system_policy_dir = str(henv.root / "system-codex")
         setup = f"from sheba.hosts import codex\ncodex._SYSTEM_POLICY_DIR = {system_policy_dir!r}"
     result = audit_cli(

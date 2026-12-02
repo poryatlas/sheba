@@ -214,6 +214,15 @@ _COLLATION_LETTER_MARKS = dict(zip(map(chr, range(0x363, 0x370)), "aeioucdhmrtvx
 _PROJECT_DIR = ".pi"
 _PROJECT_SETTINGS = f"{_PROJECT_DIR}/settings.json"
 _PROJECT_MODELS = f"{_PROJECT_DIR}/models.json"
+_TRUST_REQUIRING_PROJECT_RESOURCES = (
+    "settings.json",
+    "extensions",
+    "skills",
+    "prompts",
+    "themes",
+    "SYSTEM.md",
+    "APPEND_SYSTEM.md",
+)
 _MODELS_STORE = "models-store.json"
 _PI_JSON_COMMENT_RE = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*')
 _PI_JSON_TRAILING_COMMA_RE = re.compile(r'"(?:\\.|[^"\\])*"|,(\s*[}\]])')
@@ -1341,9 +1350,25 @@ def _observe_binary(
     return ("available" if version is not None else "unverified"), version, ()
 
 
+def _has_trust_requiring_project_resources(cwd: str, home: str) -> bool:
+    current_dir = Path(os.path.realpath(os.path.abspath(cwd)))
+    config_dir = current_dir / _PROJECT_DIR
+    if any(os.path.exists(config_dir / entry) for entry in _TRUST_REQUIRING_PROJECT_RESOURCES):
+        return True
+    user_agents_skills = Path(os.path.realpath(os.path.abspath(home))) / ".agents" / "skills"
+    for directory in (current_dir, *current_dir.parents):
+        agents_skills = directory / ".agents" / "skills"
+        if agents_skills != user_agents_skills and os.path.exists(agents_skills):
+            return True
+    return False
+
+
 def _observe_trust(
-    cwd: str, agent_dir: str, *, for_diagnostics: bool = False
+    cwd: str, agent_dir: str, *, home: str | None = None, for_diagnostics: bool = False
 ) -> tuple[str, str | None]:
+    if not _has_trust_requiring_project_resources(cwd, home or os.path.expanduser("~")):
+        return "trusted", None
+
     source: str | None = "pi-agent/trust.json"
     try:
         project = Path(os.path.realpath(cwd))
@@ -1458,11 +1483,14 @@ def _effective_project_trust(
     agent_dir: str,
     groups: tuple[_ArgGroup, ...],
     *,
+    home: str,
     has_injected_extensions: bool = False,
     for_readiness: bool = False,
 ) -> Literal["trusted", "untrusted", "unresolved"]:
     if override := _project_trust_override(groups):
         return override
+    if not _has_trust_requiring_project_resources(cwd, home):
+        return "trusted"
     flags = {flag for flag, _, _ in groups}
     if (
         has_injected_extensions
@@ -1471,7 +1499,7 @@ def _effective_project_trust(
     ):
         # A pre-trust extension can override the recorded choice even in non-interactive modes.
         return "unresolved"
-    verdict, _ = _observe_trust(cwd, agent_dir)
+    verdict, _ = _observe_trust(cwd, agent_dir, home=home)
     if verdict in ("trusted", "untrusted"):
         return verdict
     if verdict == "unverified":
@@ -3435,11 +3463,11 @@ def _project_extensions(
     if keep_discovered or any(ref.startswith("ext:") for ref in (*enabled_refs, *blocked_refs)):
         if keep_discovered:
             approval = _effective_project_trust(
-                cwd, agent_dir, pre_trust_groups, for_readiness=for_readiness
+                cwd, agent_dir, pre_trust_groups, home=home, for_readiness=for_readiness
             )
         elif approval is None:
             # Include saved-trusted entries when checking an ext: identifier for ambiguity.
-            approval, _ = _observe_trust(cwd, agent_dir)
+            approval, _ = _observe_trust(cwd, agent_dir, home=home)
         project_trusted = approval == "trusted"
         agent_entries = _extension_entries(agent_extensions)
         project_entries = _extension_entries(
@@ -3647,6 +3675,7 @@ def _project_extensions(
                 cwd,
                 agent_dir,
                 pre_trust_groups,
+                home=home,
                 has_injected_extensions=True,
                 for_readiness=for_readiness,
             )
@@ -3734,7 +3763,17 @@ class PiAdapter(HostAdapter):
         denied_roots = denied_private_instance_roots(
             instances, authorized_instance=authorized_instance
         )
-        if path_uses_denied_instance_root((ambient, agent_dir), denied_roots, check_overlap=True):
+        worktree_root = _worktree_root(cwd)
+        if path_uses_denied_instance_root(
+            (
+                ambient,
+                agent_dir,
+                _local_path(_PROJECT_DIR, cwd, home),
+                _local_path(_PROJECT_DIR, worktree_root, home),
+            ),
+            denied_roots,
+            check_overlap=True,
+        ):
             return NativeObservation(
                 host_binary_status="unverified", blockers=("private_instance_denied",)
             )
@@ -3755,52 +3794,71 @@ class PiAdapter(HostAdapter):
                 except (OSError, ValueError):
                     continue
 
-        settings: dict[str, object] = {}
-        selection_source = None
-        target_info = None
-        fields: dict[str, object] = {}
+        trust_verdict, trust_source = _observe_trust(
+            cwd, agent_dir, home=home, for_diagnostics=True
+        )
         blockers: list[str] = []
-        for root, path, label in (
-            (agent_dir, "settings.json", "pi-agent/settings.json"),
-            (_worktree_root(cwd), _PROJECT_SETTINGS, _PROJECT_SETTINGS),
-        ):
+
+        def read_settings(root: str, path: str) -> tuple[dict[str, object], os.stat_result | None]:
             try:
-                data, info = _read_json_object(root, path)
+                return _read_json_object(root, path)
             except FileNotFoundError:
-                continue
+                pass
             except PathError:
                 blockers.append("Pi settings cannot be read safely")
-                continue
             except (ValueError, RecursionError):
                 blockers.append("Invalid Pi settings JSON")
-                continue
+            return {}, None
 
-            settings.update(data)
-            if (
-                _sanitize_native_label(data.get("defaultProvider")) is not None
-                or _sanitize_native_label(data.get("defaultModel")) is not None
-            ):
-                selection_source = label
-            if path == _PROJECT_SETTINGS:
-                target_info = info
-                # The ledger describes only the project file, regardless of inherited defaults.
-                fields = {
-                    field.pointer: data[field.pointer[1:]]
-                    for field in _MANAGED_FIELDS
-                    if field.pointer[1:] in data
-                }
-        provider = _sanitize_native_label(settings.get("defaultProvider"))
-        model = _sanitize_native_label(settings.get("defaultModel"))
-        if provider is None and model is None:
-            selection_source = None
-        trust_verdict, trust_source = _observe_trust(cwd, agent_dir, for_diagnostics=True)
+        target_data, target_info = read_settings(worktree_root, _PROJECT_SETTINGS)
+        fields = {
+            field.pointer: target_data[field.pointer[1:]]
+            for field in _MANAGED_FIELDS
+            if field.pointer[1:] in target_data
+        }
+        agent_data, _ = read_settings(agent_dir, "settings.json")
+        cwd_data = {}
+        if trust_verdict != "untrusted":
+            cwd_data = (
+                target_data
+                if os.path.realpath(cwd) == os.path.realpath(worktree_root)
+                else read_settings(cwd, _PROJECT_SETTINGS)[0]
+            )
+
+        agent_provider = _sanitize_native_label(agent_data.get("defaultProvider"))
+        agent_model = _sanitize_native_label(agent_data.get("defaultModel"))
+        agent_source = (
+            "pi-agent/settings.json" if (agent_provider, agent_model) != (None, None) else None
+        )
+        merged_data = agent_data | cwd_data
+        merged_provider = _sanitize_native_label(merged_data.get("defaultProvider"))
+        merged_model = _sanitize_native_label(merged_data.get("defaultModel"))
+        cwd_selects = any(
+            _sanitize_native_label(cwd_data.get(key)) is not None
+            for key in ("defaultProvider", "defaultModel")
+        )
+        merged_source = _PROJECT_SETTINGS if cwd_selects else agent_source
+        if merged_provider is None and merged_model is None:
+            merged_source = None
+
+        provider = model = selection_source = None
+        config_observe_status = self.capability().config_observe_state
+        if blockers:
+            config_observe_status = CapabilityState.FAILED
+        elif trust_verdict == "trusted":
+            provider, model, selection_source = merged_provider, merged_model, merged_source
+        elif trust_verdict == "untrusted" or (merged_provider, merged_model) == (
+            agent_provider,
+            agent_model,
+        ):
+            provider, model, selection_source = agent_provider, agent_model, agent_source
+        else:
+            config_observe_status = CapabilityState.UNVERIFIED
         return NativeObservation(
             provider=provider,
             model=model,
             source=selection_source,
-            config_observe_status=(
-                CapabilityState.FAILED if blockers else self.capability().config_observe_state
-            ),
+            config_observe_status=config_observe_status,
             affected_instances=tuple(dict.fromkeys(affected_instances)),
             host_binary_status=binary_status,
             host_binary_version=version,
@@ -3843,7 +3901,16 @@ class PiAdapter(HostAdapter):
         )
         ambient = _local_path(env.get("PI_CODING_AGENT_DIR") or default_agent_dir, cwd, home)
         denied_roots = denied_private_instance_roots(instances, authorized_instance=instance)
-        if path_uses_denied_instance_root((ambient, agent_dir), denied_roots, check_overlap=True):
+        if denied_roots and path_uses_denied_instance_root(
+            (
+                ambient,
+                agent_dir,
+                _local_path(_PROJECT_DIR, cwd, home),
+                _local_path(_PROJECT_DIR, _worktree_root(cwd), home),
+            ),
+            denied_roots,
+            check_overlap=True,
+        ):
             return NativeReadiness(providers=(), blockers=("private_instance_denied",))
 
         model_id = _selected_model_id(resolution)
@@ -3894,7 +3961,7 @@ class PiAdapter(HostAdapter):
                 home,
                 for_readiness=True,
             )
-            trust = _effective_project_trust(cwd, agent_dir, groups, for_readiness=True)
+            trust = _effective_project_trust(cwd, agent_dir, groups, home=home, for_readiness=True)
             agent_settings, candidates = _native_settings_candidates(cwd, agent_dir, trust)
             has_active_extensions = _has_active_extensions(
                 cwd, agent_dir, groups, trust, (agent_settings, *candidates)
@@ -4038,7 +4105,7 @@ class PiAdapter(HostAdapter):
         groups = _project_extensions(
             parsed_args, resolution, loaded_config, effective_agent_dir, home
         )
-        trust = _effective_project_trust(cwd, effective_agent_dir, groups)
+        trust = _effective_project_trust(cwd, effective_agent_dir, groups, home=home)
         agent_settings, candidates = _native_settings_candidates(cwd, effective_agent_dir, trust)
         # Pi loads agent extensions even when project settings override defaults.
         has_active_extensions = _has_active_extensions(
@@ -4217,8 +4284,13 @@ class PiAdapter(HostAdapter):
 
         instance_roots = [(_local_path(path, cwd, home), True) for path in roots]
         instance_roots.append((_local_path(_PROJECT_DIR, cwd, home), False))
-        if path_uses_denied_instance_root(
-            (root for root, _ in instance_roots), denied_roots, check_overlap=True
+        if denied_roots and path_uses_denied_instance_root(
+            (
+                *(root for root, _ in instance_roots),
+                _local_path(_PROJECT_DIR, _worktree_root(cwd), home),
+            ),
+            denied_roots,
+            check_overlap=True,
         ):
             return MultiInstanceModelsCheck(
                 ok=False,
@@ -4314,14 +4386,20 @@ class PiAdapter(HostAdapter):
         env: dict[str, str],
         *,
         reclaim_stale: bool = False,
+        authorized_instance: HostInstance | None = None,
     ) -> bool:
         if target_relpath != _PROJECT_SETTINGS:
             return False
         try:
             machine, _ = load_machine_config(env)
-            executable = resolve_trusted_host_binary(HostId.PI, "pi", cwd, env, machine)
+            executable = resolve_trusted_host_binary(
+                HostId.PI, "pi", cwd, env, machine, authorized_instance=authorized_instance
+            )
             version = read_pi_package_version(
-                executable, denied_roots=_machine_denied_instance_roots(machine)
+                executable,
+                denied_roots=_machine_denied_instance_roots(
+                    machine, authorized_instance=authorized_instance
+                ),
             )
             if version != _PINNED_VERSION:
                 return False
@@ -4343,14 +4421,30 @@ class PiAdapter(HostAdapter):
         *,
         create_parent: bool = True,
         reclaim_stale: bool = False,
+        authorized_instance: HostInstance | None = None,
     ) -> Iterator[None]:
         def check_available() -> None:
-            verified = (
-                self.verify_write_window(cwd, target_relpath, env, reclaim_stale=True)
-                if reclaim_stale and type(self) is PiAdapter
-                else self.verify_write_window(cwd, target_relpath, env)
-            )
-            if not verified:
+            from inspect import Parameter, signature
+
+            verify = self.verify_write_window
+            parameters = signature(verify).parameters
+            accepts_kwargs = any(p.kind is Parameter.VAR_KEYWORD for p in parameters.values())
+            options: dict[str, HostInstance | bool | None] = {
+                "authorized_instance": authorized_instance
+            }
+            if reclaim_stale and type(self) is PiAdapter:
+                options["reclaim_stale"] = True
+            supported_options = {
+                name: value
+                for name, value in options.items()
+                if accepts_kwargs
+                or (
+                    name in parameters
+                    and parameters[name].kind
+                    in (Parameter.POSITIONAL_OR_KEYWORD, Parameter.KEYWORD_ONLY)
+                )
+            }
+            if not verify(cwd, target_relpath, env, **supported_options):
                 raise _write_window_unavailable()
 
         if type(self) is not PiAdapter:

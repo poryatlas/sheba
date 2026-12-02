@@ -2750,22 +2750,20 @@ client_id = "fixture-id"
 """
 _CODEX_MCP_SECRET = 'client_secret = "synthetic-fixture-value"\n'
 _CODEX_MCP_OAUTH_TABLE = "[mcp_servers.fixture.oauth]\n"
-_CODEX_GATEWAY_PROVIDER = """\
-[model_providers.fixture]
-name = "Fixture"
-base_url = "https://fixture.example.invalid/v1"
-
-"""
+_CODEX_GATEWAY_PROVIDER_HEADER = '[model_providers.fixture]\nname = "Fixture"\n'
+_CODEX_GATEWAY_PROVIDER = (
+    _CODEX_GATEWAY_PROVIDER_HEADER + 'base_url = "https://fixture.example.invalid/v1"\n\n'
+)
 _CODEX_GATEWAY_TABLE = "[model_providers.fixture.gateway_oauth]\n"
-_CODEX_GATEWAY_BASE = (
-    _CODEX_GATEWAY_PROVIDER
-    + _CODEX_GATEWAY_TABLE
+_CODEX_GATEWAY_OAUTH = (
+    _CODEX_GATEWAY_TABLE
     + """\
 client_id = "fixture-client"
 authorization_url = "https://fixture.example.invalid/authorize"
 token_url = "https://fixture.example.invalid/token"
 """
 )
+_CODEX_GATEWAY_BASE = _CODEX_GATEWAY_PROVIDER + _CODEX_GATEWAY_OAUTH
 _CODEX_GATEWAY_HEADER_BASE = (
     _CODEX_GATEWAY_BASE + 'delivery = { kind = "header", name = "X-Old" }\n'
 )
@@ -2774,6 +2772,8 @@ _CODEX_GATEWAY_EXPORT_BASE = (
     + _CODEX_GATEWAY_TABLE
     + 'credential_export = { command = "fixture-export", timeout_ms = 5000 }\n'
 )
+_PERSIAN_ORIGIN = "https://نامه\u200cای.example"
+_PERSIAN_ASCII_ORIGIN = "https://xn--mgba3gch31f060k.example"
 
 
 @pytest.mark.parametrize(
@@ -2814,6 +2814,38 @@ _CODEX_GATEWAY_EXPORT_BASE = (
             _CODEX_GATEWAY_TABLE + 'credential_export = { command = "fixture-export" }\n',
             4,
             id="gateway-conflicting-credential-export",
+        ),
+        pytest.param(
+            "",
+            _CODEX_GATEWAY_PROVIDER_HEADER + _CODEX_GATEWAY_OAUTH,
+            4,
+            id="gateway-missing-endpoint",
+        ),
+        pytest.param(
+            _CODEX_GATEWAY_PROVIDER,
+            _CODEX_GATEWAY_OAUTH,
+            0,
+            id="gateway-inherited-endpoint",
+        ),
+        *(
+            pytest.param(
+                "",
+                _CODEX_GATEWAY_PROVIDER_HEADER
+                + f'base_url = "{base}/v1"\nmodel_catalog_url = "{catalog}/models"\n'
+                + _CODEX_GATEWAY_OAUTH,
+                exit_code,
+                id=f"gateway-catalog-{case}",
+            )
+            for case, base, catalog, exit_code in (
+                ("persian-zwnj", _PERSIAN_ORIGIN, _PERSIAN_ASCII_ORIGIN, 0),
+                ("distinct-origin", _PERSIAN_ORIGIN, "https://نامهای.example", 4),
+                (
+                    "nonjoining-arabic-zwnj",
+                    "https://ا\u200cا.example",
+                    "https://ا\u200cا.example",
+                    4,
+                ),
+            )
         ),
     ],
 )
@@ -5621,6 +5653,9 @@ def test_codex_foreground_app_server_checks_public_provider_endpoints_and_env(
                 id=case,
             )
             for case, alias in (("unicode", "bücher.example"), ("uppercase-idna", "BÜCHER.EXAMPLE"))
+        ),
+        pytest.param(
+            _PERSIAN_ASCII_ORIGIN, _PERSIAN_ORIGIN, "https://نامهای.example", id="persian-zwnj"
         ),
     ],
 )

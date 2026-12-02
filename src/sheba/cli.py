@@ -396,8 +396,8 @@ def _check(args) -> dict:
         observation = observe(cwd, observation_env, loaded_config)
     ledger = load_ledger_readonly(resolve_state_dir(env))
     target_relpath = observation.observed_target_relpath
-    if target_relpath is None and host is HostId.PI:
-        target_relpath = ".pi/settings.json"
+    if target_relpath is None:
+        target_relpath = next(iter(adapter.capability().write_targets), None)
 
     baseline = BaselineEvaluation(baseline_status="missing", drifted=False, has_pending=False)
     if worktree is not None and target_relpath is not None:

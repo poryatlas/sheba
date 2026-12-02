@@ -9,9 +9,10 @@ import sys
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, replace
+from inspect import Parameter, signature
 from pathlib import Path, PureWindowsPath
 
-from sheba.config import load_config
+from sheba.config import load_config, load_machine_probe_settings
 from sheba.git_identity import read_clone_id, resolve_worktree_details
 from sheba.hosts import get_adapter, list_adapters
 from sheba.hosts.base import HostAdapter, ManagedFieldSpec
@@ -34,6 +35,11 @@ from sheba.safeio import (
     stage_temp_file,
     unlink_matching_file,
 )
+from sheba.shim_state import (
+    _denied_machine_instance_roots,
+    denied_private_instance_roots,
+    path_uses_denied_instance_root,
+)
 from sheba.types import (
     HEX16_RE,
     HEX64_RE,
@@ -43,6 +49,7 @@ from sheba.types import (
     FieldBaseline,
     FieldDecisionState,
     HostId,
+    HostInstance,
     InvalidInputError,
     JsonValueType,
     LedgerTarget,
@@ -572,6 +579,29 @@ def _target_for_path(identity: WorktreeIdentity, relative_path: str) -> LedgerTa
     )
 
 
+def _guard_native_targets(
+    target_root: str,
+    relative_paths: Iterable[str],
+    denied_roots: tuple[str, ...],
+    *,
+    worktree_cwd: str | Path | None = None,
+) -> None:
+    if not denied_roots:
+        return
+    root = Path(target_root)
+    paths = tuple(map(Path, relative_paths))
+    candidates = []
+    if worktree_cwd is not None:
+        # Check enclosing project paths before resolving any target files below them.
+        for directory in dict.fromkeys(path.parts[0] for path in paths):
+            candidates.extend((root / directory, Path(worktree_cwd) / directory))
+    candidates.extend(root / path for path in paths)
+    if path_uses_denied_instance_root(candidates, denied_roots, check_overlap=True):
+        raise ConflictOrDeniedError(
+            "native instance root requires authorization", code="private_instance_denied"
+        )
+
+
 def _fallback_target_path(
     identity: WorktreeIdentity,
     primary: str,
@@ -608,6 +638,13 @@ def _select_target(
     resolution = resolve_effective(
         config, effective_cwd=str(cwd), env=env, host=host, raise_on_denied=False
     )
+    authorized_instance = (
+        resolution.instance if resolution.authorization_verdict == "allowed" else None
+    )
+    denied_roots = denied_private_instance_roots(
+        config.instances.values() if config is not None else (),
+        authorized_instance=authorized_instance,
+    )
     adapter = get_adapter(resolution.host)
     capability = adapter.capability()
     targets = capability.write_targets
@@ -622,12 +659,15 @@ def _select_target(
         if instance is not None and instance.visibility is not Visibility.PUBLIC:
             _require_authorized(resolution)
         target_root = native_config_root(root, env, config, authorized_instance=instance)
+    _guard_native_targets(
+        target_root,
+        targets if target_relpath is None else (relative_path,),
+        denied_roots,
+        worktree_cwd=cwd if native_config_root is None else None,
+    )
 
     pinned_version = capability.pinned_version if check_version else None
     version_matches = not check_version
-    authorized_instance = (
-        resolution.instance if resolution.authorization_verdict == "allowed" else None
-    )
     if (target_relpath is None and len(targets) > 1) or pinned_version is not None:
         try:
             observed = adapter.observe_readonly(
@@ -753,8 +793,6 @@ def _managed_plan(
 def _guarded_native_document(
     adapter: HostAdapter, relative_path: str, raw: bytes | None
 ) -> dict[str, object] | None:
-    from inspect import Parameter, signature
-
     from sheba.jsonedit import parse_json_object
     from sheba.policy import check_native_auth_credential_refs
 
@@ -878,17 +916,23 @@ def _preflight_native_auth(
         )
     except MissingBindingError:
         # An explicitly selected worktree-local target can still be credential-checked
-        # when config resolution fails. Config-dependent native roots require resolution.
+        # with missing bindings. Config-dependent native roots require resolution.
         if host is not None and candidates:
             adapter, primary_path = candidates[0]
-            path = target_relpath
-            if path is None:
-                path = _fallback_target_path(
-                    worktree, primary_path, (path for _, path in candidates), ledger
+            paths = tuple(path for _, path in candidates)
+            if getattr(adapter, "native_config_root", None) is None and (
+                target_relpath is None or target_relpath in paths
+            ):
+                machine, _ = load_machine_probe_settings(env, adapter.host_id)
+                _guard_native_targets(
+                    worktree.worktree_root,
+                    paths if target_relpath is None else (target_relpath,),
+                    _denied_machine_instance_roots(machine, authorized_instance=None),
+                    worktree_cwd=cwd,
                 )
-            if (adapter, path) in candidates and getattr(
-                adapter, "native_config_root", None
-            ) is None:
+                path = target_relpath or _fallback_target_path(
+                    worktree, primary_path, paths, ledger
+                )
                 try:
                     native = _read_native(_target_for_path(worktree, path))
                     _guarded_native_document(adapter, path, native.raw)
@@ -1155,10 +1199,29 @@ def _snapshot(
     )
 
 
+def _write_window_options(method: Callable[..., object], **options: object) -> dict[str, object]:
+    parameters = signature(method).parameters
+    if any(parameter.kind is Parameter.VAR_KEYWORD for parameter in parameters.values()):
+        return options
+    return {
+        name: value
+        for name, value in options.items()
+        if name in parameters
+        and parameters[name].kind in (Parameter.POSITIONAL_OR_KEYWORD, Parameter.KEYWORD_ONLY)
+    }
+
+
 def _verify_write_window(
-    adapter: HostAdapter, worktree_root: str, target_relpath: str, env: dict[str, str]
+    adapter: HostAdapter,
+    worktree_root: str,
+    target_relpath: str,
+    env: dict[str, str],
+    *,
+    authorized_instance: HostInstance | None = None,
 ) -> None:
-    if not adapter.verify_write_window(worktree_root, target_relpath, env):
+    verify = adapter.verify_write_window
+    options = _write_window_options(verify, authorized_instance=authorized_instance)
+    if not verify(worktree_root, target_relpath, env, **options):
         raise ConflictOrDeniedError(
             "host exclusive write window unavailable", code="write_window_unavailable"
         )
@@ -1172,27 +1235,22 @@ def _acquire_write_window(
     env: dict[str, str],
     *,
     recovering: bool,
+    authorized_instance: HostInstance | None = None,
 ) -> Iterator[None]:
     acquire = getattr(adapter, "acquire_write_window", None)
     if acquire is not None:
-        from inspect import Parameter, signature
-
-        parameters = signature(acquire).parameters
-        accepts_kwargs = any(p.kind is Parameter.VAR_KEYWORD for p in parameters.values())
-        options = {
-            name: value
-            for name, value in {"create_parent": not recovering, "reclaim_stale": True}.items()
-            if accepts_kwargs
-            or (
-                name in parameters
-                and parameters[name].kind
-                in (Parameter.POSITIONAL_OR_KEYWORD, Parameter.KEYWORD_ONLY)
-            )
-        }
+        options = _write_window_options(
+            acquire,
+            create_parent=not recovering,
+            reclaim_stale=True,
+            authorized_instance=authorized_instance,
+        )
         with acquire(worktree_root, target_relpath, env, **options):
             yield
     else:
-        _verify_write_window(adapter, worktree_root, target_relpath, env)
+        _verify_write_window(
+            adapter, worktree_root, target_relpath, env, authorized_instance=authorized_instance
+        )
         yield
 
 
@@ -1213,9 +1271,18 @@ def _locked_snapshot(
         context.target.worktree_root,
         context.target.relative_path,
     )
+    resolution = context.resolution
+    authorized_instance = (
+        resolution.instance if resolution.authorization_verdict == "allowed" else None
+    )
     with (
         _acquire_write_window(
-            adapter, root, relative_path, env, recovering=preflight.pending_txid is not None
+            adapter,
+            root,
+            relative_path,
+            env,
+            recovering=preflight.pending_txid is not None,
+            authorized_instance=authorized_instance,
         ),
         acquire_state_lock(state_dir),
     ):
@@ -1257,7 +1324,9 @@ def _locked_snapshot(
         if check_active is not None:
             check_active()
         elif getattr(adapter, "acquire_write_window", None) is None:
-            _verify_write_window(adapter, root, relative_path, env)
+            _verify_write_window(
+                adapter, root, relative_path, env, authorized_instance=authorized_instance
+            )
         yield ledger, target, check_active
 
 

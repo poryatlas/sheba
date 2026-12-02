@@ -77,6 +77,126 @@ _IDNA_IGNORED = re.compile(
     r"\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U000e0100-\U000e01ef]"
 )
 _IDNA_EXCLUDED = re.compile(r"[\u2ff0-\u2fff\u31ef\ufe12\ufffc\ufffd]")
+# Joining_Type ranges from Unicode 17.0.0 DerivedJoiningType.txt.
+# https://www.unicode.org/Public/17.0.0/ucd/extracted/DerivedJoiningType.txt
+# Copyright © 2025 Unicode, Inc. (Unicode License V3)
+#
+# Permission is hereby granted, free of charge, to any person obtaining a
+# copy of data files and any associated documentation (the "Data Files") or
+# software and any associated documentation (the "Software") to deal in the
+# Data Files or Software without restriction, including without limitation
+# the rights to use, copy, modify, merge, publish, distribute, and/or sell
+# copies of the Data Files or Software, and to permit persons to whom the
+# Data Files or Software are furnished to do so, provided that either (a)
+# this copyright and permission notice appear with all copies of the Data
+# Files or Software, or (b) this copyright and permission notice appear in
+# associated Documentation.
+#
+# THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
+# KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+# MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF
+# THIRD PARTY RIGHTS.
+#
+# IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE
+# BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES,
+# OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
+# WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
+# ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THE DATA
+# FILES OR SOFTWARE.
+#
+# Except as contained in this notice, the name of a copyright holder shall
+# not be used in advertising or otherwise to promote the sale, use or other
+# dealings in these Data Files or Software without prior written
+# authorization of the copyright holder.
+_IDNA_JOINING_TYPES = re.compile(
+    r"(?P<L>[\ua872\U00010acd\U00010ad7\U00010d00\U00010fcb])|"
+    r"(?P<D>[\u0620\u0626\u0628\u062a-\u062e\u0633-\u063f\u0641-\u0647\u0649-\u064a"
+    r"\u066e-\u066f\u0678-\u0687\u069a-\u06bf\u06c1-\u06c2\u06cc\u06ce\u06d0-\u06d1"
+    r"\u06fa-\u06fc\u06ff\u0712-\u0714\u071a-\u071d\u071f-\u0727\u0729\u072b\u072d-\u072e"
+    r"\u074e-\u0758\u075c-\u076a\u076d-\u0770\u0772\u0775-\u0777\u077a-\u077f\u07ca-\u07ea"
+    r"\u0841-\u0845\u0848\u084a-\u0853\u0855\u0860\u0862-\u0865\u0868\u0886\u0889-\u088d\u088f"
+    r"\u08a0-\u08a9\u08af-\u08b0\u08b3-\u08b8\u08ba-\u08c8\u1807\u1820-\u1878\u1887-\u18a8"
+    r"\u18aa\ua840-\ua871\U00010ac0-\U00010ac4\U00010ad3-\U00010ad6\U00010ad8-\U00010adc"
+    r"\U00010ade-\U00010ae0\U00010aeb-\U00010aee\U00010b80\U00010b82\U00010b86-\U00010b88"
+    r"\U00010b8a-\U00010b8b\U00010b8d\U00010b90\U00010bad-\U00010bae\U00010d01-\U00010d21"
+    r"\U00010d23\U00010ec3-\U00010ec4\U00010ec6-\U00010ec7\U00010f30-\U00010f32"
+    r"\U00010f34-\U00010f44\U00010f51-\U00010f53\U00010f70-\U00010f73\U00010f76-\U00010f81"
+    r"\U00010fb0\U00010fb2-\U00010fb3\U00010fb8\U00010fbb-\U00010fbc\U00010fbe-\U00010fbf"
+    r"\U00010fc1\U00010fc4\U00010fca\U0001e900-\U0001e943])|"
+    r"(?P<R>[\u0622-\u0625\u0627\u0629\u062f-\u0632\u0648\u0671-\u0673\u0675-\u0677"
+    r"\u0688-\u0699\u06c0\u06c3-\u06cb\u06cd\u06cf\u06d2-\u06d3\u06d5\u06ee-\u06ef\u0710"
+    r"\u0715-\u0719\u071e\u0728\u072a\u072c\u072f\u074d\u0759-\u075b\u076b-\u076c\u0771"
+    r"\u0773-\u0774\u0778-\u0779\u0840\u0846-\u0847\u0849\u0854\u0856-\u0858\u0867"
+    r"\u0869-\u086a\u0870-\u0882\u088e\u08aa-\u08ac\u08ae\u08b1-\u08b2\u08b9\U00010ac5"
+    r"\U00010ac7\U00010ac9-\U00010aca\U00010ace-\U00010ad2\U00010add\U00010ae1\U00010ae4"
+    r"\U00010aef\U00010b81\U00010b83-\U00010b85\U00010b89\U00010b8c\U00010b8e-\U00010b8f"
+    r"\U00010b91\U00010ba9-\U00010bac\U00010d22\U00010ec2\U00010f33\U00010f54"
+    r"\U00010f74-\U00010f75\U00010fb4-\U00010fb6\U00010fb9-\U00010fba\U00010fbd"
+    r"\U00010fc2-\U00010fc3\U00010fc9])|"
+    r"(?P<T>[\u00ad\u0300-\u036f\u0483-\u0489\u0591-\u05bd\u05bf\u05c1-\u05c2\u05c4-\u05c5"
+    r"\u05c7\u0610-\u061a\u061c\u064b-\u065f\u0670\u06d6-\u06dc\u06df-\u06e4\u06e7-\u06e8"
+    r"\u06ea-\u06ed\u070f\u0711\u0730-\u074a\u07a6-\u07b0\u07eb-\u07f3\u07fd\u0816-\u0819"
+    r"\u081b-\u0823\u0825-\u0827\u0829-\u082d\u0859-\u085b\u0897-\u089f\u08ca-\u08e1"
+    r"\u08e3-\u0902\u093a\u093c\u0941-\u0948\u094d\u0951-\u0957\u0962-\u0963\u0981\u09bc"
+    r"\u09c1-\u09c4\u09cd\u09e2-\u09e3\u09fe\u0a01-\u0a02\u0a3c\u0a41-\u0a42\u0a47-\u0a48"
+    r"\u0a4b-\u0a4d\u0a51\u0a70-\u0a71\u0a75\u0a81-\u0a82\u0abc\u0ac1-\u0ac5\u0ac7-\u0ac8"
+    r"\u0acd\u0ae2-\u0ae3\u0afa-\u0aff\u0b01\u0b3c\u0b3f\u0b41-\u0b44\u0b4d\u0b55-\u0b56"
+    r"\u0b62-\u0b63\u0b82\u0bc0\u0bcd\u0c00\u0c04\u0c3c\u0c3e-\u0c40\u0c46-\u0c48\u0c4a-\u0c4d"
+    r"\u0c55-\u0c56\u0c62-\u0c63\u0c81\u0cbc\u0cbf\u0cc6\u0ccc-\u0ccd\u0ce2-\u0ce3"
+    r"\u0d00-\u0d01\u0d3b-\u0d3c\u0d41-\u0d44\u0d4d\u0d62-\u0d63\u0d81\u0dca\u0dd2-\u0dd4"
+    r"\u0dd6\u0e31\u0e34-\u0e3a\u0e47-\u0e4e\u0eb1\u0eb4-\u0ebc\u0ec8-\u0ece\u0f18-\u0f19"
+    r"\u0f35\u0f37\u0f39\u0f71-\u0f7e\u0f80-\u0f84\u0f86-\u0f87\u0f8d-\u0f97\u0f99-\u0fbc"
+    r"\u0fc6\u102d-\u1030\u1032-\u1037\u1039-\u103a\u103d-\u103e\u1058-\u1059\u105e-\u1060"
+    r"\u1071-\u1074\u1082\u1085-\u1086\u108d\u109d\u135d-\u135f\u1712-\u1714\u1732-\u1733"
+    r"\u1752-\u1753\u1772-\u1773\u17b4-\u17b5\u17b7-\u17bd\u17c6\u17c9-\u17d3\u17dd"
+    r"\u180b-\u180d\u180f\u1885-\u1886\u18a9\u1920-\u1922\u1927-\u1928\u1932\u1939-\u193b"
+    r"\u1a17-\u1a18\u1a1b\u1a56\u1a58-\u1a5e\u1a60\u1a62\u1a65-\u1a6c\u1a73-\u1a7c\u1a7f"
+    r"\u1ab0-\u1add\u1ae0-\u1aeb\u1b00-\u1b03\u1b34\u1b36-\u1b3a\u1b3c\u1b42\u1b6b-\u1b73"
+    r"\u1b80-\u1b81\u1ba2-\u1ba5\u1ba8-\u1ba9\u1bab-\u1bad\u1be6\u1be8-\u1be9\u1bed"
+    r"\u1bef-\u1bf1\u1c2c-\u1c33\u1c36-\u1c37\u1cd0-\u1cd2\u1cd4-\u1ce0\u1ce2-\u1ce8\u1ced"
+    r"\u1cf4\u1cf8-\u1cf9\u1dc0-\u1dff\u200b\u200e-\u200f\u202a-\u202e\u2060-\u2064"
+    r"\u206a-\u206f\u20d0-\u20f0\u2cef-\u2cf1\u2d7f\u2de0-\u2dff\u302a-\u302d\u3099-\u309a"
+    r"\ua66f-\ua672\ua674-\ua67d\ua69e-\ua69f\ua6f0-\ua6f1\ua802\ua806\ua80b\ua825-\ua826"
+    r"\ua82c\ua8c4-\ua8c5\ua8e0-\ua8f1\ua8ff\ua926-\ua92d\ua947-\ua951\ua980-\ua982\ua9b3"
+    r"\ua9b6-\ua9b9\ua9bc-\ua9bd\ua9e5\uaa29-\uaa2e\uaa31-\uaa32\uaa35-\uaa36\uaa43\uaa4c"
+    r"\uaa7c\uaab0\uaab2-\uaab4\uaab7-\uaab8\uaabe-\uaabf\uaac1\uaaec-\uaaed\uaaf6\uabe5\uabe8"
+    r"\uabed\ufb1e\ufe00-\ufe0f\ufe20-\ufe2f\ufeff\ufff9-\ufffb\U000101fd\U000102e0"
+    r"\U00010376-\U0001037a\U00010a01-\U00010a03\U00010a05-\U00010a06\U00010a0c-\U00010a0f"
+    r"\U00010a38-\U00010a3a\U00010a3f\U00010ae5-\U00010ae6\U00010d24-\U00010d27"
+    r"\U00010d69-\U00010d6d\U00010eab-\U00010eac\U00010efa-\U00010eff\U00010f46-\U00010f50"
+    r"\U00010f82-\U00010f85\U00011001\U00011038-\U00011046\U00011070\U00011073-\U00011074"
+    r"\U0001107f-\U00011081\U000110b3-\U000110b6\U000110b9-\U000110ba\U000110c2"
+    r"\U00011100-\U00011102\U00011127-\U0001112b\U0001112d-\U00011134\U00011173"
+    r"\U00011180-\U00011181\U000111b6-\U000111be\U000111c9-\U000111cc\U000111cf"
+    r"\U0001122f-\U00011231\U00011234\U00011236-\U00011237\U0001123e\U00011241\U000112df"
+    r"\U000112e3-\U000112ea\U00011300-\U00011301\U0001133b-\U0001133c\U00011340"
+    r"\U00011366-\U0001136c\U00011370-\U00011374\U000113bb-\U000113c0\U000113ce\U000113d0"
+    r"\U000113d2\U000113e1-\U000113e2\U00011438-\U0001143f\U00011442-\U00011444\U00011446"
+    r"\U0001145e\U000114b3-\U000114b8\U000114ba\U000114bf-\U000114c0\U000114c2-\U000114c3"
+    r"\U000115b2-\U000115b5\U000115bc-\U000115bd\U000115bf-\U000115c0\U000115dc-\U000115dd"
+    r"\U00011633-\U0001163a\U0001163d\U0001163f-\U00011640\U000116ab\U000116ad"
+    r"\U000116b0-\U000116b5\U000116b7\U0001171d\U0001171f\U00011722-\U00011725"
+    r"\U00011727-\U0001172b\U0001182f-\U00011837\U00011839-\U0001183a\U0001193b-\U0001193c"
+    r"\U0001193e\U00011943\U000119d4-\U000119d7\U000119da-\U000119db\U000119e0"
+    r"\U00011a01-\U00011a0a\U00011a33-\U00011a38\U00011a3b-\U00011a3e\U00011a47"
+    r"\U00011a51-\U00011a56\U00011a59-\U00011a5b\U00011a8a-\U00011a96\U00011a98-\U00011a99"
+    r"\U00011b60\U00011b62-\U00011b64\U00011b66\U00011c30-\U00011c36\U00011c38-\U00011c3d"
+    r"\U00011c3f\U00011c92-\U00011ca7\U00011caa-\U00011cb0\U00011cb2-\U00011cb3"
+    r"\U00011cb5-\U00011cb6\U00011d31-\U00011d36\U00011d3a\U00011d3c-\U00011d3d"
+    r"\U00011d3f-\U00011d45\U00011d47\U00011d90-\U00011d91\U00011d95\U00011d97"
+    r"\U00011ef3-\U00011ef4\U00011f00-\U00011f01\U00011f36-\U00011f3a\U00011f40\U00011f42"
+    r"\U00011f5a\U00013430-\U00013440\U00013447-\U00013455\U0001611e-\U00016129"
+    r"\U0001612d-\U0001612f\U00016af0-\U00016af4\U00016b30-\U00016b36\U00016f4f"
+    r"\U00016f8f-\U00016f92\U00016fe4\U0001bc9d-\U0001bc9e\U0001bca0-\U0001bca3"
+    r"\U0001cf00-\U0001cf2d\U0001cf30-\U0001cf46\U0001d167-\U0001d169\U0001d173-\U0001d182"
+    r"\U0001d185-\U0001d18b\U0001d1aa-\U0001d1ad\U0001d242-\U0001d244\U0001da00-\U0001da36"
+    r"\U0001da3b-\U0001da6c\U0001da75\U0001da84\U0001da9b-\U0001da9f\U0001daa1-\U0001daaf"
+    r"\U0001e000-\U0001e006\U0001e008-\U0001e018\U0001e01b-\U0001e021\U0001e023-\U0001e024"
+    r"\U0001e026-\U0001e02a\U0001e08f\U0001e130-\U0001e136\U0001e2ae\U0001e2ec-\U0001e2ef"
+    r"\U0001e4ec-\U0001e4ef\U0001e5ee-\U0001e5ef\U0001e6e3\U0001e6e6\U0001e6ee-\U0001e6ef"
+    r"\U0001e6f5\U0001e8d0-\U0001e8d6\U0001e944-\U0001e94b\U000e0001\U000e0020-\U000e007f"
+    r"\U000e0100-\U000e01ef])"
+)
 _TOML_LOCATION = re.compile(r"\(at line ([0-9]+), column ([0-9]+)\)\Z")
 _UTC_TIMESTAMP = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|\+00:00)"
@@ -245,6 +365,26 @@ def _validate_idna_bidi(labels: list[str]) -> None:
             raise ValueError("invalid IDNA bidirectional label")
 
 
+def _idna_joining_neighbor(label: str, indices: range) -> str | None:
+    for index in indices:
+        match = _IDNA_JOINING_TYPES.fullmatch(label[index])
+        joining_type = match.lastgroup if match is not None else None
+        if joining_type != "T":
+            return joining_type
+    return None
+
+
+def _valid_idna_joiner(label: str, index: int) -> bool:
+    if index > 0 and combining(label[index - 1]) == 9:  # Virama
+        return True
+    # RFC 5892 Appendix A permits only ZWNJ in a cursive joining context.
+    return (
+        label[index] == "\u200c"
+        and _idna_joining_neighbor(label, range(index - 1, -1, -1)) in ("L", "D")
+        and _idna_joining_neighbor(label, range(index + 1, len(label))) in ("R", "D")
+    )
+
+
 def _ascii_domain_labels(domain: str) -> list[str]:
     labels = domain.removesuffix(".").split(".")
     if not all(labels):
@@ -266,9 +406,8 @@ def _ascii_domain_labels(domain: str) -> list[str]:
             decoded = label
         if category(decoded[0]).startswith("M"):
             raise ValueError("domain label begins with a combining mark")
-        # A virama verifies the joiner context using properties available in the stdlib.
         if any(
-            char in "\u200c\u200d" and (index == 0 or combining(decoded[index - 1]) != 9)
+            char in "\u200c\u200d" and not _valid_idna_joiner(decoded, index)
             for index, char in enumerate(decoded)
         ):
             raise ValueError("unverified IDNA joiner context")
@@ -290,7 +429,8 @@ def _ipv4_number(part: str) -> int:
     return int(part, 8 if part.startswith("0") else 10)
 
 
-def _normalize_url_domain(host: str) -> str:
+def normalize_url_host(host: str) -> str:
+    """Normalize a bare DNS or IPv4 URL host, raising ValueError if unverifiable."""
     domain = _map_idna_domain(unquote(host, errors="strict"))
     parts = _ascii_domain_labels(domain)
     # A numeric final label requires the WHATWG IPv4 parser, including for invalid octal.
@@ -327,7 +467,7 @@ def normalize_origin(url: str, *, origin_only: bool = False) -> str:
     ipv6, domain = authority_match.groups()
     try:
         if ipv6 is None:
-            host = _normalize_url_domain(domain)
+            host = normalize_url_host(domain)
         else:
             address = ipaddress.IPv6Address(ipv6)
             mapped = address.ipv4_mapped

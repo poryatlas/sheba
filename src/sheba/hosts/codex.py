@@ -6,7 +6,6 @@ import json
 import math
 import os
 import re
-import socket
 import sys
 import tomllib
 from collections.abc import Callable, Mapping, Sequence
@@ -15,10 +14,9 @@ from functools import partial
 from ipaddress import IPv6Address, ip_address
 from pathlib import Path
 from typing import Literal
-from unicodedata import normalize
-from urllib.parse import unquote, urlsplit
+from urllib.parse import urlsplit
 
-from sheba.config import normalize_origin
+from sheba.config import normalize_origin, normalize_url_host
 from sheba.git_identity import resolve_worktree_identity
 from sheba.hosts.base import (
     HostAdapter,
@@ -36,6 +34,7 @@ from sheba.safeio import (
     _directory_fd,
     is_protected_segment,
     redact_secret_label,
+    redact_secret_path,
     safe_read_bytes_at,
     safe_read_text,
 )
@@ -68,6 +67,7 @@ from sheba.types import (
 
 _CONFIG_PATH = "config.toml"
 _CONFIG_SOURCE = "CODEX_HOME/config.toml"
+_PROJECT_CONFIG_PATH = ".codex/config.toml"
 _DEFAULT_NATIVE_PROVIDER = "openai"
 _DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 _SYSTEM_POLICY_DIR = "/etc/codex"
@@ -299,35 +299,7 @@ def _valid_policy_duration_seconds(value: object) -> bool:
 
 
 def _policy_url_host(host: str) -> str:
-    host = unquote(host, errors="strict")
-    if not host.isascii():
-        labels = normalize("NFKC", host).replace("\u3002", ".").lower().split(".")
-        encoded = []
-        for label in labels:
-            if "\u200c" in label or "\u200d" in label:
-                raise ValueError("invalid endpoint host")
-            ascii_label = label.encode("idna").decode("ascii")
-            # Keep characters that the standard-library IDNA codec folds to a different origin.
-            if "ß" in label or "ς" in label:
-                ascii_label = "xn--" + label.encode("punycode").decode("ascii")
-            encoded.append(ascii_label)
-        host = ".".join(encoded)
-    if not host or re.search(r"[\x00-\x20\x7f#%/:<>?@\[\\\]\^|]", host):
-        raise ValueError("invalid endpoint host")
-    # The native URL parser accepts abbreviated, octal and hexadecimal IPv4 hosts.
-    ipv4 = host.removesuffix(".")
-    last_label = ipv4.rsplit(".", 1)[-1]
-    if re.fullmatch(r"[0-9]+|0x[0-9a-f]*", last_label, re.IGNORECASE):
-        ipv4 = ".".join("0" if part.lower() == "0x" else part for part in ipv4.split("."))
-        return str(ip_address(socket.inet_aton(ipv4)))
-    host = host.lower()
-    for label in host.split("."):
-        if label.startswith("xn--"):
-            decoded = label[4:].encode("ascii").decode("punycode")
-            if decoded.isascii() or normalize("NFKC", decoded).lower() != decoded:
-                raise ValueError("invalid endpoint host")
-            decoded.encode("idna")
-    return host
+    return normalize_url_host(host)
 
 
 _URL_EDGE_WHITESPACE = "".join(map(chr, range(33)))
@@ -350,12 +322,23 @@ def _policy_endpoint_origin(value: object) -> tuple[str, str, int] | None:
         return None
     ipv6, domain, port_text = match.groups()
     try:
-        host = IPv6Address(ipv6).compressed if ipv6 is not None else _policy_url_host(domain)
+        if ipv6 is None:
+            host = _policy_url_host(domain)
+        else:
+            address = IPv6Address(ipv6)
+            if (mapped := address.ipv4_mapped) is None:
+                host = address.compressed
+            else:
+                # WHATWG serializes both mapped IPv4 pieces in hexadecimal.
+                bits = int(mapped)
+                host = f"::ffff:{bits >> 16:x}:{bits & 0xFFFF:x}"
         port = int(port_text) if port_text else (443 if scheme == "https" else 80)
         if port > 65535:
             return None
-        if scheme == "http" and host != "localhost" and not ip_address(host).is_loopback:
-            return None
+        if scheme == "http" and host != "localhost":
+            loopback = host == "::1" if ipv6 is not None else ip_address(host).is_loopback
+            if not loopback:
+                return None
     except (ValueError, OSError):
         return None
     return scheme, host, port
@@ -734,13 +717,13 @@ def _valid_model_provider_policy(
         return True
     # A legacy managed-config layer can inherit the endpoint from lower-priority config.
     base_origin = _policy_endpoint_origin(effective.get("base_url"))
-    if "base_url" in effective and base_origin is None:
+    if base_origin is None:
         return False
     delivery = gateway.get("delivery", {})
     authorization = _gateway_uses_authorization(delivery)
     if "model_catalog_url" in effective and (authorization or "credential_export" in gateway):
         catalog_origin = _policy_endpoint_origin(effective["model_catalog_url"])
-        if catalog_origin is None or (base_origin is not None and catalog_origin != base_origin):
+        if catalog_origin != base_origin:
             return False
     if authorization and (
         {"env_key", "experimental_bearer_token", "auth"} & effective.keys()
@@ -753,15 +736,6 @@ def _valid_model_provider_policy(
         if not isinstance(headers, dict) or any(name.lower() == header.lower() for name in headers):
             return False
     return True
-
-
-def _valid_required_model_provider_policy(value: object) -> bool:
-    # Requirements replace the provider entry, including any gateway endpoint.
-    return (
-        isinstance(value, dict)
-        and ("gateway_oauth" not in value or "base_url" in value)
-        and _valid_model_provider_policy(value)
-    )
 
 
 _BUILTIN_PROVIDER_FIELDS = {"base_url", "auth", "http_headers", "wire_api", "supports_websockets"}
@@ -782,6 +756,7 @@ def _valid_model_providers_policy(
 ) -> bool:
     if not isinstance(value, dict):
         return False
+    # Requirements replace the entire provider entry.
     base_providers = {} if is_requirements else base_providers or {}
     for provider_id, provider in value.items():
         if not isinstance(provider, dict) or provider_id in {"ollama", "lmstudio"}:
@@ -804,10 +779,8 @@ def _valid_model_providers_policy(
             if "credential_file" in provider and not os.path.isabs(provider["credential_file"]):
                 return False
             continue
-        if "aws" in provider or not (
-            _valid_required_model_provider_policy(provider)
-            if is_requirements
-            else _valid_model_provider_policy(provider, base_provider=base_provider)
+        if "aws" in provider or not _valid_model_provider_policy(
+            provider, base_provider=base_provider
         ):
             return False
         base_name = base_provider.get("name") if base_provider is not None else None
@@ -1972,8 +1945,8 @@ def _observe_managed_policy(
     *,
     base_config: Mapping[str, object] | None = None,
     base_layers: Sequence[Mapping[str, object]] = (),
-) -> tuple[str, str | None, list[tuple[dict[str, object], str]]]:
-    """Observe applicable policy and return the verified managed config layers in overlay order."""
+) -> tuple[str, str | None, list[tuple[dict[str, object], str]], bool]:
+    """Observe applicable policy, trust inputs, and whether policy shadows selection."""
     if not base_layers and base_config is not None:
         base_layers = (base_config,)
     roots = ((_SYSTEM_POLICY_DIR, "/etc/codex"),)
@@ -1981,6 +1954,7 @@ def _observe_managed_policy(
         roots += ((codex_home, "CODEX_HOME"),)
     source = None
     managed_configs = []
+    selection_shadowed = False
     for root, label in roots:
         for relpath in ("requirements.toml", "managed_config.toml"):
             try:
@@ -1989,18 +1963,23 @@ def _observe_managed_policy(
             except FileNotFoundError:
                 continue
             except (PathError, ValueError, RecursionError, OSError):
-                return "unverified", None, []
+                return "unverified", None, [], False
             if status == "unverified":
-                return "unverified", None, []
+                return "unverified", None, [], False
             layer_source = f"{label}/{relpath}"
             if status == "enforced" and source is None:
                 source = layer_source
+            # Requirements can set model_provider. Only managed config sets model.
+            selection_shadowed |= "model_provider" in config
             if relpath == "managed_config.toml":
+                selection_shadowed |= "model" in config
                 base_layers = (*base_layers, config)
                 managed_configs.append((config, layer_source))
     if source is not None:
-        return "enforced", source, managed_configs
-    return ("unverified", None, []) if codex_home is None else ("none", None, managed_configs)
+        return "enforced", source, managed_configs, selection_shadowed
+    if codex_home is None:
+        return "unverified", None, [], False
+    return "none", None, managed_configs, False
 
 
 def _observe_binary(
@@ -2635,7 +2614,8 @@ def _resolve_native_trust(
 
 def _trusted_project_codex_configs(
     cwd: str, native_config: dict[str, object]
-) -> list[dict[str, object]]:
+) -> list[tuple[dict[str, object], str]]:
+    """Return trusted project layers and their relative sources in overlay order."""
     projects = native_config.get("projects")
     if not isinstance(projects, dict) or not any(
         isinstance(project, dict) and project.get("trust_level") == "trusted"
@@ -2655,9 +2635,10 @@ def _trusted_project_codex_configs(
             continue
         trust = _native_trust_verdict(projects, path)
         if trust == "trusted" or (trust == "unverified" and root_trust == "trusted"):
-            config = _read_optional_toml(os.path.join(path, ".codex"), _CONFIG_PATH)
+            relpath = (path.relative_to(project_root) / _PROJECT_CONFIG_PATH).as_posix()
+            config = _read_optional_toml(str(project_root), relpath)
             if config:
-                configs.append(config)
+                configs.append((config, redact_secret_path(relpath)))
     return configs
 
 
@@ -2701,7 +2682,7 @@ def _active_native_defaults(
     managed_layers: tuple[dict[str, object], ...] = (),
     *,
     overrides: dict[str, object] | None = None,
-) -> tuple[dict[str, object], ...]:
+) -> tuple[tuple[dict[str, object], ...], bool]:
     managed = _merge_codex_config({}, *managed_layers)
     profile = (
         native_profile
@@ -2716,7 +2697,12 @@ def _active_native_defaults(
             config, _read_optional_toml(codex_home, f"{profile}.config.toml")
         )
 
-    layers = _trusted_project_codex_configs(cwd, _merge_codex_config(user_config, managed))
+    layers = [
+        layer
+        for layer, _ in _trusted_project_codex_configs(
+            cwd, _merge_codex_config(user_config, managed)
+        )
+    ]
     merged = _merge_codex_config(user_config, *layers)
     candidates = (merged,)
     if any(_IGNORED_PROJECT_DEFAULTS & layer.keys() for layer in layers):
@@ -2734,7 +2720,11 @@ def _active_native_defaults(
         if isinstance(legacy, dict):
             candidate = _merge_codex_config(candidate, legacy)
         active.append(_merge_managed_policy(candidate | (overrides or {}), managed_layers))
-    return tuple(active)
+    # Detect the persisted selector before applying legacy settings for authorization.
+    legacy_selector = "profile" in user_config or any(
+        "profile" in layer for layer in managed_layers[:-2]
+    )
+    return tuple(active), legacy_selector
 
 
 def _forwarded_profile_overlay(
@@ -2817,7 +2807,7 @@ def _check_native_defaults(
     managed_layers: tuple[dict[str, object], ...],
 ) -> tuple[dict[str, object], tuple[ProviderRoute, ...]]:
     overrides = _native_default_overrides(resolution)
-    candidates = _active_native_defaults(
+    candidates, _ = _active_native_defaults(
         codex_home,
         resolution.effective_cwd,
         config,
@@ -2980,6 +2970,8 @@ class CodexAdapter(HostAdapter):
                 _load_managed_policy_layers(codex_home, base_layers=(system_config, user_config))
             )
         except (ConflictOrDeniedError, RecursionError):
+            if "profile" in config:
+                config_blockers = ("native_config_unverified",)
             return NativeReadiness(blockers=(*config_blockers, "native_policy_unverified"))
         if config_blockers:
             return NativeReadiness(blockers=config_blockers)
@@ -2990,23 +2982,21 @@ class CodexAdapter(HostAdapter):
             compat.native_profile if isinstance(compat, CodexModelNativeCompat) else None
         )
         overrides = _native_default_overrides(resolution)
+        views = []
         try:
-            views = tuple(
-                (
-                    _active_native_defaults(
-                        codex_home, cwd, config, native_profile, layers, overrides=overrides
-                    ),
-                    layers,
+            for layers in policy_views:
+                candidates, legacy_selector = _active_native_defaults(
+                    codex_home, cwd, config, native_profile, layers, overrides=overrides
                 )
-                for layers in policy_views
-            )
+                views.append((candidates, layers))
         except (PathError, ValueError, RecursionError, OSError):
             return NativeReadiness(blockers=("native_config_unverified",))
+        # The last policy view contains the layers loaded by the pinned native host.
+        blockers = {"native_config_unverified"} if legacy_selector else set()
         if loaded_config is None:
-            return NativeReadiness()
+            return NativeReadiness(blockers=tuple(sorted(blockers)))
 
         explicit_providers = (resolution.provider,) if resolution.provider is not None else ()
-        blockers: set[str] = set()
         if native_profile is not None:
             try:
                 _authorize_forwarded_profile(
@@ -3076,7 +3066,6 @@ class CodexAdapter(HostAdapter):
         )
         user_config: dict[str, object] = {}
         target_info = None
-        source = None
         status = self.capability().config_observe_state
         blockers: tuple[str, ...] = ()
         try:
@@ -3088,57 +3077,48 @@ class CodexAdapter(HostAdapter):
             blockers = (f"{_CONFIG_SOURCE} could not be read safely",)
         except (ValueError, RecursionError):
             status = CapabilityState.FAILED
-            source = _CONFIG_SOURCE
             blockers = (f"{_CONFIG_SOURCE} could not be parsed as TOML",)
 
-        effective_config: dict[str, object] = {}
-        system_failed = False
         try:
             system_config = _read_optional_toml(_SYSTEM_POLICY_DIR, _CONFIG_PATH)
-            if not blockers:
-                effective_config = _merge_codex_config(system_config, user_config)
         except (PathError, ValueError, RecursionError, OSError):
-            system_failed = True
+            system_config = {}
             status = CapabilityState.FAILED
             blockers += (f"{_SYSTEM_CONFIG_SOURCE} could not be verified safely",)
 
-        if blockers:
-            if source is None:
-                source = (
-                    _CONFIG_SOURCE
-                    if target_info is not None
-                    else (_SYSTEM_CONFIG_SOURCE if system_failed else None)
-                )
-        else:
-            user_selects = (
-                _sanitize_native_label(user_config.get("model_provider")) is not None
-                or _sanitize_native_label(user_config.get("model")) is not None
-            )
-            system_selects = (
-                _sanitize_native_label(system_config.get("model_provider")) is not None
-                or _sanitize_native_label(system_config.get("model")) is not None
-            )
-            if user_selects:
-                source = _CONFIG_SOURCE
-            elif system_selects:
-                source = _SYSTEM_CONFIG_SOURCE
-
-        policy_status, policy_source, managed_configs = _observe_managed_policy(
+        policy_status, policy_source, managed_configs, selection_shadowed = _observe_managed_policy(
             codex_home, base_layers=(system_config, user_config) if not blockers else ()
         )
+        selection_layers = [(system_config, _SYSTEM_CONFIG_SOURCE), (user_config, _CONFIG_SOURCE)]
         trust_verdict, trust_source = ("unverified", None)
         if not blockers and policy_status != "unverified":
-            trust_verdict, trust_source = _resolve_native_trust(
-                cwd,
-                (
-                    (system_config, _SYSTEM_CONFIG_SOURCE),
-                    (user_config, _CONFIG_SOURCE),
-                    *managed_configs,
-                ),
-            )
+            trust_layers = (*selection_layers, *managed_configs)
+            trust_verdict, trust_source = _resolve_native_trust(cwd, trust_layers)
+            try:
+                trust_config = _merge_codex_config({}, *(layer for layer, _ in trust_layers))
+                project_configs = _trusted_project_codex_configs(cwd, trust_config)
+            except (InvalidInputError, PathError, ValueError, RecursionError, OSError):
+                status = CapabilityState.FAILED
+                blockers = (f"{_PROJECT_CONFIG_PATH} could not be verified safely",)
+            else:
+                # Codex accepts a project model and strips the project's provider selection.
+                selection_layers.extend(
+                    ({"model": layer.get("model")}, label) for layer, label in project_configs
+                )
+        provider = model = source = None
+        if not blockers:
+            if policy_status == "unverified" or selection_shadowed:
+                status = CapabilityState.UNVERIFIED
+            else:
+                for layer, label in selection_layers:
+                    layer_provider = _sanitize_native_label(layer.get("model_provider"))
+                    if layer_provider is not None:
+                        provider, source = layer_provider, label
+                    if (layer_model := _sanitize_native_label(layer.get("model"))) is not None:
+                        model, source = layer_model, label
         return NativeObservation(
-            provider=_sanitize_native_label(effective_config.get("model_provider")),
-            model=_sanitize_native_label(effective_config.get("model")),
+            provider=provider,
+            model=model,
             source=source,
             config_observe_status=status,
             affected_instances=(os.path.abspath(codex_home),),
@@ -3476,7 +3456,15 @@ class CodexAdapter(HostAdapter):
             ok=False, reason="Codex native writes are unavailable", models_json_digests={}
         )
 
-    def verify_write_window(self, cwd: str, target_relpath: str, env: dict[str, str]) -> bool:
+    def verify_write_window(
+        self,
+        cwd: str,
+        target_relpath: str,
+        env: dict[str, str],
+        *,
+        authorized_instance: HostInstance | None = None,
+    ) -> bool:
+        del cwd, target_relpath, env, authorized_instance
         return False
 
 

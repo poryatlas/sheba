@@ -372,9 +372,11 @@ def cli(work: _Workspace, capsys: pytest.CaptureFixture[str]) -> Iterator[CLI]:
     adapters = list_adapters()
     register_adapter(work.adapter)
 
-    def run(*args: str, host: str | None = "pi") -> subprocess.CompletedProcess[str]:
+    def run(
+        *args: str, host: str | None = "pi", cwd: Path | None = None
+    ) -> subprocess.CompletedProcess[str]:
         host_args = ("--host", host) if host is not None else ()
-        argv = [*args, *host_args, "--cwd", str(work.repo)]
+        argv = [*args, *host_args, "--cwd", str(cwd if cwd is not None else work.repo)]
         with (
             patch.dict(os.environ, work.env.env, clear=True),
             patch.object(sys, "stdin", io.StringIO()),
@@ -1331,8 +1333,10 @@ def test_multi_instance_provider_endpoint_mismatch_blocks_sync(
     _assert_committed(work, _settings(_NEW))
 
 
-def _guard_private_pi_root(monkeypatch: pytest.MonkeyPatch, root: Path) -> None:
-    """Fail on attempted file access, including descriptor-relative opens and stats."""
+def _guard_private_pi_root(
+    monkeypatch: pytest.MonkeyPatch, root: Path, *, check_metadata: bool = True
+) -> None:
+    """Fail on protected file opens and, by default, on descendant metadata access."""
     directories = {_identity(path.stat()): path for path in (root, root.parent)}
 
     def reject(
@@ -1366,9 +1370,56 @@ def _guard_private_pi_root(monkeypatch: pytest.MonkeyPatch, root: Path) -> None:
     monkeypatch.setattr(pi_host, "safe_read_bytes", guarded_read)
     for module in (os, builtins, io):
         monkeypatch.setattr(module, "open", guard(module.open))
-    # Resolving overlap may stat the root itself, without accessing its files.
-    monkeypatch.setattr(os, "stat", guard(os.stat, allow_root=True))
-    monkeypatch.setattr(os, "lstat", guard(os.lstat, allow_root=True))
+    if check_metadata:
+        # Resolving overlap may stat the root itself, without accessing its files.
+        monkeypatch.setattr(os, "stat", guard(os.stat, allow_root=True))
+        monkeypatch.setattr(os, "lstat", guard(os.lstat, allow_root=True))
+
+
+@pytest.mark.parametrize("private_location", ["worktree", "cwd"])
+@pytest.mark.parametrize("operation", ["preview", "sync", "claim", "recover", "missing-binding"])
+def test_native_commands_deny_private_pi_project_root_before_access(
+    work: _Workspace,
+    production_pi_cli: CLI,
+    monkeypatch: pytest.MonkeyPatch,
+    private_location: str,
+    operation: str,
+) -> None:
+    cwd = work.repo / "nested"
+    cwd.mkdir()
+    private_root = (work.repo if private_location == "worktree" else cwd) / ".pi"
+    work.env.write_host_toml(
+        _MACHINE_CONFIG
+        + f"""
+[hosts.pi.instances.private_proj]
+root_dir = {json.dumps(str(private_root))}
+visibility = "granted-projects"
+"""
+    )
+    for root in {private_root, work.target.parent}:
+        _models_file(root, _PUBLIC_URL)
+        # A missing settings file selects models.json for preview or binding-error preflight.
+        if operation not in {"preview", "missing-binding"}:
+            (root / "settings.json").write_bytes(_json_bytes(_settings()))
+    if operation == "recover":
+        _interrupted_write(work)
+    elif operation == "sync":
+        work.save(work.entry(_settings()))
+    elif operation == "missing-binding":
+        work.select("missing-model")
+    before = work.snapshot(work.env.xdg_state, private_root)
+    command = "sync" if operation in {"preview", "missing-binding"} else operation
+    options = ("--yes",) if command == "sync" else ()
+
+    with monkeypatch.context() as guarded:
+        _guard_private_pi_root(guarded, private_root)
+        result = production_pi_cli(command, *options, "--json", cwd=cwd)
+
+    assert result.returncode == 4, _output(result)
+    assert json.loads(result.stderr)["error"]["code"] == "private_instance_denied"
+    assert not result.stdout
+    assert not work.lock.exists()
+    assert work.snapshot(work.env.xdg_state, private_root) == before
 
 
 @pytest.mark.parametrize("command", ["sync", "recover"])
@@ -3038,6 +3089,113 @@ def test_recover_does_not_recreate_missing_pi_parent(
     assert _fingerprint(work.repo) == repo_before
     assert work.snapshot() == before
     assert work.read() == {entry.target_key: entry}
+
+
+def _configure_private_pi_binary(work: _Workspace) -> Path:
+    root = work.env.root / "pi-package"
+    binary = root / "pi"
+    binary.symlink_to("cli.js")
+    work.env.write_host_toml(
+        _MACHINE_CONFIG
+        + f"""
+[hosts.pi]
+binary = {json.dumps(str(binary))}
+
+[hosts.pi.instances.dev]
+root_dir = {json.dumps(str(root))}
+visibility = "granted-projects"
+
+[profiles.dev]
+host = "pi"
+instance_id = "dev"
+"""
+    )
+    with work.project.open("a", encoding="utf-8") as stream:
+        stream.write('default_profile = "dev"\n')
+    return root
+
+
+def test_granted_pi_binary_inside_instance_passes_write_window_verification(
+    work: _Workspace, production_pi_cli: CLI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    private_root = _configure_private_pi_binary(work)
+    grant = production_pi_cli("grant", "--scope", "instance:dev", "--json", host=None)
+    assert grant.returncode == 0, _output(grant)
+    assert json.loads(grant.stdout)["scopes"] == ["instance:dev"]
+    work.target.write_bytes(_json_bytes(_settings()))
+    native_before = _fingerprint(work.target)
+
+    claim = production_pi_cli("claim", "--json")
+
+    assert claim.returncode == 0, _output(claim)
+    assert json.loads(claim.stdout)["status"] == "claimed"
+    assert _fingerprint(work.target) == native_before
+    _assert_committed(work, _settings())
+
+    before = work.snapshot(work.env.xdg_state, private_root)
+    fenced = production_pi_cli("sync", "--yes", "--json")
+    assert fenced.returncode == 4, _output(fenced)
+    assert json.loads(fenced.stderr)["error"]["code"] == "private_write_fenced"
+    assert work.snapshot(work.env.xdg_state, private_root) == before
+
+    # A Sheba-owned target permits the update and still uses Pi's real settings lease.
+    capability = get_adapter("pi").capability()
+    owned_targets = capability.write_targets | {
+        _A: replace(capability.write_targets[_A], purpose=TargetPurpose.SHEBA_OWNED)
+    }
+    with monkeypatch.context() as owned:
+        owned.setattr(
+            PiAdapter, "capability", lambda _: replace(capability, write_targets=owned_targets)
+        )
+        updated = production_pi_cli("sync", "--yes", "--json")
+
+    assert updated.returncode == 0, _output(updated)
+    assert json.loads(updated.stdout)["status"] == "committed"
+    assert json.loads(work.target.read_bytes()) == _settings(_NEW)
+    _assert_committed(work, _settings(_NEW))
+
+    files_before = (_fingerprint(work.target), _fingerprint(work.ledger))
+    noop = production_pi_cli("sync", "--yes", "--json")
+    assert noop.returncode == 0, _output(noop)
+    assert json.loads(noop.stdout)["status"] == "noop"
+    assert (_fingerprint(work.target), _fingerprint(work.ledger)) == files_before
+
+    pending = _stage(work.target, work.entry(_settings(_NEW)), desired_fields=_settings())
+    _temp_path(work.target, pending, _TXID).replace(work.target)
+    work.save(pending)
+    native_before = _fingerprint(work.target)
+
+    recovered = production_pi_cli("recover", "--json")
+
+    assert recovered.returncode == 0, _output(recovered)
+    assert json.loads(recovered.stdout)["status"] == "committed"
+    assert _fingerprint(work.target) == native_before
+    assert work.read() == {pending.target_key: _committed(pending)}
+    assert not work.target.with_name("settings.json.lock").exists()
+
+
+@pytest.mark.parametrize("command", ["sync", "recover"])
+def test_ungranted_pi_binary_inside_instance_is_denied_before_open(
+    work: _Workspace, production_pi_cli: CLI, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    private_root = _configure_private_pi_binary(work)
+    if command == "recover":
+        _interrupted_write(work, published=True)
+    else:
+        work.seed_owned()
+    before = work.snapshot(work.env.xdg_state, private_root)
+    options = ("--yes",) if command == "sync" else ()
+
+    with monkeypatch.context() as guarded:
+        # Trusted binary resolution may inspect metadata to identify recursive shims.
+        _guard_private_pi_root(guarded, private_root, check_metadata=False)
+        result = production_pi_cli(command, *options, "--json")
+
+    assert result.returncode == 4, _output(result)
+    assert json.loads(result.stderr)["error"]["code"] == "private_instance_denied"
+    assert not result.stdout
+    assert not work.lock.exists()
+    assert work.snapshot(work.env.xdg_state, private_root) == before
 
 
 @pytest.mark.parametrize("published", [False, True], ids=["boundary-2", "boundary-3"])
