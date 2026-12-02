@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import re
@@ -130,6 +131,44 @@ def _diagnose(
     after = _snapshot(henv.root, unreadable=unreadable)
     assert after == before
     return result
+
+
+def _diagnose_with_closed_name(
+    henv: HermeticEnv,
+    cwd: Path,
+    capsys: pytest.CaptureFixture[str],
+    *args: str,
+    closed_name: str,
+) -> dict[str, Any]:
+    from sheba.cli import main
+
+    descriptor_open = os.open
+    file_open = io.open
+
+    def assert_open_allowed(path):
+        # The forbidden name is also visible in descriptor-relative component opens.
+        candidate = Path(os.fsdecode(path))
+        assert closed_name not in candidate.parts, f"unexpected open of {candidate}"
+
+    def guarded_descriptor_open(path, *open_args, **open_kwargs):
+        assert_open_allowed(path)
+        return descriptor_open(path, *open_args, **open_kwargs)
+
+    def guarded_file_open(file, *open_args, **open_kwargs):
+        if not isinstance(file, int):
+            assert_open_allowed(file)
+        return file_open(file, *open_args, **open_kwargs)
+
+    with (
+        patch.dict(os.environ, henv.env, clear=True),
+        patch.object(os, "open", side_effect=guarded_descriptor_open),
+        patch.object(io, "open", side_effect=guarded_file_open),
+        patch("builtins.open", side_effect=guarded_file_open),
+    ):
+        status = main([*args, "--cwd", str(cwd), "--json"])
+    output = capsys.readouterr()
+    assert status == 0, output.err
+    return json.loads(output.out)
 
 
 def _report(result: CompletedProcess[str]) -> dict[str, Any]:
@@ -1139,6 +1178,52 @@ def _install_pi_package(henv: HermeticEnv, capture: Path | None = None) -> Path:
     )
     (henv.root / "bin" / "pi").symlink_to(binary)
     return binary
+
+
+@pytest.mark.parametrize(
+    ("host", "package_name", "pinned"),
+    [("pi", "@earendil-works/pi-coding-agent", "0.85.1"), ("codex", "@openai/codex", "0.172.0")],
+)
+@pytest.mark.parametrize("prerelease", [False, True], ids=["pinned", "credential-shaped"])
+def test_diagnostics_render_host_versions_from_package_metadata(
+    hermetic_env: HermeticEnv,
+    repo: Path,
+    host: str,
+    package_name: str,
+    pinned: str,
+    prerelease: bool,
+) -> None:
+    henv = hermetic_env
+    segment = "a1b2c3d4" * 5
+    version = f"{pinned}-{segment}" if prerelease else pinned
+    expected_version = "<redacted>" if prerelease else pinned
+    expected_blockers = ["unsupported_codex_backend"] if host == "codex" and prerelease else []
+    capture = henv.root / "host-invoked.json"
+    binary = make_fake_host_binary(henv.root / "bin", host, capture, version_text="fixture 9.9.9")
+    _write_private_text(
+        binary.with_name("package.json"),
+        json.dumps({"name": package_name, "bin": {host: f"./{host}"}, "version": version}),
+    )
+
+    for command in ("check", "doctor"):
+        args = (command, "--host", host)
+        structured = _diagnose(henv, repo, *args)
+        plain = run_sheba_subprocess(list(args), henv.env, cwd=repo)
+        _assert_no_echo(structured, segment)
+        _assert_no_echo(plain, segment)
+        report = _report(structured)
+        assert report["readiness"]["host_binary"] == {
+            "status": "available",
+            "version": expected_version,
+        }
+        assert report["blockers"] == expected_blockers
+        _assert_exit(plain, 0)
+        lines = plain.stdout.splitlines()
+        assert f"Host binary available (version {expected_version!r})" in lines
+        assert [line for line in lines if line.startswith("Blocker ")] == [
+            f"Blocker {blocker}" for blocker in expected_blockers
+        ]
+    assert not capture.exists()
 
 
 @pytest.mark.parametrize("registered", [False, True], ids=["native-path", "shim-directory"])
@@ -2675,6 +2760,47 @@ _CODEX_MODEL_CATALOG = json.dumps(
 )
 
 
+def _codex_catalog_with_approvals(approvals: object) -> str:
+    catalog = json.loads(_CODEX_MODEL_CATALOG)
+    catalog["models"][0]["model_messages"] = {"approvals": approvals}
+    return json.dumps(catalog)
+
+
+@pytest.mark.parametrize(
+    "setting", ["model_catalog_json", "model_instructions_file", "experimental_compact_prompt_file"]
+)
+@pytest.mark.parametrize("absolute", [True, False], ids=["absolute", "parent-relative"])
+def test_codex_trusted_project_cannot_open_unrelated_startup_files(
+    hermetic_env: HermeticEnv,
+    repo: Path,
+    capsys: pytest.CaptureFixture[str],
+    setting: str,
+    absolute: bool,
+) -> None:
+    henv = hermetic_env
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+    _write_private_text(
+        henv.codex_home / "config.toml",
+        f'model = "home-model"\n[projects.{json.dumps(str(repo))}]\ntrust_level = "trusted"\n',
+    )
+    sibling = repo.parent / "unrelated-sibling"
+    target = sibling / "startup-data"
+    contents = _CODEX_MODEL_CATALOG if setting == "model_catalog_json" else "Fixture prompt.\n"
+    _write_private_text(target, contents)
+    project = repo / ".codex" / "config.toml"
+    reference = str(target) if absolute else os.path.relpath(target, project.parent)
+    _write_private_text(project, f'model = "project-model"\n{setting} = {json.dumps(reference)}\n')
+
+    for command in ("check", "doctor"):
+        report = _diagnose_with_closed_name(
+            henv, repo, capsys, command, "--host", "codex", closed_name=sibling.name
+        )
+        assert report["readiness"]["native_trust"]["verdict"] == "trusted"
+        assert report["on_disk"]["model"] == "project-model"
+        assert report["on_disk"]["config_observe_status"] == "passed"
+        assert report["blockers"] == ["native_config_unverified"]
+
+
 @pytest.mark.parametrize(
     ("settings", "valid"),
     [
@@ -2726,6 +2852,16 @@ def test_codex_diagnostics_validate_native_startup_settings(
             _assert_no_echo(result, settings.strip())
 
 
+def _write_codex_v2_profile(henv: HermeticEnv, settings: str) -> Path:
+    _append_toml(
+        henv.sheba_global_dir / "config.toml",
+        '\n[models.public-fast.native.codex]\nnative_profile = "active"\n',
+    )
+    profile = henv.codex_home / "active.config.toml"
+    _write_private_text(profile, settings)
+    return profile
+
+
 @pytest.fixture(params=["root", "v2-profile"])
 def codex_startup_layer(
     hermetic_env: HermeticEnv, public_catalog: None, request: pytest.FixtureRequest
@@ -2736,16 +2872,7 @@ def codex_startup_layer(
         config, 'model = "gpt-5.4"\nmodel_providers.public_default.name = "Public default"\n'
     )
     make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
-    if request.param == "root":
-        return config
-
-    _append_toml(
-        henv.sheba_global_dir / "config.toml",
-        '\n[models.public-fast.native.codex]\nnative_profile = "active"\n',
-    )
-    profile = henv.codex_home / "active.config.toml"
-    _write_private_text(profile, "")
-    return profile
+    return config if request.param == "root" else _write_codex_v2_profile(henv, "")
 
 
 @pytest.mark.parametrize(
@@ -2755,6 +2882,19 @@ def codex_startup_layer(
         pytest.param("{bad", False, id="malformed"),
         pytest.param('{"models":[]}', False, id="empty"),
         pytest.param(_CODEX_MODEL_CATALOG, True, id="nonempty"),
+        pytest.param(_codex_catalog_with_approvals(123), False, id="invalid-approval-messages"),
+        pytest.param(
+            _codex_catalog_with_approvals(
+                {"on_request": "Request approval.", "granular": {"intro": "Approval rules."}}
+            ),
+            True,
+            id="valid-approval-messages",
+        ),
+        pytest.param(
+            json.dumps([json.loads(_CODEX_MODEL_CATALOG)["models"]]), True, id="positional"
+        ),
+        pytest.param("[[]]", False, id="empty-positional-models"),
+        pytest.param("[]", False, id="empty-positional-record"),
     ],
 )
 def test_codex_diagnostics_validate_referenced_model_catalog(
@@ -2809,6 +2949,113 @@ def test_codex_diagnostics_validate_model_instructions_and_forced_login(
     for command in ("check", "doctor"):
         result = _diagnose(henv, repo, command, "--host", "codex", "--model", "public-fast")
         report = _report(result)
+        assert report["on_disk"]["config_observe_status"] == "passed"
+        assert report["blockers"] == ([] if valid else ["native_config_unverified"])
+
+
+_VALID_CODEX_STARTUP_SETTINGS = (
+    "tool_output_token_limit = 10\n"
+    'chatgpt_base_url = "https://chatgpt.example.invalid/backend-api/"\n'
+    'experimental_compact_prompt_file = "compact.md"\n'
+    '[plugins."demo@fixture"]\nenabled = false\n'
+)
+
+
+@pytest.mark.parametrize(
+    ("settings", "valid"),
+    [
+        pytest.param('[plugins."demo@fixture"]\nenabled = "yes"\n', False, id="plugin-enabled"),
+        pytest.param('tool_output_token_limit = "ten"\n', False, id="tool-output-limit"),
+        pytest.param("chatgpt_base_url = 123\n", False, id="chatgpt-base-url"),
+        pytest.param(
+            'experimental_compact_prompt_file = "missing.md"\n', False, id="missing-compact-prompt"
+        ),
+        pytest.param(_VALID_CODEX_STARTUP_SETTINGS, True, id="valid-settings"),
+    ],
+)
+def test_codex_diagnostics_validate_startup_settings_in_active_layer(
+    hermetic_env: HermeticEnv,
+    repo: Path,
+    codex_startup_layer: Path,
+    settings: str,
+    valid: bool,
+) -> None:
+    henv = hermetic_env
+    if valid:
+        _write_private_text(henv.codex_home / "compact.md", "Fixture compaction prompt.\n")
+    _append_toml(codex_startup_layer, settings)
+
+    for command in ("check", "doctor"):
+        report = _report(
+            _diagnose(henv, repo, command, "--host", "codex", "--model", "public-fast")
+        )
+        assert report["on_disk"]["config_observe_status"] == "passed"
+        assert report["blockers"] == ([] if valid else ["native_config_unverified"])
+
+
+def test_codex_diagnostics_validate_startup_settings_after_v2_profile_overrides(
+    hermetic_env: HermeticEnv, repo: Path, public_catalog: None
+) -> None:
+    henv = hermetic_env
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+    _write_private_text(
+        henv.codex_home / "config.toml",
+        'model = "gpt-5.4"\n'
+        'model_providers.public_default.name = "Public default"\n'
+        'tool_output_token_limit = "ten"\n'
+        "chatgpt_base_url = 123\n"
+        'experimental_compact_prompt_file = "missing.md"\n'
+        '[plugins."demo@fixture"]\nenabled = "yes"\n',
+    )
+    _write_private_text(henv.codex_home / "compact.md", "Fixture compaction prompt.\n")
+    _write_codex_v2_profile(henv, _VALID_CODEX_STARTUP_SETTINGS)
+
+    for command in ("check", "doctor"):
+        report = _report(
+            _diagnose(henv, repo, command, "--host", "codex", "--model", "public-fast")
+        )
+        assert report["on_disk"]["config_observe_status"] == "passed"
+        assert report["blockers"] == []
+
+
+@pytest.mark.parametrize(
+    ("mode", "link", "valid"),
+    [
+        pytest.param(0o644, None, True, id="0644"),
+        pytest.param(0o664, None, True, id="0664"),
+        *([pytest.param(0o000, None, False, id="unreadable")] if os.geteuid() != 0 else []),
+        pytest.param(0o644, "symlink", False, id="symlink"),
+        pytest.param(0o644, "hardlink", False, id="hardlink"),
+    ],
+)
+def test_codex_diagnostics_validate_instructions_file_inside_private_home(
+    hermetic_env: HermeticEnv,
+    repo: Path,
+    mode: int,
+    link: str | None,
+    valid: bool,
+) -> None:
+    henv = hermetic_env
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+    _write_private_text(
+        henv.codex_home / "config.toml",
+        'model = "gpt-5.4"\nmodel_instructions_file = "instructions.md"\n',
+    )
+    instructions = henv.codex_home / "instructions.md"
+    target = instructions if link is None else henv.codex_home / "original.md"
+    _write_private_text(target, "Fixture instructions.\n")
+    target.chmod(mode)
+    if link == "symlink":
+        instructions.symlink_to(target.name)
+    elif link == "hardlink":
+        os.link(target, instructions)
+
+    for command in ("check", "doctor"):
+        report = _report(
+            _diagnose(
+                henv, repo, command, "--host", "codex", unreadable=target if mode == 0 else None
+            )
+        )
         assert report["on_disk"]["config_observe_status"] == "passed"
         assert report["blockers"] == ([] if valid else ["native_config_unverified"])
 
@@ -3826,6 +4073,73 @@ base_url = "https://beta.example.invalid/v1"
         else:
             assert env_vars == {"BETA_KEY": True, "UNUSED_KEY": False}
             assert report["blockers"] == ["missing_env_var:UNUSED_KEY"]
+
+
+@pytest.mark.parametrize(
+    ("auth_state", "expected_env"),
+    [
+        pytest.param("unset", {"BETA_HEADER": True}, id="falls-back-to-beta"),
+        pytest.param("set", {"ALPHA_BINDING": True}, id="selects-alpha"),
+        pytest.param(
+            "stored", {"ALPHA_BINDING": False, "BETA_HEADER": True}, id="uncertain-stored-auth"
+        ),
+    ],
+)
+def test_pi_diagnostics_skip_fallback_with_provably_unavailable_auth(
+    hermetic_env: HermeticEnv,
+    repo: Path,
+    capsys: pytest.CaptureFixture[str],
+    auth_state: str,
+    expected_env: dict[str, bool],
+) -> None:
+    henv = hermetic_env
+    henv.write_host_toml(
+        _CONFIG_V1
+        + """
+[providers.alpha]
+protocol = "openai-compatible"
+auth_kind = "api-key"
+env_var = "ALPHA_BINDING"
+visibility = "public"
+base_url = "https://alpha.example.invalid/v1"
+
+[providers.beta]
+protocol = "openai-compatible"
+auth_kind = "none"
+visibility = "public"
+base_url = "https://beta.example.invalid/v1"
+"""
+    )
+    providers = {
+        provider: {
+            "api": "openai-completions",
+            "baseUrl": f"https://{provider}.example.invalid/v1",
+            "models": [{"id": f"{provider}-model"}],
+        }
+        for provider in ("alpha", "beta")
+    }
+    providers["alpha"]["apiKey"] = "$ALPHA_BINDING"
+    providers["beta"].update(apiKey="synthetic-beta-key", headers={"X-Fixture": "$BETA_HEADER"})
+    _write_private_text(henv.pi_agent_dir / "models.json", json.dumps({"providers": providers}))
+    auth = henv.pi_agent_dir / "auth.json"
+    if auth_state == "stored":
+        _write_private_text(auth, '{"alpha":{"type":"api_key","key":"synthetic-stored-key"}}')
+    elif auth_state == "set":
+        henv.env["ALPHA_BINDING"] = "synthetic-alpha-key"
+    henv.env["BETA_HEADER"] = "synthetic-beta-header"
+    _install_pi_package(henv)
+
+    for command in ("check", "doctor"):
+        report = _diagnose_with_closed_name(
+            henv, repo, capsys, command, "--host", "pi", closed_name=auth.name
+        )
+        assert report["on_disk"]["config_observe_status"] == "passed"
+        assert {
+            item["name"]: item["present"] for item in report["readiness"]["env_vars"]
+        } == expected_env
+        assert report["blockers"] == (
+            ["missing_env_var:ALPHA_BINDING"] if auth_state == "stored" else []
+        )
 
 
 @pytest.mark.parametrize("value", [" ", "\ufeff"], ids=["space", "bom"])
@@ -6193,6 +6507,27 @@ def test_diagnostics_recheck_command_preserves_selectors(
         assert observed["profile"] == "named"
         assert observed["entry"] == "terminal-named"
         assert observed["declared"]["model"] == (model or "public-fast")
+
+
+@pytest.mark.parametrize("command", ["check", "doctor"])
+def test_diagnostics_recheck_command_preserves_option_like_entry(
+    hermetic_env: HermeticEnv, repo: Path, public_catalog: None, command: str
+) -> None:
+    henv = hermetic_env
+    _install_pi_package(henv)
+    _assert_exit(run_sheba_subprocess(["export-bin"], henv.env, cwd=repo), 0)
+    report = _report(_diagnose(henv, repo, command, "--host", "pi", "--entry=--daily"))
+    assert report["shim"]["status"] == "current"
+    assert report["entry"] == "--daily"
+    assert report["host"] == "pi"
+    assert report["effective_cwd"] == str(repo)
+
+    action = _next_action_argv(report)
+    assert action[1] == "check"
+    assert "--entry=--daily" in action
+    rechecked = _report(run_sheba_subprocess(action[1:], henv.env, cwd=repo))
+    for field in ("host", "entry", "profile", "effective_cwd", "declared", "shim"):
+        assert rechecked[field] == report[field]
 
 
 @pytest.mark.parametrize("command", ["check", "doctor"])

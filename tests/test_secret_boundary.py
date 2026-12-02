@@ -512,6 +512,78 @@ def test_check_redacts_token_shaped_native_labels(
     _assert_no_echo(result, provider, model)
 
 
+@pytest.mark.parametrize(
+    ("host", "filename", "metadata"),
+    [
+        pytest.param(
+            "pi",
+            "package.json",
+            {"name": "@earendil-works/pi-coding-agent", "bin": {"pi": "./bin/pi"}},
+            id="pi-npm",
+        ),
+        pytest.param(
+            "codex",
+            "package.json",
+            {"name": "@openai/codex", "bin": {"codex": "./bin/codex"}},
+            id="codex-npm",
+        ),
+        pytest.param(
+            "codex",
+            "codex-package.json",
+            {"layoutVersion": 1, "variant": "codex", "entrypoint": "bin/codex"},
+            id="codex-standalone",
+        ),
+    ],
+)
+@pytest.mark.parametrize("command", ["check", "doctor"])
+@pytest.mark.parametrize("json_output", [True, False], ids=["json", "text"])
+def test_diagnostics_redact_host_version_with_dual_audit(
+    audit_cli: AuditCLI,
+    boundary_env: HermeticEnv,
+    repo: Path,
+    host: str,
+    filename: str,
+    metadata: dict[str, object],
+    command: str,
+    json_output: bool,
+) -> None:
+    henv = boundary_env
+    segment = "d4c3b2a1" * 5
+    pinned = "0.85.1" if host == "pi" else "0.172.0"
+    package = henv.root / "host-package"
+    capture = henv.root / "host-invoked.json"
+    binary = make_fake_host_binary(package / "bin", host, capture, version_text="fixture 9.9.9")
+    henv.env["PATH"] = os.pathsep.join((str(binary.parent), henv.env["PATH"]))
+    manifest = package / filename
+    manifest.write_text(json.dumps(metadata | {"version": f"{pinned}-{segment}"}), encoding="utf-8")
+
+    output_args = ("--json",) if json_output else ()
+    result = audit_cli(command, "--host", host, *output_args, cwd=repo)
+
+    _assert_no_echo(result, segment)
+    assert result.returncode == 0, result.stderr
+    expected_blockers = ["unsupported_codex_backend"] if host == "codex" else []
+    if json_output:
+        report = json.loads(result.stdout)
+        assert report["readiness"]["host_binary"] == {
+            "status": "available",
+            "version": "<redacted>",
+        }
+        assert report["blockers"] == expected_blockers
+    else:
+        lines = result.stdout.splitlines()
+        assert "Host binary available (version '<redacted>')" in lines
+        assert [line for line in lines if line.startswith("Blocker ")] == [
+            f"Blocker {blocker}" for blocker in expected_blockers
+        ]
+    assert not capture.exists()
+    _assert_no_write_opens(result)
+    assert str(manifest) in {event.resolved_path for event in result.audit_events}
+    if not result.strace_available:
+        pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
+    assert str(manifest) in result.strace_opens
+
+
 _URL_ENV_KEY_SEGMENT = "a1b2c3d4" * 5
 _URL_ENV_KEY = f"https://example.invalid/{_URL_ENV_KEY_SEGMENT}"
 
@@ -573,7 +645,9 @@ def test_diagnostics_redact_codex_native_env_key_without_opening_credentials(
 
 @pytest.mark.parametrize("command", ["check", "doctor"])
 @pytest.mark.parametrize("layer", ["root", "v2-profile"])
-@pytest.mark.parametrize("setting", ["model_catalog_json", "model_instructions_file"])
+@pytest.mark.parametrize(
+    "setting", ["model_catalog_json", "model_instructions_file", "experimental_compact_prompt_file"]
+)
 @pytest.mark.parametrize("target_kind", ["protected", "denied-instance"])
 def test_codex_diagnostics_keep_private_startup_references_closed(
     audit_cli: AuditCLI,
@@ -635,6 +709,81 @@ def test_codex_diagnostics_keep_private_startup_references_closed(
     _assert_no_echo(result, str(target))
     _assert_no_write_opens(result)
     _assert_snapshot_preserved(henv, before)
+    assert expected_reads <= {event.resolved_path for event in result.audit_events}
+    if not result.strace_available:
+        pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
+    assert expected_reads <= set(result.strace_opens)
+
+
+@pytest.mark.parametrize("command", ["check", "doctor"])
+@pytest.mark.parametrize(
+    ("setting", "reference_kind"),
+    [
+        *(
+            pytest.param(setting, kind, id=f"{setting}-{kind}")
+            for setting in (
+                "model_catalog_json",
+                "model_instructions_file",
+                "experimental_compact_prompt_file",
+            )
+            for kind in ("absolute", "parent-relative")
+        ),
+        pytest.param("experimental_compact_prompt_file", "denied", id="denied-compact-prompt"),
+    ],
+)
+def test_trusted_codex_project_keeps_rejected_startup_files_closed(
+    audit_cli: AuditCLI,
+    boundary_env: HermeticEnv,
+    repo: Path,
+    command: str,
+    setting: str,
+    reference_kind: str,
+) -> None:
+    henv = boundary_env
+    make_fake_host_binary(henv.root / "tools", "codex", version_text=_HOST_VERSIONS["codex"])
+    native = henv.codex_home / "config.toml"
+    native.write_text(
+        f'model = "home-model"\n[projects.{json.dumps(str(repo))}]\ntrust_level = "trusted"\n',
+        encoding="utf-8",
+    )
+    closed_root = repo.parent / "unrelated-sibling"
+    if reference_kind == "denied":
+        # This root lies inside the trusted worktree so the visibility check must reject it.
+        closed_root = repo / "private-codex"
+        henv.write_host_toml(
+            _CONFIG_V1
+            + "\n[hosts.codex.instances.private]\n"
+            + f"root_dir = {json.dumps(str(closed_root))}\n"
+            + 'visibility = "granted-projects"\n'
+        )
+    closed_root.mkdir(mode=0o700)
+    target = closed_root / "startup-data"
+    target.write_text("Synthetic unrelated startup data.\n", encoding="utf-8")
+    target.chmod(0o600)
+    project = repo / ".codex" / "config.toml"
+    project.parent.mkdir(mode=0o700)
+    reference = (
+        str(target) if reference_kind == "absolute" else os.path.relpath(target, project.parent)
+    )
+    project.write_text(
+        f'model = "project-model"\n{setting} = {json.dumps(reference)}\n', encoding="utf-8"
+    )
+    before = _snapshot(henv)
+
+    result = audit_cli(
+        command, "--host", "codex", "--json", cwd=repo, forbidden_paths=(closed_root, target)
+    )
+
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["readiness"]["native_trust"]["verdict"] == "trusted"
+    assert report["on_disk"]["model"] == "project-model"
+    assert report["on_disk"]["config_observe_status"] == "passed"
+    assert report["blockers"] == ["native_config_unverified"]
+    _assert_no_echo(result, str(target), reference)
+    _assert_no_write_opens(result)
+    _assert_snapshot_preserved(henv, before)
+    expected_reads = {str(native), str(project)}
     assert expected_reads <= {event.resolved_path for event in result.audit_events}
     if not result.strace_available:
         pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")

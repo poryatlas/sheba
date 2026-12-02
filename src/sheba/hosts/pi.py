@@ -659,8 +659,7 @@ def _guaranteed_pi_auth_providers(
     def has_auth(provider_id: str) -> bool:
         route = agent_models_registry.get(provider_id, {})
         if "apiKey" in route:
-            # A configured key takes precedence over inherited provider auth. Headers
-            # are only applied once Pi has an auth result.
+            # Without stored credentials, a registry key replaces built-in auth.
             key = route["apiKey"]
             if not isinstance(key, str) or not key:
                 return False
@@ -676,6 +675,29 @@ def _guaranteed_pi_auth_providers(
         provider_id
         for provider_id in PI_PROVIDER_ENV_AUTH_GROUPS.keys() | agent_models_registry.keys()
         if has_auth(provider_id)
+    )
+
+
+def _providers_with_unresolved_pi_keys(
+    registry: _ModelRegistry, env: Mapping[str, str]
+) -> frozenset[str]:
+    # Pi and the shim can populate these before the startup auth check.
+    startup_env_vars = {
+        "AI_AGENT",
+        "PI_CODING_AGENT",
+        "PI_CODING_AGENT_DIR",
+        "PI_OFFLINE",
+        "PI_SKIP_VERSION_CHECK",
+        "SHEBA_SHIM_DEPTH",
+    }
+    return frozenset(
+        provider_id
+        for provider_id, route in registry.items()
+        if isinstance(key := route.get("apiKey"), str)
+        and any(
+            name not in startup_env_vars and not is_host_env_value_usable(HostId.PI, env.get(name))
+            for name in _pi_config_value_env_names(key)
+        )
     )
 
 
@@ -2765,9 +2787,18 @@ def _native_model_selections(
             if _usable_saved_default(catalog, guaranteed_saved, *saved):
                 continue
             can_cut_off_fallback = not (has_active_extensions or layer.auth_store_may_override)
+            # Stored credentials take precedence over registry keys. Active extensions
+            # can also replace them, so unresolved keys only rule out static fallback.
+            unavailable_providers = (
+                _providers_with_unresolved_pi_keys(layer.routes, env)
+                if can_cut_off_fallback
+                else frozenset()
+            )
             # Pi tries its known default models in order before any other model.
             providers_with_defaults = set()
             for provider_id, model_id in _DEFAULT_MODEL_PER_PROVIDER.items():
+                if provider_id in unavailable_providers:
+                    continue
                 if provider_id in unknown_radius_providers:
                     if provider_id in config.providers:
                         selections.update(
@@ -2786,7 +2817,10 @@ def _native_model_selections(
                 # Pi's catalog order comes from the agent registry.
                 ordered_catalog = layer is catalogs[0] and can_cut_off_fallback
                 for provider_id, models in catalog.items():
-                    if provider_id in providers_with_defaults:
+                    if (
+                        provider_id in providers_with_defaults
+                        or provider_id in unavailable_providers
+                    ):
                         continue
                     if provider_id in config.providers:
                         if provider_id in unknown_radius_providers:

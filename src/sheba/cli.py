@@ -515,25 +515,32 @@ def _check(args) -> dict:
     else:
         action = ["sheba", "check", "--json"]
         description = "re-verify host configuration state"
+
+    def _append_option(cmd: list[str], flag: str, value: str) -> None:
+        if value.startswith("-"):
+            cmd.append(f"{flag}={value}")
+        else:
+            cmd.extend((flag, value))
+
     if action[1] in ("check", "recover") and args.host is not None:
-        action.extend(("--host", args.host))
+        _append_option(action, "--host", args.host)
     if action[1] == "check":
         if args.profile is not None and redact_shim_name(args.profile) == args.profile:
-            action.extend(("--profile", args.profile))
+            _append_option(action, "--profile", args.profile)
         if args.model is not None and redact_secret_component(args.model) == args.model:
-            action.extend(("--model", args.model))
+            _append_option(action, "--model", args.model)
         if (
             args.entry is not None
             and redact_shim_name(args.entry) == args.entry
             and redact_secret_component(args.entry) == args.entry
         ):
-            action.extend(("--entry", args.entry))
+            _append_option(action, "--entry", args.entry)
     display_cwd = redact_secret_path(cwd)
     if display_cwd != cwd:
         next_action = f"Run `{join(action)}` from the target working directory to {description}."
     else:
         if action[1] != "export-bin" and args.cwd is not None:
-            action.extend(("--cwd", cwd))
+            _append_option(action, "--cwd", cwd)
         command = join(action)
         if action[1] == "export-bin" and args.cwd is not None:
             command = f"(cd {quote(cwd)} && {command})"
@@ -572,7 +579,11 @@ def _check(args) -> dict:
         "readiness": {
             "host_binary": {
                 "status": observation.host_binary_status,
-                "version": observation.host_binary_version,
+                "version": (
+                    redact_secret_component(observation.host_binary_version)
+                    if observation.host_binary_version is not None
+                    else None
+                ),
             },
             "provider_url_missing": provider_url_missing,
             "env_vars": [

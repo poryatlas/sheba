@@ -1116,7 +1116,11 @@ def _validate_references(config: LoadedConfig) -> None:
 
 
 def load_config(
-    cwd: str | Path, env: dict[str, str], *, worktree_root: str | None = None
+    cwd: str | Path,
+    env: dict[str, str],
+    *,
+    worktree_root: str | None = None,
+    validate_references: bool = True,
 ) -> LoadedConfig | None:
     """Load the three layers and resolve references against the merged catalogs."""
     machine, machine_path = load_machine_config(env)
@@ -1151,10 +1155,12 @@ def load_config(
     providers = global_catalog.providers | machine_catalog.providers
     models = global_catalog.models | machine_catalog.models
     for name, model in models.items():
-        _require_binding(model.provider, providers, "provider")
+        if validate_references:
+            _require_binding(model.provider, providers, "provider")
         if model.template is not None:
-            _require_binding(model.template, templates, "model template")
-            if model.remote_id is None:
+            if validate_references:
+                _require_binding(model.template, templates, "model template")
+            if model.remote_id is None and model.template in templates:
                 models[name] = replace(model, remote_id=templates[model.template].remote_id)
 
     config = LoadedConfig(
@@ -1176,7 +1182,8 @@ def load_config(
             for name, instance in host_config.instances.items()
         },
     )
-    _validate_references(config)
+    if validate_references:
+        _validate_references(config)
     return config
 
 
@@ -1210,6 +1217,7 @@ def merge_preferences(
     cli_provider: str | None = None,
     cli_instance_id: str | None = None,
     verified_clone_id: str | None = None,
+    validate_references: bool = True,
 ) -> MergedPreferences:
     """Resolve desired settings and their sources before Phase 2 authorization."""
     provenance: dict[str, ProvenanceField] = {}
@@ -1322,11 +1330,12 @@ def merge_preferences(
     instance_id, _ = choose("instance", instance_options)
 
     if config is not None:
-        _require_binding(model_id, config.models, "model")
-        _require_binding(cli_provider, config.providers, "provider")
+        if validate_references:
+            _require_binding(model_id, config.models, "model")
+            _require_binding(cli_provider, config.providers, "provider")
         if instance_id is not None:
             _require_binding((selected_host, instance_id), config.instances, "instance")
-        if model_id is not None:
+        if model_id is not None and model_id in config.models:
             model_source = provenance["model"]
             provenance["provider"] = ProvenanceField(
                 config.models[model_id].provider,
@@ -1350,7 +1359,14 @@ def merge_preferences(
                     (selection.plugins_disable, False),
                 ):
                     for plugin_id in plugin_ids:
-                        plugin = _require_plugin_binding(plugin_id, config.plugins, target_host)
+                        if validate_references:
+                            plugin = _require_plugin_binding(plugin_id, config.plugins, target_host)
+                        else:
+                            plugin = config.plugins.get(plugin_id)
+                            if plugin is None or (
+                                target_host is not None and plugin.host is not target_host
+                            ):
+                                continue
                         if plugin.host is selected_host:
                             plugin_preferences[plugin_id] = ProvenanceField(enabled, *source)
     provenance.update(

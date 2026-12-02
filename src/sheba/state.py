@@ -910,6 +910,88 @@ def _find_pending_target(
     return None
 
 
+def _preflight_fallback_native_root_auth(
+    cwd: str | Path,
+    env: dict[str, str],
+    worktree: WorktreeIdentity,
+    adapter: HostAdapter,
+    native_config_root: Callable[..., str],
+    primary_path: str,
+    paths: tuple[str, ...],
+    target_relpath: str | None,
+) -> None:
+    from sheba.config import merge_preferences
+    from sheba.policy import _AUTHORIZED_OPT_IN, _canonical_cwd, _resolve_clone, _VisibilityPolicy
+
+    try:
+        raw_config = load_config(
+            cwd, env, worktree_root=worktree.worktree_root, validate_references=False
+        )
+    except (ShebaError, OSError):
+        return
+
+    if raw_config is None:
+        machine, _ = load_machine_probe_settings(env, adapter.host_id)
+        denied_roots = _denied_machine_instance_roots(machine, authorized_instance=None)
+        target_root = native_config_root(
+            worktree.worktree_root, env, None, authorized_instance=None
+        )
+        mcp_env_vars = _declared_mcp_env_vars(machine)
+    else:
+        try:
+            effective_cwd = _canonical_cwd(str(cwd))
+            clone_id, grant, clone_denial_reason = _resolve_clone(
+                effective_cwd, raw_config.machine_config
+            )
+            merged = merge_preferences(
+                raw_config,
+                adapter.host_id,
+                verified_clone_id=clone_id,
+                validate_references=False,
+            )
+        except (ShebaError, OSError):
+            return
+        if merged.profile_name is not None and (
+            merged.profile is None or merged.profile.host is not adapter.host_id
+        ):
+            return
+        authorized_instance = None
+        if merged.instance_id is not None:
+            instance = raw_config.instances.get((adapter.host_id, merged.instance_id))
+            if instance is None:
+                return
+            policy = _VisibilityPolicy(grant, clone_denial_reason, False)
+            inst_source = merged.provenance.get("instance")
+            inst_opted_in = (
+                inst_source is not None and inst_source.source_layer in _AUTHORIZED_OPT_IN
+            )
+            if not policy.allows(
+                f"instance:{instance.id}", instance.visibility, opted_in=inst_opted_in
+            ):
+                return
+            authorized_instance = instance
+        denied_roots = denied_private_instance_roots(
+            raw_config.instances.values(), authorized_instance=authorized_instance
+        )
+        target_root = native_config_root(
+            worktree.worktree_root, env, raw_config, authorized_instance=authorized_instance
+        )
+        mcp_env_vars = _declared_mcp_env_vars(raw_config)
+
+    _guard_native_targets(
+        target_root,
+        paths if target_relpath is None else (target_relpath,),
+        denied_roots,
+    )
+    path = target_relpath or primary_path
+    try:
+        native = _read_native(_target_for_path(worktree, path), root=target_root)
+        _guarded_native_document(adapter, path, native.raw, declared_mcp_env_vars=mcp_env_vars)
+    except ShebaError as exc:
+        if exc.code == "plaintext_native_auth":
+            raise
+
+
 def _preflight_native_auth(
     cwd: str | Path,
     env: dict[str, str],
@@ -933,35 +1015,46 @@ def _preflight_native_auth(
             ledger=ledger,
         )
     except MissingBindingError:
-        # An explicitly selected worktree-local target can still be credential-checked
-        # with missing bindings. Config-dependent native roots require resolution.
+        # An explicitly selected target can still be credential-checked when its
+        # authorized native root does not depend on the missing binding.
         if host is not None and candidates:
             adapter, primary_path = candidates[0]
             paths = tuple(path for _, path in candidates)
-            if getattr(adapter, "native_config_root", None) is None and (
-                target_relpath is None or target_relpath in paths
-            ):
-                machine, _ = load_machine_probe_settings(env, adapter.host_id)
-                _guard_native_targets(
-                    worktree.worktree_root,
-                    paths if target_relpath is None else (target_relpath,),
-                    _denied_machine_instance_roots(machine, authorized_instance=None),
-                    worktree_cwd=cwd,
-                )
-                path = target_relpath or _fallback_target_path(
-                    worktree, primary_path, paths, ledger
-                )
-                try:
-                    native = _read_native(_target_for_path(worktree, path))
-                    _guarded_native_document(
-                        adapter,
-                        path,
-                        native.raw,
-                        declared_mcp_env_vars=_declared_mcp_env_vars(machine),
+            if target_relpath is None or target_relpath in paths:
+                native_config_root = getattr(adapter, "native_config_root", None)
+                if native_config_root is None:
+                    machine, _ = load_machine_probe_settings(env, adapter.host_id)
+                    _guard_native_targets(
+                        worktree.worktree_root,
+                        paths if target_relpath is None else (target_relpath,),
+                        _denied_machine_instance_roots(machine, authorized_instance=None),
+                        worktree_cwd=cwd,
                     )
-                except ShebaError as exc:
-                    if exc.code == "plaintext_native_auth":
-                        raise
+                    path = target_relpath or _fallback_target_path(
+                        worktree, primary_path, paths, ledger
+                    )
+                    try:
+                        native = _read_native(_target_for_path(worktree, path))
+                        _guarded_native_document(
+                            adapter,
+                            path,
+                            native.raw,
+                            declared_mcp_env_vars=_declared_mcp_env_vars(machine),
+                        )
+                    except ShebaError as exc:
+                        if exc.code == "plaintext_native_auth":
+                            raise
+                else:
+                    _preflight_fallback_native_root_auth(
+                        cwd,
+                        env,
+                        worktree,
+                        adapter,
+                        native_config_root,
+                        primary_path,
+                        paths,
+                        target_relpath,
+                    )
         raise
 
     target = ledger.get(context.target.target_key, context.target)

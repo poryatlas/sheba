@@ -61,6 +61,7 @@ from sheba.types import (
     MachineConfig,
     MissingBindingError,
     PathError,
+    ShebaError,
     ShimManifest,
     ShimRecord,
 )
@@ -221,6 +222,7 @@ def export_shims(
     reject_protected_path(sheba_bin)
     entries: list[ExportEntry] = []
     preflight_identities: dict[str, tuple[int, int] | None] = {}
+    preflight_snapshots: dict[str, tuple[bytes, int]] = {}
     pruned: dict[str, tuple[int, int]] = {}
     with ExitStack() as stack:
         dir_fd = None
@@ -244,6 +246,8 @@ def export_shims(
         for name, record in records.items():
             contents, info = _check_existing_shim(dir_fd, name, existing.get(name), force=force)
             preflight_identities[name] = _file_identity(info) if info is not None else None
+            if info is not None and contents is not None:
+                preflight_snapshots[name] = (contents, stat.S_IMODE(info.st_mode))
             if info is None:
                 action = "create"
             elif contents == scripts[name] and stat.S_IMODE(info.st_mode) == 0o700:
@@ -261,9 +265,11 @@ def export_shims(
             )
 
         for name in retired:
-            _, info = _check_existing_shim(dir_fd, name, existing[name], force=force)
+            contents, info = _check_existing_shim(dir_fd, name, existing[name], force=force)
             if info is not None:
                 pruned[name] = _file_identity(info)
+                if contents is not None:
+                    preflight_snapshots[name] = (contents, stat.S_IMODE(info.st_mode))
 
         if not dry_run:
             assert dir_fd is not None
@@ -278,35 +284,98 @@ def export_shims(
                         "existing shim changed during export", code="shim_conflict"
                     )
 
-            for entry in entries:
-                if entry["action"] != "unchanged":
-                    name = entry["name"]
-                    identity = preflight_identities[name]
-                    before_replace = (
-                        None
-                        if force or identity is None
-                        else partial(_revalidate_existing, name, existing.get(name), identity)
-                    )
-                    atomic_write_at(
-                        dir_fd,
-                        name,
-                        scripts[name],
-                        mode=0o700,
-                        allow_existing=force or identity is not None,
-                        expected_identity=None if force else identity,
-                        before_replace=before_replace,
-                    )
-            for name, identity in pruned.items():
-                before_unlink = (
-                    None if force else partial(_revalidate_existing, name, existing[name], identity)
-                )
-                if not unlink_at(
-                    dir_fd, name, expected_identity=identity, before_unlink=before_unlink
+            def _verify_published(
+                target_name: str,
+                record: ShimRecord,
+                expected: tuple[int, int],
+                expected_bytes: bytes,
+            ) -> None:
+                current_bytes, current_info = _read_existing_shim(dir_fd, target_name, record)
+                if (
+                    current_info is None
+                    or _file_identity(current_info) != expected
+                    or current_bytes != expected_bytes
                 ):
                     raise ConflictOrDeniedError(
-                        "retired shim changed during export", code="shim_conflict"
+                        "published shim changed before rollback", code="shim_conflict"
                     )
-            atomic_write_bytes(state_dir, _MANIFEST_PATH, payload, mode=0o600, create_parents=True)
+
+            published: list[tuple[str, tuple[int, int], bytes, tuple[bytes, int] | None]] = []
+            unlinked: list[tuple[str, bytes, int]] = []
+            try:
+                for entry in entries:
+                    if entry["action"] != "unchanged":
+                        name = entry["name"]
+                        identity = preflight_identities[name]
+                        before_replace = (
+                            None
+                            if force or identity is None
+                            else partial(_revalidate_existing, name, existing.get(name), identity)
+                        )
+                        written_info = atomic_write_at(
+                            dir_fd,
+                            name,
+                            scripts[name],
+                            mode=0o700,
+                            allow_existing=force or identity is not None,
+                            expected_identity=None if force else identity,
+                            before_replace=before_replace,
+                        )
+                        published.append(
+                            (
+                                name,
+                                _file_identity(written_info),
+                                scripts[name],
+                                preflight_snapshots.get(name),
+                            )
+                        )
+                for name, identity in pruned.items():
+                    before_unlink = (
+                        None
+                        if force
+                        else partial(_revalidate_existing, name, existing[name], identity)
+                    )
+                    if not unlink_at(
+                        dir_fd, name, expected_identity=identity, before_unlink=before_unlink
+                    ):
+                        raise ConflictOrDeniedError(
+                            "retired shim changed during export", code="shim_conflict"
+                        )
+                    if (snapshot := preflight_snapshots.get(name)) is not None:
+                        unlinked.append((name, snapshot[0], snapshot[1]))
+                atomic_write_bytes(
+                    state_dir, _MANIFEST_PATH, payload, mode=0o600, create_parents=True
+                )
+            except BaseException:
+                for name, old_contents, old_mode in reversed(unlinked):
+                    with suppress(OSError, ShebaError):
+                        atomic_write_at(
+                            dir_fd, name, old_contents, mode=old_mode, allow_existing=False
+                        )
+                for name, new_identity, written_bytes, previous in reversed(published):
+                    verify = partial(
+                        _verify_published, name, records[name], new_identity, written_bytes
+                    )
+                    with suppress(OSError, ShebaError):
+                        if previous is None:
+                            unlink_at(
+                                dir_fd,
+                                name,
+                                expected_identity=new_identity,
+                                before_unlink=verify,
+                            )
+                        else:
+                            old_contents, old_mode = previous
+                            atomic_write_at(
+                                dir_fd,
+                                name,
+                                old_contents,
+                                mode=old_mode,
+                                allow_existing=True,
+                                expected_identity=new_identity,
+                                before_replace=verify,
+                            )
+                raise
 
     if prune:
         return _PrunedExportResult(

@@ -830,6 +830,61 @@ def test_codex_sync_guards_declared_mcp_env_before_preview(
     assert work.snapshot(work.env.xdg_state, work.env.codex_home) == before
 
 
+@pytest.mark.parametrize("command", ["claim", "sync"])
+@pytest.mark.parametrize("private", [False, True], ids=["default-root", "ungranted-instance"])
+def test_codex_native_auth_preflight_with_missing_model_binding(
+    work: _Workspace, pinned_codex_target: Path, command: str, private: bool
+) -> None:
+    henv = work.env
+    work.select("missing-model")
+    host_config = _MACHINE_CONFIG + '\n[mcp_env.demo]\nenv_var = "DEMO_API_KEY"\n'
+    native_config = '[mcp_servers.demo.env]\nDEMO_API_KEY = ""\n'
+    pinned_codex_target.write_text(native_config, encoding="utf-8")
+    private_root = henv.root / "private-codex"
+    if private:
+        private_root.mkdir(mode=0o700)
+        (private_root / pinned_codex_target.name).write_text(native_config, encoding="utf-8")
+        host_config += f"""
+[hosts.codex.instances.private]
+root_dir = {json.dumps(str(private_root))}
+visibility = "granted-projects"
+
+[profiles.private]
+host = "codex"
+instance_id = "private"
+"""
+        with work.project.open("a", encoding="utf-8") as project:
+            project.write('\n[hosts.codex]\nprofile = "private"\n')
+    host_toml = henv.write_host_toml(host_config)
+    before = work.snapshot(henv.xdg_state, henv.codex_home, private_root)
+    argv = [command, "--host", "codex", "--cwd", str(work.repo), "--json"]
+    if command == "sync":
+        argv.append("--yes")
+
+    result = run_cli_with_dual_audit(argv, henv.env, cwd=work.repo, log_dir=henv.root)
+
+    assert result.returncode == (3 if private else 4), _output(result)
+    report = json.loads(result.stderr)
+    assert not result.stdout
+    assert not report.get("diff_lines")
+    assert not _DIFF_LINE.search(_output(result))
+    assert not henv.sheba_state_dir.exists()
+    assert work.snapshot(henv.xdg_state, henv.codex_home, private_root) == before
+    assert any(event.resolved_path == str(host_toml) for event in result.audit_events)
+    if private:
+        assert report["error"]["message"] == "missing model binding"
+        private_opens = [
+            event.path
+            for event in (*result.audit_events, *result.strace_events)
+            if event.resolved_path is not None
+            and Path(event.resolved_path).is_relative_to(private_root)
+        ]
+        assert not private_opens
+    else:
+        assert report["error"]["code"] == "plaintext_native_auth"
+        assert any(event.resolved_path == str(pinned_codex_target) for event in result.audit_events)
+
+
 @pytest.mark.parametrize(
     ("headers", "plaintext"),
     [

@@ -43,7 +43,7 @@ from sheba.policy import resolve_effective
 from sheba.safeio import acquire_state_lock
 from sheba.shim_state import inspect_shim_status_readonly
 from sheba.shims import launch_host
-from sheba.types import HostId, MissingBindingError, ShebaError
+from sheba.types import HostId, MissingBindingError, ShebaError, StateIOError
 
 _CONFIG_V1 = "schema_version = 1\n"
 _MARKER = "# managed-by: sheba export-bin"
@@ -614,6 +614,130 @@ def test_export_preserves_same_inode_edits_after_preflight(
         initial.st_mode,
     )
     assert _manifest_path(henv).read_bytes() == manifest_before
+
+
+def test_export_rolls_back_first_shim_when_second_publication_fails(
+    isolated_cli: HermeticEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    henv = isolated_cli
+    write_shim = shims.atomic_write_at
+    attempted: list[str] = []
+
+    def fail_second(dir_fd: int, name: str, *args: Any, **kwargs: Any) -> os.stat_result:
+        attempted.append(name)
+        if len(attempted) == 2:
+            assert (henv.sheba_bin_dir / attempted[0]).is_file()
+            raise StateIOError("injected second shim publication failure")
+        return write_shim(dir_fd, name, *args, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(shims, "atomic_write_at", fail_second)
+        with pytest.raises(StateIOError, match="second shim publication failure") as error:
+            shims.export_shims(henv.root, henv.env)
+
+    assert error.value.exit_code == 6
+    assert not list(henv.sheba_bin_dir.iterdir())
+    assert not _manifest_path(henv).exists()
+
+    report = _report(_export(henv, "--json"))
+    assert {entry["name"]: entry["action"] for entry in report["entries"]} == dict.fromkeys(
+        _DEFAULT_SHIMS, "create"
+    )
+    assert {path.name for path in henv.sheba_bin_dir.iterdir()} == set(_DEFAULT_SHIMS)
+
+
+@pytest.mark.parametrize("prune", [False, True], ids=["fresh", "update-and-prune"])
+def test_export_rolls_back_shims_when_manifest_publication_fails(
+    isolated_cli: HermeticEnv, monkeypatch: pytest.MonkeyPatch, prune: bool
+) -> None:
+    henv = isolated_cli
+    bin_dir = henv.sheba_bin_dir
+    manifest = _manifest_path(henv)
+    updated, retired, added = (bin_dir / name for name in ("pi-updated", "pi-retired", "pi-added"))
+    config = _CONFIG_V1 + _shim_profile("added", added.name)
+    expected_names = {*_DEFAULT_SHIMS, added.name}
+    before_manifest = None
+    if prune:
+        henv.write_host_toml(
+            _CONFIG_V1
+            + _shim_profile("original", updated.name)
+            + _shim_profile("retired", retired.name)
+        )
+        _assert_exit(_export(henv), 0)
+        updated.chmod(0o750)
+        before_manifest = manifest.read_bytes()
+        config += _shim_profile("revised", updated.name)
+        expected_names.add(updated.name)
+    before_shims = {
+        path: (path.read_bytes(), stat.S_IMODE(path.stat().st_mode)) for path in bin_dir.glob("*")
+    }
+    henv.write_host_toml(config)
+
+    def fail_manifest(root: Path, relpath: str, *args: Any, **kwargs: Any) -> None:
+        assert root / relpath == manifest
+        assert {path.name for path in bin_dir.iterdir()} == expected_names
+        if prune:
+            assert updated.read_bytes() != before_shims[updated][0]
+            assert stat.S_IMODE(updated.stat().st_mode) == 0o700
+        raise StateIOError("injected manifest publication failure")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(shims, "atomic_write_bytes", fail_manifest)
+        with pytest.raises(StateIOError, match="manifest publication failure") as error:
+            shims.export_shims(henv.root, henv.env, prune=prune)
+
+    assert error.value.exit_code == 6
+    assert set(bin_dir.iterdir()) == before_shims.keys()
+    for path, (contents, mode) in before_shims.items():
+        assert path.read_bytes() == contents
+        assert stat.S_IMODE(path.stat().st_mode) == mode
+    if before_manifest is None:
+        assert not manifest.exists()
+    else:
+        assert manifest.read_bytes() == before_manifest
+
+    report = _report(_export(henv, "--json", *(("--prune",) if prune else ())))
+    if prune:
+        assert report["pruned"] == [retired.name]
+        assert (
+            next(entry for entry in report["entries"] if entry["name"] == updated.name)["action"]
+            == "update"
+        )
+    assert {path.name for path in bin_dir.iterdir()} == expected_names
+    assert set(_manifest(henv)["directories"][str(bin_dir)]) == expected_names
+
+
+@pytest.mark.parametrize("replace", [False, True], ids=["edited-bytes", "replaced-inode"])
+def test_export_rollback_preserves_user_changes_to_published_shim(
+    isolated_cli: HermeticEnv, monkeypatch: pytest.MonkeyPatch, replace: bool
+) -> None:
+    henv = isolated_cli
+    target = henv.sheba_bin_dir / "sheba-pi"
+    edited: list[tuple[int, bytes]] = []
+
+    def change_shim_then_fail(*args: Any, **kwargs: Any) -> None:
+        contents = target.read_bytes()
+        original_inode = target.stat().st_ino
+        if replace:
+            replacement = target.with_suffix(".replacement")
+            replacement.write_bytes(contents)
+            replacement.chmod(0o700)
+            replacement.replace(target)
+            assert target.stat().st_ino != original_inode
+        else:
+            contents += b"# user customization\n"
+            target.write_bytes(contents)
+            assert target.stat().st_ino == original_inode
+        edited.append((target.stat().st_ino, contents))
+        raise StateIOError("injected manifest publication failure")
+
+    monkeypatch.setattr(shims, "atomic_write_bytes", change_shim_then_fail)
+    with pytest.raises(StateIOError, match="manifest publication failure"):
+        shims.export_shims(henv.root, henv.env)
+
+    assert list(henv.sheba_bin_dir.iterdir()) == [target]
+    assert [(target.stat().st_ino, target.read_bytes())] == edited
+    assert not _manifest_path(henv).exists()
 
 
 def test_export_merges_directories_and_refresh_prunes_only_its_own_directory(
@@ -2607,6 +2731,9 @@ visibility = "{winner}"
         pytest.param(("-m", "a", "--model", "b", "exec"), id="root-model"),
         pytest.param(("exec", "-m", "a", "--model", "b"), id="exec-model"),
         pytest.param(("-p", "a", "--profile=b", "exec"), id="root-profile"),
+        pytest.param(("exec", "--json", "--json"), id="exec-json"),
+        pytest.param(("exec", "--ephemeral", "--ephemeral"), id="exec-ephemeral"),
+        pytest.param(("exec", "--color", "never", "--color", "never"), id="exec-color"),
     ],
 )
 def test_codex_rejects_invalid_option_counts_and_arity_before_projection(
@@ -2630,6 +2757,9 @@ def test_codex_rejects_invalid_option_counts_and_arity_before_projection(
         pytest.param(("-C", ".", "exec", "--cd", "."), id="directory"),
         pytest.param(("-m", "a", "exec", "--model", "b"), id="model"),
         pytest.param(("-p", "a", "exec", "--profile", "b"), id="profile"),
+        pytest.param(
+            ("exec", "--color", "never", "-m", "a", "resume", "-m", "b"), id="exec-resume"
+        ),
     ],
 )
 def test_codex_exec_accepts_singleton_options_in_both_scopes(
@@ -6065,6 +6195,59 @@ visibility = "public"
     capture = _capture(pi)
     assert "UNUSED_KEY" not in capture["env"]
     assert capture["env"]["ALPHA_NATIVE_KEY"] == henv.env["ALPHA_NATIVE_KEY"]
+    assert not _option_values(capture["argv"], "--model", "--provider")
+
+
+@pytest.mark.parametrize("alpha_binding", [None, "fixture-alpha-key"], ids=["unset", "available"])
+def test_pi_launch_accepts_first_available_registry_provider(
+    isolated_cli: HermeticEnv, clone_a: Path, alpha_binding: str | None
+) -> None:
+    henv = isolated_cli
+    pi = _fake_host(henv, "pi", "pi 0.85.1")
+    if alpha_binding is not None:
+        henv.env["ALPHA_BINDING"] = alpha_binding
+    henv.write_host_toml(
+        _CONFIG_V1
+        + """
+[providers.alpha]
+protocol = "openai-compatible"
+auth_kind = "api-key"
+env_var = "ALPHA_BINDING"
+visibility = "public"
+
+[providers.beta]
+protocol = "openai-compatible"
+auth_kind = "none"
+visibility = "public"
+"""
+    )
+    route = {"api": "openai-completions", "baseUrl": _PUBLIC_URL, "models": [{"id": "m"}]}
+    providers = {
+        "alpha": route | {"apiKey": "$ALPHA_BINDING"},
+        "beta": route | {"apiKey": "fixture-beta-key"},
+    }
+    (henv.pi_agent_dir / "settings.json").write_text("{}", encoding="utf-8")
+    (henv.pi_agent_dir / "models.json").write_text(
+        json.dumps({"providers": providers}), encoding="utf-8"
+    )
+
+    result = _run(
+        henv.root / "tools" / "sheba",
+        henv,
+        "_launch",
+        "--host",
+        "pi",
+        "--",
+        "--mode",
+        "rpc",
+        "--no-session",
+        cwd=clone_a,
+    )
+
+    capture = _assert_handoff(henv, pi, result)
+    assert not result.stderr
+    assert capture["cwd"] == str(clone_a)
+    assert capture["env"].get("ALPHA_BINDING") == alpha_binding
     assert not _option_values(capture["argv"], "--model", "--provider")
 
 

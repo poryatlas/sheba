@@ -29,7 +29,7 @@ from sheba.hosts.base import (
     ParsedHostArgs,
     validate_host_adapter_capability,
 )
-from sheba.jsonedit import parse_json_object
+from sheba.jsonedit import _Parser
 from sheba.policy import authorize_native_defaults, unauthorized_host_plugins
 from sheba.safeio import (
     RUST_TRIM_CHARS,
@@ -40,6 +40,7 @@ from sheba.safeio import (
     redact_secret_path,
     reject_path_interpolation,
     reject_protected_path,
+    safe_read_bytes,
     safe_read_bytes_at,
     safe_read_text,
 )
@@ -119,6 +120,7 @@ _SHORT_VALUE_OPTIONS = {
     "-c": "--config",
     "-C": "--cd",
     "-i": "--image",
+    "-o": "--output-last-message",
     "-s": "--sandbox",
     "-a": "--ask-for-approval",
 }
@@ -183,39 +185,75 @@ _UNIT_OPTIONS = {
     "--use-agent-identity-auth",
     "--worktree",
 }
-_SINGLETON_OPTIONS = _UNIT_OPTIONS | (
-    _VALUE_OPTIONS - {"--add-dir", "--config", "--disable", "--enable", "--image"}
-)
-# The interactive CLI and exec each declare these options. Other commands only
-# establish a new scope for their own options.
-_EXEC_NESTED_SINGLETON_OPTIONS = {
+_REPEATABLE_OPTIONS = {"--add-dir", "--config", "--disable", "--enable", "--image"}
+_SINGLETON_OPTIONS = _UNIT_OPTIONS | (_VALUE_OPTIONS - _REPEATABLE_OPTIONS)
+_INTERACTIVE_SINGLETON_OPTIONS = {
+    "--approve-for-me",
+    "--ask-for-approval",
+    "--cd",
     "--dangerously-bypass-approvals-and-sandbox",
     "--dangerously-bypass-hook-trust",
-    "--model",
-    "--remote",
-    "--remote-auth-token-env",
-    "--worktree",
-}
-_EXEC_SINGLETON_OPTIONS = _EXEC_NESTED_SINGLETON_OPTIONS | {
-    "--approve-for-me",
-    "--cd",
     "--local-provider",
-    "--oss",
-    "--profile",
-    "--sandbox",
-}
-_INTERACTIVE_SINGLETON_OPTIONS = _EXEC_SINGLETON_OPTIONS | {
-    "--ask-for-approval",
+    "--model",
     "--no-alt-screen",
     "--no-daemon",
+    "--oss",
+    "--profile",
+    "--remote",
+    "--remote-auth-token-env",
+    "--sandbox",
     "--search",
+    "--worktree",
 }
 _EXEC_SUBCOMMANDS = {"resume", "fork", "review"}
-_SCOPED_SINGLETON_OPTIONS = {
-    "exec": _EXEC_SINGLETON_OPTIONS,
-    **dict.fromkeys(("resume", "fork"), _INTERACTIVE_SINGLETON_OPTIONS),
-    **dict.fromkeys((f"exec {name}" for name in _EXEC_SUBCOMMANDS), _EXEC_NESTED_SINGLETON_OPTIONS),
+# Clap accepts globals on each side of a subcommand, counting each scope separately.
+_EXEC_GLOBAL_VALUE_OPTIONS = {
+    "--config",
+    "--cyber-access-program",
+    "--disable",
+    "--enable",
+    "--model",
+    "--output-last-message",
+    "--output-schema",
+    "--remote",
+    "--remote-auth-token-env",
+    "--thread-source",
 }
+_EXEC_GLOBAL_UNIT_OPTIONS = {
+    "--dangerously-bypass-approvals-and-sandbox",
+    "--dangerously-bypass-hook-trust",
+    "--ephemeral",
+    "--help",
+    "--ignore-rules",
+    "--ignore-user-config",
+    "--json",
+    "--skip-git-repo-check",
+    "--strict-config",
+    "--trust",
+    "--worktree",
+}
+_EXEC_OPTIONS = {
+    "exec": (
+        _EXEC_GLOBAL_VALUE_OPTIONS
+        | {"--add-dir", "--cd", "--color", "--image", "--local-provider", "--profile", "--sandbox"},
+        _EXEC_GLOBAL_UNIT_OPTIONS | {"--approve-for-me", "--oss", "--version"},
+    ),
+    "exec resume": (
+        _EXEC_GLOBAL_VALUE_OPTIONS | {"--image"},
+        _EXEC_GLOBAL_UNIT_OPTIONS | {"--all", "--last"},
+    ),
+    "exec fork": (_EXEC_GLOBAL_VALUE_OPTIONS | {"--image"}, _EXEC_GLOBAL_UNIT_OPTIONS),
+    "exec review": (
+        _EXEC_GLOBAL_VALUE_OPTIONS | {"--base", "--commit", "--title"},
+        _EXEC_GLOBAL_UNIT_OPTIONS | {"--uncommitted"},
+    ),
+}
+_EXEC_ONLY_OPTIONS = (
+    set().union(*(values | units for values, units in _EXEC_OPTIONS.values()))
+    - _VALUE_OPTIONS
+    - _UNIT_OPTIONS
+    - {"--help", "--version"}
+)
 
 
 def _read_toml(root: str, relpath: str) -> tuple[dict[str, object], os.stat_result]:
@@ -480,6 +518,12 @@ def _catalog_endpoint_origin(url: str) -> str:
 
 
 _SANDBOX_MODES = {"read-only", "workspace-write", "danger-full-access"}
+_EXEC_VALUE_CHOICES = {
+    "--color": {"always", "never", "auto"},
+    "--cyber-access-program": {"standard", "daybreak_blue", "daybreak_red"},
+    "--sandbox": _SANDBOX_MODES,
+}
+_EXEC_PATH_OPTIONS = {"--add-dir", "--cd", "--image", "--output-last-message", "--output-schema"}
 _REQUIREMENT_SANDBOX_MODES = _SANDBOX_MODES | {"external-sandbox"}
 _WEB_SEARCH_MODES = {"disabled", "cached", "indexed", "live"}
 _LOGIN_METHODS = {"chatgpt", "api"}
@@ -2111,6 +2155,19 @@ def _native_struct_array(
     return matches
 
 
+def _native_struct(
+    fields: dict[str, _PolicyShape],
+    *,
+    required: tuple[str, ...] = (),
+    minimum_fields: int = 0,
+) -> _PolicyShape:
+    named = fields | _IGNORE_UNKNOWN_FIELDS
+    return (
+        _required_policy_fields(named, *required) if required else named,
+        _native_struct_array(*fields.values(), minimum_fields=minimum_fields),
+    )
+
+
 _ORDINARY_MCP_SERVER = (
     _MCP_SERVER
     | _IGNORE_UNKNOWN_FIELDS
@@ -2225,38 +2282,112 @@ _ORDINARY_TUI = (
     }
 )
 _ORDINARY_WEB_SEARCH = _MANAGED_POLICY_TYPES["tools"]["web_search"][1]
+_ORDINARY_PLUGIN_APP = _native_struct(
+    {
+        key: _APP_POLICY[key]
+        for key in (
+            "enabled",
+            "omit_tools_from",
+            "approvals_reviewer",
+            "destructive_enabled",
+            "open_world_enabled",
+            "default_tools_approval_mode",
+            "default_tools_enabled",
+        )
+    }
+    | {
+        "tools": {
+            "*": _native_struct(
+                {
+                    key: _APP_POLICY["tools"]["*"][key]
+                    for key in ("enabled", "approval_mode", "approvals_reviewer")
+                }
+            )
+        },
+        "links": {"*": _native_struct(_APP_POLICY["links"]["*"])},
+    }
+)
+_ORDINARY_PLUGIN_MCP_SERVER = _native_struct(
+    {
+        "enabled": bool,
+        "ema_auth": lambda _: True,
+        "default_tools_approval_mode": _TOOL_APPROVAL,
+        "enabled_tools": _TEXT_LIST,
+        "disabled_tools": _TEXT_LIST,
+        "tools": {"*": _native_struct(_MCP_TOOLS["*"])},
+    }
+)
+_ORDINARY_PLUGINS = {
+    "_default": _native_struct({"enabled": bool}),
+    "*": _native_struct(
+        {
+            "enabled": bool,
+            "remote_plugin_id": str,
+            "release_id": str,
+            "auto_provision": bool,
+            "mcp_servers": {"*": _ORDINARY_PLUGIN_MCP_SERVER},
+            "apps": {"*": _ORDINARY_PLUGIN_APP},
+        }
+    ),
+}
 _NATIVE_STARTUP_TYPES = (
     _NATIVE_PROFILE_STARTUP_TYPES
     | {
         key: _MANAGED_POLICY_TYPES[key]
         for key in (
             "allow_login_shell",
+            "allow_symlinked_codex_home",
+            "apps_mcp_product_sku",
+            "background_terminal_max_timeout",
+            "chatgpt_base_url",
             "check_for_update_on_startup",
             "cli_auth_credentials_store",
+            "compact_prompt",
+            "daybreak",
             "default_permissions",
             "developer_instructions",
             "disable_paste_burst",
+            "experimental_compact_prompt_file",
+            "experimental_realtime_start_instructions",
+            "experimental_realtime_webrtc_call_base_url",
+            "experimental_realtime_ws_backend_prompt",
+            "experimental_realtime_ws_base_url",
+            "experimental_realtime_ws_model",
+            "experimental_realtime_ws_startup_context",
+            "experimental_thread_store_endpoint",
+            "experimental_use_unified_exec_tool",
             "features",
             "file_opener",
             "forced_login_method",
             "hide_agent_reasoning",
+            "include_apps_instructions",
+            "include_collaboration_mode_instructions",
+            "include_environment_context",
+            "include_environment_context_time",
+            "include_permissions_instructions",
             "instructions",
             "log_dir",
             "mcp_oauth_callback_port",
             "mcp_oauth_callback_url",
             "mcp_oauth_credentials_store",
+            "mcp_optional_startup_grace_ms",
             "model_auto_compact_token_limit",
             "model_auto_compact_token_limit_scope",
             "model_context_window",
             "model_post_turn_compact_threshold_percent",
             "notify",
             "openai_base_url",
+            "oss_provider",
             "project_doc_fallback_filenames",
             "project_doc_max_bytes",
             "project_root_markers",
+            "responses_api_metadata",
             "review_model",
             "show_raw_agent_reasoning",
             "sqlite_home",
+            "suppress_unstable_features_warning",
+            "thread_unload_delay_secs",
+            "tool_output_token_limit",
         )
     }
     | {
@@ -2302,6 +2433,7 @@ _NATIVE_STARTUP_TYPES = (
         | dict.fromkeys(("exporter", "metrics_exporter", "trace_exporter"), _ORDINARY_OTEL_EXPORTER)
         | {"tool_result": _MANAGED_POLICY_TYPES["otel"]["tool_result"] | _IGNORE_UNKNOWN_FIELDS},
         "permissions": _ORDINARY_PERMISSIONS,
+        "plugins": _ORDINARY_PLUGINS,
         "sandbox_workspace_write": (
             _MANAGED_POLICY_TYPES["sandbox_workspace_write"] | _IGNORE_UNKNOWN_FIELDS,
             _native_struct_array(_TEXT_LIST, bool, bool, bool),
@@ -2428,15 +2560,192 @@ def _valid_native_startup_settings(layers: Sequence[dict[str, object]]) -> bool:
 
 
 def _catalog_struct(fields: dict[str, _PolicyShape]) -> _PolicyShape:
-    # The catalog's nested JSON structs accept named fields or a positional sequence.
-    return (
-        _required_policy_fields(fields | _IGNORE_UNKNOWN_FIELDS, *fields),
-        _native_struct_array(*fields.values(), minimum_fields=len(fields)),
+    return _native_struct(fields, required=tuple(fields), minimum_fields=len(fields))
+
+
+def _catalog_messages(
+    *text_fields: str, minimum_fields: int = 0, **fields: _PolicyShape
+) -> _PolicyShape:
+    # Serde treats missing optionals differently in named and positional records.
+    return _native_struct(
+        {
+            name: (shape, type(None))
+            for name, shape in (dict.fromkeys(text_fields, str) | fields).items()
+        },
+        minimum_fields=minimum_fields,
     )
 
 
 _catalog_enum = partial(_native_enum, empty_fields=_JSON_UNIT_FIELDS)
 _CATALOG_REASONING_EFFORT = _NATIVE_PROFILE_STARTUP_TYPES["model_reasoning_effort"]
+_CATALOG_APPROVAL_MESSAGES = _catalog_messages(
+    "on_request",
+    "on_request_auto_review",
+    "never",
+    "unless_trusted",
+    "request_permissions",
+    "auto_review_suffix",
+    granular=_catalog_messages("intro", "prompted_categories", "rejected_categories"),
+    minimum_fields=4,
+)
+
+
+def _valid_catalog_approval_messages(value: object) -> bool:
+    if isinstance(value, dict) and "request_permissions_tool" in value:
+        if "request_permissions" in value:
+            return False
+        value = value | {"request_permissions": value["request_permissions_tool"]}
+    return _matches_policy_shape(value, _CATALOG_APPROVAL_MESSAGES)
+
+
+_CATALOG_TOOL_MESSAGE = _catalog_messages("description", "parameters")
+_CATALOG_TOKEN_BUDGET_FIELDS = {
+    "reminder_threshold_tokens": _I64,
+    "reminder_message_template": str,
+    "guidance_message": str,
+    "auto_compact_fallback_prompt": str,
+    "auto_compact_fallback_buffer_tokens": _I64,
+}
+_CATALOG_MESSAGE_FIELDS = {
+    "apps": _catalog_messages("usage_instructions"),
+    "plugins": _catalog_messages(
+        generic=_catalog_messages("intro", "usage_instructions"),
+        selected=_catalog_messages(
+            "intro", "search_tools", "skill_namespace", "apps", "mcp_servers", "closing", "omitted"
+        ),
+        recommendations=_catalog_messages("intro"),
+    ),
+    "content_filter_guidance": str,
+    "persistent_instructions": str,
+    "tools": _catalog_messages(
+        history=_catalog_messages(
+            "namespace_description",
+            **dict.fromkeys(
+                ("list_windows", "list_items", "read_item", "search_contents"),
+                _CATALOG_TOOL_MESSAGE,
+            ),
+        ),
+        notes=_catalog_messages(
+            "namespace_description",
+            **dict.fromkeys(
+                (
+                    "list_files_by_prefix",
+                    "read_file",
+                    "search_contents",
+                    "append_to_file",
+                    "write_file",
+                ),
+                _CATALOG_TOOL_MESSAGE,
+            ),
+        ),
+        context_management=_catalog_messages(
+            new_context=_CATALOG_TOOL_MESSAGE, get_context_remaining=_CATALOG_TOOL_MESSAGE
+        ),
+        incremental_tools=_catalog_messages(
+            "tool_update_hint",
+            "removed_tools_header",
+            "removed_namespaces_header",
+            "namespace_instructions_prefix",
+            "namespace_instructions_cleared",
+            "exec_tools_update_hint",
+            "exec_tools_removed_definitions_header",
+        ),
+        functions_namespace_functions_description_prefixes=_TEXT_MAP,
+        indirect_description_prefixes=_catalog_messages(
+            namespaces=_TEXT_MAP, mcp_servers=_TEXT_MAP
+        ),
+        send_user_message_async=_CATALOG_TOOL_MESSAGE,
+        multi_agent=_catalog_messages(
+            **dict.fromkeys(
+                (
+                    "spawn_agent",
+                    "send_message",
+                    "followup_task",
+                    "wait_agent",
+                    "interrupt_agent",
+                    "list_agents",
+                    "create_channel",
+                    "get_channels",
+                    "list_threads",
+                    "search_posts",
+                    "read_thread",
+                    "read_post",
+                    "subscribe",
+                    "unsubscribe",
+                    "post",
+                ),
+                _CATALOG_TOOL_MESSAGE,
+            )
+        ),
+        code_mode=_catalog_messages(
+            exec=_CATALOG_TOOL_MESSAGE,
+            wait=_CATALOG_TOOL_MESSAGE,
+            deferred_nested_tools_guidance=str,
+            mcp_typescript_preamble=str,
+        ),
+        mcp_resources=_catalog_messages(
+            list_mcp_resources=_CATALOG_TOOL_MESSAGE,
+            list_mcp_resource_templates=_CATALOG_TOOL_MESSAGE,
+            read_mcp_resource=_CATALOG_TOOL_MESSAGE,
+        ),
+    ),
+    "instructions_template": str,
+    "approvals": _valid_catalog_approval_messages,
+    "collaboration_modes": _catalog_messages("default", "plan", minimum_fields=2),
+    "auto_review": _catalog_messages(
+        "policy",
+        "policy_template",
+        "node_repl_policy",
+        "rejection_instructions",
+        "timeout_instructions",
+        minimum_fields=5,
+    ),
+    "permissions": _catalog_messages(
+        "danger_full_access",
+        "workspace_write",
+        "read_only",
+        "approved_prefixes",
+        "approved_command_prefix_saved",
+        "writable_root",
+        "writable_roots",
+        "omitted_paths",
+        "denied_reads",
+        minimum_fields=3,
+    ),
+    "multi_agent": _catalog_messages(
+        role=_catalog_messages("root", "subagent", minimum_fields=2),
+        mode=_catalog_messages("explicit", "proactive", "hint_text", minimum_fields=3),
+        minimum_fields=2,
+    ),
+    "token_budget": _native_struct(
+        {"enabled": bool, "use_history_notes_extension": bool} | _CATALOG_TOKEN_BUDGET_FIELDS,
+        required=tuple(_CATALOG_TOKEN_BUDGET_FIELDS),
+        minimum_fields=7,
+    ),
+    "guardian_v2": _catalog_messages(
+        async_classifier_mode=_catalog_enum({"snapshot", "conversation"}),
+        async_classifier_conversation_token_limit=_U64,
+        classifier_instructions=str,
+        review_threshold_basis_points=_policy_int_range(0, 65535),
+        max_tool_call_lag=_U64,
+        reasoning_effort=_CATALOG_REASONING_EFFORT,
+        transcript=_catalog_messages(
+            sources=_TEXT_LIST,
+            include_images=bool,
+            max_message_entry_tokens=_U64,
+            max_tool_entry_tokens=_U64,
+            max_message_transcript_tokens=_U64,
+            max_tool_transcript_tokens=_U64,
+            max_recent_non_user_entries=_U64,
+        ),
+        max_action_tokens=_U64,
+        max_classifier_instruction_tokens=_U64,
+        reuse_parent_compaction=bool,
+        max_parent_compaction_tokens=_U64,
+    ),
+    "confirmation_policies": _catalog_messages("browser_use", "computer_use"),
+}
+_CATALOG_TEMPLATE_POSITION = tuple(_CATALOG_MESSAGE_FIELDS).index("instructions_template")
 _CATALOG_REQUIRED_MODEL_FIELDS = {
     "slug": str,
     "display_name": str,
@@ -2495,7 +2804,7 @@ _CATALOG_MODEL = _required_policy_fields(
         "input_modalities": [_catalog_enum({"text", "image", "audio"})],
         "max_context_window": (_I64, type(None)),
         "model_messages": (
-            {"instructions_template": (str, type(None))} | _IGNORE_UNKNOWN_FIELDS,
+            _catalog_messages(**_CATALOG_MESSAGE_FIELDS, minimum_fields=11),
             type(None),
         ),
         "multi_agent_reasoning_effort": (_CATALOG_REASONING_EFFORT, type(None)),
@@ -2507,64 +2816,102 @@ _CATALOG_MODEL = _required_policy_fields(
 )
 
 
+def _valid_catalog_model(model: object) -> bool:
+    if not isinstance(model, dict) or not _CATALOG_MODEL(model):
+        return False
+    if isinstance(model.get("base_instructions"), str):
+        return True
+    messages = model.get("model_messages")
+    if isinstance(messages, dict):
+        return isinstance(messages.get("instructions_template"), str)
+    return isinstance(messages, list) and isinstance(messages[_CATALOG_TEMPLATE_POSITION], str)
+
+
 def _valid_model_catalog(data: bytes) -> bool:
-    models = parse_json_object(data).value.get("models")
-    return (
-        isinstance(models, list)
-        and bool(models)
-        and all(
-            _CATALOG_MODEL(model)
-            and (
-                isinstance(model.get("base_instructions"), str)
-                or (
-                    isinstance(messages := model.get("model_messages"), dict)
-                    and isinstance(messages.get("instructions_template"), str)
-                )
-            )
-            for model in models
-        )
-    )
+    catalog = _Parser(data.decode("utf-8")).parse().value
+    if isinstance(catalog, dict):
+        models = catalog.get("models")
+    elif isinstance(catalog, list) and len(catalog) == 1:
+        models = catalog[0]
+    else:
+        return False
+    return isinstance(models, list) and bool(models) and all(map(_valid_catalog_model, models))
+
+
+def _nonempty_startup_text(data: bytes) -> bool:
+    return bool(data.decode("utf-8").strip(RUST_TRIM_CHARS))
 
 
 _NATIVE_STARTUP_FILES = {
     "model_catalog_json": _valid_model_catalog,
-    "model_instructions_file": lambda data: bool(data.decode("utf-8").strip(RUST_TRIM_CHARS)),
+    "model_instructions_file": _nonempty_startup_text,
+    "experimental_compact_prompt_file": _nonempty_startup_text,
 }
 
 
 def _valid_native_startup_files(
-    layers: Sequence[tuple[Mapping[str, object], Path]],
+    layers: Sequence[tuple[Mapping[str, object], Path, Path | None]],
     env: Mapping[str, str],
     denied_roots: Sequence[str],
 ) -> bool:
-    # Only the effective references are read. Relative paths retain their layer's directory.
+    # Only the effective references are read. Each keeps its declaring layer's base and root.
     references = {
-        key: (layer[key], directory)
-        for layer, directory in layers
+        key: (layer[key], directory, root)
+        for layer, directory, root in layers
         for key in _NATIVE_STARTUP_FILES.keys() & layer.keys()
     }
+    if not references:
+        return True
     try:
-        for key, (value, directory) in references.items():
-            if not isinstance(value, str) or not value:
+        denied_paths = {
+            Path(path)
+            for root in denied_roots
+            for path in (os.path.abspath(root), os.path.realpath(root))
+        }
+        for key, (value, directory, root) in references.items():
+            if root is None or not isinstance(value, str) or not value or value == "~":
                 return False
             reject_path_interpolation(value)
-            if value == "~" or value.startswith("~/"):
-                directory = Path(env.get("HOME") or os.path.expanduser("~"))
-                value = value[1:].lstrip("/")
-            path = directory / value
-            if not path.is_absolute() or not path.name:
-                return False
-            reject_protected_path(path)
-            if path_uses_denied_instance_root((path,), denied_roots):
-                return False
-            with _directory_fd(path.parent) as dir_fd:
-                mode = stat.S_IMODE(
-                    os.stat(path.name, dir_fd=dir_fd, follow_symlinks=False).st_mode
-                )
-                if mode & 0o022 or not mode & 0o444:
+            if value.startswith("~/"):
+                home = env.get("HOME", "")
+                if not os.path.isabs(home):
                     return False
-                data, _ = safe_read_bytes_at(dir_fd, path.name, required_mode=mode)
-            if not _NATIVE_STARTUP_FILES[key](data):
+                value = os.path.join(home, value[2:].lstrip("/"))
+            path = Path(os.path.normpath(directory / value))
+            if not path.is_relative_to(root) or path == root:
+                return False
+            relative = path.relative_to(root)
+            reject_protected_path(root, relative.as_posix())
+            if any(path.is_relative_to(denied) for denied in denied_paths):
+                return False
+            with _directory_fd(root, relative.parts[:-1]) as dir_fd:
+                info = os.stat(relative.name, dir_fd=dir_fd, follow_symlinks=False)
+            mode = stat.S_IMODE(info.st_mode)
+            root_mode = 0o700 if mode & stat.S_IWGRP else None
+            system_owned = (
+                root_mode is None and root == Path(_SYSTEM_POLICY_DIR) and info.st_uid == 0
+            )
+            read_mask = 0o444 if system_owned else stat.S_IRUSR
+            if mode & stat.S_IWOTH or not mode & read_mask:
+                return False
+            if root_mode is not None and directory != root and path.is_relative_to(directory):
+                # A project's independently admitted .codex directory may itself be private.
+                with _directory_fd(directory) as dir_fd:
+                    directory_info = os.fstat(dir_fd)
+                if (
+                    directory_info.st_uid == os.geteuid()
+                    and stat.S_IMODE(directory_info.st_mode) == root_mode
+                ):
+                    root = directory
+                    relative = path.relative_to(root)
+            data, opened_info = safe_read_bytes(
+                root,
+                relative.as_posix(),
+                require_owner=not system_owned,
+                required_mode=mode,
+                require_root_mode=root_mode,
+            )
+            if info.st_uid != opened_info.st_uid or not _NATIVE_STARTUP_FILES[key](data):
                 return False
     except (
         ConflictOrDeniedError,
@@ -2760,12 +3107,30 @@ def _observe_binary(
     return "available", version, ()
 
 
-def _split_option(arg: str) -> tuple[str, str | None]:
-    if arg[:2] in _SHORT_VALUE_OPTIONS:
+def _split_option(arg: str, *, exec_scope: bool) -> tuple[str, str | None]:
+    short = _SHORT_VALUE_OPTIONS.get(arg[:2])
+    if short is not None:
         tail = arg[2:]
-        return _SHORT_VALUE_OPTIONS[arg[:2]], tail.removeprefix("=") if tail else None
+        return short, tail.removeprefix("=") if tail else None
     name, equals, value = arg.partition("=")
-    return ("--cd" if name == "--cwd" else name), value if equals else None
+    if exec_scope:
+        name = {"-h": "--help", "-V": "--version"}.get(name, name)
+    elif name == "--cwd":
+        name = "--cd"
+    name = {
+        "--experimental-json": "--json",
+        "--not-so-yolo": "--approve-for-me",
+        "--yolo": "--dangerously-bypass-approvals-and-sandbox",
+    }.get(name, name)
+    return name, value if equals else None
+
+
+def _valid_exec_option_value(option: str, value: str) -> bool:
+    if (choices := _EXEC_VALUE_CHOICES.get(option)) is not None:
+        return value in choices
+    if option == "--profile":
+        return re.fullmatch(r"[A-Za-z0-9_-]+", value) is not None
+    return bool(value) or option not in _EXEC_PATH_OPTIONS
 
 
 def _is_positional(arg: str) -> bool:
@@ -2777,7 +3142,9 @@ def _subcommand_path(positionals: list[str]) -> str | None:
         return None
     command, *nested = positionals
     if command in {"exec", "e"}:
-        return f"exec {nested[0]}" if nested and nested[0] in _EXEC_SUBCOMMANDS else "exec"
+        # Clap can recognize a subcommand after the optional exec prompt.
+        subcommand = next((item for item in nested[:2] if item in _EXEC_SUBCOMMANDS), None)
+        return f"exec {subcommand}" if subcommand else "exec"
     if command == "app-server" and nested:
         depth = 2 if nested[0] == "daemon" else 1
         return " ".join((command, *nested[:depth]))
@@ -3413,7 +3780,9 @@ def _endpoint_config_overrides(endpoints: dict[str, str]) -> list[str]:
     return overrides
 
 
-def _codex_project_roots(directory: Path, native_config: Mapping[str, object]) -> tuple[Path, Path]:
+def _codex_project_roots(
+    directory: Path, native_config: Mapping[str, object]
+) -> tuple[Path, Path, Path]:
     worktree = resolve_worktree_identity(directory)
     worktree_root = Path(worktree.worktree_root) if worktree is not None else directory
     project_root = worktree_root
@@ -3433,7 +3802,7 @@ def _codex_project_roots(directory: Path, native_config: Mapping[str, object]) -
     repo_root = worktree_root
     if worktree is not None and worktree.is_linked_worktree and worktree.reverse_gitdir_valid:
         repo_root = Path(worktree.common_dir_realpath).parent
-    return project_root, repo_root
+    return project_root, repo_root, worktree_root
 
 
 def _resolve_native_trust(
@@ -3456,7 +3825,7 @@ def _resolve_native_trust(
         verdict, source = _trust_at(directory)
         if verdict != "unverified":
             return verdict, source
-        project_root, repo_root = _codex_project_roots(directory, effective_config)
+        project_root, repo_root, _ = _codex_project_roots(directory, effective_config)
     except (InvalidInputError, PathError, OSError, ValueError, RecursionError):
         return "unverified", None
     verdict, source = _trust_at(project_root)
@@ -3471,7 +3840,7 @@ def _trusted_project_codex_configs(
     *,
     denied_roots: Sequence[str] = (),
     read_configs: bool = True,
-) -> list[tuple[dict[str, object], Path, str]]:
+) -> list[tuple[dict[str, object], Path, Path, str]]:
     """Check project directories for denied roots and optionally read trusted layers."""
     projects = native_config.get("projects")
     has_trusted_project = isinstance(projects, dict) and any(
@@ -3482,7 +3851,7 @@ def _trusted_project_codex_configs(
         return []
 
     directory = Path(os.path.realpath(cwd))
-    project_root, repo_root = _codex_project_roots(directory, native_config)
+    project_root, repo_root, worktree_root = _codex_project_roots(directory, native_config)
     project_paths = [
         path
         for path in reversed((directory, *directory.parents))
@@ -3510,9 +3879,14 @@ def _trusted_project_codex_configs(
             relpath = (path.relative_to(project_root) / _PROJECT_CONFIG_PATH).as_posix()
             config = _read_optional_toml(str(project_root), relpath)
             if config:
-                configs.append(
-                    (config, (project_root / relpath).parent, redact_secret_path(relpath))
-                )
+                config_dir = (project_root / relpath).parent
+                # Configured root markers can locate layers above the verified worktree.
+                startup_root = config_dir
+                if path.is_relative_to(worktree_root):
+                    startup_root = path
+                    if root_trust == "trusted" and project_root.is_relative_to(worktree_root):
+                        startup_root = project_root
+                configs.append((config, config_dir, startup_root, redact_secret_path(relpath)))
     return configs
 
 
@@ -3579,14 +3953,14 @@ def _active_native_defaults(
 
     user_config = _merge_codex_config(config, profile_config)
     project_layers = [
-        (_normalize_native_startup_layer(layer), directory)
-        for layer, directory, _ in _trusted_project_codex_configs(
+        (_normalize_native_startup_layer(layer), directory, root)
+        for layer, directory, root, _ in _trusted_project_codex_configs(
             cwd, _merge_codex_config(user_config, managed), denied_roots=denied_roots
         )
     ]
-    merged = _merge_codex_config(user_config, *(layer for layer, _ in project_layers))
+    merged = _merge_codex_config(user_config, *(layer for layer, _, _ in project_layers))
     candidates = (merged,)
-    if any(_IGNORED_PROJECT_DEFAULTS & layer.keys() for layer, _ in project_layers):
+    if any(_IGNORED_PROJECT_DEFAULTS & layer.keys() for layer, _, _ in project_layers):
         # Prefer the route from the view Codex loads and retain the trusted project
         # declarations for authorization.
         native = user_config | {
@@ -3609,9 +3983,9 @@ def _active_native_defaults(
     # Codex type-checks merged config and resolves the provider after applying requirements.
     system_dir, home_dir = Path(_SYSTEM_POLICY_DIR), Path(codex_home)
     startup_layers = (
-        (base_layers[0], system_dir),
-        (base_layers[1], home_dir),
-        (profile_config, home_dir),
+        (base_layers[0], system_dir, system_dir),
+        (base_layers[1], home_dir, home_dir),
+        (profile_config, home_dir, home_dir),
         *(
             (
                 {
@@ -3620,17 +3994,18 @@ def _active_native_defaults(
                     if key not in _IGNORED_PROJECT_DEFAULTS
                 },
                 directory,
+                root,
             )
-            for layer, directory in project_layers
+            for layer, directory, root in project_layers
         ),
-        (overrides, Path(cwd)),
+        (overrides, Path(cwd), None),
         *(
-            (_normalize_native_startup_layer(layer), directory)
+            (_normalize_native_startup_layer(layer), directory, directory)
             for layer, directory in zip(managed_layers[:-2], (system_dir, home_dir), strict=False)
         ),
     )
     config_unverified = (
-        not _valid_native_startup_settings(tuple(layer for layer, _ in startup_layers))
+        not _valid_native_startup_settings(tuple(layer for layer, _, _ in startup_layers))
         or (
             "model_providers" in active[0]
             and not _valid_model_providers_policy(
@@ -4146,7 +4521,7 @@ class CodexAdapter(HostAdapter):
                 # Codex accepts a project model and strips the project's provider selection.
                 selection_layers.extend(
                     ({"model": layer["model"]}, label)
-                    for layer, _, label in project_configs
+                    for layer, _, _, label in project_configs
                     if "model" in layer
                 )
         provider = model = source = None
@@ -4217,19 +4592,35 @@ class CodexAdapter(HostAdapter):
                 passthrough.append(arg)
                 continue
 
-            option, attached = _split_option(arg)
+            scope = _subcommand_path(positionals)
+            exec_options = _EXEC_OPTIONS.get(scope)
+            option, attached = _split_option(arg, exec_scope=exec_options is not None)
             if option == "--full-auto":
                 raise InvalidInputError(
                     "Codex no longer accepts --full-auto", code="invalid_arguments"
                 )
-            if attached is not None and option in _UNIT_OPTIONS | {"--help", "--version"}:
-                raise InvalidInputError(f"{option} does not take a value", code="invalid_arguments")
-            if option in _SINGLETON_OPTIONS:
-                scope = _subcommand_path(positionals)
-                if option != "--strict-config" and option not in _SCOPED_SINGLETON_OPTIONS.get(
-                    scope, ()
+            if not positionals and option in _EXEC_ONLY_OPTIONS:
+                raise InvalidInputError(
+                    "invalid Codex option before a subcommand", code="invalid_arguments"
+                )
+            if exec_options is None:
+                value_options = _VALUE_OPTIONS
+                unit_options = _UNIT_OPTIONS | {"--help", "--version"}
+                singleton = option in _SINGLETON_OPTIONS
+                if option != "--strict-config" and (
+                    scope not in {"resume", "fork"} or option not in _INTERACTIVE_SINGLETON_OPTIONS
                 ):
                     scope = None
+            else:
+                value_options, unit_options = exec_options
+                if option not in value_options and option not in unit_options:
+                    raise InvalidInputError(
+                        "invalid option for Codex exec", code="invalid_arguments"
+                    )
+                singleton = option not in _REPEATABLE_OPTIONS
+            if attached is not None and option in unit_options:
+                raise InvalidInputError(f"{option} does not take a value", code="invalid_arguments")
+            if singleton:
                 scopes = singleton_scopes.setdefault(option, set())
                 # A repeated option still conflicts if the subcommand has no declaration.
                 if scope in scopes or (scope is None and scopes):
@@ -4238,7 +4629,10 @@ class CodexAdapter(HostAdapter):
                     )
                 scopes.add(scope)
             seen_options.add(option)
-            if option not in _VALUE_OPTIONS:
+            if exec_options is not None and option in {"--help", "--version"}:
+                passthrough.extend(host_args[start:])
+                break
+            if option not in value_options:
                 passthrough.append(arg)
                 continue
 
@@ -4247,10 +4641,14 @@ class CodexAdapter(HostAdapter):
                 value = host_args[index]
                 index += 1
             if value is None:
+                if exec_options is not None:
+                    raise InvalidInputError(f"{option} requires a value", code="invalid_arguments")
                 if option in _BLOCKED_VALUE_OPTIONS:
                     passthrough.append(arg)
                     continue
                 raise InvalidInputError(f"{option} requires a value", code="invalid_codex_args")
+            if exec_options is not None and not _valid_exec_option_value(option, value):
+                raise InvalidInputError(f"{option} has an invalid value", code="invalid_arguments")
 
             if option == "--config":
                 key, equals, config_value = value.partition("=")
@@ -4281,11 +4679,20 @@ class CodexAdapter(HostAdapter):
             elif option in _MANAGED_VALUE_OPTIONS:
                 selections[option] = value
                 continue
-            elif option == "--image" and attached is None:
+            elif (
+                option == "--image"
+                and attached is None
+                and (exec_options is None or scope == "exec")
+            ):
                 # Prevent stripped options from changing which tokens Codex consumes as images.
                 while index < len(host_args) and _is_positional(host_args[index]):
                     index += 1
-                passthrough.extend(f"{arg}={image}" for image in host_args[start + 1 : index])
+                images = host_args[start + 1 : index]
+                if exec_options is not None and "" in images:
+                    raise InvalidInputError(
+                        "--image has an invalid value", code="invalid_arguments"
+                    )
+                passthrough.extend(f"{arg}={image}" for image in images)
                 continue
             passthrough.extend(host_args[start:index])
 
@@ -4302,6 +4709,12 @@ class CodexAdapter(HostAdapter):
                 raise InvalidInputError("cwd must be an existing directory", code="invalid_cwd")
 
         subcommand = _subcommand_path(positionals)
+        if (
+            subcommand == "exec review"
+            and "--title" in seen_options
+            and not seen_options & {"--commit", "--help"}
+        ):
+            raise InvalidInputError("--title requires --commit", code="invalid_arguments")
         if seen_options & _UNVERIFIED_BACKEND_OPTIONS or subcommand == "":
             kind = "fail_closed_unverified"
         elif is_probe:
