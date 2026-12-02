@@ -73,6 +73,7 @@ _DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 _SYSTEM_POLICY_DIR = "/etc/codex"
 _SYSTEM_CONFIG_SOURCE = "/etc/codex/config.toml"
 _MANAGED_POLICY_FILES = ("managed_config.toml", "requirements.toml")
+_NATIVE_SELECTION_KEYS = ("model_provider", "model")
 _MANAGED_FIELDS = (
     ManagedFieldSpec("/model_provider", JsonValueType.STRING),
     ManagedFieldSpec("/model", JsonValueType.STRING),
@@ -172,6 +173,13 @@ def _read_base_codex_config(codex_home: str) -> tuple[dict[str, object], dict[st
     system_config = _read_optional_toml(_SYSTEM_POLICY_DIR, _CONFIG_PATH)
     user_config = _read_optional_toml(codex_home, _CONFIG_PATH)
     return system_config, user_config
+
+
+def _has_invalid_native_selection(config: Mapping[str, object]) -> bool:
+    return any(
+        (value := config.get(key)) is not None and not isinstance(value, str)
+        for key in _NATIVE_SELECTION_KEYS
+    )
 
 
 def _effective_native_provider_id(config: dict[str, object]) -> str:
@@ -2079,12 +2087,25 @@ def _locked_endpoint_override(
 ) -> str | None:
     providers = config.get("model_providers")
     route = providers.get(provider.id) if isinstance(providers, dict) else None
-    endpoints = []
+    builtin_openai = provider.id == _DEFAULT_NATIVE_PROVIDER
+    catalog_endpoints = ()
+    if builtin_openai and isinstance(providers, dict) and provider.id in providers:
+        if not isinstance(route, dict) or not _matches_policy_shape(
+            route, {"model_catalog_url": _valid_openai_catalog_url}
+        ):
+            raise InvalidInputError(
+                "native Codex config redefines the built-in OpenAI provider",
+                code="endpoint_lock_violation",
+            )
+        if "model_catalog_url" in route:
+            catalog_endpoints = (route["model_catalog_url"],)
+
+    api_endpoints = []
     if isinstance(route, dict) and "base_url" in route:
-        endpoints.append(route["base_url"])
-    if provider.id == _DEFAULT_NATIVE_PROVIDER and "openai_base_url" in config:
-        endpoints.append(config["openai_base_url"])
-    for endpoint in endpoints:
+        api_endpoints.append(route["base_url"])
+    if builtin_openai and "openai_base_url" in config:
+        api_endpoints.append(config["openai_base_url"])
+    for endpoint in (*api_endpoints, *catalog_endpoints):
         try:
             if isinstance(endpoint, str) and normalize_origin(endpoint) in provider.allowed_origins:
                 continue
@@ -2096,27 +2117,23 @@ def _locked_endpoint_override(
         )
 
     if (
-        provider.id == _DEFAULT_NATIVE_PROVIDER
-        and isinstance(providers, dict)
-        and provider.id in providers
-    ):
-        raise InvalidInputError(
-            "native Codex config redefines the built-in OpenAI provider",
-            code="endpoint_lock_violation",
+        not builtin_openai
+        and not api_endpoints
+        and any(
+            isinstance(definitions := layer.get("model_providers"), dict)
+            and provider.id in definitions
+            for layer in managed_layers[-2:]
         )
-    if not endpoints and any(
-        isinstance(definitions := layer.get("model_providers"), dict) and provider.id in definitions
-        for layer in managed_layers[-2:]
     ):
-        # A requirements provider definition replaces even the projected endpoint override.
+        # A custom requirements provider replaces even the projected API endpoint override.
         raise InvalidInputError(
             "cannot establish verified managed Codex endpoint origin",
             code="endpoint_lock_violation",
         )
-    if provider.base_url is None and endpoints:
+    if provider.base_url is None and api_endpoints:
         return None
     base_url = provider.base_url
-    if base_url is None and provider.id == _DEFAULT_NATIVE_PROVIDER:
+    if base_url is None and builtin_openai:
         base_url = _DEFAULT_OPENAI_BASE_URL
     try:
         if base_url is not None and normalize_origin(base_url) in provider.allowed_origins:
@@ -2613,26 +2630,45 @@ def _resolve_native_trust(
 
 
 def _trusted_project_codex_configs(
-    cwd: str, native_config: dict[str, object]
+    cwd: str,
+    native_config: dict[str, object],
+    *,
+    denied_roots: Sequence[str] = (),
+    read_configs: bool = True,
 ) -> list[tuple[dict[str, object], str]]:
-    """Return trusted project layers and their relative sources in overlay order."""
+    """Check project directories for denied roots and optionally read trusted layers."""
     projects = native_config.get("projects")
-    if not isinstance(projects, dict) or not any(
+    has_trusted_project = isinstance(projects, dict) and any(
         isinstance(project, dict) and project.get("trust_level") == "trusted"
         for project in projects.values()
-    ):
+    )
+    if not denied_roots and not has_trusted_project:
         return []
 
     directory = Path(os.path.realpath(cwd))
     project_root, repo_root = _codex_project_roots(directory, native_config)
+    project_paths = [
+        path
+        for path in reversed((directory, *directory.parents))
+        if path.is_relative_to(project_root)
+    ]
+    if denied_roots and any(
+        path_uses_denied_instance_root((path / ".codex",), denied_roots, check_overlap=True)
+        for path in project_paths
+    ):
+        raise ConflictOrDeniedError(
+            "native project layer overlaps an unauthorized private instance",
+            code="private_instance_denied",
+        )
+    if not has_trusted_project or not read_configs:
+        return []
+
     root_trust = _native_trust_verdict(projects, project_root)
     if root_trust == "unverified":
         root_trust = _native_trust_verdict(projects, repo_root)
 
     configs = []
-    for path in reversed((directory, *directory.parents)):
-        if not path.is_relative_to(project_root):
-            continue
+    for path in project_paths:
         trust = _native_trust_verdict(projects, path)
         if trust == "trusted" or (trust == "unverified" and root_trust == "trusted"):
             relpath = (path.relative_to(project_root) / _PROJECT_CONFIG_PATH).as_posix()
@@ -2682,8 +2718,11 @@ def _active_native_defaults(
     managed_layers: tuple[dict[str, object], ...] = (),
     *,
     overrides: dict[str, object] | None = None,
+    denied_roots: Sequence[str] = (),
 ) -> tuple[tuple[dict[str, object], ...], bool]:
-    managed = _merge_codex_config({}, *managed_layers)
+    """Return native default views and whether the primary config is unverifiable."""
+    legacy_managed = _merge_codex_config({}, *managed_layers[:-2])
+    managed = _merge_codex_config(legacy_managed, *managed_layers[-2:])
     profile = (
         native_profile
         if native_profile is not None
@@ -2700,7 +2739,7 @@ def _active_native_defaults(
     layers = [
         layer
         for layer, _ in _trusted_project_codex_configs(
-            cwd, _merge_codex_config(user_config, managed)
+            cwd, _merge_codex_config(user_config, managed), denied_roots=denied_roots
         )
     ]
     merged = _merge_codex_config(user_config, *layers)
@@ -2713,18 +2752,21 @@ def _active_native_defaults(
         }
         candidates = (native, merged)
 
+    overrides = overrides or {}
     active = []
     for candidate in candidates:
         profiles = candidate.get("profiles")
         legacy = profiles.get(profile) if isinstance(profiles, dict) else None
         if isinstance(legacy, dict):
             candidate = _merge_codex_config(candidate, legacy)
-        active.append(_merge_managed_policy(candidate | (overrides or {}), managed_layers))
-    # Detect the persisted selector before applying legacy settings for authorization.
-    legacy_selector = "profile" in user_config or any(
-        "profile" in layer for layer in managed_layers[:-2]
+        active.append(_merge_managed_policy(candidate | overrides, managed_layers))
+    # Codex type-checks selection after merging config and before applying requirements.
+    config_unverified = (
+        "profile" in user_config
+        or "profile" in legacy_managed
+        or _has_invalid_native_selection(candidates[0] | overrides | legacy_managed)
     )
-    return tuple(active), legacy_selector
+    return tuple(active), config_unverified
 
 
 def _forwarded_profile_overlay(
@@ -2805,6 +2847,8 @@ def _check_native_defaults(
     resolution: EffectiveResolution,
     native_profile: str | None,
     managed_layers: tuple[dict[str, object], ...],
+    *,
+    denied_roots: Sequence[str] = (),
 ) -> tuple[dict[str, object], tuple[ProviderRoute, ...]]:
     overrides = _native_default_overrides(resolution)
     candidates, _ = _active_native_defaults(
@@ -2814,6 +2858,7 @@ def _check_native_defaults(
         native_profile,
         managed_layers,
         overrides=overrides,
+        denied_roots=denied_roots,
     )
     if loaded_config is None:
         return candidates[0], ()
@@ -2982,17 +3027,29 @@ class CodexAdapter(HostAdapter):
             compat.native_profile if isinstance(compat, CodexModelNativeCompat) else None
         )
         overrides = _native_default_overrides(resolution)
+        instances = loaded_config.instances.values() if loaded_config is not None else ()
+        denied_roots = denied_private_instance_roots(
+            instances, authorized_instance=resolution.instance
+        )
         views = []
         try:
             for layers in policy_views:
-                candidates, legacy_selector = _active_native_defaults(
-                    codex_home, cwd, config, native_profile, layers, overrides=overrides
+                candidates, config_unverified = _active_native_defaults(
+                    codex_home,
+                    cwd,
+                    config,
+                    native_profile,
+                    layers,
+                    overrides=overrides,
+                    denied_roots=denied_roots,
                 )
                 views.append((candidates, layers))
+        except ConflictOrDeniedError as exc:
+            return NativeReadiness(blockers=(exc.code,))
         except (PathError, ValueError, RecursionError, OSError):
             return NativeReadiness(blockers=("native_config_unverified",))
         # The last policy view contains the layers loaded by the pinned native host.
-        blockers = {"native_config_unverified"} if legacy_selector else set()
+        blockers = {"native_config_unverified"} if config_unverified else set()
         if loaded_config is None:
             return NativeReadiness(blockers=tuple(sorted(blockers)))
 
@@ -3059,13 +3116,22 @@ class CodexAdapter(HostAdapter):
             )
         except ConflictOrDeniedError as exc:
             # The Codex installation and policy files can also live under the denied root.
-            return NativeObservation(host_binary_status="unverified", blockers=(exc.code,))
+            return NativeObservation(
+                host_binary_status="unverified",
+                observed_target_unreadable=True,
+                blockers=(exc.code,),
+            )
+        instances = loaded_config.instances.values() if loaded_config is not None else ()
+        denied_roots = denied_private_instance_roots(
+            instances, authorized_instance=authorized_instance
+        )
         machine_config = loaded_config.machine_config if loaded_config else None
         binary_status, binary_version, binary_blockers = _observe_binary(
             cwd, env, machine_config, authorized_instance=authorized_instance
         )
         user_config: dict[str, object] = {}
         target_info = None
+        target_unreadable = False
         status = self.capability().config_observe_state
         blockers: tuple[str, ...] = ()
         try:
@@ -3073,9 +3139,11 @@ class CodexAdapter(HostAdapter):
         except FileNotFoundError:
             pass
         except (PathError, OSError):
+            target_unreadable = True
             status = CapabilityState.FAILED
             blockers = (f"{_CONFIG_SOURCE} could not be read safely",)
         except (ValueError, RecursionError):
+            target_unreadable = True
             status = CapabilityState.FAILED
             blockers = (f"{_CONFIG_SOURCE} could not be parsed as TOML",)
 
@@ -3096,26 +3164,42 @@ class CodexAdapter(HostAdapter):
             trust_verdict, trust_source = _resolve_native_trust(cwd, trust_layers)
             try:
                 trust_config = _merge_codex_config({}, *(layer for layer, _ in trust_layers))
-                project_configs = _trusted_project_codex_configs(cwd, trust_config)
+                project_configs = _trusted_project_codex_configs(
+                    cwd, trust_config, denied_roots=denied_roots
+                )
+            except ConflictOrDeniedError as exc:
+                status = CapabilityState.FAILED
+                blockers += (exc.code,)
             except (InvalidInputError, PathError, ValueError, RecursionError, OSError):
                 status = CapabilityState.FAILED
                 blockers = (f"{_PROJECT_CONFIG_PATH} could not be verified safely",)
             else:
                 # Codex accepts a project model and strips the project's provider selection.
                 selection_layers.extend(
-                    ({"model": layer.get("model")}, label) for layer, label in project_configs
+                    ({"model": layer["model"]}, label)
+                    for layer, label in project_configs
+                    if "model" in layer
                 )
         provider = model = source = None
         if not blockers:
-            if policy_status == "unverified" or selection_shadowed:
+            selection = {}
+            selection_source = None
+            for layer, label in (*selection_layers, *managed_configs):
+                for key in _NATIVE_SELECTION_KEYS:
+                    if key in layer:
+                        selection[key] = layer[key]
+                        selection_source = label
+            if policy_status == "unverified":
+                status = CapabilityState.UNVERIFIED
+            elif _has_invalid_native_selection(selection):
+                status = CapabilityState.FAILED
+                blockers += ("native_config_unverified",)
+            elif selection_shadowed:
                 status = CapabilityState.UNVERIFIED
             else:
-                for layer, label in selection_layers:
-                    layer_provider = _sanitize_native_label(layer.get("model_provider"))
-                    if layer_provider is not None:
-                        provider, source = layer_provider, label
-                    if (layer_model := _sanitize_native_label(layer.get("model"))) is not None:
-                        model, source = layer_model, label
+                provider = _sanitize_native_label(selection.get("model_provider"))
+                model = _sanitize_native_label(selection.get("model"))
+                source = selection_source
         return NativeObservation(
             provider=provider,
             model=model,
@@ -3136,6 +3220,7 @@ class CodexAdapter(HostAdapter):
             observed_target_relpath=_CONFIG_PATH if target_info is not None else None,
             observed_target_dev=target_info.st_dev if target_info is not None else None,
             observed_target_ino=target_info.st_ino if target_info is not None else None,
+            observed_target_unreadable=target_unreadable,
             blockers=(*blockers, *binary_blockers),
         )
 
@@ -3319,12 +3404,23 @@ class CodexAdapter(HostAdapter):
                     codex_home, parsed_args.effective_cwd, loaded_config, env, resolution
                 )
             )
+            instances = loaded_config.instances.values() if loaded_config is not None else ()
+            denied_roots = denied_private_instance_roots(instances, authorized_instance=instance)
+            if denied_roots:
+                _trusted_project_codex_configs(
+                    parsed_args.effective_cwd,
+                    _merge_codex_config({}, *(cfg for cfg, _, _ in native_defaults)),
+                    denied_roots=denied_roots,
+                    read_configs=False,
+                )
             extra_scrub_vars = _non_public_env_vars(loaded_config)
         else:
             codex_home = _codex_home_override(env, loaded_config, instance)
             native_home = self.native_config_root(
                 parsed_args.effective_cwd, env, loaded_config, authorized_instance=instance
             )
+            instances = loaded_config.instances.values() if loaded_config is not None else ()
+            denied_roots = denied_private_instance_roots(instances, authorized_instance=instance)
 
             endpoint_locked = provider is not None and bool(provider.allowed_origins)
             if not endpoint_locked:
@@ -3346,21 +3442,35 @@ class CodexAdapter(HostAdapter):
                 check_defaults = check_defaults or (
                     loaded_config is not None and (bool(system_config) or any(managed_layers))
                 )
-                if check_defaults or endpoint_locked:
-                    if any(
-                        _config_root(key)
-                        in {"profile", "profiles", "projects", "project_root_markers"}
-                        for key in parsed_args.cli_config_overrides
-                    ):
-                        raise ConflictOrDeniedError(
-                            "caller Codex config override changes native default discovery",
-                            code="native_default_denied",
-                        )
+                verify_defaults = check_defaults or endpoint_locked
+                if (verify_defaults or denied_roots) and any(
+                    _config_root(key) in {"profile", "profiles", "projects", "project_root_markers"}
+                    for key in parsed_args.cli_config_overrides
+                ):
+                    raise ConflictOrDeniedError(
+                        "caller Codex config override changes native default discovery",
+                        code="native_default_denied",
+                    )
+                if verify_defaults:
                     for layers in _managed_policy_views(managed_layers):
                         native_config, matched = _check_native_defaults(
-                            native_home, config, loaded_config, resolution, native_profile, layers
+                            native_home,
+                            config,
+                            loaded_config,
+                            resolution,
+                            native_profile,
+                            layers,
+                            denied_roots=denied_roots,
                         )
                         native_defaults.append((native_config, matched, layers))
+                elif denied_roots:
+                    # Codex still opens project .codex layers with an explicitly projected model.
+                    _trusted_project_codex_configs(
+                        parsed_args.effective_cwd,
+                        _merge_codex_config(config, *managed_layers),
+                        denied_roots=denied_roots,
+                        read_configs=False,
+                    )
             except (PathError, ValueError, RecursionError, OSError):
                 if endpoint_locked and not check_defaults:
                     raise InvalidInputError(

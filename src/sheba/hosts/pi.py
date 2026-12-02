@@ -1056,7 +1056,7 @@ def _normalize_azure_base_url(value: str) -> str:
     # WHATWG treats backslashes as separators in HTTP(S) authority and path.
     parsed = urlsplit(authority_path.replace("\\", "/"))
     origin = normalize_origin(f"{parsed.scheme}://{parsed.netloc}")
-    hostname = (parsed.hostname or "").lower()
+    hostname = urlsplit(origin).hostname or ""
     path = _canonicalize_whatwg_path(parsed.path).rstrip("/")
     if hostname.endswith(_AZURE_HOST_SUFFIXES) and path in _AZURE_DEFAULT_PATHS:
         return f"{origin}/openai/v1{hash_marker}{fragment}"
@@ -3775,7 +3775,9 @@ class PiAdapter(HostAdapter):
             check_overlap=True,
         ):
             return NativeObservation(
-                host_binary_status="unverified", blockers=("private_instance_denied",)
+                host_binary_status="unverified",
+                observed_target_unreadable=True,
+                blockers=("private_instance_denied",),
             )
         binary_status, version, binary_blockers = _observe_binary(
             cwd, env, machine, authorized_instance=authorized_instance
@@ -3797,33 +3799,37 @@ class PiAdapter(HostAdapter):
         trust_verdict, trust_source = _observe_trust(
             cwd, agent_dir, home=home, for_diagnostics=True
         )
-        blockers: list[str] = []
+        target_blockers: list[str] = []
+        selection_blockers: list[str] = []
 
-        def read_settings(root: str, path: str) -> tuple[dict[str, object], os.stat_result | None]:
+        def read_settings(
+            root: str, path: str, blockers: list[str]
+        ) -> tuple[dict[str, object], os.stat_result | None]:
             try:
                 return _read_json_object(root, path)
             except FileNotFoundError:
                 pass
-            except PathError:
+            except (PathError, OSError):
                 blockers.append("Pi settings cannot be read safely")
             except (ValueError, RecursionError):
                 blockers.append("Invalid Pi settings JSON")
             return {}, None
 
-        target_data, target_info = read_settings(worktree_root, _PROJECT_SETTINGS)
+        target_data, target_info = read_settings(worktree_root, _PROJECT_SETTINGS, target_blockers)
+        target_unreadable = bool(target_blockers)
         fields = {
             field.pointer: target_data[field.pointer[1:]]
             for field in _MANAGED_FIELDS
             if field.pointer[1:] in target_data
         }
-        agent_data, _ = read_settings(agent_dir, "settings.json")
+        agent_data, _ = read_settings(agent_dir, "settings.json", selection_blockers)
         cwd_data = {}
         if trust_verdict != "untrusted":
-            cwd_data = (
-                target_data
-                if os.path.realpath(cwd) == os.path.realpath(worktree_root)
-                else read_settings(cwd, _PROJECT_SETTINGS)[0]
-            )
+            if os.path.realpath(cwd) == os.path.realpath(worktree_root):
+                cwd_data = target_data
+                selection_blockers.extend(target_blockers)
+            else:
+                cwd_data, _ = read_settings(cwd, _PROJECT_SETTINGS, selection_blockers)
 
         agent_provider = _sanitize_native_label(agent_data.get("defaultProvider"))
         agent_model = _sanitize_native_label(agent_data.get("defaultModel"))
@@ -3843,7 +3849,7 @@ class PiAdapter(HostAdapter):
 
         provider = model = selection_source = None
         config_observe_status = self.capability().config_observe_state
-        if blockers:
+        if selection_blockers:
             config_observe_status = CapabilityState.FAILED
         elif trust_verdict == "trusted":
             provider, model, selection_source = merged_provider, merged_model, merged_source
@@ -3870,7 +3876,10 @@ class PiAdapter(HostAdapter):
             observed_target_relpath=_PROJECT_SETTINGS if target_info is not None else None,
             observed_target_dev=target_info.st_dev if target_info is not None else None,
             observed_target_ino=target_info.st_ino if target_info is not None else None,
-            blockers=tuple(dict.fromkeys((*blockers, *binary_blockers))),
+            observed_target_unreadable=target_unreadable,
+            blockers=tuple(
+                dict.fromkeys((*target_blockers, *selection_blockers, *binary_blockers))
+            ),
         )
 
     def effective_native_providers_readonly(
@@ -4090,8 +4099,15 @@ class PiAdapter(HostAdapter):
             )
         ambient = _local_path(env.get("PI_CODING_AGENT_DIR") or default_agent_dir, cwd, home)
         denied_roots = denied_private_instance_roots(instances, authorized_instance=instance)
-        if path_uses_denied_instance_root(
-            (ambient, effective_agent_dir), denied_roots, check_overlap=True
+        if denied_roots and path_uses_denied_instance_root(
+            (
+                ambient,
+                effective_agent_dir,
+                _local_path(_PROJECT_DIR, cwd, home),
+                _local_path(_PROJECT_DIR, _worktree_root(cwd), home),
+            ),
+            denied_roots,
+            check_overlap=True,
         ):
             if public_only:
                 raise _session_workspace_denied()

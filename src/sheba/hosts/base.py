@@ -103,6 +103,7 @@ class NativeObservation:
     observed_target_relpath: str | None = None
     observed_target_dev: int | None = None
     observed_target_ino: int | None = None
+    observed_target_unreadable: bool = False
     blockers: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:

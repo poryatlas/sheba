@@ -73,7 +73,9 @@ _LEDGER_PATH = "v1/ledger.json"
 
 @dataclass(frozen=True)
 class BaselineEvaluation:
-    baseline_status: Literal["missing", "matched", "drifted", "pending", "invalidated"]
+    baseline_status: Literal[
+        "missing", "matched", "drifted", "pending", "invalidated", "unverified"
+    ]
     drifted: bool
     has_pending: bool
     drifted_pointers: tuple[str, ...] = ()
@@ -341,6 +343,7 @@ def evaluate_baseline_readonly(
     observed_exists: bool,
     observed_dev: int | None = None,
     observed_ino: int | None = None,
+    observed_unreadable: bool = False,
 ) -> BaselineEvaluation:
     """Compare the recorded inode and field baselines, giving pending recovery priority."""
     if ledger is None:
@@ -355,6 +358,10 @@ def evaluate_baseline_readonly(
     if target is None or not target.fields:
         return BaselineEvaluation(
             baseline_status="missing", drifted=False, has_pending=False, target_key=key
+        )
+    if observed_unreadable:
+        return BaselineEvaluation(
+            baseline_status="unverified", drifted=False, has_pending=False, target_key=key
         )
     if (
         observed_exists

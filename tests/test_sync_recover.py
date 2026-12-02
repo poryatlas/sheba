@@ -1751,6 +1751,64 @@ def test_multi_instance_azure_responses_normalizes_paths(
     assert checked.reason == expected_reason
 
 
+@pytest.mark.parametrize(
+    ("primary_url", "secondary_url", "expected_exit"),
+    [
+        pytest.param(
+            "https://myres\u3002openai\u3002azure\u3002com",
+            "https://myres.openai.azure.com/openai/v1",
+            0,
+            id="openai-ideographic-dots",
+        ),
+        pytest.param(
+            "https://myres\u3002cognitiveservices\u3002azure\u3002com",
+            "https://myres.cognitiveservices.azure.com/openai/v1",
+            0,
+            id="cognitive-services-ideographic-dots",
+        ),
+        pytest.param(
+            "https://myres%2eopenai.azure.com",
+            "https://myres.openai.azure.com/openai/v1",
+            0,
+            id="openai-percent-encoded-dot",
+        ),
+        pytest.param(
+            "https://myres\u3002example\u3002invalid",
+            "https://myres.example.invalid/openai/v1",
+            4,
+            id="non-azure-ideographic-dots-conflict",
+        ),
+    ],
+)
+def test_sync_compares_canonical_azure_hostnames(
+    work: _Workspace,
+    production_pi_cli: CLI,
+    primary_url: str,
+    secondary_url: str,
+    expected_exit: int,
+) -> None:
+    primary, secondary = _affected_models(work)
+    for path, url in ((primary, primary_url), (secondary, secondary_url)):
+        registry = json.loads(path.read_bytes())
+        registry["providers"][_PROVIDER]["models"] = [
+            {"id": _NEW, "api": _AZURE_API, "baseUrl": url}
+        ]
+        path.write_bytes(_json_bytes(registry))
+    work.seed_owned()
+    before = work.snapshot()
+
+    result = production_pi_cli("sync", "--yes", "--json")
+
+    assert result.returncode == expected_exit, _output(result)
+    if expected_exit == 0:
+        assert json.loads(result.stdout)["status"] == "committed"
+        assert json.loads(work.target.read_bytes()) == _settings(_NEW)
+        _assert_committed(work, _settings(_NEW))
+    else:
+        assert json.loads(result.stderr)["error"]["code"] == "multi_instance_models_mismatch"
+        assert work.snapshot() == before
+
+
 def test_multi_instance_azure_resource_name_overrides_catalog_host(work: _Workspace) -> None:
     # The secondary uses its catalog URL even when the Azure resource is set.
     primary, _ = _affected_models(work, _AZURE_V1)

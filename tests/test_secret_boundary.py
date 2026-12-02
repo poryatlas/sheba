@@ -893,6 +893,163 @@ def _assert_host_not_executed(result: DualAuditResult, henv: HermeticEnv, host: 
         )
 
 
+@pytest.mark.parametrize("location", ["worktree", "nested-cwd"])
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        pytest.param((), "native root overlaps an unauthorized private instance", id="standalone"),
+        pytest.param(
+            ("--continue",), "Pi session switching requires strictly public bindings", id="continue"
+        ),
+    ],
+)
+def test_pi_launch_keeps_ungranted_project_instance_closed(
+    audit_cli: AuditCLI,
+    boundary_env: HermeticEnv,
+    configured_repo: Path,
+    location: str,
+    args: tuple[str, ...],
+    message: str,
+) -> None:
+    henv = boundary_env
+    cwd = configured_repo / "sub"
+    cwd.mkdir()
+    private = (configured_repo if location == "worktree" else cwd) / ".pi"
+    private.mkdir(mode=0o700, exist_ok=True)
+    settings, registry = private / "settings.json", private / "models.json"
+    settings.write_text('{"defaultModel":"private-pi-model"}\n', encoding="utf-8")
+    registry.write_text('{"providers":{}}\n', encoding="utf-8")
+    (henv.pi_agent_dir / "trust.json").write_text(json.dumps({str(cwd): True}), encoding="utf-8")
+    machine = henv.sheba_config_dir / "host.toml"
+    henv.write_host_toml(
+        machine.read_text(encoding="utf-8")
+        + f"\n[hosts.pi.instances.private]\nroot_dir = {json.dumps(str(private))}\n"
+        + 'visibility = "granted-projects"\n'
+    )
+
+    result = _launch_boundary_host(
+        audit_cli, henv, cwd, "pi", *args, forbidden_paths=(settings, registry)
+    )
+
+    assert result.returncode == 4, result.stderr
+    assert message in result.stderr
+    assert not result.stdout
+    _assert_host_not_executed(result, henv, "pi")
+    _assert_no_echo(result, str(private), "private-pi-model")
+    _assert_no_readable_opens_under(result, private)
+    if not result.strace_available:
+        pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
+
+
+@pytest.mark.parametrize("trust", ["trusted", "untrusted"])
+@pytest.mark.parametrize("location", ["worktree", "nested-cwd"])
+@pytest.mark.parametrize(
+    ("command", "host_args"),
+    [
+        pytest.param("check", (), id="check"),
+        pytest.param("doctor", (), id="doctor"),
+        pytest.param("_launch", (), id="native-defaults"),
+        pytest.param("_launch", ("--model", "fixture-model"), id="explicit-model"),
+        pytest.param("_launch", ("app-server", "--stdio"), id="app-server"),
+    ],
+)
+def test_codex_keeps_ungranted_project_instance_closed(
+    audit_cli: AuditCLI,
+    boundary_env: HermeticEnv,
+    repo: Path,
+    trust: str,
+    location: str,
+    command: str,
+    host_args: tuple[str, ...],
+) -> None:
+    henv = boundary_env
+    cwd = repo / "sub"
+    cwd.mkdir()
+    private = (repo if location == "worktree" else cwd) / ".codex"
+    private.mkdir(mode=0o700)
+    config = private / "config.toml"
+    config.write_text('model = "private-project-model"\n', encoding="utf-8")
+    trust_config = f'[projects.{json.dumps(str(repo))}]\ntrust_level = "{trust}"\n'
+    (henv.codex_home / "config.toml").write_text(
+        'model = "home-model"\nmodel_provider = "openai"\n' + trust_config, encoding="utf-8"
+    )
+    (henv.codex_public_home / "config.toml").write_text(trust_config, encoding="utf-8")
+    binary = make_fake_host_binary(
+        henv.root / "tools",
+        "codex",
+        henv.root / "codex-launch.json",
+        version_text=_HOST_VERSIONS["codex"],
+        extra_stdout="codex handoff\n",
+    )
+    henv.write_host_toml(
+        _CONFIG_V1
+        + f"""
+[hosts.codex.public]
+codex_home = {json.dumps(str(henv.codex_public_home))}
+
+[hosts.codex.instances.private]
+root_dir = {json.dumps(str(private))}
+visibility = "granted-projects"
+
+[providers.openai]
+protocol = "openai-compatible"
+auth_kind = "none"
+visibility = "public"
+
+[models.fixture-model]
+provider = "openai"
+remote_id = "gpt-5.4"
+visibility = "public"
+"""
+    )
+    launching = command == "_launch"
+    args = (
+        (command, "--host", "codex", "--", *host_args)
+        if launching
+        else (command, "--host", "codex", "--json")
+    )
+    system_policy_dir = str(henv.root / "system-codex")
+
+    result = audit_cli(
+        *args,
+        cwd=cwd,
+        stop_at_binary=binary if launching else None,
+        forbidden_paths=(private, config),
+        subprocess_setup=(
+            f"from sheba.hosts import codex\ncodex._SYSTEM_POLICY_DIR = {system_policy_dir!r}"
+        ),
+    )
+
+    _assert_no_echo(result, str(private), "private-project-model", "home-model")
+    if launching:
+        assert result.returncode == 4, result.stderr
+        # The public home rejects trusted projects before app-server checks the overlap.
+        message = (
+            "Codex public discovery config trusts external project layers"
+            if host_args == ("app-server", "--stdio") and trust == "trusted"
+            else "native project layer overlaps an unauthorized private instance"
+        )
+        assert message in result.stderr
+        assert not result.stdout
+        _assert_host_not_executed(result, henv, "codex")
+    else:
+        assert result.returncode == 0, result.stderr
+        report = json.loads(result.stdout)
+        on_disk = report["on_disk"]
+        assert report["readiness"]["native_trust"]["verdict"] == trust
+        assert "private_instance_denied" in report["blockers"]
+        assert on_disk["model"] is None and on_disk["source"] is None
+    for layer, events in (
+        ("Python audit hook", result.audit_events),
+        ("strace", result.strace_events),
+    ):
+        opened = [event.resolved_path or event.path for event in events]
+        denied_opens = [path for path in opened if Path(path).is_relative_to(private)]
+        assert not denied_opens, f"{layer} opened an entry under the private root: {denied_opens}"
+    if not result.strace_available:
+        pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
+
+
 @pytest.mark.parametrize(
     ("host", "host_args"),
     [

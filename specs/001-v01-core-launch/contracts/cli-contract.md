@@ -68,7 +68,7 @@
 ```
 - **Closed Status Enums in `check --json`**:
   - `on_disk.config_observe_status`: `CapabilityState` (`"passed" | "failed" | "unmet" | "unverified"`, reflecting `HostAdapterCapability.config_observe_state` independently of launch state).
-  - `on_disk.baseline_status`: `"missing" | "matched" | "drifted" | "pending" | "invalidated"`.
+  - `on_disk.baseline_status`: `"missing" | "matched" | "drifted" | "pending" | "invalidated" | "unverified"` (`"unverified"` with `drifted: false` when a recorded ledger target cannot be read or parsed safely while `"pending"` retains priority and confirmed deletion remains `"drifted"`).
   - `readiness.host_binary.status`: `"available" | "missing" | "unverified"`.
   - `readiness.native_trust.verdict`: `"trusted" | "untrusted" | "unknown" | "unverified"`.
   - `readiness.host_managed_policy.status`: `"none" | "enforced" | "unverified"`.

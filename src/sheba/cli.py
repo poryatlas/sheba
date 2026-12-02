@@ -411,6 +411,7 @@ def _check(args) -> dict:
             observed_exists=observation.observed_target_relpath is not None,
             observed_dev=observation.observed_target_dev,
             observed_ino=observation.observed_target_ino,
+            observed_unreadable=observation.observed_target_unreadable,
         )
 
     effective_providers = {provider.id: provider} if provider is not None else {}

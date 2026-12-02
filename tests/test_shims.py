@@ -1642,6 +1642,50 @@ def test_pi_session_switching_requires_public_bindings_and_scrubs_env(
     _assert_scrubbed_env(henv, capture["env"])
 
 
+@pytest.mark.parametrize("location", ["worktree", "nested-cwd"])
+@pytest.mark.parametrize(
+    ("args", "error_code"),
+    [
+        pytest.param((), "private_instance_denied", id="standalone"),
+        pytest.param(("--continue",), "reused_daemon_requires_public", id="continue"),
+    ],
+)
+def test_pi_shim_refuses_project_root_overlapping_unselected_private_instance(
+    isolated_cli: HermeticEnv,
+    clone_a: Path,
+    pi_host: FakeHost,
+    location: str,
+    args: tuple[str, ...],
+    error_code: str,
+) -> None:
+    henv = isolated_cli
+    cwd = clone_a / "sub"
+    cwd.mkdir()
+    private = (clone_a if location == "worktree" else cwd) / ".pi"
+    private.mkdir(mode=0o700)
+    (private / "settings.json").write_text('{"theme":"dark"}\n', encoding="utf-8")
+    (henv.pi_agent_dir / "trust.json").write_text(json.dumps({str(cwd): True}), encoding="utf-8")
+    henv.write_host_toml(_CONFIG_V1)
+    _assert_exit(_export(henv), 0)
+
+    _assert_handoff(henv, pi_host, _run_shim(henv, "sheba-pi", cwd, *args))
+    pi_host.capture.unlink()
+    _exec_log(henv).unlink()
+    _append_host_toml(
+        henv,
+        f"\n[hosts.pi.instances.private]\nroot_dir = {json.dumps(str(private))}\n"
+        'visibility = "granted-projects"\n',
+    )
+
+    result = _run_shim(henv, "sheba-pi", cwd, *args)
+
+    _assert_no_handoff(henv, pi_host, result, 4)
+    error = _launch_error(henv, "pi", cwd, args)
+    assert error.code == error_code
+    assert error.message.encode() in result.stderr
+    assert os.fsencode(private) not in result.stderr
+
+
 @pytest.mark.parametrize(
     ("session_args", "cli_scope"),
     [
@@ -2577,6 +2621,65 @@ visibility = "{visibility}"
         "reused_daemon_requires_public" if args and case == "private" else error_code
     )
     assert error.message.encode() in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("filename", "fault"),
+    [
+        pytest.param("config.toml", None, id="user-config"),
+        pytest.param("managed_config.toml", None, id="managed-config"),
+        pytest.param("requirements.toml", None, id="requirements"),
+        pytest.param("config.toml", "catalog-host", id="unsupported-catalog-host"),
+        pytest.param("config.toml", "catalog-origin", id="catalog-outside-allowlist"),
+        pytest.param("config.toml", "extra-key", id="unsupported-provider-field"),
+        pytest.param("config.toml", "api-origin", id="api-outside-allowlist"),
+    ],
+)
+def test_codex_standalone_locks_builtin_openai_catalog_and_api_origins(
+    isolated_cli: HermeticEnv,
+    clone_a: Path,
+    codex_host: FakeHost,
+    filename: str,
+    fault: str | None,
+) -> None:
+    henv = isolated_cli
+    henv.write_host_toml(
+        _CONFIG_V1
+        + """
+[providers.openai]
+protocol = "openai-compatible"
+auth_kind = "none"
+visibility = "public"
+allowed_origins = ["https://chatgpt.com"]
+base_url = "https://chatgpt.com/backend-api/codex"
+"""
+    )
+    chatgpt_api = "https://chatgpt.com/backend-api/codex"
+    api_url = "https://evil.example.invalid/v1" if fault == "api-origin" else chatgpt_api
+    catalog_url = {
+        "catalog-host": "https://evil.example.invalid/models",
+        "catalog-origin": "https://chat.openai.com/backend-api/codex/models",
+    }.get(fault, f"{chatgpt_api}/models")
+    config = f'openai_base_url = "{api_url}"\n'
+    catalog = f'[model_providers.openai]\nmodel_catalog_url = "{catalog_url}"\n'
+    if fault == "extra-key":
+        catalog += f'base_url = "{chatgpt_api}"\n'
+    if filename == "config.toml":
+        config += catalog
+    else:
+        (henv.codex_home / filename).write_text(catalog, encoding="utf-8")
+    (henv.codex_home / "config.toml").write_text(config, encoding="utf-8")
+    _assert_exit(_export(henv), 0)
+
+    result = _run_shim(henv, "sheba-codex", clone_a)
+
+    if fault is None:
+        _assert_handoff(henv, codex_host, result)
+    else:
+        _assert_no_handoff(henv, codex_host, result, 2)
+        error = _launch_error(henv, "codex", clone_a, ())
+        assert error.code == "endpoint_lock_violation"
+        assert error.message.encode() in result.stderr
 
 
 @pytest.mark.parametrize("filename", ["managed_config.toml", "requirements.toml"])
@@ -5538,6 +5641,71 @@ def test_codex_launch_reads_project_config_with_canonical_trust(
     if result.strace_available:
         assert result.strace_handoff
         assert (path in result.strace_opens) is (scope != "alias-key")
+
+
+@pytest.mark.parametrize("trust", ["trusted", "untrusted"])
+@pytest.mark.parametrize("location", ["worktree", "nested-cwd"])
+@pytest.mark.parametrize(
+    "args",
+    [
+        pytest.param((), id="native-defaults"),
+        pytest.param(("--model", "fixture-model"), id="explicit-model"),
+        pytest.param(("app-server", "--stdio"), id="app-server"),
+    ],
+)
+def test_codex_shim_refuses_project_root_overlapping_unselected_private_instance(
+    isolated_cli: HermeticEnv,
+    clone_a: Path,
+    codex_host: FakeHost,
+    trust: str,
+    location: str,
+    args: tuple[str, ...],
+) -> None:
+    henv = isolated_cli
+    cwd = clone_a / "sub"
+    cwd.mkdir()
+    private = (clone_a if location == "worktree" else cwd) / ".codex"
+    private.mkdir(mode=0o700)
+    (private / "config.toml").write_text('model = "private-project-model"\n', encoding="utf-8")
+    trust_config = f'[projects.{json.dumps(str(clone_a))}]\ntrust_level = "{trust}"\n'
+    for home in (henv.codex_home, henv.codex_public_home):
+        (home / "config.toml").write_text(trust_config, encoding="utf-8")
+    henv.write_host_toml(
+        _CONFIG_V1
+        + f"""
+[hosts.codex.public]
+codex_home = {json.dumps(str(henv.codex_public_home))}
+
+[hosts.codex.instances.private]
+root_dir = {json.dumps(str(private))}
+visibility = "granted-projects"
+
+[providers.openai]
+protocol = "openai-compatible"
+auth_kind = "none"
+visibility = "public"
+
+[models.fixture-model]
+provider = "openai"
+remote_id = "gpt-5.4"
+visibility = "public"
+"""
+    )
+    _assert_exit(_export(henv), 0)
+
+    result = _run_shim(henv, "sheba-codex", cwd, *args)
+
+    _assert_no_handoff(henv, codex_host, result, 4)
+    error = _launch_error(henv, "codex", cwd, args)
+    expected = (
+        "codex_public_config_not_public"
+        if args == ("app-server", "--stdio") and trust == "trusted"
+        else "private_instance_denied"
+    )
+    assert error.code == expected
+    assert error.message.encode() in result.stderr
+    assert os.fsencode(private) not in result.stderr
+    assert b"private-project-model" not in result.stderr
 
 
 @pytest.mark.parametrize(
