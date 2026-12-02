@@ -416,6 +416,17 @@ def launch_host(
         )
         _exec_host([real_binary, *host_args], _probe_env(env), initial_cwd)
 
+    machine, _ = load_machine_host_settings(env)
+    try:
+        real_binary = _resolve_native_binary(
+            adapter.host_id, adapter.binary_name, initial_cwd, env, machine, shim_dir=shim_dir
+        )
+    except ConflictOrDeniedError as exc:
+        if exc.code != "private_instance_denied":
+            raise
+        # Retry once project policy identifies the authorized instance.
+        real_binary = None
+
     parsed = adapter.parse_args(host_args, initial_cwd)
     if parsed.has_oss_or_local_provider:
         raise InvalidInputError(
@@ -445,16 +456,17 @@ def launch_host(
         enforce_required_env_vars=False,
         raise_on_denied=True,
     )
-    machine = config.machine_config if config is not None else load_machine_host_settings(env)[0]
-    real_binary = _resolve_native_binary(
-        adapter.host_id,
-        adapter.binary_name,
-        initial_cwd,
-        env,
-        machine,
-        shim_dir=shim_dir,
-        authorized_instance=resolution.instance,
-    )
+    machine = config.machine_config if config is not None else machine
+    if real_binary is None:
+        real_binary = _resolve_native_binary(
+            adapter.host_id,
+            adapter.binary_name,
+            initial_cwd,
+            env,
+            machine,
+            shim_dir=shim_dir,
+            authorized_instance=resolution.instance,
+        )
     projection = adapter.build_launch_projection(parsed, resolution, env, config, real_binary)
 
     scrubbed = resolution.env_vars_to_scrub | projection.extra_scrub_vars

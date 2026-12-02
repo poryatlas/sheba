@@ -289,6 +289,50 @@ def test_codex_project_trust_is_observed_separately_from_managed_policy(
     assert readiness["native_oauth"] == "unverified"
 
 
+@pytest.mark.parametrize("override", ["unrelated", "model", "trust"])
+def test_codex_diagnostics_attribute_model_and_project_trust_independently(
+    hermetic_env: HermeticEnv,
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    override: str,
+) -> None:
+    from sheba.cli import main
+    from sheba.hosts import codex
+
+    henv = hermetic_env
+    system = henv.root / "system-codex"
+    monkeypatch.setattr(codex, "_SYSTEM_POLICY_DIR", str(system))
+    project = f"[projects.{json.dumps(str(repo))}]\n"
+    _write_private_text(
+        system / "config.toml", 'model = "system-model"\n' + project + 'trust_level = "trusted"\n'
+    )
+    setting = {
+        "unrelated": "",
+        "model": 'model = "home-model"\n',
+        "trust": project + 'trust_level = "untrusted"\n',
+    }[override]
+    _write_private_text(
+        henv.codex_home / "config.toml", 'model_reasoning_effort = "high"\n' + setting
+    )
+
+    system_source, home_source = "/etc/codex/config.toml", "CODEX_HOME/config.toml"
+    for command in ("check", "doctor"):
+        with patch.dict(os.environ, henv.env, clear=True):
+            assert main([command, "--host", "codex", "--cwd", str(repo), "--json"]) == 0
+        report = json.loads(capsys.readouterr().out)
+        assert report["on_disk"]["model"] == (
+            "home-model" if override == "model" else "system-model"
+        )
+        assert report["on_disk"]["source"] == (
+            home_source if override == "model" else system_source
+        )
+        assert report["readiness"]["native_trust"] == {
+            "verdict": "untrusted" if override == "trust" else "trusted",
+            "source": home_source if override == "trust" else system_source,
+        }
+
+
 @pytest.mark.parametrize(
     ("filename", "cases"),
     [
@@ -356,6 +400,15 @@ def test_codex_managed_policy_requires_enforcement_settings(
             "status": status,
             "source": f"/etc/codex/{filename}" if status == "enforced" else None,
         }, content
+
+
+_HTTP_MCP_OAUTH = """\
+[mcp_servers.fixture]
+url = "https://mcp.example.invalid"
+auth = "ema_auth"
+
+[mcp_servers.fixture.oauth]
+"""
 
 
 @pytest.mark.parametrize("command", ["check", "doctor"])
@@ -456,6 +509,84 @@ def test_codex_managed_policy_requires_enforcement_settings(
             "enforced",
             '[mcp_servers.fixture]\ncommand = "fixture-mcp"\n',
             id="disable-inherited-stdio",
+        ),
+        *(
+            pytest.param(
+                "managed_config.toml",
+                (
+                    "[mcp_servers.fixture.oauth]\n"
+                    if merged
+                    else _HTTP_MCP_OAUTH + f'client_id = "{client_id}"\n'
+                )
+                + f'client_secret = "{secret}"\n',
+                status,
+                _HTTP_MCP_OAUTH + f'client_id = "{client_id}"\n' if merged else "",
+                id=f"{scope}-mcp-oauth-{case}",
+            )
+            for scope, merged in (("managed", False), ("merged", True))
+            for case, client_id, secret, status in (
+                ("empty-id", "", "synthetic-fixture-value", "unverified"),
+                ("blank-id", "  ", "synthetic-fixture-value", "unverified"),
+                ("blank-secret", "fixture", "  ", "unverified"),
+                ("nonblank-credentials", "fixture", "synthetic-fixture-value", "enforced"),
+            )
+        ),
+        *(
+            pytest.param(
+                filename,
+                f'[model_providers.{provider}]\nauth = {{ command = "fixture-auth" }}\n'
+                + ("" if merged else options),
+                status,
+                f"[model_providers.{provider}]\n{options}" if merged else "",
+                id=f"{scope}-{case}",
+            )
+            for scope, filename, merged in (
+                ("managed", "managed_config.toml", False),
+                ("requirements", "requirements.toml", False),
+                ("merged", "managed_config.toml", True),
+            )
+            for case, provider, options, status in (
+                (
+                    "auth-with-env-key",
+                    "p",
+                    'name = "Fixture"\nenv_key = "FIXTURE_KEY"\n',
+                    "unverified",
+                ),
+                (
+                    "auth-with-bearer-token",
+                    "p",
+                    'name = "Fixture"\nexperimental_bearer_token = "synthetic-fixture-value"\n',
+                    "unverified",
+                ),
+                (
+                    "auth-with-openai",
+                    "p",
+                    'name = "Fixture"\nrequires_openai_auth = true\n',
+                    "unverified",
+                ),
+                (
+                    "auth-without-openai",
+                    "p",
+                    'name = "Fixture"\nrequires_openai_auth = false\n',
+                    "enforced",
+                ),
+                (
+                    "auth-with-aws",
+                    "amazon-bedrock",
+                    'aws = { region = "us-east-1" }\n',
+                    "unverified",
+                ),
+            )
+        ),
+        pytest.param(
+            "managed_config.toml",
+            '[model_providers.p]\nauth = { command = "fixture-auth" }\n',
+            "unverified",
+            '[model_providers.p]\nname = "Fixture"\nbase_url = "https://fixture.example.invalid"\n'
+            '[model_providers.p.gateway_oauth]\nclient_id = "fixture-client"\n'
+            'authorization_url = "https://fixture.example.invalid/authorize"\n'
+            'token_url = "https://fixture.example.invalid/token"\n',
+            id="merged-auth-with-gateway-oauth",
         ),
         *(
             pytest.param(
@@ -2418,6 +2549,104 @@ visibility = "{visibility}"
     assert ("native_default_denied" in report["blockers"]) is (not opted_in)
     if not opted_in:
         _assert_no_echo(result, "secret-sonnet", "claude-sonnet-4-5", str(registry))
+
+
+@pytest.mark.parametrize("command", ["check", "doctor"])
+@pytest.mark.parametrize("blocker", ["native_default_denied", "endpoint_lock_violation"])
+def test_diagnostics_check_pi_explicit_model_with_active_extension(
+    hermetic_env: HermeticEnv, repo: Path, command: str, blocker: str
+) -> None:
+    henv = hermetic_env
+    origin = "https://fixture.example.invalid"
+    url = f"{origin}/v1"
+    lock = f'allowed_origins = ["{origin}"]\n' if blocker == "endpoint_lock_violation" else ""
+    config = f"""
+[providers.fixture]
+protocol = "openai-compatible"
+auth_kind = "none"
+visibility = "public"
+base_url = "{url}"
+{lock}
+[models.ext-sub]
+provider = "fixture"
+remote_id = "ext-sub"
+visibility = "public"
+"""
+    if blocker == "native_default_denied":
+        config += """
+[models.model-by-extension]
+provider = "fixture"
+remote_id = "extension-model-v1"
+visibility = "granted-projects"
+"""
+    henv.write_host_toml(config)
+    registry = {
+        "providers": {
+            "fixture": {
+                "baseUrl": url,
+                "api": "openai-completions",
+                "models": [{"id": "static-model", "name": "Static fixture model"}],
+            }
+        }
+    }
+    _write_private_text(henv.pi_agent_dir / "models.json", json.dumps(registry))
+    make_fake_host_binary(henv.root / "bin", "pi", version_text="pi 0.85.1")
+
+    args = (command, "--host", "pi", "--model", "ext-sub")
+    assert _report(_diagnose(henv, repo, *args))["blockers"] == []
+
+    _write_private_text(
+        henv.pi_agent_dir / "extensions" / "fixture.ts", "export default () => {};\n"
+    )
+    report = _report(_diagnose(henv, repo, *args))
+    assert report["declared"]["model"] == "ext-sub"
+    assert report["blockers"] == [blocker]
+
+
+@pytest.mark.parametrize("command", ["check", "doctor"])
+def test_diagnostics_authorize_pi_project_opt_in_with_public_alias(
+    hermetic_env: HermeticEnv, repo: Path, command: str
+) -> None:
+    henv = hermetic_env
+    machine = henv.write_host_toml(
+        """
+[providers.openai]
+protocol = "openai-compatible"
+auth_kind = "none"
+base_url = "https://api.openai.com/v1"
+visibility = "project-opt-in"
+
+[models.project-model]
+provider = "openai"
+remote_id = "gpt-4o"
+visibility = "project-opt-in"
+
+[models.public-alias]
+provider = "openai"
+remote_id = "gpt-4o"
+visibility = "public"
+"""
+    )
+    make_fake_host_binary(henv.root / "bin", "pi", version_text="pi 0.85.1")
+    _write_project(repo, 'default_model = "project-model"\n')
+
+    args = (command, "--host", "pi")
+    report = _report(_diagnose(henv, repo, *args))
+    assert report["declared"]["provider"] == "openai"
+    assert report["declared"]["model"] == "project-model"
+    assert report["blockers"] == []
+
+    _append_toml(
+        machine,
+        """
+[models.private-alias]
+provider = "openai"
+remote_id = "gpt-4o"
+visibility = "granted-projects"
+""",
+    )
+    report = _report(_diagnose(henv, repo, *args))
+    assert report["blockers"] == ["native_default_denied"]
 
 
 @pytest.mark.parametrize("command", ["check", "doctor"])

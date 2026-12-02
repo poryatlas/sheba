@@ -111,6 +111,24 @@ def _assert_no_write_opens(result: DualAuditResult) -> None:
         assert not writes, f"{layer} recorded write-capable opens: {writes}"
 
 
+def _assert_no_readable_opens_under(result: DualAuditResult, root: Path) -> None:
+    for layer, events in (
+        ("Python audit hook", result.audit_events),
+        ("strace", result.strace_events),
+    ):
+        for event in events:
+            path = Path(event.resolved_path or event.path)
+            if not path.is_relative_to(root):
+                continue
+            flags = event.flags
+            nonreadable = (
+                bool(flags & (os.O_WRONLY | getattr(os, "O_PATH", 0)))
+                if isinstance(flags, int)
+                else bool({"O_WRONLY", "O_PATH"}.intersection(flags.split("|")))
+            )
+            assert nonreadable, f"{layer} recorded a readable open under {root}: {path}"
+
+
 def _report_owner_in_child(path: Path, uid: int) -> str:
     info = path.stat()
     return dedent(f"""\
@@ -1105,7 +1123,18 @@ def test_pi_session_switching_keeps_session_files_closed(
 
 
 @pytest.mark.parametrize("flag", ["--continue", "--resume", "--session"])
-@pytest.mark.parametrize("source", ["bundled", "explicit", "auto-discovered", "disabled"])
+@pytest.mark.parametrize(
+    ("source", "disable_discovery"),
+    [
+        pytest.param("bundled", None, id="bundled"),
+        pytest.param("explicit", None, id="explicit"),
+        pytest.param("auto-discovered", None, id="auto-discovered"),
+        pytest.param("auto-discovered", "--no-extensions", id="disabled"),
+        pytest.param("saved-workspace", None, id="saved-workspace"),
+        pytest.param("saved-workspace", "--no-extensions", id="saved-workspace-no-extensions"),
+        pytest.param("saved-workspace", "--no-approve", id="saved-workspace-no-approve"),
+    ],
+)
 def test_pi_session_restoration_keeps_sessions_and_auth_closed(
     audit_cli: AuditCLI,
     boundary_env: HermeticEnv,
@@ -1113,6 +1142,7 @@ def test_pi_session_restoration_keeps_sessions_and_auth_closed(
     repo: Path,
     flag: str,
     source: str,
+    disable_discovery: str | None,
 ) -> None:
     henv = boundary_env
     henv.env["OPENAI_API_KEY"] = "-".join(("synthetic", "openai", "key"))
@@ -1141,7 +1171,7 @@ visibility = "granted-projects"
         extra_stdout="pi handoff\n",
     )
     args = (flag, str(canaries.pi_session)) if flag == "--session" else (flag,)
-    if source != "bundled":
+    if source in ("explicit", "auto-discovered"):
         directory = henv.root if source == "explicit" else henv.pi_agent_dir / "extensions"
         directory.mkdir(exist_ok=True)
         extension = directory / "register-model.ts"
@@ -1162,14 +1192,16 @@ export default (pi) => pi.registerProvider("openai", {{
         )
         if source == "explicit":
             args += ("-e", str(extension))
-        if source == "disabled":
-            args += ("--no-extensions",)
+    if disable_discovery:
+        args += (disable_discovery,)
 
     result = _launch_boundary_host(audit_cli, henv, repo, "pi", *args)
 
-    if source == "disabled":
+    if disable_discovery:
         assert result.returncode == 0, result.stderr
         assert result.stdout == "pi handoff\n"
+        capture = json.loads((henv.root / "pi-launch.json").read_bytes())
+        assert capture["argv"][-len(args) :] == list(args)
     else:
         assert result.returncode == 4, result.stderr
         assert "Pi session switching requires strictly public bindings" in result.stderr
@@ -1282,6 +1314,67 @@ def test_standalone_metadata_probes_with_invalid_grant_keep_auth_json_closed(
 
         assert result.returncode == 0, result.stderr
         assert result.stdout == expected + "\n"
+        if not result.strace_available:
+            pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
+
+
+@pytest.mark.parametrize("host", ["pi", "codex"])
+@pytest.mark.parametrize("flag", ["--version", "--help"])
+@pytest.mark.parametrize(
+    ("host_options", "grants"),
+    [
+        pytest.param('offline = "yes"\n', "", id="malformed-host-options"),
+        pytest.param("", '[grants.fixture]\nscopes = "invalid"\n', id="malformed-grant"),
+    ],
+)
+def test_standalone_probes_keep_private_binary_root_closed(
+    audit_cli: AuditCLI,
+    boundary_env: HermeticEnv,
+    repo: Path,
+    host: str,
+    flag: str,
+    host_options: str,
+    grants: str,
+) -> None:
+    henv = boundary_env
+    private_root = henv.root / "private-instance"
+    capture = henv.root / f"{host}-launch.json"
+    version = _HOST_VERSIONS[host]
+    private_binary = make_fake_host_binary(
+        private_root / "bin", host, capture, version_text=version
+    )
+    public_binary = make_fake_host_binary(henv.root / "tools", host, capture, version_text=version)
+    config = f"""
+[hosts.{host}]
+binary = {json.dumps(str(private_binary))}
+{host_options}
+[hosts.{host}.instances.private]
+root_dir = {json.dumps(str(private_root))}
+visibility = "granted-projects"
+
+{grants}"""
+    henv.write_host_toml(config)
+
+    denied = audit_cli(
+        "_launch", "--host", host, "--", flag, cwd=repo, stop_at_binary=private_binary
+    )
+    assert denied.returncode == 4, denied.stderr
+    assert "native host binary lies inside an unauthorized private instance" in denied.stderr
+    assert not denied.strace_handoff
+    assert not capture.exists()
+    _assert_no_readable_opens_under(denied, private_root)
+
+    henv.write_host_toml(
+        config.replace(json.dumps(str(private_binary)), json.dumps(str(public_binary)))
+    )
+    allowed = _launch_boundary_host(audit_cli, henv, repo, host, flag)
+    assert allowed.returncode == 0, allowed.stderr
+    expected = version if flag == "--version" else f"Usage: {host} [OPTIONS]"
+    assert allowed.stdout == expected + "\n"
+    assert json.loads(capture.read_bytes())["argv"] == [str(public_binary), flag]
+    _assert_no_readable_opens_under(allowed, private_root)
+
+    for result in (denied, allowed):
         if not result.strace_available:
             pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
 
@@ -1951,32 +2044,20 @@ instance_id = "private"
         assert "private_instance_denied" in report["blockers"]
         assert report["readiness"]["host_binary"] == {"status": "unverified", "version": None}
 
-    denied = audit_cli("_launch", *public_args, "--", cwd=repo, stop_at_binary=binary)
-    audited.append(denied)
-    assert denied.returncode == 4, denied.stderr
-    assert "native host binary lies inside an unauthorized private instance" in denied.stderr
-    assert not denied.strace_handoff
-    assert not capture.exists()
-    for result in audited:
-        for layer, events in (
-            ("Python audit hook", result.audit_events),
-            ("strace", result.strace_events),
-        ):
-            for event in events:
-                path = Path(event.resolved_path or event.path)
-                if not path.is_relative_to(private_root):
-                    continue
-                flags = event.flags
-                nonreadable = (
-                    bool(flags & (os.O_WRONLY | getattr(os, "O_PATH", 0)))
-                    if isinstance(flags, int)
-                    else bool({"O_WRONLY", "O_PATH"}.intersection(flags.split("|")))
-                )
-                assert nonreadable, f"{layer} recorded a readable open under {private_root}: {path}"
-
+    ungranted = audit_cli("_launch", "--host", host, "--", cwd=repo, stop_at_binary=binary)
     grant = audit_cli("grant", "--scope", "instance:private", "--json", cwd=repo)
     assert grant.returncode == 0, grant.stderr
     assert json.loads(grant.stdout)["scopes"] == ["instance:private"]
+    public_denied = audit_cli("_launch", *public_args, "--", cwd=repo, stop_at_binary=binary)
+    for denied in (ungranted, public_denied):
+        audited.append(denied)
+        assert denied.returncode == 4, denied.stderr
+        assert "native host binary lies inside an unauthorized private instance" in denied.stderr
+        assert not denied.strace_handoff
+    assert not capture.exists()
+    for result in audited:
+        _assert_no_readable_opens_under(result, private_root)
+
     allowed = audit_cli(
         "_launch",
         "--host",

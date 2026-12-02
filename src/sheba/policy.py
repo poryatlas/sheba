@@ -448,6 +448,7 @@ def _authorize_native_bindings(
     policy: _VisibilityPolicy,
     *,
     model: ModelBinding | None = None,
+    provider_authorized: bool = False,
 ) -> ProviderRoute | None:
     route = (
         _provider_for_host(config, provider_id, host)
@@ -458,7 +459,11 @@ def _authorize_native_bindings(
         raise ConflictOrDeniedError(
             "native default model requires authorization", code="native_default_denied"
         )
-    if route is not None and not policy.allows(f"provider:{route.id}", route.visibility):
+    if (
+        route is not None
+        and not provider_authorized
+        and not policy.allows(f"provider:{route.id}", route.visibility)
+    ):
         raise ConflictOrDeniedError(
             "native default provider requires authorization", code="native_default_denied"
         )
@@ -500,7 +505,14 @@ def authorize_native_defaults(
         ):
             continue
         route = _authorize_native_bindings(
-            config, model.provider, resolution.host, policy, model=model
+            config,
+            model.provider,
+            resolution.host,
+            policy,
+            model=model,
+            provider_authorized=(
+                resolution.provider is not None and model.provider == resolution.provider.id
+            ),
         )
         # A remote ID can match multiple bindings. Authorize every match.
         if matched_model is None:

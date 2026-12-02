@@ -701,38 +701,52 @@ def _valid_model_provider_policy(
 ) -> bool:
     if not isinstance(value, dict) or not _matches_policy_shape(value, _MODEL_PROVIDER_POLICY):
         return False
-    aws = value.get("aws")
-    if aws is not None:
-        base_aws = base_provider.get("aws") if base_provider is not None else None
-        aws_keys = aws.keys() | (base_aws.keys() if isinstance(base_aws, dict) else ())
-        if {"profile", "credential_export"} <= aws_keys:
+    effective = (
+        _merge_codex_config(base_provider, value) if isinstance(base_provider, dict) else value
+    )
+    if "aws" in effective:
+        if (
+            "auth" in effective
+            or "gateway_oauth" in effective
+            or effective.get("supports_websockets") is True
+        ):
             return False
-    gateway = value.get("gateway_oauth")
+        aws = effective["aws"]
+        if isinstance(aws, dict) and {"profile", "credential_export"} <= aws.keys():
+            return False
+    if "auth" in effective and (
+        {"env_key", "experimental_bearer_token"} & effective.keys()
+        or effective.get("requires_openai_auth") is True
+    ):
+        return False
+    gateway = effective.get("gateway_oauth")
     if gateway is None:
         return True
-    if "aws" in value:
+    if not isinstance(gateway, dict):
         return False
     # A legacy managed-config layer can inherit the endpoint from lower-priority config.
-    base_origin = _policy_endpoint_origin(value.get("base_url"))
-    if "base_url" in value and base_origin is None:
+    base_origin = _policy_endpoint_origin(effective.get("base_url"))
+    if "base_url" in effective and base_origin is None:
         return False
     delivery = gateway.get("delivery", {})
+    if "delivery" in gateway and not _valid_gateway_delivery(delivery):
+        return False
     authorization = _gateway_uses_authorization(delivery)
-    if "model_catalog_url" in value and (authorization or "credential_export" in gateway):
-        catalog_origin = _policy_endpoint_origin(value["model_catalog_url"])
+    if "model_catalog_url" in effective and (authorization or "credential_export" in gateway):
+        catalog_origin = _policy_endpoint_origin(effective["model_catalog_url"])
         if catalog_origin is None or (base_origin is not None and catalog_origin != base_origin):
             return False
     if authorization and (
-        {"env_key", "experimental_bearer_token", "auth"} & value.keys()
-        or value.get("requires_openai_auth")
+        {"env_key", "experimental_bearer_token", "auth"} & effective.keys()
+        or effective.get("requires_openai_auth") is True
     ):
         return False
     header = "cookie" if delivery.get("kind") == "cookie" else delivery.get("name", "authorization")
-    return all(
-        name.lower() != header.lower()
-        for key in ("http_headers", "env_http_headers")
-        for name in value.get(key, {})
-    )
+    for key in ("http_headers", "env_http_headers"):
+        headers = effective.get(key, {})
+        if not isinstance(headers, dict) or any(name.lower() == header.lower() for name in headers):
+            return False
+    return True
 
 
 def _valid_required_model_provider_policy(value: object) -> bool:
@@ -763,9 +777,6 @@ def _valid_model_providers_policy(
     if not isinstance(value, dict):
         return False
     base_providers = {} if is_requirements else base_providers or {}
-    validate_custom = (
-        _valid_required_model_provider_policy if is_requirements else _valid_model_provider_policy
-    )
     for provider_id, provider in value.items():
         if not isinstance(provider, dict) or provider_id in {"ollama", "lmstudio"}:
             return False
@@ -787,7 +798,11 @@ def _valid_model_providers_policy(
             if "credential_file" in provider and not os.path.isabs(provider["credential_file"]):
                 return False
             continue
-        if "aws" in provider or not validate_custom(provider):
+        if "aws" in provider or not (
+            _valid_required_model_provider_policy(provider)
+            if is_requirements
+            else _valid_model_provider_policy(provider, base_provider=base_provider)
+        ):
             return False
         base_name = base_provider.get("name") if base_provider is not None else None
         if not _nonblank_policy_text(provider.get("name", base_name)):
@@ -873,8 +888,10 @@ def _valid_mcp_server_policy(value: object, *, base_server: object = None) -> bo
     if not isinstance(oauth, dict):
         return False
     has_secret = "client_secret" in oauth
-    secret = oauth.get("client_secret")
-    if has_secret and (not isinstance(secret, str) or not secret or "client_id" not in oauth):
+    if has_secret and (
+        not _nonblank_policy_text(oauth.get("client_secret"))
+        or not _nonblank_policy_text(oauth.get("client_id"))
+    ):
         return False
     if "token_endpoint_auth_method" in oauth and not has_secret:
         return False
@@ -2336,9 +2353,16 @@ def _check_public_config(
             or not private_providers.isdisjoint(providers)
             or any(
                 not isinstance(route, dict)
+                or any(
+                    key in route and not _is_public_endpoint(route[key], private_origins)
+                    for key in ("base_url", "model_catalog_url")
+                )
                 or (
-                    "base_url" in route
-                    and not _is_public_endpoint(route["base_url"], private_origins)
+                    isinstance(gateway := route.get("gateway_oauth"), dict)
+                    and any(
+                        key in gateway and not _is_public_endpoint(gateway[key], private_origins)
+                        for key in (*_OAUTH_ENDPOINT_FIELDS, "authorize_url", "issuer")
+                    )
                 )
                 or (private_env_vars and _references_env(route, private_env_vars))
                 for route in providers.values()
@@ -2917,21 +2941,48 @@ class CodexAdapter(HostAdapter):
             status = CapabilityState.FAILED
             source = _CONFIG_SOURCE
             blockers = (f"{_CONFIG_SOURCE} could not be parsed as TOML",)
-        else:
-            source = _CONFIG_SOURCE
 
         effective_config: dict[str, object] = {}
+        system_failed = False
         try:
             system_config = _read_optional_toml(_SYSTEM_POLICY_DIR, _CONFIG_PATH)
             if not blockers:
                 effective_config = _merge_codex_config(system_config, user_config)
-                if source is None and system_config:
-                    source = _SYSTEM_CONFIG_SOURCE
         except (PathError, ValueError, RecursionError, OSError):
+            system_failed = True
             status = CapabilityState.FAILED
             blockers += (f"{_SYSTEM_CONFIG_SOURCE} could not be verified safely",)
 
+        if blockers:
+            if source is None:
+                source = (
+                    _CONFIG_SOURCE
+                    if target_info is not None
+                    else (_SYSTEM_CONFIG_SOURCE if system_failed else None)
+                )
+        else:
+            user_selects = (
+                _sanitize_native_label(user_config.get("model_provider")) is not None
+                or _sanitize_native_label(user_config.get("model")) is not None
+            )
+            system_selects = (
+                _sanitize_native_label(system_config.get("model_provider")) is not None
+                or _sanitize_native_label(system_config.get("model")) is not None
+            )
+            if user_selects:
+                source = _CONFIG_SOURCE
+            elif system_selects:
+                source = _SYSTEM_CONFIG_SOURCE
+            elif target_info is not None:
+                source = _CONFIG_SOURCE
+            elif system_config:
+                source = _SYSTEM_CONFIG_SOURCE
+
         trust_verdict = _native_trust_verdict(effective_config.get("projects"), cwd)
+        trust_source = None
+        if trust_verdict != "unverified":
+            user_trust = _native_trust_verdict(user_config.get("projects"), cwd)
+            trust_source = _SYSTEM_CONFIG_SOURCE if user_trust == "unverified" else _CONFIG_SOURCE
         policy_status, policy_source = _observe_managed_policy(
             codex_home, base_config=effective_config
         )
@@ -2944,7 +2995,7 @@ class CodexAdapter(HostAdapter):
             host_binary_status=binary_status,
             host_binary_version=binary_version,
             native_trust_verdict=trust_verdict,
-            native_trust_source=source if trust_verdict != "unverified" else None,
+            native_trust_source=trust_source,
             host_managed_policy_status=policy_status,
             host_managed_policy_source=policy_source,
             observed_managed_fields={

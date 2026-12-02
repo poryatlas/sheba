@@ -738,18 +738,45 @@ def load_machine_host_settings(env: Mapping[str, str]) -> tuple[MachineConfig | 
 def load_machine_probe_settings(
     env: Mapping[str, str], host: HostId
 ) -> tuple[MachineConfig | None, Path | None]:
-    """Read only the trusted binary and export directory for a standalone probe."""
+    """Read trusted binary settings and best-effort private roots for a standalone probe."""
     data, path = _read_machine_config(env)
     if data is None:
         return None, None
     schema_version = _schema_version(data)
     hosts = data.get("hosts")
-    host_settings = hosts.get(host.value) if isinstance(hosts, dict) else None
-    binary = _host_binary(host_settings) if isinstance(host_settings, dict) else None
+    host_configs: dict[HostId, HostHostConfig] = {}
+    for host_id in HostId:
+        host_settings = hosts.get(host_id.value) if isinstance(hosts, dict) else None
+        if not isinstance(host_settings, dict):
+            continue
+        binary = _host_binary(host_settings) if host_id is host else None
+        instances: dict[str, HostInstance] = {}
+        raw_instances = host_settings.get("instances")
+        if isinstance(raw_instances, dict):
+            for inst_id, raw_instance in raw_instances.items():
+                if (
+                    not isinstance(inst_id, str)
+                    or not inst_id
+                    or not isinstance(raw_instance, dict)
+                    or raw_instance.get("visibility") == Visibility.PUBLIC.value
+                ):
+                    continue
+                try:
+                    root_dir = _path(raw_instance.get("root_dir"), "root_dir")
+                except InvalidInputError:
+                    continue
+                instances[inst_id] = HostInstance(
+                    id=inst_id,
+                    host=host_id,
+                    root_dir=root_dir,
+                    visibility=Visibility.GRANTED_PROJECTS,
+                )
+        if binary is not None or instances:
+            host_configs[host_id] = HostHostConfig(binary=binary, instances=instances)
     export = data.get("export")
     return MachineConfig(
         schema_version=schema_version,
-        hosts={host: HostHostConfig(binary=binary)} if binary is not None else {},
+        hosts=host_configs,
         export_bin_dir=_optional_path(export, "bin_dir") if isinstance(export, dict) else None,
     ), path
 

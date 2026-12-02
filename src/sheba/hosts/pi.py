@@ -1025,16 +1025,32 @@ def _azure_endpoint_override(env: Mapping[str, str]) -> str | None:
     return None
 
 
+def _canonicalize_whatwg_path(path: str) -> str:
+    segments = []
+    for segment in path.removeprefix("/").split("/"):
+        lowered = segment.lower()
+        if lowered in (".", "%2e"):
+            continue
+        if lowered in ("..", ".%2e", "%2e.", "%2e%2e"):
+            if segments:
+                segments.pop()
+            continue
+        segments.append(segment)
+    return "/" + "/".join(segments)
+
+
 def _normalize_azure_base_url(value: str) -> str:
     trimmed = _js_trim(value).rstrip("/")
-    parsed = urlsplit(trimmed)
+    prefix, hash_marker, fragment = trimmed.partition("#")
+    authority_path, query_marker, query = prefix.partition("?")
+    # WHATWG treats backslashes as separators in HTTP(S) authority and path.
+    parsed = urlsplit(authority_path.replace("\\", "/"))
     origin = normalize_origin(f"{parsed.scheme}://{parsed.netloc}")
-    hostname = parsed.hostname or ""
-    path = parsed.path.rstrip("/")
+    hostname = (parsed.hostname or "").lower()
+    path = _canonicalize_whatwg_path(parsed.path).rstrip("/")
     if hostname.endswith(_AZURE_HOST_SUFFIXES) and path in _AZURE_DEFAULT_PATHS:
-        fragment = f"#{parsed.fragment}" if "#" in trimmed else ""
-        return f"{origin}/openai/v1{fragment}"
-    return trimmed
+        return f"{origin}/openai/v1{hash_marker}{fragment}"
+    return f"{origin}{path}{query_marker}{query}{hash_marker}{fragment}"
 
 
 def _effective_model_endpoint(
@@ -1149,6 +1165,7 @@ def _check_pi_endpoint_lock(
     *,
     inherited_model: bool = False,
     scoped_models: tuple[str | None, ...] = (),
+    has_active_extensions: bool = False,
     extension_endpoint_unverifiable: bool = False,
 ) -> None:
     provider = resolution.provider
@@ -1163,6 +1180,16 @@ def _check_pi_endpoint_lock(
         for catalog in catalogs:
             models = catalog.models.get(provider.id)
             if models is None or provider.id in catalog.unknown_radius_providers:
+                break
+            if (
+                has_active_extensions
+                and not inherited_model
+                and selected_model is not None
+                and not any(
+                    _exact_model(models, pattern) is not None
+                    for pattern in _model_patterns(provider.id, selected_model)
+                )
+            ):
                 break
             route = catalog.routes.get(provider.id, {})
             if scoped_models and None not in scoped_models:
@@ -1493,12 +1520,16 @@ def _has_active_extensions(
     groups: tuple[_ArgGroup, ...],
     trust: str,
     candidates: Sequence[dict[str, object]],
+    *,
+    unknown_workspace: bool = False,
 ) -> bool:
     flags = {flag for flag, _, _ in groups}
     if "--extension" in flags:
         return True
     if not flags.isdisjoint(_NO_EXTENSIONS):
         return False
+    if unknown_workspace and _project_trust_override(groups) != "untrusted":
+        return True
 
     for settings in candidates:
         extensions = settings.get("extensions", [])
@@ -2368,12 +2399,14 @@ def _scoped_model_selectors(
     ]
 
     route_ids = {_node_lower(provider_id): provider_id for provider_id in config.providers}
-    native_provider_ids = {_node_lower(provider_id) for provider_id in layer.models}
     unknown_radius_providers = [
         provider_id
         for provider_id in config.providers
         if provider_id in layer.unknown_radius_providers
     ]
+    unknown_radius_prefixes = tuple(
+        f"{_node_lower(provider_id)}/" for provider_id in layer.unknown_radius_providers
+    )
     selections: dict[_ScopedSelection, None] = {}
     guaranteed_match = False
     for pattern in patterns:
@@ -2407,17 +2440,27 @@ def _scoped_model_selectors(
             and not any(model.provider == provider_id for model in matches)
         ):
             selections[provider_id, None, None] = None
-        # A legacy Radius catalog can contain a matching ID or display name.
-        # An explicit qualifier for a different provider limits this check.
-        qualified = slash and (prefix in route_ids or prefix in native_provider_ids)
-        glob_pattern = _scoped_glob_body(pattern) if glob else None
+        if not unknown_radius_providers:
+            continue
+        # A legacy Radius catalog can match via a slash-containing ID or a
+        # display name unless a guaranteed canonical exact match takes precedence.
+        body = _scoped_glob_body(pattern) if glob else pattern
+        reference = _node_lower(_js_trim(body))
+        if (
+            (exact := _exact_model(available, body)) is not None
+            and exact.provider in guaranteed_providers
+            and reference == _node_lower(f"{exact.provider}/{exact.id}")
+            and not reference.startswith(unknown_radius_prefixes)
+        ):
+            continue
         for provider_id in unknown_radius_providers:
-            if not qualified or _node_lower(provider_id) == prefix:
-                selections.update(
-                    dict.fromkeys(
-                        _unknown_radius_selectors(config, provider_id, glob_pattern=glob_pattern)
+            selections.update(
+                dict.fromkeys(
+                    _unknown_radius_selectors(
+                        config, provider_id, glob_pattern=body if glob else None
                     )
                 )
+            )
     return tuple(selections), guaranteed_match
 
 
@@ -2636,6 +2679,7 @@ def _authorize_explicit_cli_model(
     *,
     public_only: bool = False,
     has_explicit_thinking: bool = False,
+    has_active_extensions: bool = False,
     blockers: dict[str, None] | None = None,
 ) -> None:
     route = resolution.provider
@@ -2661,6 +2705,10 @@ def _authorize_explicit_cli_model(
             if not has_explicit_thinking and colon and suffix in VALID_PI_THINKING_LEVELS:
                 fallback = prefix
             winner_ids[fallback] = None
+    if has_active_extensions:
+        winner_ids.update(
+            dict.fromkeys(binding.id for binding in _pi_model_bindings(config, route.id))
+        )
 
     for winner_id in winner_ids:
         try:
@@ -3735,6 +3783,7 @@ class PiAdapter(HostAdapter):
         providers: dict[ProviderRoute, None] = {}
         blockers: dict[str, None] = {}
         catalogs = None
+        has_active_extensions = False
         try:
             catalogs = _native_model_catalogs(cwd, agent_dir)
         except ConflictOrDeniedError:
@@ -3762,6 +3811,7 @@ class PiAdapter(HostAdapter):
                         post_scrub_env,
                         inherited_model=inherited_model,
                         scoped_models=scoped_models,
+                        has_active_extensions=has_active_extensions,
                     )
                 except InvalidInputError:
                     blockers["endpoint_lock_violation"] = None
@@ -3777,7 +3827,10 @@ class PiAdapter(HostAdapter):
                 for_readiness=True,
             )
             trust = _effective_project_trust(cwd, agent_dir, groups, for_readiness=True)
-            _, candidates = _native_settings_candidates(cwd, agent_dir, trust)
+            agent_settings, candidates = _native_settings_candidates(cwd, agent_dir, trust)
+            has_active_extensions = _has_active_extensions(
+                cwd, agent_dir, groups, trust, (agent_settings, *candidates)
+            )
             if catalogs is not None:
                 defaults, selections = _native_model_selections(
                     loaded_config,
@@ -3800,7 +3853,13 @@ class PiAdapter(HostAdapter):
 
         if catalogs is not None:
             _authorize_explicit_cli_model(
-                loaded_config, resolution, model_id, catalogs, post_scrub_env, blockers=blockers
+                loaded_config,
+                resolution,
+                model_id,
+                catalogs,
+                post_scrub_env,
+                has_active_extensions=has_active_extensions,
+                blockers=blockers,
             )
         if model_id is not None or resolution.provider not in inherited_providers:
             check_route(resolution, inherited_model=model_id is None)
@@ -3913,12 +3972,16 @@ class PiAdapter(HostAdapter):
         trust = _effective_project_trust(cwd, effective_agent_dir, groups)
         agent_settings, candidates = _native_settings_candidates(cwd, effective_agent_dir, trust)
         # Pi loads agent extensions even when project settings override defaults.
-        has_active_extensions = (
-            public_only
-            and parsed_args.can_restore_session_model
-            and _has_active_extensions(
-                cwd, effective_agent_dir, groups, trust, (agent_settings, *candidates)
-            )
+        has_active_extensions = _has_active_extensions(
+            cwd,
+            effective_agent_dir,
+            groups,
+            trust,
+            (agent_settings, *candidates),
+            unknown_workspace=parsed_args.has_unverifiable_session_workspace,
+        )
+        extension_endpoint_unverifiable = (
+            parsed_args.can_restore_session_model and has_active_extensions
         )
         try:
             catalogs = _native_model_catalogs(cwd, effective_agent_dir)
@@ -3948,7 +4011,7 @@ class PiAdapter(HostAdapter):
                 post_scrub_env,
                 inherited_model=model_ids is None,
                 scoped_models=model_ids or (),
-                extension_endpoint_unverifiable=has_active_extensions,
+                extension_endpoint_unverifiable=extension_endpoint_unverifiable,
             )
             if effective.provider is not None:
                 providers = inherited_providers if model_ids is None else scoped_providers
@@ -3961,7 +4024,8 @@ class PiAdapter(HostAdapter):
                 catalogs,
                 post_scrub_env,
                 inherited_model=model_id is None,
-                extension_endpoint_unverifiable=has_active_extensions,
+                has_active_extensions=has_active_extensions,
+                extension_endpoint_unverifiable=extension_endpoint_unverifiable,
             )
 
         argv = [real_binary]
@@ -3997,6 +4061,7 @@ class PiAdapter(HostAdapter):
             post_scrub_env,
             public_only=public_only,
             has_explicit_thinking=has_explicit_thinking,
+            has_active_extensions=has_active_extensions,
         )
         return LaunchProjection(
             argv=tuple(argv),

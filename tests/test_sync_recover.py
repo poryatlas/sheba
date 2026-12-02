@@ -1383,6 +1383,45 @@ visibility = "public"
         pytest.param(f"{_AZURE_ROOT}/", _AZURE_V1, _AZURE_API, None, id="root-slash"),
         pytest.param(f"{_AZURE_ROOT}/openai", _AZURE_V1, _AZURE_API, None, id="openai"),
         pytest.param(f"{_AZURE_V1}/responses", _AZURE_V1, _AZURE_API, None, id="responses"),
+        pytest.param(f"{_AZURE_ROOT}/./openai", _AZURE_V1, _AZURE_API, None, id="dot-segment"),
+        pytest.param(f"{_AZURE_ROOT}/%2e/openai", _AZURE_V1, _AZURE_API, None, id="encoded-dot"),
+        pytest.param(
+            f"{_AZURE_ROOT}/%2E/openai/", _AZURE_V1, _AZURE_API, None, id="uppercase-encoded-dot"
+        ),
+        pytest.param(
+            f"{_AZURE_ROOT}/a/../openai", _AZURE_V1, _AZURE_API, None, id="parent-segment"
+        ),
+        pytest.param(
+            f"{_AZURE_ROOT}/a/%2e%2e/openai", _AZURE_V1, _AZURE_API, None, id="encoded-parent"
+        ),
+        pytest.param(
+            f"{_AZURE_ROOT}/openai/./v1/responses", _AZURE_V1, _AZURE_API, None, id="responses-dot"
+        ),
+        pytest.param(f"{_AZURE_V1}/foo/..", _AZURE_V1, _AZURE_API, None, id="trailing-parent"),
+        pytest.param(
+            f"{_AZURE_ROOT}\\openai", _AZURE_V1, _AZURE_API, None, id="backslash-after-host"
+        ),
+        pytest.param(
+            f"{_AZURE_ROOT}/custom/./v2/../v3/",
+            f"{_AZURE_ROOT}/custom/v3",
+            _AZURE_API,
+            None,
+            id="custom-dot-segments",
+        ),
+        pytest.param(
+            f"{_AZURE_ROOT}/a/..%2fopenai",
+            _AZURE_V1,
+            _AZURE_API,
+            _PI_ENDPOINT_CONFLICT,
+            id="encoded-slash-after-parent",
+        ),
+        pytest.param(
+            f"{_AZURE_ROOT}/%2e%2fopenai",
+            _AZURE_V1,
+            _AZURE_API,
+            _PI_ENDPOINT_CONFLICT,
+            id="encoded-dot-and-slash",
+        ),
         pytest.param(
             "https://fixture-res.cognitiveservices.azure.com",
             "https://fixture-res.cognitiveservices.azure.com/openai/v1",
@@ -1412,7 +1451,7 @@ visibility = "public"
         ),
     ],
 )
-def test_multi_instance_azure_responses_normalizes_default_paths(
+def test_multi_instance_azure_responses_normalizes_paths(
     work: _Workspace, primary_url: str, secondary_url: str, api: str, expected_reason: str | None
 ) -> None:
     primary, secondary = _affected_models(work)
