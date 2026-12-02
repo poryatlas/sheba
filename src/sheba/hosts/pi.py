@@ -13,9 +13,10 @@ from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from fnmatch import fnmatchcase
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from sheba.config import load_machine_config, normalize_origin
+from sheba.git_identity import resolve_worktree_details
 from sheba.hosts.base import (
     HostAdapter,
     LaunchProjection,
@@ -28,9 +29,9 @@ from sheba.hosts.base import (
 )
 from sheba.safeio import (
     _directory_fd,
-    find_executable_in_path,
     is_protected_segment,
     reject_protected_path,
+    resolve_configured_binary,
     safe_read_bytes,
     safe_read_text,
     sha256_bytes,
@@ -46,6 +47,7 @@ from sheba.types import (
     InvalidInputError,
     JsonValueType,
     LoadedConfig,
+    MissingBindingError,
     PathError,
     PiModelNativeCompat,
     ShebaError,
@@ -102,6 +104,7 @@ _DEFAULT_MODEL_PER_PROVIDER = {
 _DATED_MODEL_ID = re.compile(r"-[0-9]{8}\Z")
 _PROJECT_DIR = ".pi"
 _PROJECT_SETTINGS = f"{_PROJECT_DIR}/settings.json"
+_PROJECT_MODELS = f"{_PROJECT_DIR}/models.json"
 _SETTINGS_LOCK = "settings.json.lock"
 _LOCK_STALE_NS = 10_000_000_000  # Pi 0.85.1 uses proper-lockfile's ten-second default.
 _LEASE_BUDGET_NS = _LOCK_STALE_NS // 2
@@ -155,6 +158,7 @@ _PROJECT_TRUST_FLAGS = {"--approve": True, "-a": True, "--no-approve": False, "-
 _EXTENSION_SUFFIXES = (".ts", ".js")
 _EXTENSION_INDEXES = ("index.ts", "index.js")
 _PACKAGE_INDEXES = (*_EXTENSION_INDEXES, "index.mjs")
+_LOCAL_EXTENSION_SUFFIXES = (*_EXTENSION_SUFFIXES, ".mjs", ".cjs", ".mts", ".cts")
 _SECRET_LABEL_PREFIXES = (
     "aiza",
     "akia",
@@ -216,18 +220,9 @@ def _read_json_object(root: str | Path, path: str) -> tuple[dict[str, object], o
     return _parse_json_object(text), info
 
 
-def _read_settings(
-    cwd: str, agent_dir: str
-) -> tuple[dict[str, object], str | None, os.stat_result | None]:
-    try:
-        settings, info = _read_json_object(cwd, _PROJECT_SETTINGS)
-    except FileNotFoundError:
-        try:
-            settings, _ = _read_json_object(agent_dir, "settings.json")
-        except FileNotFoundError:
-            return {}, None, None
-        return settings, "pi-agent/settings.json", None
-    return settings, _PROJECT_SETTINGS, info
+def _worktree_root(cwd: str) -> str:
+    worktree = resolve_worktree_details(cwd)
+    return worktree[0].worktree_root if worktree is not None else cwd
 
 
 def _selected_model_id(resolution: EffectiveResolution) -> str | None:
@@ -397,11 +392,13 @@ def _endpoint_origin(value: object) -> str:
 def _model_endpoint_urls(
     provider_id: str,
     route: dict[str, object],
-    models: list[dict[str, object]],
+    composed: list[dict[str, object]],
     selected_model: str | None,
-) -> list[object]:
+    *,
+    compare_registries: bool = False,
+) -> list[tuple[str | None, object]]:
+    """Resolve endpoint candidates, retaining model IDs when fuzzy ordering is ambiguous."""
     base_url = route.get("baseUrl")
-    composed = _compose_route_models(provider_id, route, models)
     listed_ids = {str(model["id"]) for model in composed}
     override_names = (
         tuple(
@@ -409,35 +406,47 @@ def _model_endpoint_urls(
             for model_id, name in _model_name_overrides(route).items()
             if model_id not in listed_ids
         )
-        if _has_builtin_catalog(provider_id, route)
+        if compare_registries or _has_builtin_catalog(provider_id, route)
         else ()
     )
     if selected_model is None:
-        urls = [model["baseUrl"] for model in composed]
-        return [*urls, base_url] if "baseUrl" in route else urls
+        urls: list[tuple[str | None, object]] = [(None, model["baseUrl"]) for model in composed]
+        return [*urls, (None, base_url)] if "baseUrl" in route else urls
     if not composed:
-        return [base_url]
+        return [(None, base_url)]
 
     exact = _exact_model(provider_id, composed, selected_model, override_names=override_names)
     if exact is not None:
-        return [exact["baseUrl"]]
+        return [(None, exact["baseUrl"])]
 
     default_id = _DEFAULT_MODEL_PER_PROVIDER.get(provider_id)
     radius = route.get("oauth") == "radius"
     for pattern in _model_patterns(provider_id, selected_model):
+        override_matches = any(pattern.lower() in name.lower() for name in override_names)
         if matches := _partial_models(composed, pattern):
             aliases = [model for model in matches if not _DATED_MODEL_ID.search(str(model["id"]))]
-            urls = [model["baseUrl"] for model in aliases or matches]
-            if radius or default_id is not None:
+            candidates = aliases or matches
+            if (
+                compare_registries
+                and len({re.sub(r"[0-9]", "0", str(m["id"])) for m in candidates}) == 1
+            ):
+                # Equal-width numeric variants have the same ordering under Pi's localeCompare.
+                candidates = [max(candidates, key=lambda model: str(model["id"]))]
+            urls = [(str(model["id"]), model["baseUrl"]) for model in candidates]
+            if radius or default_id is not None or override_matches:
                 # Unlisted built-in models can also match the pattern.
-                urls.append(base_url)
+                urls.append((None, base_url))
             return urls
+        if compare_registries and override_matches:
+            # A registry can override a model supplied by an instance's catalog. A match
+            # on the full pattern takes precedence over stripping a thinking suffix.
+            return [(None, base_url)]
 
     fallback = next((model for model in composed if model["id"] == default_id), composed[0])
-    urls = [fallback["baseUrl"]]
+    urls = [(str(fallback["id"]), fallback["baseUrl"])]
     if radius or default_id is not None:
         # Unlisted built-in catalog models match before fallback and inherit route.baseUrl.
-        urls.append(base_url)
+        urls.append((None, base_url))
     return urls
 
 
@@ -449,7 +458,7 @@ def _check_pi_endpoint_lock(cwd: str, agent_dir: str, resolution: EffectiveResol
 
     # Pi 0.85.1 uses the agent registry even when the project declares a provider.
     try:
-        for root, path in ((cwd, ".pi/models.json"), (agent_dir, "models.json")):
+        for root, path in ((cwd, _PROJECT_MODELS), (agent_dir, "models.json")):
             try:
                 config, _ = _read_json_object(root, path)
             except FileNotFoundError:
@@ -458,10 +467,10 @@ def _check_pi_endpoint_lock(cwd: str, agent_dir: str, resolution: EffectiveResol
             if provider.id not in providers:
                 continue
             route = providers[provider.id]
-            models = _route_models(route)
+            models = _compose_route_models(provider.id, route, _route_models(route))
             urls = _model_endpoint_urls(provider.id, route, models, selected_model)
             if not urls or any(
-                _endpoint_origin(url) not in provider.allowed_origins for url in urls
+                _endpoint_origin(url) not in provider.allowed_origins for _, url in urls
             ):
                 break
             if path == "models.json":
@@ -475,29 +484,47 @@ def _check_pi_endpoint_lock(cwd: str, agent_dir: str, resolution: EffectiveResol
 
 
 def _normalize_endpoint(value: object) -> str:
+    if value is None:
+        return "<native-default>"
     return _endpoint_origin(value) + urlsplit(str(value)).path.rstrip("/")
 
 
-type _RegistrySignature = tuple[str, tuple[tuple[str, str, str], ...], tuple[tuple[str, str], ...]]
+type _RegistrySignature = (
+    tuple[frozenset[tuple[str | None, str]], str] | tuple[str, str, frozenset[tuple[str, str]]]
+)
 
 
-def _registry_endpoints(registry: dict[str, object]) -> dict[str, _RegistrySignature]:
-    endpoints = {}
+def _registry_endpoints(
+    registry: dict[str, object], selected_provider: str | None, selected_model: str | None
+) -> dict[str, _RegistrySignature]:
+    endpoints: dict[str, _RegistrySignature] = {}
     for provider_id, route in _registry_providers(registry).items():
         raw_models = _route_models(route)
-        if any("baseUrl" in model and model["baseUrl"] is None for model in raw_models):
+        if any("baseUrl" in entry and entry["baseUrl"] is None for entry in (route, *raw_models)):
             raise ValueError("expected a Pi endpoint URL")
+        base_url = _normalize_endpoint(route.get("baseUrl"))
         models = _compose_route_models(provider_id, route, raw_models)
-        base_url = (
-            _normalize_endpoint(route["baseUrl"]) if "baseUrl" in route else "<native-default>"
-        )
-        model_entries = []
-        for model in models:
-            model_url = model["baseUrl"]
-            url = base_url if model_url is None else _normalize_endpoint(model_url)
-            model_entries.append((str(model["id"]), str(model["name"]), url))
-        override_names = tuple(sorted(_model_name_overrides(route).items()))
-        endpoints[provider_id] = (base_url, tuple(model_entries), override_names)
+        model_urls = {str(model["id"]): _normalize_endpoint(model["baseUrl"]) for model in models}
+        first_url = next(iter(model_urls.values()), base_url)
+
+        if provider_id == selected_provider and selected_model is not None:
+            urls = _model_endpoint_urls(
+                provider_id, route, models, selected_model, compare_registries=True
+            )
+            candidates = {(model_id, _normalize_endpoint(url)) for model_id, url in urls}
+            unique_urls = {url for _, url in candidates}
+            if len(unique_urls) == 1:
+                # Model-name and locale differences cannot change a shared endpoint.
+                candidates = {(None, unique_urls.pop())}
+            # Pi's saved default requires an exact model ID. A pattern that works on
+            # the CLI can therefore fall back to a different endpoint in settings.json.
+            fallback = model_urls.get(_DEFAULT_MODEL_PER_PROVIDER.get(provider_id, ""), first_url)
+            endpoints[provider_id] = (
+                frozenset(candidates),
+                model_urls.get(selected_model, fallback),
+            )
+        else:
+            endpoints[provider_id] = (base_url, first_url, frozenset(model_urls.items()))
     return endpoints
 
 
@@ -549,8 +576,8 @@ def _sanitize_native_label(value: object) -> str | None:
     return value
 
 
-def _observe_binary(binary: str, path: str) -> tuple[str, str | None]:
-    executable = find_executable_in_path(binary, path)
+def _observe_binary(binary: str | None, path: str) -> tuple[str, str | None]:
+    executable = resolve_configured_binary(binary, "pi", path)
     if executable is None:
         return "missing", None
     resolved = Path(os.path.realpath(executable))
@@ -580,20 +607,32 @@ def _observe_binary(binary: str, path: str) -> tuple[str, str | None]:
     return "unverified", None
 
 
-def _observe_trust(cwd: str, agent_dir: str) -> tuple[str, str | None]:
+def _observe_trust(
+    cwd: str, agent_dir: str, *, use_configured_default: bool = False
+) -> tuple[str, str | None]:
+    source: str | None = "pi-agent/trust.json"
     try:
-        trust, _ = _read_json_object(agent_dir, "trust.json")
         project = Path(os.path.realpath(cwd))
-    except (FileNotFoundError, PathError, ValueError, RecursionError):
+        trust, _ = _read_json_object(agent_dir, "trust.json")
+    except FileNotFoundError:
+        if not use_configured_default:
+            return "unverified", None
+        trust, source = {}, None
+    except (PathError, ValueError, RecursionError):
         return "unverified", None
     if any(value is not None and not isinstance(value, bool) for value in trust.values()):
         return "unverified", None
 
-    source = "pi-agent/trust.json"
     for directory in (project, *project.parents):
         decision = trust.get(str(directory))
         if isinstance(decision, bool):
             return ("trusted" if decision else "untrusted"), source
+    if use_configured_default:
+        with suppress(FileNotFoundError, PathError, ValueError, RecursionError):
+            settings, _ = _read_json_object(agent_dir, "settings.json")
+            default = settings.get("defaultProjectTrust")
+            if default in ("always", "never"):
+                return ("trusted" if default == "always" else "untrusted"), "pi-agent/settings.json"
     return "unknown", source
 
 
@@ -620,14 +659,19 @@ def _arg_groups(args: Sequence[str]) -> Iterator[tuple[str, str | None, Sequence
         yield option or arg, value if option is not None else None, args[start:index]
 
 
-def _extension_entries(directory: str, *, index_only: bool = False) -> list[str]:
-    """Enumerate Pi's local file and directory-index extensions without opening files."""
+def _extension_entries(
+    directory: Path, *, index_only: bool = False, read_manifest: bool = True
+) -> dict[Path, Path]:
+    """Map auto-discovered extension paths to their file or package roots."""
     files = []
     subdirectories = []
+    has_manifest = False
     try:
         with _directory_fd(directory) as directory_fd, os.scandir(directory_fd) as entries:
             for entry in entries:
                 name = entry.name.lower()
+                if entry.name == "package.json":
+                    has_manifest = True
                 if name.startswith(".") or name == "node_modules" or is_protected_segment(name):
                     continue
                 try:
@@ -640,18 +684,33 @@ def _extension_entries(directory: str, *, index_only: bool = False) -> list[str]
                 elif stat.S_ISDIR(info.st_mode) and not index_only:
                     subdirectories.append(entry.name)
     except (FileNotFoundError, NotADirectoryError):
-        return []
+        return {}
     except (OSError, PathError, ValueError):
         raise ConflictOrDeniedError("Pi extension directory cannot be scanned safely") from None
 
+    if has_manifest and read_manifest:
+        try:
+            _, extensions = _read_package_manifest(directory)
+            declared = {}
+            for ref in extensions or ():
+                entry = _package_entry(directory, _package_entry_parts(directory, ref))
+                if entry is not None:
+                    declared[entry[0]] = directory
+            if declared:
+                return declared
+        except (OSError, PathError, ValueError, RecursionError):
+            return {}
+
     for entrypoint in _EXTENSION_INDEXES:
         if entrypoint in files:
-            return [os.path.join(directory, entrypoint)]
+            return {directory / entrypoint: directory}
     if index_only:
-        return []
-    paths = [os.path.join(directory, name) for name in sorted(files)]
+        return {}
+    paths = {directory / name: directory / name for name in sorted(files)}
     for name in sorted(subdirectories):
-        paths.extend(_extension_entries(os.path.join(directory, name), index_only=True))
+        paths.update(
+            _extension_entries(directory / name, index_only=True, read_manifest=read_manifest)
+        )
     return paths
 
 
@@ -855,7 +914,9 @@ def _collect_auto_extension_entries(
     return files
 
 
-def _package_manifest_entries(directory: Path, info: os.stat_result) -> list[_PackageEntry]:
+def _package_manifest_entries(
+    directory: Path, info: os.stat_result, *, allow_empty: bool = False
+) -> list[_PackageEntry]:
     try:
         _verify_package_entry(directory, info)
         package, extensions = _read_package_manifest(directory)
@@ -871,7 +932,7 @@ def _package_manifest_entries(directory: Path, info: os.stat_result) -> list[_Pa
             if not _has_extension_index(directory, files):
                 files.extend(_scan_extension_children(directory))
 
-        if not files:
+        if not files and not allow_empty:
             raise ValueError("Pi package has no verifiable extension entry files")
         _verify_package_entry(directory, info)
         for path, entry_info in files:
@@ -889,6 +950,222 @@ def _local_path(path: str, cwd: str, home: str) -> str:
     elif path.startswith("~/"):
         path = os.path.join(home, path[2:])
     return os.path.join(cwd, path)
+
+
+def _local_extension_path(
+    ref: str, directory: str, home: str, *, relative_root: str | None = None
+) -> Path | None:
+    ref = ref.strip()
+    if ref.startswith("file://"):
+        try:
+            url = urlsplit(ref)
+            if url.netloc not in ("", "localhost") or re.search(r"%2f", url.path, re.I):
+                return None
+            ref = unquote(url.path, errors="strict")
+        except ValueError:
+            return None
+        if not ref.startswith("/"):
+            return None
+    elif re.match(r"[^/]+:", ref):
+        return None  # Native npm and git package sources are outside the local catalog.
+    if not ref or "\0" in ref or "\\" in ref:
+        return None
+
+    path = Path(_local_path(ref, directory, home)).absolute()
+    if ".." in path.parts and relative_root is not None:
+        if ref.startswith(("/", "~/")):
+            return None
+        path = Path(os.path.abspath(path))
+        if not path.is_relative_to(Path(relative_root).absolute()):
+            return None
+    return path
+
+
+def _verified_extension_entry(path: Path) -> _PackageEntry | None:
+    if not path.name:
+        return None
+    entry = _package_entry(path.parent, (path.name,))
+    if (
+        entry is not None
+        and stat.S_ISREG(entry[1].st_mode)
+        and (entry[1].st_nlink != 1 or path.suffix not in _LOCAL_EXTENSION_SUFFIXES)
+    ):
+        raise ValueError("unsafe Pi extension file")
+    return entry
+
+
+def _is_verified_extension(path: Path) -> bool:
+    try:
+        entry = _verified_extension_entry(path)
+        if entry is None:
+            return False
+        if stat.S_ISDIR(entry[1].st_mode):
+            members = _package_manifest_entries(*entry)
+            return all(info.st_nlink == 1 for _, info in members)
+        return True
+    except (OSError, PathError, ValueError, RecursionError, ConflictOrDeniedError):
+        return False
+
+
+def _extension_pattern_matches(path: Path, root: Path, pattern: str, *, exact: bool) -> bool:
+    relative = os.path.relpath(path, root)
+    if exact:
+        return pattern.removeprefix("./") in (relative, str(path))
+    if "\\" in pattern or pattern.startswith(("!", "#")):
+        raise ValueError("unsupported Pi extension pattern")
+
+    def matches(parts: tuple[str, ...], glob: tuple[str, ...]) -> bool:
+        if not glob:
+            return not parts
+        if glob[0] == "**":
+            return matches(parts, glob[1:]) or (
+                bool(parts) and not parts[0].startswith(".") and matches(parts[1:], glob)
+            )
+        return (
+            bool(parts)
+            and (not parts[0].startswith(".") or glob[0].startswith("."))
+            and fnmatchcase(parts[0], glob[0])
+            and matches(parts[1:], glob[1:])
+        )
+
+    return any(
+        matches(Path(candidate).parts, Path(expanded).parts)
+        for expanded in _expand_package_patterns(pattern)
+        for candidate in (relative, path.name, str(path))
+    )
+
+
+def _extension_pattern_states(
+    paths: Iterable[Path], root: Path, patterns: Sequence[str], *, delta: bool = False
+) -> Iterator[tuple[Path, bool]]:
+    includes = [pattern for pattern in patterns if not pattern.startswith(("!", "+", "-"))]
+    # Pi applies includes, exclusions, then exact overrides. An autoload delta uses list order.
+    ordered = (
+        patterns
+        if delta
+        else sorted(patterns, key=lambda p: {"!": 1, "+": 2, "-": 3}.get(p[:1], 0))
+    )
+    for path in paths:
+        enabled = None if delta else not includes
+        for pattern in ordered:
+            prefix = pattern[:1]
+            override = prefix in ("!", "+", "-")
+            if _extension_pattern_matches(
+                path, root, pattern[1:] if override else pattern, exact=prefix in ("+", "-")
+            ):
+                enabled = prefix not in ("!", "-")
+        if enabled is not None:
+            yield path, enabled
+
+
+def _configured_extension_files(path: Path, package: dict[str, object] | None = None) -> list[Path]:
+    entry = _verified_extension_entry(path)
+    if entry is None or stat.S_ISREG(entry[1].st_mode):
+        return [] if entry is None else [path]
+    if package is None:
+        return list(_extension_entries(path))
+
+    manifest, patterns = _read_package_manifest(path)
+    if patterns is not None and (patterns or "extensions" not in package):
+        files, _ = _manifest_extension_files(path, patterns)
+        overrides = [pattern for pattern in patterns if pattern.startswith(("!", "+", "-"))]
+        return [
+            file
+            for file, enabled in _extension_pattern_states(
+                (file for file, _ in files), path, overrides
+            )
+            if enabled
+        ]
+    if "pi" in (manifest or {}) and "extensions" not in package:
+        return []
+    resource_dirs = ("extensions", "skills", "prompts", "themes")
+    if package or any(_package_entry(path, (name,)) is not None for name in resource_dirs):
+        return list(_extension_entries(path / "extensions"))
+    # A plain local package with no resource manifest or directories is itself an extension.
+    _package_manifest_entries(path, entry[1])
+    return [path]
+
+
+def _settings_extension_sources(
+    scopes: Sequence[tuple[str, str, dict[Path, Path]]], home: str
+) -> dict[Path, tuple[Path, bool]]:
+    sources: dict[Path, tuple[Path, bool]] = {}
+    packages: set[Path] = set()
+    settings = []
+    # Native Pi registers project packages before global packages, then explicit and auto paths.
+    for directory, relative_root, discovered in scopes:
+        try:
+            data, _ = _read_json_object(directory, "settings.json")
+        except FileNotFoundError:
+            data = {}
+        except (PathError, ValueError, RecursionError):
+            continue
+        patterns = data.get("extensions", [])
+        if not isinstance(patterns, list) or any(not isinstance(p, str) for p in patterns):
+            continue
+        settings.append((directory, relative_root, discovered, patterns))
+        entries = data.get("packages", [])
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            options = entry if isinstance(entry, dict) else {}
+            ref = options.get("source") if isinstance(entry, dict) else entry
+            if not isinstance(ref, str) or (
+                (path := _local_extension_path(ref, directory, home, relative_root=relative_root))
+                is None
+                or path in packages
+            ):
+                continue
+            delta = options.get("autoload") is False
+            if not delta:
+                packages.add(path)
+            filters = options.get("extensions")
+            if filters is not None and (
+                not isinstance(filters, list) or any(not isinstance(p, str) for p in filters)
+            ):
+                continue
+            with suppress(OSError, PathError, ValueError, RecursionError, ConflictOrDeniedError):
+                files = _configured_extension_files(path, options)
+                if files == [path] and path.is_file():
+                    # Native Pi treats a file package as a single explicit extension.
+                    states = [(path, True)]
+                elif delta or filters:
+                    states = list(
+                        _extension_pattern_states(files, path, filters or (), delta=delta)
+                    )
+                else:
+                    states = [(file, filters is None) for file in files]
+                for file, enabled in states:
+                    sources.setdefault(file, (path, enabled))
+
+    automatic: dict[Path, tuple[Path, bool]] = {}
+    for directory, relative_root, discovered, entries in settings:
+        configured: dict[Path, Path] = {}
+        patterns = []
+        for ref in entries:
+            if ref.startswith(("!", "+", "-")) or any(char in ref for char in "*?"):
+                patterns.append(ref)
+                continue
+            path = _local_extension_path(ref, directory, home, relative_root=relative_root)
+            if path is not None:
+                with suppress(
+                    OSError, PathError, ValueError, RecursionError, ConflictOrDeniedError
+                ):
+                    for file in _configured_extension_files(path):
+                        configured.setdefault(file, path)
+        overrides = [pattern for pattern in patterns if pattern.startswith(("!", "+", "-"))]
+        with suppress(ValueError, RecursionError):
+            for file, enabled in list(
+                _extension_pattern_states(configured, Path(directory), patterns)
+            ):
+                sources.setdefault(file, (configured[file], enabled))
+            for file, enabled in list(
+                _extension_pattern_states(discovered, Path(directory), overrides)
+            ):
+                automatic.setdefault(file, (discovered[file], enabled))
+    for file, record in automatic.items():
+        sources.setdefault(file, record)
+    return sources
 
 
 def _uses_private_instance_root(instances: Iterable[HostInstance], *roots: str) -> bool:
@@ -939,71 +1216,87 @@ def _project_extensions(
     keep_discovered = restrict_discovery and not any(
         flag in _NO_EXTENSIONS for flag, _, _ in groups
     )
-    available: list[str] = []
-    discovered: list[str] = []
-    agent_extensions = os.path.join(agent_dir, "extensions")
-    project_extensions = os.path.join(cwd, ".pi", "extensions")
+    agent_extensions = Path(agent_dir) / "extensions"
+    project_root = _worktree_root(cwd)
+    project_settings_dir = os.path.join(project_root, _PROJECT_DIR)
+    project_extensions = Path(project_settings_dir) / "extensions"
+    authorized_roots = [agent_extensions]
+    sources: dict[Path, tuple[Path, bool]] = {}
+    available: dict[Path, tuple[Path, bool]] = {}
+    auto_entries: dict[Path, Path] = {}
     if keep_discovered or any(ref.startswith("ext:") for ref in (*enabled_refs, *blocked_refs)):
-        discovered = _extension_entries(agent_extensions)
-        project_entries = _extension_entries(project_extensions)
-        # A caller can explicitly load a project extension even without native project trust.
-        available = discovered + project_entries
-        if project_entries:
-            trust_override = next(
-                (
-                    _PROJECT_TRUST_FLAGS[flag]
-                    for flag, _, _ in reversed(groups)
-                    if flag in _PROJECT_TRUST_FLAGS
-                ),
-                None,
+        trust_override = next(
+            (
+                _PROJECT_TRUST_FLAGS[flag]
+                for flag, _, _ in reversed(groups)
+                if flag in _PROJECT_TRUST_FLAGS
+            ),
+            None,
+        )
+        # Passing a project path as -e bypasses Pi's trust check. Only replay approved paths.
+        project_trusted = trust_override is True or (
+            trust_override is None
+            and all(
+                _observe_trust(root, agent_dir, use_configured_default=True)[0] == "trusted"
+                for root in {cwd, project_root}
             )
-            # Pi treats explicit -e paths as caller-approved.
-            if trust_override is True or (
-                trust_override is None and _observe_trust(cwd, agent_dir)[0] == "trusted"
-            ):
-                discovered.extend(project_entries)
+        )
+        agent_entries = _extension_entries(agent_extensions)
+        project_entries = _extension_entries(project_extensions, read_manifest=project_trusted)
+        scopes = [(agent_dir, agent_dir, agent_entries)]
+        if project_trusted:
+            authorized_roots.append(project_extensions)
+            scopes.insert(0, (project_settings_dir, project_root, project_entries))
+        sources = _settings_extension_sources(scopes, home)
+        auto_entries = agent_entries | project_entries
+        available = sources.copy()
+        # Explicit caller paths can include untrusted project entries. Keep them in the deny check.
+        for path, origin in auto_entries.items():
+            available.setdefault(path, (origin, False))
 
-    def resolve_refs(ref: str, entries: list[str]) -> list[str]:
-        if not ref.startswith("ext:"):
-            return [ref]
-        name = ref.removeprefix("ext:")
-        matches = [
-            entry
-            for entry in entries
-            if (path := Path(entry)).stem == name
-            or (path.name in _EXTENSION_INDEXES and path.parent.name == name)
-        ]
-        return matches or [name]
+    def named_extensions(
+        name: str, entries: dict[Path, tuple[Path, bool]]
+    ) -> dict[Path, list[Path]]:
+        matches: dict[Path, list[Path]] = {}
+        for path, (origin, _) in entries.items():
+            if origin.name == name:
+                matches.setdefault(origin, []).append(path)
+            elif path.stem == name:
+                matches.setdefault(path, []).append(path)
+        return matches
+
+    def reference_path(ref: str) -> Path:
+        return _local_extension_path(ref, cwd, home) or Path(_local_path(ref, cwd, home)).absolute()
 
     def canonical_path(ref: str) -> Path:
-        return Path(os.path.realpath(_local_path(ref, cwd, home)))
+        return Path(os.path.realpath(reference_path(ref)))
 
     indexed = {
-        (path := canonical_path(entry)).parent: path
-        for entry in available
-        if Path(entry).name in _EXTENSION_INDEXES
+        (path := canonical_path(str(entry))).parent: path
+        for entry in auto_entries
+        if entry.name in _EXTENSION_INDEXES
     }
 
     def path_key(ref: str) -> Path:
         path = canonical_path(ref)
         return indexed.get(path, path)
 
-    blocked_paths = {
-        path_key(entry) for ref in blocked_refs for entry in resolve_refs(ref, available)
-    }
+    blocked_paths = {canonical_path(ref) for ref in blocked_refs if not ref.startswith("ext:")}
     # Probe identifier candidates that discovery skips, including hardlinks to managed entries.
     for ref in blocked_refs:
         if not ref.startswith("ext:"):
             continue
         name = ref.removeprefix("ext:")
-        if not name or name == ".." or Path(name).name != name:
+        if not name or name in (".", "..") or Path(name).name != name:
             continue
+        for origin, entries in named_extensions(name, available).items():
+            blocked_paths.add(origin)
+            blocked_paths.update(entries)
         blocked_paths.update(
-            path_key(os.path.join(directory, name + suffix))
+            canonical_path(os.path.join(directory, name + suffix))
             for directory in (agent_extensions, project_extensions)
-            for suffix in ("", *_EXTENSION_SUFFIXES, ".mjs")
+            for suffix in ("", *_LOCAL_EXTENSION_SUFFIXES)
         )
-    blocked_paths |= {path.parent for path in blocked_paths if path.name in _PACKAGE_INDEXES}
 
     def extension_stat(path: Path) -> os.stat_result | None:
         try:
@@ -1014,29 +1307,34 @@ def _project_extensions(
             raise ConflictOrDeniedError("Pi extension identity cannot be verified") from None
 
     def extension_members(
-        path: Path, *, reference_path: Path | None = None
+        path: Path, *, reference_path: Path | None = None, allow_empty: bool = False
     ) -> Iterator[tuple[Path, os.stat_result | None]]:
         info = extension_stat(path)
         yield path, info
         if info is not None and stat.S_ISDIR(info.st_mode):
             if reference_path is not None and reference_path != path:
                 raise ConflictOrDeniedError("Pi extension package path must not traverse symlinks")
-            yield from _package_manifest_entries(path, info)
+            yield from _package_manifest_entries(path, info, allow_empty=allow_empty)
 
     blocked_identities = {
         (info.st_dev, info.st_ino)
         for path in blocked_paths
-        for _, info in extension_members(path)
+        for _, info in extension_members(path, allow_empty=True)
         if info is not None
     }
 
     def _is_blocked_extension(ref: str) -> bool:
         path = canonical_path(ref)
         key = indexed.get(path, path)
-        if key in blocked_paths or not blocked_paths.isdisjoint(key.parents):
+        if (
+            path in blocked_paths
+            or key in blocked_paths
+            or not blocked_paths.isdisjoint(key.parents)
+        ):
             return True
-        reference_path = Path(os.path.abspath(_local_path(ref, cwd, home)))
-        members = list(extension_members(path, reference_path=reference_path))
+        members = list(
+            extension_members(path, reference_path=Path(os.path.abspath(reference_path(ref))))
+        )
         if any(
             member in blocked_paths
             or not blocked_paths.isdisjoint(member.parents)
@@ -1057,7 +1355,34 @@ def _project_extensions(
         )
 
     seen = {path_key(ref) for ref in parsed.caller_extensions}
-    refs = enabled_refs + (discovered if keep_discovered else [])
+    enabled_paths = []
+    for ref in enabled_refs:
+        if ref.startswith("ext:"):
+            name = ref.removeprefix("ext:")
+            matches = {
+                origin: entries
+                for origin, entries in named_extensions(name, sources).items()
+                if all(map(_is_verified_extension, entries))
+            }
+            if not matches and name and name not in (".", "..") and Path(name).name == name:
+                # Explicit names may also refer to local entries Pi does not auto-discover.
+                for root in authorized_roots:
+                    for suffix in ("", *_LOCAL_EXTENSION_SUFFIXES):
+                        path = root / (name + suffix)
+                        if _is_verified_extension(path):
+                            matches[path] = [path]
+            if len(matches) > 1:
+                raise ConflictOrDeniedError("Pi extension identifier matches multiple entries")
+            paths = next(iter(matches.values()), [])
+        else:
+            path = _local_extension_path(ref, cwd, home)
+            paths = [path] if path is not None else []
+        if not paths:
+            raise MissingBindingError(
+                "Pi plugin extension could not be resolved", code="missing_plugin_binding"
+            )
+        enabled_paths.extend(paths)
+
     argv = ["--no-extensions"] if restrict_discovery else []
     passthrough = parsed.passthrough_args
     if restrict_discovery:
@@ -1065,11 +1390,19 @@ def _project_extensions(
             arg for flag, _, raw in groups if flag not in _NO_EXTENSIONS for arg in raw
         )
 
-    for ref in refs:
-        matches = resolve_refs(ref, discovered)
-        if len(matches) > 1:
-            raise ConflictOrDeniedError("Pi extension identifier matches multiple entries")
-        ref = matches[0]
+    paths = dict.fromkeys(enabled_paths, True)
+    if keep_discovered:
+        for path, (_, enabled) in sources.items():
+            if enabled:
+                paths.setdefault(path, False)
+    for path, required in paths.items():
+        if not _is_verified_extension(path):
+            if required:
+                raise MissingBindingError(
+                    "Pi plugin extension could not be resolved", code="missing_plugin_binding"
+                )
+            continue
+        ref = str(path)
         key = path_key(ref)
         if key in seen or _is_blocked_extension(ref):
             continue
@@ -1098,7 +1431,11 @@ class PiAdapter(HostAdapter):
                         version_write_window_state=CapabilityState.PASSED,
                         real_state_changing_write_state=CapabilityState.PASSED,
                         admitted=True,
-                    )
+                    ),
+                    _PROJECT_MODELS: WriteTargetAdmission(
+                        target_relpath=_PROJECT_MODELS,
+                        purpose=TargetPurpose.SHARED_HOST_CONFIG,
+                    ),
                 },
             )
         )
@@ -1106,10 +1443,33 @@ class PiAdapter(HostAdapter):
     def managed_fields(self, target_relpath: str) -> tuple[ManagedFieldSpec, ...]:
         return _MANAGED_FIELDS if target_relpath == _PROJECT_SETTINGS else ()
 
-    def native_auth_fields(self, target_relpath: str) -> tuple[NativeAuthFieldSpec, ...]:
+    def native_auth_fields(
+        self, target_relpath: str, *, native_config: dict[str, object] | None = None
+    ) -> tuple[NativeAuthFieldSpec, ...]:
         if target_relpath == _PROJECT_SETTINGS:
             return (NativeAuthFieldSpec(target_relpath, "/apiKey"),)
-        return ()
+        if target_relpath != _PROJECT_MODELS or native_config is None:
+            return ()
+
+        pointers = ["/apiKey"] if "apiKey" in native_config else []
+        providers = native_config.get("providers")
+        if isinstance(providers, dict):
+            for name, provider in providers.items():
+                if not isinstance(provider, dict):
+                    continue
+                escaped_name = name.replace("~", "~0").replace("/", "~1")
+                prefix = f"/providers/{escaped_name}"
+                if "apiKey" in provider:
+                    pointers.append(f"{prefix}/apiKey")
+                headers = provider.get("headers")
+                if isinstance(headers, dict):
+                    pointers.extend(
+                        f"{prefix}/headers/{key}"
+                        for key in headers
+                        if key.lower()
+                        in {"api-key", "authorization", "proxy-authorization", "x-api-key"}
+                    )
+        return tuple(NativeAuthFieldSpec(target_relpath, pointer) for pointer in pointers)
 
     def observe_readonly(
         self,
@@ -1130,7 +1490,7 @@ class PiAdapter(HostAdapter):
         else:
             agent_dir = env.get("PI_CODING_AGENT_DIR") or os.path.join(home, ".pi", "agent")
         agent_dir = _local_path(agent_dir, cwd, home)
-        binary = host.binary if host is not None and host.binary else self.binary_name
+        binary = host.binary if host is not None else None
         if authorized_instance is None and _uses_private_instance_root(instances, agent_dir):
             binary_status, version = _observe_binary(binary, env.get("PATH", ""))
             return NativeObservation(host_binary_status=binary_status, host_binary_version=version)
@@ -1151,41 +1511,52 @@ class PiAdapter(HostAdapter):
         settings: dict[str, object] = {}
         source = None
         target_info = None
-        status = self.capability().config_observe_state
-        blockers: tuple[str, ...] = ()
-        # Use the original directory paths to preserve safeio's no-symlink checks.
-        try:
-            settings, source, target_info = _read_settings(cwd, agent_dir)
-        except PathError:
-            status = CapabilityState.FAILED
-            blockers = ("Pi settings cannot be read safely",)
-        except (ValueError, RecursionError):
-            status = CapabilityState.FAILED
-            blockers = ("Invalid Pi settings JSON",)
+        fields: dict[str, object] = {}
+        blockers: list[str] = []
+        for root, path in ((agent_dir, "settings.json"), (_worktree_root(cwd), _PROJECT_SETTINGS)):
+            try:
+                data, info = _read_json_object(root, path)
+            except FileNotFoundError:
+                continue
+            except PathError:
+                blockers.append("Pi settings cannot be read safely")
+                continue
+            except (ValueError, RecursionError):
+                blockers.append("Invalid Pi settings JSON")
+                continue
 
-        # Keep native values for the internal baseline comparison.
-        fields = {
-            field.pointer: settings[field.pointer[1:]]
-            for field in _MANAGED_FIELDS
-            if field.pointer[1:] in settings
-        }
+            settings.update(data)
+            source = "pi-agent/settings.json"
+            if path == _PROJECT_SETTINGS:
+                source = path
+                target_info = info
+                # The ledger describes only the project file, regardless of inherited defaults.
+                fields = {
+                    field.pointer: data[field.pointer[1:]]
+                    for field in _MANAGED_FIELDS
+                    if field.pointer[1:] in data
+                }
         binary_status, version = _observe_binary(binary, env.get("PATH", ""))
         trust_verdict, trust_source = _observe_trust(cwd, agent_dir)
         return NativeObservation(
-            provider=_sanitize_native_label(fields.get("/defaultProvider")),
-            model=_sanitize_native_label(fields.get("/defaultModel")),
+            provider=_sanitize_native_label(settings.get("defaultProvider")),
+            model=_sanitize_native_label(settings.get("defaultModel")),
             source=source,
-            config_observe_status=status,
+            config_observe_status=(
+                CapabilityState.FAILED if blockers else self.capability().config_observe_state
+            ),
             affected_instances=tuple(dict.fromkeys(affected_instances)),
             host_binary_status=binary_status,
             host_binary_version=version,
             native_trust_verdict=trust_verdict,
             native_trust_source=trust_source,
+            # Pi 0.85.1 has global/project settings and project trust, with no managed policy.
+            host_managed_policy_status="none" if version == _PINNED_VERSION else "unverified",
             observed_managed_fields=fields,
             observed_target_relpath=_PROJECT_SETTINGS if target_info is not None else None,
             observed_target_dev=target_info.st_dev if target_info is not None else None,
             observed_target_ino=target_info.st_ino if target_info is not None else None,
-            blockers=blockers,
+            blockers=tuple(dict.fromkeys(blockers)),
         )
 
     def parse_args(self, host_args: list[str], default_cwd: str) -> ParsedHostArgs:
@@ -1238,9 +1609,7 @@ class PiAdapter(HostAdapter):
     ) -> LaunchProjection:
         machine = loaded_config.machine_config if loaded_config is not None else None
         host = machine.hosts.get(self.host_id) if machine is not None else None
-        env_updates: dict[str, str] = {}
-        if host is None or host.offline:
-            env_updates["PI_OFFLINE"] = "1"
+        env_updates = {"PI_OFFLINE": "1"}
         agent_dir = env.get("PI_CODING_AGENT_DIR")
         if resolution.instance is not None:
             agent_dir = resolution.instance.root_dir
@@ -1310,7 +1679,15 @@ class PiAdapter(HostAdapter):
         roots = [agent_dir, _PROJECT_DIR]
         if configured_agent_dir is not None:
             roots.append(configured_agent_dir)
+        selected_provider = selected_model = None
         if loaded_config is not None:
+            from sheba.policy import resolve_effective
+
+            resolution = resolve_effective(
+                loaded_config, effective_cwd=cwd, env=env, host=self.host_id, raise_on_denied=False
+            )
+            selected_provider = resolution.provider.id if resolution.provider is not None else None
+            selected_model = _selected_model_id(resolution)
             roots.extend(
                 instance.root_dir
                 for instance in loaded_config.instances.values()
@@ -1332,7 +1709,9 @@ class PiAdapter(HostAdapter):
                     continue
                 registry_digests[identity] = digest
                 registry = _parse_json_object(raw.decode("utf-8"))
-                for provider_id, endpoint in _registry_endpoints(registry).items():
+                for provider_id, endpoint in _registry_endpoints(
+                    registry, selected_provider, selected_model
+                ).items():
                     providers.setdefault(provider_id, []).append(endpoint)
             except FileNotFoundError:
                 continue
@@ -1369,7 +1748,7 @@ class PiAdapter(HostAdapter):
         try:
             machine, _ = load_machine_config(env)
             host = machine.hosts.get(self.host_id) if machine is not None else None
-            binary = host.binary if host is not None and host.binary else self.binary_name
+            binary = host.binary if host is not None else None
             if _observe_binary(binary, env.get("PATH", "")) == ("available", _PINNED_VERSION):
                 try:
                     with _directory_fd(cwd, (_PROJECT_DIR,)) as parent_fd:

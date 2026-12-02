@@ -36,6 +36,7 @@ from sheba.types import (
     LoadedConfig,
     MachineConfig,
     MissingBindingError,
+    PluginDeclaration,
     ProvenanceField,
     ProviderRoute,
     SourceLayer,
@@ -127,7 +128,9 @@ class _VisibilityPolicy:
             return opted_in
         return grant_covers_scope(self.grant, scope)
 
-    def denial(self, scope: str, visibility: Visibility) -> ConflictOrDeniedError:
+    def denial(
+        self, scope: str, visibility: Visibility, *, missing_scopes: tuple[str, ...]
+    ) -> ConflictOrDeniedError:
         if self.reused_daemon_public_only:
             return ConflictOrDeniedError(
                 "reused daemons require public visibility",
@@ -157,10 +160,11 @@ class _VisibilityPolicy:
                 hint="Run `sheba grant` in this copied clone to allocate an independent clone ID.",
             )
         if self.grant is not None:
+            scopes = " ".join(sorted(set(self.grant.scopes).union(missing_scopes)))
             return ConflictOrDeniedError(
                 "the clone grant does not cover the selected item",
                 code=f"grant_scope_missing:{scope}",
-                hint=f"Run `sheba grant --scope {scope}` to authorize this item.",
+                hint=f"Run `sheba grant --scope {scopes}` to authorize the selected items.",
             )
         return ConflictOrDeniedError(
             "the selected private item requires a clone grant",
@@ -172,22 +176,20 @@ class _VisibilityPolicy:
 def _env_vars_to_scrub(
     config: LoadedConfig,
     policy: _VisibilityPolicy,
-    provider: ProviderRoute | None,
+    opted_in_provider: ProviderRoute | None,
     *,
     host: HostId,
-    provider_opted_in: bool,
 ) -> frozenset[str]:
     # Inspect all declarations. A single unauthorized binding is enough to scrub a name.
     names = {
         route.env_var
         for route in config.providers.values()
         if route.env_var
+        and route.visibility is not Visibility.PUBLIC
         and (
             (route.hosts and host not in route.hosts)
             or not policy.allows(
-                f"provider:{route.id}",
-                route.visibility,
-                opted_in=route is provider and provider_opted_in,
+                f"provider:{route.id}", route.visibility, opted_in=route is opted_in_provider
             )
         )
     }
@@ -195,12 +197,31 @@ def _env_vars_to_scrub(
         binding.env_var
         for binding in config.mcp_env.values()
         if binding.env_var
+        and binding.visibility is not Visibility.PUBLIC
         and (
             (binding.hosts and host not in binding.hosts)
             or not policy.allows(f"mcp_env:{binding.id}", binding.visibility)
         )
     )
     return frozenset(names)
+
+
+def _provider_for_host(config: LoadedConfig, provider_id: str, host: HostId) -> ProviderRoute:
+    provider = config.providers.get(provider_id)
+    if provider is None:
+        raise MissingBindingError("missing provider binding")
+    if provider.hosts and host not in provider.hosts:
+        raise MissingBindingError(
+            "provider does not support target host", code="host_provider_mismatch"
+        )
+    if provider.allowed_origins and (
+        provider.base_url is None
+        or normalize_origin(provider.base_url) not in provider.allowed_origins
+    ):
+        raise InvalidInputError(
+            "provider base_url origin is outside allowed_origins", code="endpoint_lock_violation"
+        )
+    return provider
 
 
 def resolve_effective(
@@ -217,8 +238,12 @@ def resolve_effective(
     reused_daemon_public_only: bool = False,
     enforce_required_env_vars: bool = False,
     raise_on_denied: bool = True,
+    strict_missing_when_unconfigured: bool = False,
 ) -> EffectiveResolution:
-    """Authorize the merged bindings for the final host and worktree."""
+    """Authorize the merged bindings for the final host and worktree.
+
+    Inspection callers can require a model binding even when no catalog is configured.
+    """
     effective_cwd = _canonical_cwd(effective_cwd)
     machine = config.machine_config if config is not None else None
     clone_id, grant, clone_denial_reason = _resolve_clone(effective_cwd, machine)
@@ -237,6 +262,8 @@ def resolve_effective(
         verified_clone_id=None if reused_daemon_public_only else clone_id,
     )
     if config is None:
+        if strict_missing_when_unconfigured and merged.explicit_cli_model:
+            raise MissingBindingError("missing model binding")
         return EffectiveResolution(
             effective_cwd=effective_cwd,
             host=merged.host,
@@ -268,23 +295,15 @@ def resolve_effective(
     ):
         provider_override = None
         provenance["provider"] = replace(provenance["model"], value=model.provider)
-    provider_id = provider_override or (model.provider if model is not None else None)
-    provider = config.providers.get(provider_id) if provider_id is not None else None
-    if provider_id is not None and provider is None:
-        raise MissingBindingError("missing provider binding")
-    if provider is not None:
-        if provider.hosts and merged.host not in provider.hosts:
-            raise MissingBindingError(
-                "provider does not support target host", code="host_provider_mismatch"
-            )
-        if provider.allowed_origins and (
-            provider.base_url is None
-            or normalize_origin(provider.base_url) not in provider.allowed_origins
-        ):
-            raise InvalidInputError(
-                "provider base_url origin is outside allowed_origins",
-                code="endpoint_lock_violation",
-            )
+    model_provider = (
+        _provider_for_host(config, model.provider, merged.host) if model is not None else None
+    )
+    override_provider = (
+        _provider_for_host(config, provider_override, merged.host)
+        if provider_override is not None and (model is None or provider_override != model.provider)
+        else None
+    )
+    provider = override_provider or model_provider
 
     instance = (
         config.instances.get((merged.host, merged.instance_id)) if merged.instance_id else None
@@ -313,7 +332,6 @@ def resolve_effective(
             )
 
     model_opted_in = bool(merged.opt_in_sources_for_model & _AUTHORIZED_OPT_IN)
-    provider_opted_in = model_opted_in and model is not None and provider_id == model.provider
     instance_source = provenance.get("instance")
     instance_opted_in = (
         instance_source is not None and instance_source.source_layer in _AUTHORIZED_OPT_IN
@@ -324,21 +342,28 @@ def resolve_effective(
         and profile.instance_id == instance.id
     )
 
-    denial = None
+    denied: list[tuple[str, Visibility]] = []
     for kind, item, opted_in in (
         ("model", model, model_opted_in),
-        ("provider", provider, provider_opted_in),
+        ("provider", model_provider, model_opted_in),
+        ("provider", override_provider, False),
         ("instance", instance, instance_opted_in),
         *(("plugin", plugin, plugin.id in merged.opt_in_plugins) for plugin in plugins_enabled),
     ):
-        if item is not None:
-            scope = f"{kind}:{item.id}"
-            if not policy.allows(scope, item.visibility, opted_in=opted_in):
-                denial = policy.denial(scope, item.visibility)
-                break
+        if item is None:
+            continue
+        scope = f"{kind}:{item.id}"
+        if not policy.allows(scope, item.visibility, opted_in=opted_in):
+            denied.append((scope, item.visibility))
+
+    denial = None
+    if denied:
+        scope, visibility = denied[0]
+        missing_scopes = tuple(scope for scope, vis in denied if vis is Visibility.GRANTED_PROJECTS)
+        denial = policy.denial(scope, visibility, missing_scopes=missing_scopes)
 
     scrubbed = _env_vars_to_scrub(
-        config, policy, provider, host=merged.host, provider_opted_in=provider_opted_in
+        config, policy, model_provider if model_opted_in else None, host=merged.host
     )
     if denial is not None and raise_on_denied:
         raise denial
@@ -372,6 +397,63 @@ def resolve_effective(
     )
 
 
+def unauthorized_host_plugins(
+    config: LoadedConfig | None, resolution: EffectiveResolution
+) -> tuple[PluginDeclaration, ...]:
+    """Return non-public host plugins to suppress in native configuration."""
+    if config is None:
+        return ()
+    enabled = {plugin.id for plugin in resolution.plugins_enabled}
+    return tuple(
+        plugin
+        for plugin in config.plugins.values()
+        if plugin.host is resolution.host
+        and plugin.visibility is not Visibility.PUBLIC
+        and plugin.id not in enabled
+    )
+
+
+def check_native_default_authorized(
+    config: LoadedConfig | None,
+    resolution: EffectiveResolution,
+    *,
+    native_provider: str | None = None,
+    native_model: str | None = None,
+) -> None:
+    """Check standalone native defaults for selectors left unset by Sheba."""
+    if config is None:
+        return
+
+    # Catalog opt-in sources are handled by Phase 2 when selecting a binding.
+    policy = _VisibilityPolicy(resolution.grant, None, False)
+    if (
+        resolution.provider is None
+        and native_provider is not None
+        and (route := config.providers.get(native_provider)) is not None
+        and not policy.allows(f"provider:{route.id}", route.visibility)
+    ):
+        raise ConflictOrDeniedError(
+            "native default provider requires authorization", code="native_default_denied"
+        )
+
+    effective_provider = (
+        resolution.provider.id if resolution.provider is not None else native_provider
+    )
+    if (
+        resolution.model is None
+        and native_model is not None
+        and any(
+            (effective_provider is None or effective_provider == model.provider)
+            and native_model in (model.id, model.remote_id)
+            and not policy.allows(f"model:{model.id}", model.visibility)
+            for model in config.models.values()
+        )
+    ):
+        raise ConflictOrDeniedError(
+            "native default model requires authorization", code="native_default_denied"
+        )
+
+
 def is_approved_cred_ref(value: object) -> bool:
     """Check for a complete native environment-variable reference."""
     return isinstance(value, str) and _CREDENTIAL_REF_RE.fullmatch(value) is not None
@@ -397,17 +479,35 @@ def check_native_auth_credential_refs(
             )
 
 
-def references_private_item(resolution: EffectiveResolution) -> bool:
-    """Check the selected model, provider, instance, and enabled plugins for private items."""
-    return any(
-        item is not None and item.visibility is Visibility.GRANTED_PROJECTS
+def effective_visibility(
+    resolution: EffectiveResolution, config: LoadedConfig | None = None
+) -> Visibility | None:
+    """Return the strictest visibility among the resolved bindings."""
+    model_provider = (
+        config.providers.get(resolution.model.provider)
+        if config is not None and resolution.model is not None
+        else None
+    )
+    visibilities = {
+        item.visibility
         for item in (
             resolution.model,
+            model_provider,
             resolution.provider,
             resolution.instance,
             *resolution.plugins_enabled,
         )
-    )
+        if item is not None
+    }
+    for visibility in (Visibility.GRANTED_PROJECTS, Visibility.PROJECT_OPT_IN, Visibility.PUBLIC):
+        if visibility in visibilities:
+            return visibility
+    return None
+
+
+def references_private_item(resolution: EffectiveResolution) -> bool:
+    """Check the selected model, provider, instance, and enabled plugins for private items."""
+    return effective_visibility(resolution) is Visibility.GRANTED_PROJECTS
 
 
 def check_private_write_fence(
@@ -488,7 +588,7 @@ def grant_clone(
         clone_id, needs_id_write = decide_clone_id_for_grant(
             identity, read_clone_id(identity), clone_identities, grants, overrides
         )
-        # The ID selection reuses a recorded ID only when all its bindings match.
+        # ID selection leaves orphan overrides associated with their original IDs.
         existing_grant = grants.get(clone_id)
         identity_record_matches = _matches_record(identity, clone_identities.get(clone_id))
         if (

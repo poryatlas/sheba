@@ -7,6 +7,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import stat
 import sys
 from collections.abc import Callable, Iterator
@@ -23,6 +24,19 @@ MAX_DATA_FILE_BYTES = _MAX_READ_BYTES
 _NOFOLLOW_FLAGS = os.O_NOFOLLOW | os.O_CLOEXEC
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW_FLAGS
 _RENAME_NOREPLACE = 1
+_RENAME_EXCL = 4
+_SECRET_PATTERN = re.compile(
+    r"://[^/\s:@?#]+:[^/\s@?#]+@"
+    r"|(?<![A-Za-z0-9_-])(?:"
+    r"(?:sk-|pk_live_|rk_live_|gh[opusr]_|github_pat_|glpat-|npm_|hf_|pypi-|xai-|"
+    r"whsec_|xox[bpar]-|AIza)[A-Za-z0-9_-]+"
+    r"|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*"
+    r"|(?i:Bearer|Basic)[ \t]+\S+"
+    r"|(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Za-z0-9_])"
+    r"|SK_(?:LIVE|TEST)_[A-Z0-9]{16,}|GHP_[A-Z0-9]{20,}|GLPAT_[A-Z0-9]{16,}"
+    r")"
+)
+_RAW_HEX_SECRET = re.compile(r"[A-Fa-f0-9]{40,}")
 _PROTECTED_SEGMENTS = {
     "auth.json",
     "sessions",
@@ -65,6 +79,27 @@ def find_executable_in_path(name: str, path_value: str | None) -> str | None:
         if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
             return candidate
     return None
+
+
+def resolve_configured_binary(
+    configured: str | None, default_name: str, path_value: str | None
+) -> str | None:
+    """Resolve an absolute configured executable, or search PATH for the default."""
+    if configured is None:
+        return find_executable_in_path(default_name, path_value)
+    if os.path.isabs(configured) and os.path.isfile(configured) and os.access(configured, os.X_OK):
+        return configured
+    return None
+
+
+def contains_secret_pattern(value: str) -> bool:
+    """Identify credential-shaped labels without treating env var names as credentials."""
+    return bool(_SECRET_PATTERN.search(value) or _RAW_HEX_SECRET.fullmatch(value))
+
+
+def redact_secret_label(value: str) -> str:
+    """Replace a credential-shaped label with a fixed placeholder."""
+    return "<redacted>" if contains_secret_pattern(value) else value
 
 
 def is_protected_segment(name: str) -> bool:
@@ -245,14 +280,20 @@ def ensure_private_dir(path: str | Path, *, mode: int = _PRIVATE_DIR_MODE) -> Pa
 
 
 @contextmanager
-def open_publish_dir(path: str | Path, *, create: bool = False) -> Iterator[int]:
+def open_publish_dir(
+    path: str | Path, *, create: bool = False, require_exact_mode: int | None = None
+) -> Iterator[int]:
     """Keep a verified executable publication directory open for relative I/O."""
     reject_protected_path(path)
     with _redact_os_errors(), _directory_fd(path, create_root=create) as dir_fd:
         info = os.fstat(dir_fd)
         if info.st_uid != os.geteuid():
             raise PathError("publication directory owner does not match the effective user")
-        if stat.S_IMODE(info.st_mode) & 0o022:
+        mode = stat.S_IMODE(info.st_mode)
+        if require_exact_mode is not None:
+            if mode != require_exact_mode:
+                raise PathError(f"export directory permissions must be {require_exact_mode:04o}")
+        elif mode & 0o022:
             raise PathError("publication directory is group- or world-writable")
         yield dir_fd
 
@@ -384,7 +425,7 @@ def safe_read_bytes_at(
 
 def _read_file_contents(fd: int, info: os.stat_result, max_bytes: int) -> bytes:
     if info.st_size > max_bytes:
-        raise PathError("file exceeds the read size limit")
+        raise PathError("file exceeds the read size limit", code="file_too_large")
     data = bytearray()
     while len(data) < max_bytes:
         chunk = os.read(fd, min(64 * 1024, max_bytes - len(data)))
@@ -392,7 +433,7 @@ def _read_file_contents(fd: int, info: os.stat_result, max_bytes: int) -> bytes:
             break
         data.extend(chunk)
     if len(data) == max_bytes and os.fstat(fd).st_size > max_bytes:
-        raise PathError("file exceeds the read size limit")
+        raise PathError("file exceeds the read size limit", code="file_too_large")
     return bytes(data)
 
 
@@ -470,42 +511,27 @@ def _matches_staged_links_at(
     )
 
 
-def read_staged_link_at(
-    dir_fd: int,
+def inspect_interrupted_staged_link(
+    parent_dir: str | Path,
     target_name: str,
     temp_name: str,
     *,
-    expected_identity: tuple[int, int],
-    expected_digest: str,
-) -> tuple[bytes, os.stat_result] | None:
-    """Read a staged inode still linked at both recorded names in a verified parent."""
-    _check_filename(target_name)
-    _check_filename(temp_name)
-    if target_name == temp_name:
-        return None
-    if not hasattr(os, "O_PATH"):
-        raise PathError("cannot pin staged file for reading", exit_code=ExitCode.CONFLICT_OR_DENIED)
-
-    with _redact_os_errors(), ExitStack() as stack:
-        try:
-            path_fd = os.open(target_name, os.O_PATH | _NOFOLLOW_FLAGS, dir_fd=dir_fd)
-        except FileNotFoundError:
-            return None
-        stack.callback(os.close, path_fd)
-        if not _is_staged_link(os.fstat(path_fd), expected_identity) or not _is_staged_link_at(
-            dir_fd, temp_name, expected_identity
-        ):
-            return None
-
-        fd = os.open(f"/proc/self/fd/{path_fd}", os.O_RDONLY | os.O_CLOEXEC)
-        stack.callback(os.close, fd)
-        info = os.fstat(fd)
-        if not _is_staged_link(info, expected_identity):
-            raise PathError("staged file changed", exit_code=ExitCode.CONFLICT_OR_DENIED)
-        data = _read_file_contents(fd, info, MAX_DATA_FILE_BYTES)
-        if sha256_bytes(data) != expected_digest:
-            raise PathError("staged file changed", exit_code=ExitCode.CONFLICT_OR_DENIED)
-        return data, info
+    expected_parent_dev: int,
+    expected_parent_ino: int,
+    expected_staged_dev: int,
+    expected_staged_ino: int,
+) -> bool:
+    """Verify both recorded names of an interrupted publication without opening either file."""
+    reject_protected_path(parent_dir, target_name, temp_name)
+    try:
+        with _redact_os_errors(), _directory_fd(parent_dir) as dir_fd:
+            if _identity(os.fstat(dir_fd)) != (expected_parent_dev, expected_parent_ino):
+                return False
+            return _matches_staged_links_at(
+                dir_fd, target_name, temp_name, (expected_staged_dev, expected_staged_ino)
+            )
+    except FileNotFoundError:
+        return False
 
 
 def _unlink_regular_at(dir_fd: int, name: str, expected: tuple[int, int] | None) -> bool:
@@ -627,28 +653,42 @@ def _check_target_at(
 
 
 @cache
-def _load_renameat2() -> Callable[[int, bytes, int, bytes, int], int] | None:
-    if sys.platform != "linux":
-        return None
+def _load_rename_function(symbol: str) -> Callable[[int, bytes, int, bytes, int], int] | None:
     try:
         from ctypes import CDLL, c_char_p, c_int, c_uint
 
-        renameat2 = CDLL(None, use_errno=True).renameat2
+        rename = getattr(CDLL(None, use_errno=True), symbol)
     except (ImportError, AttributeError, OSError):
         return None
-    renameat2.argtypes = [c_int, c_char_p, c_int, c_char_p, c_uint]
-    renameat2.restype = c_int
-    return renameat2
+    rename.argtypes = [c_int, c_char_p, c_int, c_char_p, c_uint]
+    rename.restype = c_int
+    return rename
 
 
-def _rename_noreplace_at(dir_fd: int, temp_name: str, target_name: str) -> bool:
-    renameat2 = _load_renameat2()
-    if renameat2 is None:
+def _load_renameat2() -> Callable[[int, bytes, int, bytes, int], int] | None:
+    return _load_rename_function("renameat2") if sys.platform == "linux" else None
+
+
+def _rename_noreplace_at(
+    dir_fd: int,
+    temp_name: str,
+    target_name: str,
+    *,
+    before_replace: Callable[[], None] | None = None,
+) -> bool:
+    if sys.platform == "darwin":
+        rename = _load_rename_function("renameatx_np")
+        flag = _RENAME_EXCL
+    else:
+        rename = _load_renameat2()
+        flag = _RENAME_NOREPLACE
+    if rename is None:
         return False
-    rc = renameat2(
-        dir_fd, os.fsencode(temp_name), dir_fd, os.fsencode(target_name), _RENAME_NOREPLACE
-    )
-    if rc == 0:
+    src = os.fsencode(temp_name)
+    dst = os.fsencode(target_name)
+    if before_replace is not None:
+        before_replace()
+    if rename(dir_fd, src, dir_fd, dst, flag) == 0:
         return True
 
     from ctypes import get_errno
@@ -668,6 +708,7 @@ def _publish_staged_at(
     allow_existing: bool = True,
     expected_identity: tuple[int, int] | None = None,
     target_conflict_message: str | None = None,
+    before_replace: Callable[[], None] | None = None,
 ) -> None:
     info = _stat_file_at(dir_fd, temp_name)
     if info is None or _identity(info) != expected_staged:
@@ -681,10 +722,16 @@ def _publish_staged_at(
             raise PathError(
                 target_conflict_message, exit_code=ExitCode.CONFLICT_OR_DENIED
             ) from None
+        if before_replace is not None:
+            before_replace()
         os.replace(temp_name, target_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
     else:
         try:
-            if not _rename_noreplace_at(dir_fd, temp_name, target_name):
+            if not _rename_noreplace_at(
+                dir_fd, temp_name, target_name, before_replace=before_replace
+            ):
+                if before_replace is not None:
+                    before_replace()
                 os.link(
                     temp_name,
                     target_name,
@@ -829,8 +876,9 @@ def replace_staged_file(
     expected_pre_dev: int | None = None,
     expected_pre_ino: int | None = None,
     expected_pre_digest: str | None = None,
+    before_replace: Callable[[], None] | None = None,
 ) -> None:
-    """Publish a staged file after verifying its identity and optional target pre-state."""
+    """Verify and publish a staged file, checking the lease before each publication attempt."""
     reject_protected_path(parent_dir, temp_name, target_name)
     _check_filename(temp_name)
     _check_filename(target_name)
@@ -866,6 +914,7 @@ def replace_staged_file(
                 allow_existing=pre_exists is not False,
                 expected_identity=expected_target,
                 target_conflict_message=target_conflict_message,
+                before_replace=before_replace,
             )
     except FileNotFoundError:
         raise PathError(

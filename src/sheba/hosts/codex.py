@@ -20,7 +20,16 @@ from sheba.hosts.base import (
     ParsedHostArgs,
     validate_host_adapter_capability,
 )
-from sheba.safeio import _directory_fd, find_executable_in_path, safe_read_text
+from sheba.policy import check_native_default_authorized, unauthorized_host_plugins
+from sheba.safeio import (
+    _directory_fd,
+    is_protected_segment,
+    redact_secret_label,
+    resolve_configured_binary,
+    safe_read_bytes_at,
+    safe_read_text,
+)
+from sheba.shim_state import read_codex_package_version
 from sheba.types import (
     CapabilityState,
     CodexModelNativeCompat,
@@ -30,46 +39,78 @@ from sheba.types import (
     HostId,
     HostInstance,
     InvalidInputError,
+    JsonValueType,
     LoadedConfig,
     PathError,
     ProviderRoute,
+    TargetPurpose,
     Visibility,
+    WriteTargetAdmission,
 )
 
 _CONFIG_PATH = "config.toml"
 _CONFIG_SOURCE = "CODEX_HOME/config.toml"
-_SECRET_LABEL_PREFIXES = (
-    "aiza",
-    "akia",
-    "asia",
-    "bearer",
-    "eaab",
-    "eyj",
-    "gho_",
-    "ghp_",
-    "ghr_",
-    "ghs_",
-    "ghu_",
-    "github_pat_",
-    "gldt-",
-    "gloas-",
-    "glpat-",
-    "glrt-",
-    "hf_",
-    "key-",
-    "npm_",
-    "pat-",
-    "pk-",
-    "pypi-",
-    "rk-",
-    "sec-",
-    "sk-",
-    "sq0",
-    "tok-",
-    "whsec_",
-    "xai-",
-    "xox",
+_SYSTEM_POLICY_DIR = "/etc/codex"
+_POLICY_KEYS = {
+    "allowed_approval_policies",
+    "allowed_approvals_reviewers",
+    "allowed_chatgpt_workspaces",
+    "allowed_login_methods",
+    "allowed_permission_profiles",
+    "allowed_sandbox_modes",
+    "allowed_web_search_modes",
+    "allow_appshots",
+    "allow_browser_and_computer_use",
+    "allow_login_shell",
+    "allow_managed_hooks_only",
+    "allow_remote_control",
+    "application",
+    "approval_policy",
+    "approvals_reviewer",
+    "apps",
+    "auto_review",
+    "browser_use",
+    "computer_use",
+    "config_server",
+    "default_permissions",
+    "enforce_residency",
+    "experimental_network",
+    "feature_requirements",
+    "features",
+    "forced_chatgpt_workspace_id",
+    "forced_login_method",
+    "hooks",
+    "in_app_browser",
+    "marketplaces",
+    "mcp_servers",
+    "model",
+    "model_provider",
+    "model_providers",
+    "models",
+    "network_proxy",
+    "permissions",
+    "plugins",
+    "remote_sandbox_config",
+    "rules",
+    "sandbox_mode",
+    "web_search",
+}
+_MANAGED_FIELDS = (
+    ManagedFieldSpec("/model_provider", JsonValueType.STRING),
+    ManagedFieldSpec("/model", JsonValueType.STRING),
 )
+_AUTH_KEYS = {"api_key", "bearer_token", "experimental_bearer_token", "openai_api_key"}
+_AUTH_HEADERS = {"api-key", "authorization", "proxy-authorization", "x-api-key"}
+_VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.+-]+)?")
+_DISCOVERY_DIRS = (
+    ("plugins",),
+    (".agents", "plugins"),
+    ("marketplaces",),
+    (".tmp", "marketplaces"),
+    (".claude-plugin",),
+    (".cursor-plugin",),
+)
+_PLUGIN_MANIFESTS = {"plugin.json", "marketplace.json", "api_marketplace.json"}
 _REUSED_CONFIG_ROOTS = {
     "model",
     "model_provider",
@@ -129,9 +170,17 @@ _VALUE_OPTIONS = (
 )
 
 
-def _read_toml(codex_home: str, relpath: str) -> dict[str, object]:
-    text, _ = safe_read_text(codex_home, relpath)
-    return tomllib.loads(text)
+def _read_toml(root: str, relpath: str) -> tuple[dict[str, object], os.stat_result]:
+    text, info = safe_read_text(root, relpath)
+    return tomllib.loads(text), info
+
+
+def _read_optional_toml(root: str, relpath: str) -> dict[str, object]:
+    try:
+        config, _ = _read_toml(root, relpath)
+    except FileNotFoundError:
+        return {}
+    return config
 
 
 def _check_native_home(codex_home: str) -> None:
@@ -146,23 +195,6 @@ def _check_native_home(codex_home: str) -> None:
         ) from None
 
 
-def _read_launch_config(codex_home: str, *, reused: bool) -> dict[str, object]:
-    try:
-        return _read_toml(codex_home, _CONFIG_PATH)
-    except FileNotFoundError:
-        return {}
-    except (PathError, ValueError, RecursionError):
-        if reused:
-            raise ConflictOrDeniedError(
-                "Codex public discovery config could not be verified",
-                code="codex_public_config_unverified",
-            ) from None
-        raise InvalidInputError(
-            "native Codex provider endpoint could not be verified",
-            code="endpoint_lock_violation",
-        ) from None
-
-
 def _sanitize_native_label(value: object) -> str | None:
     if value is None:
         return None
@@ -174,14 +206,14 @@ def _sanitize_native_label(value: object) -> str | None:
     ):
         return "<redacted>"
     for segment in re.split(r"[./:]", value):
-        if segment.lower().startswith(_SECRET_LABEL_PREFIXES) or (
+        if (
             len(segment) >= 32
             and re.search(r"[A-Z]", segment)
             and re.search(r"[a-z]", segment)
             and re.search(r"[0-9]", segment)
         ):
             return "<redacted>"
-    return value
+    return redact_secret_label(value)
 
 
 def _native_trust_verdict(projects: object, cwd: str) -> str:
@@ -206,14 +238,46 @@ def _native_trust_verdict(projects: object, cwd: str) -> str:
     return trust_level if trust_level in ("trusted", "untrusted") else "unknown"
 
 
-def _managed_policy_source(codex_home: str) -> str | None:
-    for relpath in ("managed_config.toml", "requirements.toml"):
-        try:
-            if _read_toml(codex_home, relpath):
-                return f"CODEX_HOME/{relpath}"
-        except (FileNotFoundError, PathError, ValueError, RecursionError):
+def _has_policy_settings(config: dict[str, object]) -> bool:
+    pending = [config[key] for key in _POLICY_KEYS & config.keys()]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+        elif not isinstance(value, str) or value.strip():
+            return True
+    return False
+
+
+def _observe_managed_policy(codex_home: str | None) -> tuple[str, str | None]:
+    unverified = codex_home is None
+    source = None
+    for root, label in ((_SYSTEM_POLICY_DIR, "/etc/codex"), (codex_home, "CODEX_HOME")):
+        if root is None:
             continue
-    return None
+        for relpath in ("requirements.toml", "managed_config.toml"):
+            try:
+                config = _read_optional_toml(root, relpath)
+            except (PathError, ValueError, RecursionError):
+                unverified = True
+                continue
+            if source is None and _has_policy_settings(config):
+                source = f"{label}/{relpath}"
+    if source is not None:
+        return "enforced", source
+    return ("unverified" if unverified else "none"), None
+
+
+def _observe_binary(binary: str | None, path_value: str) -> tuple[str, str | None]:
+    executable = resolve_configured_binary(binary, "codex", path_value)
+    if executable is None:
+        return "missing", None
+    version = read_codex_package_version(os.path.realpath(executable))
+    if not version or not _VERSION.fullmatch(version) or redact_secret_label(version) != version:
+        return "unverified", None
+    return "available", version
 
 
 def _split_option(arg: str) -> tuple[str, str | None]:
@@ -316,6 +380,18 @@ def _default_codex_home(env: dict[str, str]) -> str:
     return os.path.join(env.get("HOME") or os.path.expanduser("~"), ".codex")
 
 
+def _codex_home_override(
+    env: dict[str, str], config: LoadedConfig | None, instance: HostInstance | None
+) -> str | None:
+    if instance is not None:
+        return instance.root_dir
+    machine = config.machine_config if config is not None else None
+    host = machine.hosts.get(HostId.CODEX) if machine is not None else None
+    if host is not None and host.codex_home is not None:
+        return host.codex_home
+    return env.get("CODEX_HOME")
+
+
 def _uses_private_instance_root(instances: Iterable[HostInstance], *roots: str) -> bool:
     private_roots = [
         instance.root_dir
@@ -342,7 +418,7 @@ def _directories_overlap(first: str, second: str) -> bool:
         return False
 
 
-def _check_public_codex_root(
+def _validate_public_codex_home(
     codex_home: str,
     cwd: str,
     loaded_config: LoadedConfig,
@@ -373,37 +449,41 @@ def _check_public_codex_root(
             code="codex_public_root_overlap",
         )
 
-    config = _read_launch_config(codex_home, reused=True)
-    native_provider = config.get("model_provider")
-    effective_provider = resolution.provider.id if resolution.provider is not None else None
-    if effective_provider is None and isinstance(native_provider, str):
-        effective_provider = native_provider
-    if (
-        effective_provider is not None
-        and (route := loaded_config.providers.get(effective_provider)) is not None
-        and route.visibility is not Visibility.PUBLIC
-    ):
+    try:
+        config = _read_optional_toml(codex_home, _CONFIG_PATH)
+    except (PathError, ValueError, RecursionError):
+        raise ConflictOrDeniedError(
+            "Codex public discovery config could not be verified",
+            code="codex_public_config_unverified",
+        ) from None
+    private_plugins = {
+        ref
+        for plugin in loaded_config.plugins.values()
+        if plugin.host is HostId.CODEX and plugin.visibility is not Visibility.PUBLIC
+        for ref in (plugin.native_ref, plugin.native_ref.partition("@")[0])
+    }
+    _check_public_config(config, loaded_config, resolution, private_plugins)
+    _check_public_plugin_dirs(codex_home, config, private_plugins)
+    return config
+
+
+def _check_public_defaults(provider: object, model_id: object, loaded_config: LoadedConfig) -> None:
+    route = loaded_config.providers.get(provider) if isinstance(provider, str) else None
+    if route is not None and route.visibility is not Visibility.PUBLIC:
         raise ConflictOrDeniedError(
             "public Codex config defaults to a non-public provider",
             code="reused_daemon_requires_public",
         )
-
-    native_model = config.get("model")
-    if (
-        resolution.model is None
-        and isinstance(native_model, str)
-        and any(
-            model.visibility is not Visibility.PUBLIC
-            and (effective_provider is None or model.provider == effective_provider)
-            and native_model in (model.id, model.remote_id)
-            for model in loaded_config.models.values()
-        )
+    if isinstance(model_id, str) and any(
+        model.visibility is not Visibility.PUBLIC
+        and (not isinstance(provider, str) or model.provider == provider)
+        and model_id in (model.id, model.remote_id)
+        for model in loaded_config.models.values()
     ):
         raise ConflictOrDeniedError(
             "public Codex config defaults to a non-public model",
             code="reused_daemon_requires_public",
         )
-    return config
 
 
 def _references_env(value: object, names: set[str]) -> bool:
@@ -422,43 +502,124 @@ def _references_env(value: object, names: set[str]) -> bool:
     return False
 
 
-def _check_public_config(config: dict[str, object], loaded_config: LoadedConfig) -> None:
-    providers = config.get("model_providers")
-    plugins = config.get("plugins")
-    mcp_servers = config.get("mcp_servers")
-    private_mcp_vars = {
-        binding.env_var
-        for binding in loaded_config.mcp_env.values()
-        if binding.visibility is not Visibility.PUBLIC
-    }
+def _check_public_config(
+    config: dict[str, object],
+    loaded_config: LoadedConfig,
+    resolution: EffectiveResolution,
+    private_plugins: set[str],
+) -> None:
+    profiles = config.get("profiles", {})
     if (
         "profile" in config
-        or (
-            isinstance(providers, dict)
-            and any(
-                provider.id in providers
-                for provider in loaded_config.providers.values()
-                if provider.visibility is not Visibility.PUBLIC
-            )
-        )
-        or (
-            isinstance(plugins, dict)
-            and any(
-                plugin.native_ref in plugins
-                for plugin in loaded_config.plugins.values()
-                if plugin.visibility is not Visibility.PUBLIC
-            )
-        )
-        or (
-            private_mcp_vars
-            and isinstance(mcp_servers, dict)
-            and any(_references_env(server, private_mcp_vars) for server in mcp_servers.values())
-        )
+        or not isinstance(profiles, dict)
+        or any(not isinstance(profile, dict) for profile in profiles.values())
     ):
         raise ConflictOrDeniedError(
             "Codex public discovery config contains settings outside public scope",
             code="codex_public_config_not_public",
         )
+    private_providers = {
+        provider.id
+        for provider in loaded_config.providers.values()
+        if provider.visibility is not Visibility.PUBLIC
+    }
+    private_mcp_vars = {
+        binding.env_var
+        for binding in loaded_config.mcp_env.values()
+        if binding.visibility is not Visibility.PUBLIC
+    }
+    native_provider = config.get("model_provider")
+    projected_provider = resolution.provider.id if resolution.provider is not None else None
+    default_provider = native_provider if isinstance(native_provider, str) else projected_provider
+    for table in (config, *profiles.values()):
+        _check_public_defaults(
+            table.get("model_provider", default_provider),
+            table.get("model", config.get("model")),
+            loaded_config,
+        )
+        providers = table.get("model_providers")
+        plugins = table.get("plugins")
+        mcp_servers = table.get("mcp_servers")
+        if (
+            (isinstance(providers, dict) and not private_providers.isdisjoint(providers))
+            or (isinstance(plugins, dict) and not private_plugins.isdisjoint(plugins))
+            or (private_mcp_vars and _references_env(mcp_servers, private_mcp_vars))
+        ):
+            raise ConflictOrDeniedError(
+                "Codex public discovery config contains settings outside public scope",
+                code="codex_public_config_not_public",
+            )
+
+    if projected_provider is not None and resolution.model is None:
+        _check_public_defaults(projected_provider, config.get("model"), loaded_config)
+
+
+def _manifest_lists_private_plugin(dir_fd: int, filename: str, private_plugins: set[str]) -> bool:
+    data, _ = safe_read_bytes_at(dir_fd, filename)
+    manifest = json.loads(data)
+    if not isinstance(manifest, dict):
+        raise ValueError("expected a plugin or marketplace manifest")
+    plugins = [manifest] if filename == "plugin.json" else manifest.get("plugins", [])
+    if not isinstance(plugins, list):
+        raise ValueError("expected a marketplace plugin list")
+    return any(
+        isinstance(plugin, dict)
+        and isinstance(name := plugin.get("name"), str)
+        and name in private_plugins
+        for plugin in plugins
+    )
+
+
+def _check_public_plugin_dirs(
+    codex_home: str, config: dict[str, object], private_plugins: set[str]
+) -> None:
+    directories = list(_DISCOVERY_DIRS)
+    marketplaces = config.get("marketplaces")
+    visited: set[tuple[str, ...]] = set()
+    try:
+        if isinstance(marketplaces, dict):
+            for marketplace in marketplaces.values():
+                if isinstance(marketplace, dict) and marketplace.get("source_type") == "local":
+                    source = marketplace.get("source")
+                    if not isinstance(source, str):
+                        raise ValueError("expected a local marketplace source")
+                    relative = Path(source).relative_to(codex_home)
+                    if ".." in relative.parts:
+                        raise ValueError("marketplace source escapes the public Codex home")
+                    if relative.parts:
+                        directories.append(relative.parts)
+
+        while directories:
+            parts = directories.pop()
+            if parts in visited:
+                continue
+            visited.add(parts)
+            try:
+                with _directory_fd(codex_home, parts) as fd, os.scandir(fd) as entries:
+                    for entry in entries:
+                        if entry.is_symlink() or is_protected_segment(entry.name):
+                            raise PathError("unsafe plugin discovery path")
+                        if entry.name == ".git":
+                            continue
+                        directory = entry.is_dir(follow_symlinks=False)
+                        if (directory and entry.name in private_plugins) or (
+                            private_plugins
+                            and entry.name in _PLUGIN_MANIFESTS
+                            and _manifest_lists_private_plugin(fd, entry.name, private_plugins)
+                        ):
+                            raise ConflictOrDeniedError(
+                                "Codex public discovery root contains a non-public plugin",
+                                code="codex_public_config_not_public",
+                            )
+                        if directory:
+                            directories.append((*parts, entry.name))
+            except FileNotFoundError:
+                continue
+    except (OSError, PathError, ValueError, RecursionError):
+        raise ConflictOrDeniedError(
+            "Codex public plugin discovery could not be verified",
+            code="codex_public_config_unverified",
+        ) from None
 
 
 def _toml_str(value: str) -> str:
@@ -473,6 +634,64 @@ def _endpoint_config_override(provider_id: str, endpoint: str) -> str:
         # Codex splits dotted override keys literally, including within provider IDs.
         return f"model_providers={{{_toml_str(provider_id)}={{base_url={value}}}}}"
     return f"model_providers.{provider_id}.base_url={value}"
+
+
+def _check_native_defaults(
+    codex_home: str,
+    config: dict[str, object],
+    loaded_config: LoadedConfig,
+    resolution: EffectiveResolution,
+    profile: str | None,
+    caller_profile: str | None,
+) -> None:
+    profiles = config.get("profiles")
+    candidates = []
+    names = (profile, caller_profile) if caller_profile not in (None, profile) else (profile,)
+    for name in names:
+        effective = config
+        if name is not None and re.fullmatch(r"[A-Za-z0-9_-]+", name):
+            effective = effective | _read_optional_toml(codex_home, f"{name}.config.toml")
+        candidates.append(effective)
+    if isinstance(profiles, dict):
+        # Check legacy named tables as well as the file-backed Codex profile.
+        for name in (config.get("profile"), profile, caller_profile):
+            legacy = profiles.get(name) if isinstance(name, str) else None
+            if isinstance(legacy, dict):
+                candidates.append(config | legacy)
+    for effective in candidates:
+        provider = effective.get("model_provider")
+        model = effective.get("model")
+        check_native_default_authorized(
+            loaded_config,
+            resolution,
+            native_provider=provider if isinstance(provider, str) else None,
+            native_model=model if isinstance(model, str) else None,
+        )
+
+
+def _native_auth_pointers(config: dict[str, object]) -> set[str]:
+    pointers = {f"/{key}" for key in _AUTH_KEYS} | {"/http_headers/Authorization"}
+    pending = [("", config)]
+    while pending:
+        parent, table = pending.pop()
+        pointers.update(f"{parent}/{key}" for key in _AUTH_KEYS & table.keys())
+        headers = table.get("http_headers")
+        if isinstance(headers, dict):
+            pointers.update(
+                f"{parent}/http_headers/{key}" for key in headers if key.lower() in _AUTH_HEADERS
+            )
+        oauth = table.get("oauth")
+        if isinstance(oauth, dict) and "client_secret" in oauth:
+            pointers.add(f"{parent}/oauth/client_secret")
+        for section in ("model_providers", "mcp_servers", "profiles"):
+            entries = table.get(section)
+            if isinstance(entries, dict):
+                pending.extend(
+                    (f"{parent}/{section}/" + name.replace("~", "~0").replace("/", "~1"), entry)
+                    for name, entry in entries.items()
+                    if isinstance(entry, dict)
+                )
+    return pointers
 
 
 class CodexAdapter(HostAdapter):
@@ -494,18 +713,55 @@ class CodexAdapter(HostAdapter):
                     "exec": "fail_closed_unverified",
                     "review": "fail_closed_unverified",
                 },
-                launch_projection_state=CapabilityState.UNVERIFIED,
-                plugin_toggle_state=CapabilityState.UNVERIFIED,
+                launch_projection_state=CapabilityState.PASSED,
+                plugin_toggle_state=CapabilityState.PASSED,
                 config_observe_state=CapabilityState.PASSED,
-                write_targets={},
+                write_targets={
+                    _CONFIG_PATH: WriteTargetAdmission(
+                        _CONFIG_PATH,
+                        TargetPurpose.SHARED_HOST_CONFIG,
+                        CapabilityState.UNVERIFIED,
+                        CapabilityState.UNVERIFIED,
+                    )
+                },
             )
         )
 
     def managed_fields(self, target_relpath: str) -> tuple[ManagedFieldSpec, ...]:
-        return ()
+        return _MANAGED_FIELDS if target_relpath == _CONFIG_PATH else ()
 
-    def native_auth_fields(self, target_relpath: str) -> tuple[NativeAuthFieldSpec, ...]:
-        return ()
+    def native_auth_fields(
+        self, target_relpath: str, *, native_config: dict[str, object] | None = None
+    ) -> tuple[NativeAuthFieldSpec, ...]:
+        """Declare credential leaves, expanding provider and server IDs from parsed TOML."""
+        if target_relpath != _CONFIG_PATH:
+            return ()
+        return tuple(
+            NativeAuthFieldSpec(target_relpath, pointer)
+            for pointer in sorted(_native_auth_pointers(native_config or {}))
+        )
+
+    def native_config_root(
+        self,
+        cwd: str,
+        env: dict[str, str],
+        loaded_config: LoadedConfig | None,
+        *,
+        authorized_instance: HostInstance | None = None,
+    ) -> str:
+        """Select the native config root for descriptor-relative, read-only access."""
+        codex_home = _codex_home_override(env, loaded_config, authorized_instance)
+        root = os.path.join(cwd, codex_home or _default_codex_home(env))
+        if (
+            authorized_instance is None
+            and loaded_config is not None
+            and _uses_private_instance_root(loaded_config.instances.values(), root)
+        ):
+            raise ConflictOrDeniedError(
+                "ambient native root belongs to an unauthorized private instance",
+                code="private_instance_denied",
+            )
+        return root
 
     def observe_readonly(
         self,
@@ -517,30 +773,29 @@ class CodexAdapter(HostAdapter):
     ) -> NativeObservation:
         machine_config = loaded_config.machine_config if loaded_config else None
         host_config = machine_config.hosts.get(self.host_id) if machine_config else None
-        binary = host_config.binary if host_config and host_config.binary else self.binary_name
-        # Even --version may initialize Codex state. Only check executable presence.
-        binary_found = find_executable_in_path(binary, env.get("PATH", "")) is not None
-
-        if authorized_instance is not None:
-            codex_home = authorized_instance.root_dir
-        elif host_config is not None and host_config.codex_home is not None:
-            codex_home = host_config.codex_home
-        else:
-            codex_home = env.get("CODEX_HOME") or _default_codex_home(env)
-        codex_home = os.path.join(cwd, codex_home)
-        if (
-            authorized_instance is None
-            and loaded_config is not None
-            and _uses_private_instance_root(loaded_config.instances.values(), codex_home)
-        ):
-            return NativeObservation(host_binary_status="unverified" if binary_found else "missing")
+        binary = host_config.binary if host_config is not None else None
+        binary_status, binary_version = _observe_binary(binary, env.get("PATH", ""))
+        try:
+            codex_home = self.native_config_root(
+                cwd, env, loaded_config, authorized_instance=authorized_instance
+            )
+        except ConflictOrDeniedError:
+            policy_status, policy_source = _observe_managed_policy(None)
+            return NativeObservation(
+                host_binary_status=binary_status,
+                host_binary_version=binary_version,
+                host_managed_policy_status=policy_status,
+                host_managed_policy_source=policy_source,
+            )
         config: dict[str, object] = {}
+        target_info = None
         source = None
+        status = self.capability().config_observe_state
         blockers: tuple[str, ...] = ()
         try:
-            config = _read_toml(codex_home, _CONFIG_PATH)
+            config, target_info = _read_toml(codex_home, _CONFIG_PATH)
         except FileNotFoundError:
-            status = CapabilityState.UNVERIFIED
+            pass
         except PathError:
             status = CapabilityState.FAILED
             blockers = (f"{_CONFIG_SOURCE} could not be read safely",)
@@ -549,22 +804,30 @@ class CodexAdapter(HostAdapter):
             source = _CONFIG_SOURCE
             blockers = (f"{_CONFIG_SOURCE} could not be parsed as TOML",)
         else:
-            status = CapabilityState.PASSED
             source = _CONFIG_SOURCE
 
         trust_verdict = _native_trust_verdict(config.get("projects"), cwd)
-        policy_source = _managed_policy_source(codex_home)
+        policy_status, policy_source = _observe_managed_policy(codex_home)
         return NativeObservation(
             provider=_sanitize_native_label(config.get("model_provider")),
             model=_sanitize_native_label(config.get("model")),
             source=source,
             config_observe_status=status,
             affected_instances=(os.path.abspath(codex_home),),
-            host_binary_status="unverified" if binary_found else "missing",
+            host_binary_status=binary_status,
+            host_binary_version=binary_version,
             native_trust_verdict=trust_verdict,
             native_trust_source=_CONFIG_SOURCE if trust_verdict != "unverified" else None,
-            host_managed_policy_status="enforced" if policy_source else "unverified",
+            host_managed_policy_status=policy_status,
             host_managed_policy_source=policy_source,
+            observed_managed_fields={
+                field.pointer: config[key]
+                for field in _MANAGED_FIELDS
+                if (key := field.pointer[1:]) in config
+            },
+            observed_target_relpath=_CONFIG_PATH if target_info is not None else None,
+            observed_target_dev=target_info.st_dev if target_info is not None else None,
+            observed_target_ino=target_info.st_ino if target_info is not None else None,
             blockers=blockers,
         )
 
@@ -710,6 +973,11 @@ class CodexAdapter(HostAdapter):
             )
 
         provider, model, instance = resolution.provider, resolution.model, resolution.instance
+        compat = model.native.get(self.host_id) if model is not None else None
+        native_profile = (
+            compat.native_profile if isinstance(compat, CodexModelNativeCompat) else None
+        )
+        endpoint_locked = provider is not None and bool(provider.allowed_origins)
         extra_scrub_vars: frozenset[str] = frozenset()
         if reused:
             if any(
@@ -737,23 +1005,16 @@ class CodexAdapter(HostAdapter):
                     code="missing_public_codex_home",
                 )
             codex_home = public_instance.root_dir
-            native_config = _check_public_codex_root(
+            native_config = _validate_public_codex_home(
                 codex_home, parsed_args.effective_cwd, loaded_config, env, resolution
             )
-            _check_public_config(native_config, loaded_config)
             extra_scrub_vars = frozenset(
                 item.env_var
                 for item in (*loaded_config.providers.values(), *loaded_config.mcp_env.values())
                 if item.visibility is not Visibility.PUBLIC and item.env_var
             )
         else:
-            machine = loaded_config.machine_config if loaded_config else None
-            host = machine.hosts.get(self.host_id) if machine else None
-            codex_home = env.get("CODEX_HOME")
-            if instance is not None:
-                codex_home = instance.root_dir
-            elif host is not None and host.codex_home is not None:
-                codex_home = host.codex_home
+            codex_home = _codex_home_override(env, loaded_config, instance)
             default_home = _default_codex_home(env)
             cwd = parsed_args.effective_cwd
             native_home = os.path.join(cwd, codex_home or default_home)
@@ -767,33 +1028,56 @@ class CodexAdapter(HostAdapter):
                         code="private_instance_denied",
                     )
 
-        _check_endpoint_overrides(parsed_args.cli_config_overrides, resolution)
-        if not reused:
-            if provider is not None and provider.allowed_origins:
-                native_config = _read_launch_config(native_home, reused=False)
-            else:
+            _check_endpoint_overrides(parsed_args.cli_config_overrides, resolution)
+            check_defaults = loaded_config is not None and (provider is None or model is None)
+            if not endpoint_locked:
                 _check_native_home(native_home)
-        locked_endpoint = None
-        if provider is not None and provider.allowed_origins:
-            locked_endpoint = _locked_endpoint_override(native_config, provider)
+            native_config = {}
+            if endpoint_locked or check_defaults:
+                try:
+                    native_config = _read_optional_toml(native_home, _CONFIG_PATH)
+                    if check_defaults:
+                        _check_native_defaults(
+                            native_home,
+                            native_config,
+                            loaded_config,
+                            resolution,
+                            native_profile,
+                            parsed_args.cli_profile,
+                        )
+                except (PathError, ValueError, RecursionError):
+                    if check_defaults:
+                        raise ConflictOrDeniedError(
+                            "native Codex defaults could not be verified",
+                            code="native_default_denied",
+                        ) from None
+                    raise InvalidInputError(
+                        "native Codex provider endpoint could not be verified",
+                        code="endpoint_lock_violation",
+                    ) from None
+
+        locked_endpoint = (
+            _locked_endpoint_override(native_config, provider) if endpoint_locked else None
+        )
+        provider_id = provider.id if provider is not None else None
+        model_id = (resolution.remote_model_id or model.id) if model is not None else None
+        if loaded_config is None:
+            provider_id = provider_id if provider_id is not None else parsed_args.cli_provider
+            model_id = model_id if model_id is not None else parsed_args.cli_model
 
         argv = [real_binary]
         if standalone and not parsed_args.has_no_daemon:
             argv.append("--no-daemon")
-        if provider is not None:
-            argv.extend(("-c", f"model_provider={_toml_str(provider.id)}"))
+        if provider_id is not None:
+            argv.extend(("-c", f"model_provider={_toml_str(provider_id)}"))
             if locked_endpoint is not None:
-                argv.extend(("-c", _endpoint_config_override(provider.id, locked_endpoint)))
-        if model is not None:
-            argv.extend(("-c", f"model={_toml_str(resolution.remote_model_id or model.id)}"))
-            compat = model.native.get(self.host_id)
-            if isinstance(compat, CodexModelNativeCompat):
-                if standalone and compat.native_profile:
-                    argv.extend(("--profile", compat.native_profile))
-                if compat.reasoning_effort:
-                    argv.extend(
-                        ("-c", f"model_reasoning_effort={_toml_str(compat.reasoning_effort)}")
-                    )
+                argv.extend(("-c", _endpoint_config_override(provider_id, locked_endpoint)))
+        if model_id is not None:
+            argv.extend(("-c", f"model={_toml_str(model_id)}"))
+        if standalone and native_profile:
+            argv.extend(("--profile", native_profile))
+        if isinstance(compat, CodexModelNativeCompat) and compat.reasoning_effort:
+            argv.extend(("-c", f"model_reasoning_effort={_toml_str(compat.reasoning_effort)}"))
 
         plugin_states = {
             plugin.native_ref: enabled
@@ -805,6 +1089,11 @@ class CodexAdapter(HostAdapter):
             if plugin.host is self.host_id
             and (not reused or plugin.visibility is Visibility.PUBLIC)
         }
+        if standalone:
+            plugin_states.update(
+                (plugin.native_ref, False)
+                for plugin in unauthorized_host_plugins(loaded_config, resolution)
+            )
         if plugin_states:
             # Codex 0.172.0 splits dotted override keys literally. An inline table preserves
             # complete plugin IDs, and Codex merges its entries with the native plugin table.

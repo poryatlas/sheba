@@ -22,6 +22,8 @@ TYPE_CHECKING = False
 if TYPE_CHECKING:
     from typing import NoReturn
 
+    from sheba.types import LoadedConfig
+
 _PROJECT_CONFIG = "sheba.toml"
 _NATIVE_COMMANDS = {
     "claim": "record native settings baselines",
@@ -63,7 +65,7 @@ def _parse_args(argv: list[str]):
     init = commands.add_parser("init", help="create sheba.toml", allow_abbrev=False)
     grant = commands.add_parser("grant", help="manage a Git clone grant", allow_abbrev=False)
     grant_action = grant.add_mutually_exclusive_group()
-    grant_action.add_argument("--scope", action="append", metavar="ID")
+    grant_action.add_argument("--scope", nargs="+", action="extend", metavar="ID")
     grant_action.add_argument("--revoke", action="store_true")
     export = commands.add_parser("export-bin", help="export host launchers", allow_abbrev=False)
     export.add_argument("--bin-dir", metavar="DIR")
@@ -161,6 +163,10 @@ def _reject_constant(_value: str) -> None:
     raise ValueError("non-finite JSON constant")
 
 
+def _valid_evidence_label(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip()) and "\0" not in value
+
+
 def _read_evidence(source: str | None) -> dict | None:
     if source is None:
         return None
@@ -190,15 +196,13 @@ def _read_evidence(source: str | None) -> dict | None:
         type(evidence["schema_version"]) is not int
         or evidence["schema_version"] != 1
         or evidence["host"] not in (HostId.PI, HostId.CODEX)
-        or any(
-            not isinstance(evidence[key], str) or not evidence[key]
-            for key in ("entry", "session_id")
-        )
+        or any(not _valid_evidence_label(evidence[key]) for key in ("entry", "session_id"))
         or not isinstance(cwd, str)
         or not cwd.startswith("/")
         or "\0" in cwd
-        or (provider is not None and (not isinstance(provider, str) or not provider))
-        or (model is not None and not isinstance(model, str))
+        or any(
+            value is not None and not _valid_evidence_label(value) for value in (provider, model)
+        )
         or type(evidence.get("explicit_cli_override", False)) is not bool
         or not isinstance(trust, str)
         or trust not in VALID_TRUST_STATUSES
@@ -224,8 +228,11 @@ def _runtime_readout(
     entry: str,
     host: HostId,
     cwd: str,
-    declared: dict[str, object] | None,
+    expected_provider: str | None,
+    expected_model: str | None,
 ) -> tuple[dict[str, object], str | None]:
+    from sheba.safeio import redact_secret_label
+
     blocker = None
     if evidence is not None and (evidence["entry"], evidence["host"], evidence["cwd"]) != (
         entry,
@@ -247,18 +254,21 @@ def _runtime_readout(
     elif provider is None or model is None:
         status = CapabilityState.UNVERIFIED
         missing = [f"observed_{key}" for key in ("provider", "model") if evidence[key] is None]
-    elif declared is not None and (provider, model) != (declared["provider"], declared["model"]):
+    elif (expected_provider is not None and provider != expected_provider) or (
+        expected_model is not None and model != expected_model
+    ):
         status = CapabilityState.FAILED
     else:
         status = CapabilityState.PASSED
 
+    session_id = readout.get("session_id")
     return {
         "status": status,
         "evidence_received": evidence is not None,
-        "session_id": readout.get("session_id"),
+        "session_id": redact_secret_label(session_id) if session_id is not None else None,
         "cwd": readout.get("cwd"),
-        "provider": provider,
-        "model": model,
+        "provider": redact_secret_label(provider) if provider is not None else None,
+        "model": redact_secret_label(model) if model is not None else None,
         "evidence_source": "stdin" if evidence is not None else None,
         "missing": missing,
         "candidate_causes": (
@@ -269,22 +279,15 @@ def _runtime_readout(
     }, blocker
 
 
-def _declared_report(resolution: EffectiveResolution) -> dict[str, object] | None:
-    model, provider, grant = resolution.model, resolution.provider, resolution.grant
-    if not (
-        model
-        or provider
-        or resolution.profile
-        or resolution.plugins_enabled
-        or resolution.plugins_disabled
-    ):
-        return None
+def _declared_report(resolution: EffectiveResolution, config: LoadedConfig) -> dict[str, object]:
+    from sheba.policy import effective_visibility
 
-    binding = model or provider
+    model, provider, grant = resolution.model, resolution.provider, resolution.grant
+    visibility = effective_visibility(resolution, config)
     return {
         "provider": provider.id if provider is not None else None,
         "model": model.id if model is not None else None,
-        "visibility": binding.visibility.value if binding is not None else None,
+        "visibility": visibility.value if visibility is not None else None,
         "grant": (
             {
                 "clone_id": grant.clone_id,
@@ -309,18 +312,18 @@ def _declared_report(resolution: EffectiveResolution) -> dict[str, object] | Non
 
 def _check(args) -> dict:
     from inspect import Parameter, signature
+    from shlex import join
 
     from sheba.config import load_config
     from sheba.git_identity import resolve_worktree_details
     from sheba.hosts import get_adapter
     from sheba.policy import resolve_effective
-    from sheba.safeio import resolve_state_dir
+    from sheba.safeio import redact_secret_label, resolve_state_dir
     from sheba.shim_state import inspect_shim_status_readonly
     from sheba.state import BaselineEvaluation, evaluate_baseline_readonly, load_ledger_readonly
 
     cwd = _resolve_cwd(args.cwd)
-    profile = args.profile
-    if profile is not None and not ID_RE.fullmatch(profile):
+    if args.profile is not None and not ID_RE.fullmatch(args.profile):
         raise InvalidInputError("invalid profile name", code="invalid_profile")
     evidence = _read_evidence(args.evidence)
 
@@ -328,31 +331,29 @@ def _check(args) -> dict:
     worktree = resolve_worktree_details(cwd)
     worktree_root = worktree[0].worktree_root if worktree is not None else None
     loaded_config = load_config(cwd, env, worktree_root=worktree_root)
-    host = HostId(args.host) if args.host is not None else HostId.PI
-    declared = None
-    provider = None
-    selected_profile = None
-    authorized_instance = None
-    if loaded_config is not None:
-        resolution = resolve_effective(
-            loaded_config,
-            effective_cwd=cwd,
-            env=env,
-            host=args.host,
-            cli_profile=args.profile,
-            cli_model=args.model,
-            enforce_required_env_vars=False,
-            raise_on_denied=True,
-        )
-        host = resolution.host
-        selected_profile = resolution.profile
-        profile = selected_profile.name if selected_profile is not None else None
-        declared = _declared_report(resolution)
-        provider = resolution.provider
-        authorized_instance = resolution.instance
+    resolution = resolve_effective(
+        loaded_config,
+        effective_cwd=cwd,
+        env=env,
+        host=args.host,
+        cli_profile=args.profile,
+        cli_model=args.model,
+        enforce_required_env_vars=False,
+        raise_on_denied=True,
+        strict_missing_when_unconfigured=True,
+    )
+    host = resolution.host
+    selected_profile = resolution.profile
+    provider = resolution.provider
+    model = resolution.model
+    authorized_instance = resolution.instance
+    declared = _declared_report(resolution, loaded_config) if loaded_config is not None else None
 
-    default_shim_name = f"sheba-{host.value}"
-    entry = default_shim_name if args.entry is None else args.entry
+    entry = args.entry
+    if entry is None:
+        entry = (
+            selected_profile.shim_name if selected_profile is not None else f"sheba-{host.value}"
+        )
     observe = get_adapter(host).observe_readonly
     parameters = signature(observe).parameters
     if "authorized_instance" in parameters or any(
@@ -388,27 +389,63 @@ def _check(args) -> dict:
     if baseline.has_pending:
         blockers.append("unresolved_pending_transaction")
     runtime, evidence_blocker = _runtime_readout(
-        evidence, entry=entry, host=host, cwd=cwd, declared=declared
+        evidence,
+        entry=entry,
+        host=host,
+        cwd=cwd,
+        expected_provider=provider.id if provider is not None else None,
+        expected_model=(resolution.remote_model_id or model.id) if model is not None else None,
     )
     if evidence_blocker is not None:
         blockers.append(evidence_blocker)
+    if runtime["status"] is CapabilityState.FAILED:
+        blockers.append("runtime_mismatch")
+    if observation.host_binary_status == "missing":
+        blockers.append("missing_host_binary")
+    provider_url_missing = (
+        provider is not None
+        and provider.protocol in ("openai-compatible", "anthropic-messages")
+        and not provider.base_url
+    )
+    if provider_url_missing:
+        blockers.append("missing_provider_url")
+    env_var = provider.env_var if provider is not None else None
+    if provider is not None and provider.auth_kind == "api-key":
+        if not env_var:
+            blockers.append("missing_env_var")
+        elif not env.get(env_var):
+            blockers.append(f"missing_env_var:{env_var}")
 
     shim = inspect_shim_status_readonly(env, loaded_config, host=host, profile=selected_profile)
-    if baseline.has_pending:
-        next_action = "Run `sheba recover` to reconcile the pending native write transaction."
-    elif declared is None and (loaded_config is None or loaded_config.project_config is None):
-        next_action = "Run `sheba init` to create a minimal public sheba.toml."
-    elif shim["status"] == "missing":
-        next_action = "Run `sheba export-bin` to generate host launcher shims."
-    else:
-        next_action = "Run `sheba check --json` to re-verify host configuration state."
+    if shim["status"] == "conflict":
+        blockers.append("shim_conflict")
 
-    env_var = provider.env_var if provider is not None else None
+    if baseline.has_pending:
+        action = ["sheba", "recover"]
+        description = "reconcile the pending native write transaction"
+    elif loaded_config is None:
+        action = ["sheba", "init"]
+        description = "create a minimal public sheba.toml"
+    elif shim["status"] in ("missing", "stale"):
+        action = ["sheba", "export-bin"]
+        description = "generate host launcher shims"
+    elif shim["status"] == "conflict":
+        action = ["sheba", "export-bin", "--force"]
+        description = "replace the conflicting host launcher shim"
+    else:
+        action = ["sheba", "check", "--json"]
+        description = "re-verify host configuration state"
+    if action[1] in ("check", "recover") and args.host is not None:
+        action.extend(("--host", args.host))
+    if action[1] != "export-bin" and args.cwd is not None:
+        action.extend(("--cwd", cwd))
+    next_action = f"Run `{join(action)}` to {description}."
+
     return {
         "schema_version": 1,
         "host": host,
-        "profile": profile,
-        "entry": entry,
+        "profile": selected_profile.name if selected_profile is not None else None,
+        "entry": redact_secret_label(entry),
         "effective_cwd": cwd,
         "declared": declared,
         "on_disk": {
@@ -425,11 +462,7 @@ def _check(args) -> dict:
                 "status": observation.host_binary_status,
                 "version": observation.host_binary_version,
             },
-            "provider_url_missing": (
-                provider is not None
-                and provider.protocol in ("openai-compatible", "anthropic-messages")
-                and not provider.base_url
-            ),
+            "provider_url_missing": provider_url_missing,
             "env_vars": [{"name": env_var, "present": bool(env.get(env_var))}] if env_var else [],
             "native_oauth": "unverified",
             "native_trust": {
@@ -443,7 +476,7 @@ def _check(args) -> dict:
         },
         "shim": shim,
         "runtime_observed": runtime,
-        "blockers": blockers,
+        "blockers": list(dict.fromkeys(blockers)),
         "next_action": next_action,
     }
 
@@ -472,9 +505,10 @@ def _print_check(report: dict) -> None:
         print(f"Environment variable {env_var['name']} is {status}.")
     print(f"Native trust {readiness['native_trust']['verdict']}")
     print(f"Host-managed policy {readiness['host_managed_policy']['status']}")
+    session = f", session {runtime['session_id']!r}" if runtime["session_id"] is not None else ""
     print(
         f"Runtime observed {runtime['status']} "
-        f"(provider {runtime['provider']!r}, model {runtime['model']!r})"
+        f"(provider {runtime['provider']!r}, model {runtime['model']!r}{session})"
     )
     print(f"Launcher shim {report['shim']['name']} is {report['shim']['status']}.")
     for blocker in report["blockers"]:

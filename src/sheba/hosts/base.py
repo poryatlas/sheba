@@ -217,7 +217,9 @@ class HostAdapter(Protocol):
 
     def managed_fields(self, target_relpath: str) -> tuple[ManagedFieldSpec, ...]: ...
 
-    def native_auth_fields(self, target_relpath: str) -> tuple[NativeAuthFieldSpec, ...]: ...
+    def native_auth_fields(
+        self, target_relpath: str, *, native_config: dict[str, object] | None = None
+    ) -> tuple[NativeAuthFieldSpec, ...]: ...
 
     def observe_readonly(
         self, cwd: str, env: dict[str, str], loaded_config: LoadedConfig | None

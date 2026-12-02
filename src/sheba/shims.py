@@ -21,23 +21,22 @@ from sheba.safeio import (
     atomic_write_at,
     atomic_write_bytes,
     ensure_private_dir,
-    find_executable_in_path,
     open_publish_dir,
     reject_protected_path,
+    resolve_configured_binary,
     resolve_state_dir,
-    safe_read_bytes,
     sha256_bytes,
     unlink_at,
 )
 from sheba.shim_state import (
     _MANIFEST_PATH,
-    _MARKER_LINE,
+    _has_shim_marker,
     _owns_shim,
     _read_existing_shim,
     _reject_protected_shim_name,
     _resolve_bin_dir,
-    _unique_object,
     load_shim_manifest_readonly,
+    read_codex_package_version,
     render_shim_script,
     resolve_bin_dir,
     resolve_sheba_bin,
@@ -77,8 +76,12 @@ class ExportResult:
     bin_dir: str
     dry_run: bool
     entries: list[ExportEntry]
-    pruned: list[str]
     schema_version: int = 1
+
+
+@dataclass(frozen=True, kw_only=True)
+class _PrunedExportResult(ExportResult):
+    pruned: list[str]
 
 
 def serialize_shim_manifest(manifest: ShimManifest) -> bytes:
@@ -156,7 +159,7 @@ def export_shims(
                 raise InvalidInputError("profile shim name collision", code="shim_name_collision")
             desired[name] = profile.host, profile.name
 
-    directory = resolve_bin_dir(env, config, bin_dir)
+    directory, required_mode = resolve_bin_dir(env, config, bin_dir)
     dir_key = str(directory)
     sheba_bin = resolve_sheba_bin(env)
     scripts = {
@@ -170,7 +173,7 @@ def export_shims(
 
     state_dir = resolve_state_dir(env)
     _check_state_overlap(directory, records, state_dir)
-    # Reject protected names from older exports before creating the state lock.
+    # Validate persisted state before creating the state lock.
     manifest = load_shim_manifest_readonly(state_dir) or ShimManifest()
     entries: list[ExportEntry] = []
     preflight_identities: dict[str, tuple[int, int] | None] = {}
@@ -179,7 +182,9 @@ def export_shims(
         dir_fd = None
         # Pin an existing directory before taking the lock so an unsafe path leaves no writes.
         with suppress(FileNotFoundError):
-            dir_fd = stack.enter_context(open_publish_dir(directory, create=False))
+            dir_fd = stack.enter_context(
+                open_publish_dir(directory, require_exact_mode=required_mode)
+            )
         payload = _export_manifest_payload(manifest, dir_key, records, prune=prune)
         if not dry_run:
             stack.enter_context(acquire_state_lock(state_dir))
@@ -191,7 +196,9 @@ def export_shims(
         retired = sorted(existing.keys() - records.keys()) if prune else []
         _check_state_overlap(directory, retired, state_dir)
         if dir_fd is None and not dry_run:
-            dir_fd = stack.enter_context(open_publish_dir(directory, create=True))
+            dir_fd = stack.enter_context(
+                open_publish_dir(directory, create=True, require_exact_mode=required_mode)
+            )
 
         for name, record in records.items():
             contents, info = _check_existing_shim(dir_fd, name, existing.get(name), force=force)
@@ -239,7 +246,11 @@ def export_shims(
                     )
             atomic_write_bytes(state_dir, _MANIFEST_PATH, payload, mode=0o600, create_parents=True)
 
-    return ExportResult(bin_dir=dir_key, dry_run=dry_run, entries=entries, pruned=list(pruned))
+    if prune:
+        return _PrunedExportResult(
+            bin_dir=dir_key, dry_run=dry_run, entries=entries, pruned=list(pruned)
+        )
+    return ExportResult(bin_dir=dir_key, dry_run=dry_run, entries=entries)
 
 
 def _shim_loop() -> InvalidInputError:
@@ -275,19 +286,54 @@ def _matches_shim_inode(binary_info: os.stat_result, manifest: ShimManifest) -> 
     return False
 
 
+def _reject_credential_alias(
+    info: os.stat_result, cwd: str, env: dict[str, str], machine: MachineConfig | None
+) -> None:
+    # Check named credential inodes without enumerating protected directories.
+    home = Path(cwd, env.get("HOME") or Path.home())
+    native_roots = {home / ".pi/agent", home / ".codex"}
+    for variable in ("PI_CODING_AGENT_DIR", "CODEX_HOME"):
+        if root := env.get(variable):
+            native_roots.add(Path(cwd, root))
+    if machine is not None:
+        for host in machine.hosts.values():
+            for root in (host.agent_dir, host.codex_home, host.public_codex_home):
+                if root is not None:
+                    native_roots.add(Path(cwd, root))
+            native_roots.update(Path(instance.root_dir) for instance in host.instances.values())
+    data_home = Path(cwd, env.get("XDG_DATA_HOME") or home / ".local/share")
+    keyrings = {home / ".local/share/keyrings", data_home / "keyrings"}
+    candidates = {
+        home / ".netrc",
+        home / "Library/Keychains/login.keychain-db",
+        *(root / name for root in native_roots for name in ("auth.json", "credentials.json")),
+        *(root / name for root in keyrings for name in ("default.keyring", "login.keyring")),
+    }
+    identity = _file_identity(info)
+    for path in candidates:
+        try:
+            other = path.stat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        if _file_identity(other) == identity:
+            raise ConflictOrDeniedError(
+                "native host binary aliases protected credential storage",
+                code="protected_host_binary",
+            )
+
+
 def _read_binary_header(binary: Path, info: os.stat_result) -> bytes:
-    ambiguous = "ambiguous multi-link executable candidate on PATH"
-    if info.st_nlink != 1:
-        raise InvalidInputError(ambiguous, code="shim_loop")
     fd = os.open(binary, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     try:
         opened = os.fstat(fd)
-        if not stat.S_ISREG(opened.st_mode) or _file_identity(opened) != _file_identity(info):
+        if (
+            not stat.S_ISREG(opened.st_mode)
+            or _file_identity(opened) != _file_identity(info)
+            or opened.st_nlink != info.st_nlink
+        ):
             raise HostUnavailableError(
                 "native host binary changed during resolution", code="invalid_host_binary"
             )
-        if opened.st_nlink != 1:
-            raise InvalidInputError(ambiguous, code="shim_loop")
         return os.read(fd, 4096)
     finally:
         os.close(fd)
@@ -307,7 +353,12 @@ def _resolve_native_binary(
     host_config = machine.hosts.get(host) if machine is not None else None
     configured = host_config.binary if host_config is not None else None
     if configured is not None:
-        candidate = os.path.join(cwd, configured)
+        if not os.path.isabs(configured) or configured.startswith("//"):
+            raise InvalidInputError(
+                "host binary must be an absolute path", code="invalid_host_binary"
+            )
+        reject_protected_path(configured)
+        search = ""
         missing = "configured native host binary is missing"
     else:
         path = env.get("PATH", "")
@@ -316,8 +367,8 @@ def _resolve_native_binary(
             if path
             else ""
         )
-        candidate = find_executable_in_path(binary_name, search)
         missing = "native host binary not found on PATH"
+    candidate = resolve_configured_binary(configured, binary_name, search)
     if candidate is None:
         raise HostUnavailableError(missing, code="missing_host_binary")
 
@@ -343,7 +394,9 @@ def _resolve_native_binary(
     if _matches_shim_inode(info, manifest):
         raise _shim_loop()
     try:
-        if _MARKER_LINE in _read_binary_header(binary, info):
+        if info.st_nlink > 1:
+            _reject_credential_alias(info, cwd, env, machine)
+        if _has_shim_marker(_read_binary_header(binary, info)):
             raise _shim_loop()
     except OSError:
         raise HostUnavailableError(
@@ -356,29 +409,6 @@ def _probe_env(env: dict[str, str]) -> dict[str, str]:
     return {key: env[key] for key in ("PATH", "HOME", "TERM", "TMPDIR") if key in env} | {
         "LC_ALL": "C"
     }
-
-
-def _read_codex_version_noexec(real_binary: str) -> str | None:
-    executable = Path(real_binary)
-    for directory in executable.parents[:2]:
-        try:
-            data, _ = safe_read_bytes(directory, "package.json")
-            package = json.loads(data, object_pairs_hook=_unique_object)
-        except FileNotFoundError:
-            continue
-        except (PathError, ValueError, RecursionError):
-            return None
-        if not isinstance(package, dict) or package.get("name") != "@openai/codex":
-            return None
-        bin_value = package.get("bin")
-        if isinstance(bin_value, dict):
-            bin_value = bin_value.get("codex")
-        entry = executable.relative_to(directory).as_posix()
-        if bin_value not in (entry, f"./{entry}"):
-            return None
-        version = package.get("version")
-        return version if isinstance(version, str) else None
-    return None
 
 
 def _probe_codex_version(binary: str, pinned_version: str, env: dict[str, str]) -> bool:
@@ -412,15 +442,17 @@ def _probe_codex_version(binary: str, pinned_version: str, env: dict[str, str]) 
     return result.returncode == 0 and result.stdout.strip() in (expected, b"codex-cli " + expected)
 
 
-def _require_codex_pin(binary: str, pinned_version: str | None, env: dict[str, str]) -> None:
+def _require_codex_pin(
+    binary: str, pinned_version: str | None, env: dict[str, str], *, backend: str
+) -> None:
     if pinned_version is not None:
-        version = _read_codex_version_noexec(binary)
+        version = read_codex_package_version(binary)
         if version == pinned_version or (
             version is None and _probe_codex_version(binary, pinned_version, env)
         ):
             return
     raise ConflictOrDeniedError(
-        "Codex binary version does not have verified standalone isolation",
+        f"Codex binary version does not have verified {backend} isolation",
         code="unsupported_codex_backend",
     )
 
@@ -519,6 +551,7 @@ def launch_host(
             "required provider environment variable is missing after sanitization",
             code="missing_env_var",
         )
-    if adapter.host_id is HostId.CODEX and parsed.subcommand_kind == "requires_no_daemon":
-        _require_codex_pin(real_binary, adapter.capability().pinned_version, env)
+    if adapter.host_id is HostId.CODEX:
+        backend = "foreground app-server" if parsed.subcommand == "app-server" else "standalone"
+        _require_codex_pin(real_binary, adapter.capability().pinned_version, env, backend=backend)
     _exec_host(list(projection.argv), final_env, projection.effective_cwd)

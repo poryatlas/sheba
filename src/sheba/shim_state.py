@@ -67,7 +67,6 @@ def _reject_protected_shim_name(name: str) -> None:
 
 
 def _parse_record(name: str, data: object) -> ShimRecord:
-    _reject_protected_shim_name(name)
     if not isinstance(data, dict) or data.keys() != {
         "name",
         "host",
@@ -78,7 +77,8 @@ def _parse_record(name: str, data: object) -> ShimRecord:
         raise _corrupt_manifest()
     profile, digest = data["profile"], data["sha256"]
     if (
-        not ID_RE.fullmatch(name)
+        is_protected_segment(name)
+        or not ID_RE.fullmatch(name)
         or data["name"] != name
         or data["host"] not in ("pi", "codex")
         or (profile is not None and (not isinstance(profile, str) or not ID_RE.fullmatch(profile)))
@@ -127,6 +127,10 @@ def load_shim_manifest_readonly(state_dir: str | Path) -> ShimManifest | None:
         )
     except FileNotFoundError:
         return None
+    except PathError as exc:
+        if exc.code == "file_too_large":
+            raise _corrupt_manifest() from None
+        raise
     return parse_shim_manifest(raw)
 
 
@@ -144,12 +148,37 @@ def _resolve_bin_dir(env: dict[str, str], configured: str | None) -> Path:
 
 def resolve_bin_dir(
     env: dict[str, str], loaded_config: LoadedConfig | None, cli_bin_dir: str | None = None
-) -> Path:
-    """Resolve the requested export directory without following symlinks."""
-    if cli_bin_dir is not None:
-        return _resolve_bin_dir(env, cli_bin_dir)
+) -> tuple[Path, int | None]:
+    """Resolve the export directory and its exact mode requirement."""
     machine = loaded_config.machine_config if loaded_config is not None else None
-    return _resolve_bin_dir(env, machine.export_bin_dir if machine is not None else None)
+    configured = cli_bin_dir
+    if configured is None and machine is not None:
+        configured = machine.export_bin_dir
+    return _resolve_bin_dir(env, configured), 0o700 if configured is None else None
+
+
+def read_codex_package_version(binary_path: str) -> str | None:
+    """Read the version for a resolved npm Codex launcher without executing it."""
+    executable = Path(binary_path)
+    for directory in executable.parents[:2]:
+        try:
+            data, _ = safe_read_bytes(directory, "package.json")
+            package = json.loads(data, object_pairs_hook=_unique_object)
+        except FileNotFoundError:
+            continue
+        except (PathError, ValueError, RecursionError):
+            return None
+        if not isinstance(package, dict) or package.get("name") != "@openai/codex":
+            return None
+        bin_value = package.get("bin")
+        if isinstance(bin_value, dict):
+            bin_value = bin_value.get("codex")
+        entry = executable.relative_to(directory).as_posix()
+        if bin_value not in (entry, f"./{entry}"):
+            return None
+        version = package.get("version")
+        return version if isinstance(version, str) else None
+    return None
 
 
 def resolve_sheba_bin(env: dict[str, str]) -> str:
@@ -219,12 +248,12 @@ def inspect_shim_status_readonly(
     """Report an exported shim's ownership and freshness without mutating state."""
     name = profile.shim_name if profile is not None else f"sheba-{host.value}"
     _reject_protected_shim_name(name)
-    directory = resolve_bin_dir(env, loaded_config)
+    directory, required_mode = resolve_bin_dir(env, loaded_config)
     manifest = load_shim_manifest_readonly(resolve_state_dir(env))
     record = manifest.directories.get(str(directory), {}).get(name) if manifest else None
     status = "conflict"
     try:
-        with open_publish_dir(directory) as dir_fd:
+        with open_publish_dir(directory, require_exact_mode=required_mode) as dir_fd:
             contents, info = _read_existing_shim(dir_fd, name, record)
     except FileNotFoundError:
         status = "missing"

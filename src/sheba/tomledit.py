@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import tomllib
+from collections.abc import Iterator
 from pathlib import Path
 from typing import NamedTuple
 
@@ -11,10 +12,12 @@ from sheba.safeio import atomic_write_bytes, ensure_private_dir, safe_read_bytes
 from sheba.types import HEX32_RE, InvalidInputError
 
 _SECTIONS = {"grants", "clone_identities"}
+_MISSING = object()
 _COORDINATES = re.compile(r"line ([0-9]+), column ([0-9]+)\)?\Z")
 _HSPACE = re.compile(r"[ \t]*")
+_INLINE_TRIVIA = re.compile(r"(?:[ \t\r\n]+|#[^\n]*)*")
 _BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
-_STATEMENT_TOKEN = re.compile(r"[\"'#=\[\]{}]|\r?\n")
+_STATEMENT_TOKEN = re.compile(r"[\"'#=,\[\]{}]|\r?\n")
 _STRING_TOKEN = {'"': re.compile(r'\\[\s\S]|"+'), "'": re.compile(r"'+")}
 _BLANK_TAIL = re.compile(r"(?:\A|\n)[ \t]*\r?\n\Z")
 _SURROGATE = re.compile(r"[\ud800-\udfff]")
@@ -75,6 +78,17 @@ class _Statement(NamedTuple):
     inner_trivia: list[str]
 
 
+class _LocatedStatement(NamedTuple):
+    path: tuple[str, ...]
+    scope: tuple[str, ...]
+    span: _Statement
+
+
+type _Patch = tuple[int, int, str]
+# Dotted keys contribute branches. An empty branch marks a complete assignment.
+type _InlineKeys = dict[str, _InlineKeys]
+
+
 def _unsupported_layout() -> InvalidInputError:
     return InvalidInputError(
         "unsupported host.toml table layout", code="tomledit_unsupported_layout"
@@ -101,7 +115,7 @@ def _string_end(text: str, start: int) -> int:
     raise _unsupported_layout()
 
 
-def _scan_statement(text: str, start: int, code_start: int) -> _Statement:
+def _scan_statement(text: str, start: int, code_start: int, *, inline: bool = False) -> _Statement:
     # tomllib has already validated the syntax. Track only the tokens that affect spans.
     depth = 0
     equals = None
@@ -111,6 +125,9 @@ def _scan_statement(text: str, start: int, code_start: int) -> _Statement:
     while match := _STATEMENT_TOKEN.search(text, cursor):
         token = match[0]
         cursor = match.end()
+        if inline and depth == 0 and token in ",}":
+            code_end = match.start()
+            break
         if token in ('"', "'"):
             cursor = _string_end(text, match.start())
         elif token in "[{":
@@ -120,6 +137,8 @@ def _scan_statement(text: str, start: int, code_start: int) -> _Statement:
         elif token == "=":
             if depth == 0 and equals is None:
                 equals = match.start()
+        elif token == ",":
+            continue
         elif depth == 0:
             code_end = match.start()
             break
@@ -131,14 +150,31 @@ def _scan_statement(text: str, start: int, code_start: int) -> _Statement:
             if not text[line_start : match.start()].strip(" \t"):
                 inner_trivia.append(text[line_start:cursor])
 
+    end = _INLINE_TRIVIA.match(text, code_end).end() if inline else _line_end(text, code_end)
     while code_end > code_start and text[code_end - 1] in " \t":
         code_end -= 1
-    return _Statement(start, code_start, equals, code_end, _line_end(text, code_end), inner_trivia)
+    return _Statement(start, code_start, equals, code_end, end, inner_trivia)
 
 
-def _table_spans(text: str, paths: set[tuple[str, ...]]) -> dict[tuple[str, ...], list[_Statement]]:
-    tables = {}
-    active = None
+def _statement_path(text: str, stmt: _Statement) -> tuple[str, ...]:
+    if stmt.equals is None:
+        source = text[stmt.code_start : stmt.code_end]
+    else:
+        source = text[stmt.code_start : stmt.equals + 1] + "0"
+    # Isolated headers and keys parse to chains of single-key dictionaries.
+    node: object = parse_toml_redacted(source)
+    names = []
+    while isinstance(node, dict) and node:
+        name, node = next(iter(node.items()))
+        names.append(name)
+    return tuple(names)
+
+
+def _section_spans(
+    text: str, paths: set[tuple[str, ...]]
+) -> dict[tuple[str, ...], list[_LocatedStatement]]:
+    spans: dict[tuple[str, ...], list[_LocatedStatement]] = {}
+    scope: tuple[str, ...] = ()
     start = 0
     while start < len(text):
         code_start = _HSPACE.match(text, start).end()
@@ -147,35 +183,15 @@ def _table_spans(text: str, paths: set[tuple[str, ...]]) -> dict[tuple[str, ...]
             continue
         stmt = _scan_statement(text, start, code_start)
         start = stmt.end
-        if stmt.equals is not None:
-            if active is not None:
-                active.append(stmt)
+        if stmt.equals is None:
+            scope = path = _statement_path(text, stmt)
+        elif not scope or scope[:2] in paths:
+            path = scope + _statement_path(text, stmt)
+        else:
             continue
-
-        active = None
-        if text.startswith("[[", stmt.code_start):
-            continue
-        # An isolated ordinary header parses to a chain of single-key dictionaries.
-        node: object = parse_toml_redacted(text[stmt.code_start : stmt.code_end])
-        names = []
-        while isinstance(node, dict) and node:
-            name, node = next(iter(node.items()))
-            names.append(name)
-        path = tuple(names)
-        if path in paths:
-            active = [stmt]
-            tables[path] = active
-    return tables
-
-
-def _field_name(text: str, stmt: _Statement) -> str:
-    assert stmt.equals is not None
-    name, value = next(
-        iter(parse_toml_redacted(text[stmt.code_start : stmt.equals + 1] + "0").items())
-    )
-    if isinstance(value, dict):
-        raise _unsupported_layout()
-    return name
+        if path[:2] in paths:
+            spans.setdefault(path[:2], []).append(_LocatedStatement(path, scope, stmt))
+    return spans
 
 
 def _format_toml_value(value: object, *, prefer_literal: bool = False) -> str:
@@ -198,9 +214,19 @@ def _format_toml_value(value: object, *, prefer_literal: bool = False) -> str:
     raise InvalidInputError("unsupported TOML field value", code="tomledit_invalid_value")
 
 
+def _format_key(name: str) -> str:
+    return name if _BARE_KEY.fullmatch(name) else _format_toml_value(name)
+
+
 def _format_field(name: str, value: object) -> str:
-    key = name if _BARE_KEY.fullmatch(name) else _format_toml_value(name)
-    return f"{key} = {_format_toml_value(value)}"
+    return f"{_format_key(name)} = {_format_toml_value(value)}"
+
+
+def _format_inline_value(value: object) -> str:
+    if isinstance(value, dict):
+        body = ", ".join(_format_field(name, field) for name, field in value.items())
+        return f"{{ {body} }}" if body else "{}"
+    return _format_toml_value(value)
 
 
 def _same_value(actual: object, expected: object) -> bool:
@@ -234,58 +260,213 @@ def _keep_comments(text: str, stmt: _Statement) -> str:
     return trivia
 
 
-def _replace_value(text: str, stmt: _Statement, value: object) -> str:
+def _value_start(text: str, stmt: _Statement) -> int:
     assert stmt.equals is not None
-    start = _HSPACE.match(text, stmt.equals + 1).end()
+    return _HSPACE.match(text, stmt.equals + 1).end()
+
+
+def _format_replacement_value(text: str, start: int, value: object) -> str:
+    if isinstance(value, dict):
+        return _format_inline_value(value)
     prefer_literal = text.startswith("'", start) or _LITERAL_ARRAY.match(text, start) is not None
-    encoded = _format_toml_value(value, prefer_literal=prefer_literal)
-    return (
-        "".join(stmt.inner_trivia)
-        + text[stmt.start : start]
-        + encoded
-        + text[stmt.code_end : stmt.end]
-    )
+    return _format_toml_value(value, prefer_literal=prefer_literal)
 
 
-def _rewrite_table(
+def _inline_entries(text: str, start: int) -> Iterator[tuple[tuple[str, ...], _Statement]]:
+    start += 1
+    while True:
+        code_start = _INLINE_TRIVIA.match(text, start).end()
+        if text[code_start] == "}":
+            return
+        stmt = _scan_statement(text, start, code_start, inline=True)
+        yield _statement_path(text, stmt), stmt
+        if text[stmt.end] == "}":
+            return
+        start = stmt.end + 1
+
+
+def _value_at_path(table: dict[str, object], path: tuple[str, ...]) -> object:
+    value: object = table
+    for name in path:
+        if not isinstance(value, dict):
+            return _MISSING
+        value = value.get(name, _MISSING)
+    return value
+
+
+def _missing_inline_entries(
+    before: dict[str, object], fields: dict[str, object], provided: _InlineKeys, prefix: str = ""
+) -> Iterator[str]:
+    for name, value in fields.items():
+        old = before.get(name, _MISSING)
+        descendants = provided.get(name)
+        if old is value or descendants == {}:
+            continue
+        key = prefix + _format_key(name)
+        if descendants:
+            # An existing dotted assignment still supplies some of this table's fields.
+            assert isinstance(old, dict) and isinstance(value, dict)
+            yield from _missing_inline_entries(old, value, descendants, key + ".")
+        else:
+            yield f"{key} = {_format_inline_value(value)}"
+
+
+def _render_inline_table(
     text: str,
-    table: list[_Statement],
-    old_fields: dict[str, object],
+    opening: int,
+    closing: int,
+    entries: list[tuple[_Statement, str | None]],
+    missing: list[str],
+) -> str:
+    last = entries[-1][0] if entries else None
+    trailing_comma = last is not None and text[last.end] == ","
+    tail_start = last.end + int(trailing_comma) if last is not None else opening + 1
+    closing_line = text.rfind("\n", opening, closing) + 1
+    multiline = closing_line > opening and not text[closing_line:closing].strip(" \t")
+    if multiline:
+        insert_at = closing_line
+    elif last is not None and not trailing_comma:
+        insert_at = last.code_end
+    else:
+        insert_at = tail_start
+
+    last_kept = max((i for i, (_, code) in enumerate(entries) if code is not None), default=-1)
+    pieces = ["{"]
+    for i, (stmt, code) in enumerate(entries):
+        leading = text[stmt.start : stmt.code_start]
+        trailing = text[stmt.code_end : min(stmt.end, insert_at)]
+        if code is None:
+            # Discard spacing attached to a removed entry, keeping standalone trivia.
+            if i == 0 or leading.strip(" \t"):
+                pieces.append(leading)
+            if trailing.strip(" \t"):
+                pieces.append(trailing)
+            continue
+
+        pieces.extend((leading, code))
+        needs_comma = i < last_kept or bool(missing) or trailing_comma
+        if text[stmt.end] == ",":
+            pieces.extend((trailing, "," if needs_comma else ""))
+        else:
+            pieces.extend(("," if needs_comma else "", trailing))
+
+    pieces.append(text[tail_start:insert_at])
+    if missing:
+        suffix = "," if trailing_comma else ""
+        if multiline:
+            indent = text[closing_line:closing] + "  "
+            newline = "\r\n" if text[closing_line - 2 : closing_line] == "\r\n" else "\n"
+            pieces.extend((indent, ("," + newline + indent).join(missing), suffix, newline))
+        else:
+            pieces.extend((" ", ", ".join(missing), suffix))
+            if not entries and insert_at == closing:
+                pieces.append(" ")
+    pieces.append(text[insert_at : closing + 1])
+    return "".join(pieces)
+
+
+def _rewrite_inline_table(
+    text: str,
+    table: _Statement,
+    before: dict[str, object],
+    fields: dict[str, object],
+) -> tuple[str, list[str]]:
+    opening = _value_start(text, table)
+    if text[opening] != "{":
+        raise _unsupported_layout()
+    entries: list[tuple[_Statement, str | None]] = []
+    trivia: list[str] = []
+    provided: _InlineKeys = {}
+    for path, stmt in _inline_entries(text, opening):
+        value = _value_at_path(fields, path)
+        if value is _MISSING:
+            entries.append((stmt, None))
+            trivia.extend(stmt.inner_trivia)
+            continue
+
+        node = provided
+        for name in path:
+            node = node.setdefault(name, {})
+        old = _value_at_path(before, path)
+        if old is value or _same_value(old, value):
+            entries.append((stmt, text[stmt.code_start : stmt.code_end]))
+            continue
+        start = _value_start(text, stmt)
+        if isinstance(old, dict) and isinstance(value, dict):
+            encoded, comments = _rewrite_inline_table(text, stmt, old, value)
+            trivia.extend(comments)
+        else:
+            encoded = _format_replacement_value(text, start, value)
+            trivia.extend(stmt.inner_trivia)
+        entries.append((stmt, text[stmt.code_start : start] + encoded))
+
+    missing = list(_missing_inline_entries(before, fields, provided))
+    return _render_inline_table(text, opening, table.code_end - 1, entries, missing), trivia
+
+
+def _inline_patch(
+    text: str, stmt: _Statement, before: dict[str, object], fields: dict[str, object]
+) -> _Patch:
+    encoded, trivia = _rewrite_inline_table(text, stmt, before, fields)
+    # Move comments in replaced expressions to a valid location above the assignment.
+    trivia.extend(
+        (text[stmt.start : _value_start(text, stmt)], encoded, text[stmt.code_end : stmt.end])
+    )
+    return stmt.start, stmt.end, "".join(trivia)
+
+
+def _record_edits(
+    text: str,
+    target: tuple[str, str],
+    statements: list[_LocatedStatement],
+    before: dict[str, object],
     fields: dict[str, object] | None,
     newline: str,
-) -> str:
-    header, *assignments = table
-    statements = {_field_name(text, stmt): stmt for stmt in assignments}
-    if statements.keys() != old_fields.keys():
-        # A nested table can contribute values outside this header's body.
-        raise _unsupported_layout()
-
-    pieces = [
-        text[header.start : header.end] if fields is not None else _keep_comments(text, header)
-    ]
-    cursor = header.end
-    for name, stmt in statements.items():
-        pieces.append(text[cursor : stmt.start])
-        if fields is None or name not in fields:
-            pieces.append(_keep_comments(text, stmt))
-        elif _same_value(old_fields[name], fields[name]):
-            pieces.append(text[stmt.start : stmt.end])
+) -> tuple[list[_Patch], str | None]:
+    patches: list[_Patch] = []
+    covered: set[str] = set()
+    anchor = None
+    for entry in statements:
+        path, scope, stmt = entry
+        if fields is None:
+            patches.append((stmt.start, stmt.end, _keep_comments(text, stmt)))
+        elif path == target:
+            if stmt.equals is not None:
+                return [_inline_patch(text, stmt, before, fields)], None
+            anchor = entry
         else:
-            pieces.append(_replace_value(text, stmt, fields[name]))
-        cursor = stmt.end
+            if len(scope) <= len(target):
+                anchor = entry
+            name = path[-1]
+            if stmt.equals is not None and len(path) == len(target) + 1 and name in fields:
+                covered.add(name)
+                if not _same_value(before[name], fields[name]):
+                    start = _value_start(text, stmt)
+                    replacement = "".join(stmt.inner_trivia) + text[stmt.start : start]
+                    replacement += _format_replacement_value(text, start, fields[name])
+                    replacement += text[stmt.code_end : stmt.end]
+                    patches.append((stmt.start, stmt.end, replacement))
+            else:
+                patches.append((stmt.start, stmt.end, _keep_comments(text, stmt)))
 
-    updated = "".join(pieces)
-    if fields is not None:
-        missing = [
-            _format_field(name, value) for name, value in fields.items() if name not in statements
-        ]
-        if missing:
-            if not updated.endswith("\n"):
-                updated += newline
-            updated += newline.join(missing)
-            if text[cursor - 1] == "\n":
-                updated += newline
-    return updated
+    if fields is None:
+        return patches, None
+    if anchor is None or (not fields and anchor.scope != target):
+        section, key = target
+        block = [f'[{section}."{key}"]']
+        block.extend(_format_field(name, value) for name, value in fields.items())
+        return patches, newline.join(block)
+
+    prefix = "".join(_format_key(name) + "." for name in target[len(anchor.scope) :])
+    missing = [
+        prefix + _format_field(name, value) for name, value in fields.items() if name not in covered
+    ]
+    if missing:
+        end = anchor.span.end
+        encoded = newline.join(missing)
+        encoded = encoded + newline if text[end - 1] == "\n" else newline + encoded
+        patches.append((end, end, encoded))
+    return patches, None
 
 
 def _apply_edits(
@@ -300,7 +481,7 @@ def _apply_edits(
 
     # Copy only the parent dictionaries we mutate. Untouched subtrees are read-only.
     parents: dict[str, dict[str, object]] = {}
-    for section, key in changes:
+    for (section, key), fields in changes.items():
         if section not in _SECTIONS or not isinstance(key, str) or not HEX32_RE.fullmatch(key):
             raise InvalidInputError(
                 "invalid host.toml table target", code="tomledit_invalid_target"
@@ -310,42 +491,52 @@ def _apply_edits(
             if not isinstance(current, dict):
                 raise _unsupported_layout()
             parents[section] = current.copy()
-
-    paths: set[tuple[str, ...]] = set(changes)
-    paths.update((section,) for section in parents)
-    tables = _table_spans(text, paths)
-    newline = "\r\n" if "\r\n" in text else "\n"
-    patches: list[tuple[int, int, str]] = []
-    appended: list[str] = []
-    for (section, key), fields in sorted(changes.items()):
         parent = parents[section]
-        if key in parent:
-            table = tables.get((section, key))
-            old_fields = parent[key]
-            if table is None or not isinstance(old_fields, dict):
-                raise _unsupported_layout()
-            replacement = _rewrite_table(text, table, old_fields, fields, newline)
-            patches.append((table[0].start, table[-1].end, replacement))
-        elif fields is not None:
-            lines = [f'[{section}."{key}"]']
-            lines.extend(_format_field(name, value) for name, value in fields.items())
-            appended.append(newline.join(lines))
-
+        if key in parent and not isinstance(parent[key], dict):
+            raise _unsupported_layout()
         if fields is None:
             parent.pop(key, None)
         else:
             parent[key] = fields.copy()
 
+    paths: set[tuple[str, ...]] = set(changes)
+    paths.update((section,) for section in parents)
+    spans = _section_spans(text, paths)
+    newline = "\r\n" if "\r\n" in text else "\n"
+    patches: list[_Patch] = []
+    inline_parents = set()
     expected = before.copy()
     for section, parent in parents.items():
-        parent_table = tables.get((section,))
-        if not parent and before.get(section) and not (keep_empty_parent and parent_table):
+        previous = before.get(section, {})
+        parent_source = spans.get((section,))
+        stmt = parent_source[0].span if parent_source else None
+        inline = stmt is not None and stmt.equals is not None
+        if inline:
+            inline_parents.add(section)
+        if not parent and previous and not (keep_empty_parent and stmt is not None):
             del expected[section]
-            if parent_table:
-                header = parent_table[0]
-                patches.append((header.start, header.end, _keep_comments(text, header)))
+            if stmt is not None:
+                patches.append((stmt.start, stmt.end, _keep_comments(text, stmt)))
         elif parent or section in before:
             expected[section] = parent
+            if inline:
+                patches.append(_inline_patch(text, stmt, previous, parent))
+
+    appended = []
+    for target, fields in sorted(changes.items()):
+        section, key = target
+        if section not in inline_parents:
+            edits, block = _record_edits(
+                text,
+                target,
+                spans.get(target, []),
+                before.get(section, {}).get(key, {}),
+                fields,
+                newline,
+            )
+            patches.extend(edits)
+            if block is not None:
+                appended.append(block)
 
     cursor = 0
     pieces = []

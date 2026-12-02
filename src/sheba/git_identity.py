@@ -226,6 +226,9 @@ def decide_clone_id_for_grant(
     if existing_file_clone_id not in all_known:
         # An interrupted initial grant can leave a valid ID without any host.toml entry.
         return existing_file_clone_id, False
+    if existing_file_clone_id in clone_overrides and existing_file_clone_id not in clone_identities:
+        # The active grant alone cannot bind a retained override to this clone.
+        return generate_clone_id(all_known), True
 
     records = [
         record
@@ -237,7 +240,7 @@ def decide_clone_id_for_grant(
     ]
     if records and all(_matches_binding(identity, record) for record in records):
         return existing_file_clone_id, False
-    # A mismatched binding or an orphan override requires an independent ID.
+    # A mismatched binding requires an independent ID.
     return generate_clone_id(all_known), True
 
 

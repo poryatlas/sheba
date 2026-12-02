@@ -10,9 +10,6 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = []
 
-[project.scripts]
-sheba = "sheba.cli:main"
-
 [dependency-groups]
 dev = [
   "pytest>=8.3,<10",
@@ -21,6 +18,9 @@ dev = [
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/sheba"]
+
+[tool.hatch.build.targets.wheel.shared-scripts]
+"scripts/sheba" = "sheba"
 
 [tool.ruff]
 target-version = "py312"

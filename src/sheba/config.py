@@ -63,6 +63,13 @@ _UTC_TIMESTAMP = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|\+00:00)"
 )
 _CODEX_PLUGIN_REF = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]*@[a-zA-Z0-9][a-zA-Z0-9._-]*")
+_ENV_VAR_SECRET = re.compile(
+    r"(?:AKIA|ASIA)[A-Z0-9]{16}"
+    r"|(?:SK|PK|RK)_(?:LIVE|TEST)_[A-Z0-9]{12,}"
+    r"|(?:GHP|GHO|GHU|GHS|GHR|GLPAT|XOXB|XOXP|WHSEC)_[A-Z0-9_]{12,}"
+    r"|AIZA[A-Z0-9_]{30,}"
+    r"|[0-9A-F]{40,}"
+)
 
 _CATALOG_KEYS = {"schema_version", "defaults", "providers", "models", "plugins", "profiles"}
 _SELECTION_KEYS = {"default_model", "profile", "plugins_enable", "plugins_disable"}
@@ -173,6 +180,10 @@ def _hosts(table: TomlTable, *, nonempty: bool = False) -> tuple[HostId, ...]:
 
 
 def _env_var(value: object) -> str:
+    if isinstance(value, str) and _ENV_VAR_SECRET.fullmatch(value):
+        raise InvalidInputError(
+            "plaintext secret pattern rejected in env_var", code="plaintext_secret"
+        )
     name = _identifier(value, "env_var", ENV_VAR_RE)
     if name in RESERVED_ENV_VARS or name.startswith(RESERVED_ENV_VAR_PREFIXES):
         raise InvalidInputError("env_var refers to a reserved environment variable")
@@ -463,6 +474,14 @@ def _machine_hosts(data: TomlTable) -> dict[HostId, HostHostConfig]:
             {"agent_dir", "offline"} if host is HostId.PI else {"codex_home", "public"}
         )
         table = _table(value, "machine host", keys)
+        binary = None
+        if "binary" in table:
+            path = table["binary"]
+            if not isinstance(path, str) or not path.startswith("/") or path.startswith("//"):
+                raise InvalidInputError(
+                    "host binary must be an absolute path", code="invalid_host_binary"
+                )
+            binary = _path(path, "binary")
         instances = {}
         for name, instance in _entries(table, "instances", {"root_dir", "visibility"}):
             if host is HostId.CODEX and name == "public":
@@ -491,7 +510,7 @@ def _machine_hosts(data: TomlTable) -> dict[HostId, HostHostConfig]:
                 )
             instances["public"] = HostInstance("public", host, public_home, Visibility.PUBLIC)
         hosts[host] = HostHostConfig(
-            binary=_optional_path(table, "binary"),
+            binary=binary,
             agent_dir=_optional_path(table, "agent_dir"),
             offline=_boolean(table.get("offline", True), "offline"),
             codex_home=codex_home,
@@ -702,6 +721,18 @@ def _require_binding[K, V](key: K | None, bindings: dict[K, V], kind: str) -> No
         raise MissingBindingError(f"missing {kind} binding")
 
 
+def _require_plugin_binding(
+    plugin_id: str, plugins: dict[str, PluginDeclaration], host: HostId | None
+) -> PluginDeclaration:
+    _require_binding(plugin_id, plugins, "plugin")
+    plugin = plugins[plugin_id]
+    if host is not None and plugin.host is not host:
+        raise MissingBindingError(
+            "plugin does not support target host", code="host_plugin_mismatch"
+        )
+    return plugin
+
+
 def _validate_references(config: LoadedConfig) -> None:
     shim_names: set[str] = set()
     for profile in config.profiles.values():
@@ -711,14 +742,14 @@ def _validate_references(config: LoadedConfig) -> None:
         if profile.instance_id is not None:
             _require_binding((profile.host, profile.instance_id), config.instances, "instance")
         for plugin_id in (*profile.plugins_enable, *profile.plugins_disable):
-            _require_binding(plugin_id, config.plugins, "plugin")
+            _require_plugin_binding(plugin_id, config.plugins, profile.host)
         _require_binding(profile.default_model, config.models, "model")
 
     for layer in (config.global_config, config.machine_config, config.project_config):
         if layer is not None:
             _require_binding(layer.default_model, config.models, "model")
 
-    selections: list[ProjectHostSelection | CloneOverride] = []
+    selections: list[tuple[HostId | None, ProjectHostSelection | CloneOverride]] = []
     if config.project_config is not None:
         _require_binding(config.project_config.default_profile, config.profiles, "profile")
         for host, selection in config.project_config.hosts.items():
@@ -727,14 +758,14 @@ def _validate_references(config: LoadedConfig) -> None:
             )
             if profile is not None and profile.host is not host:
                 raise MissingBindingError("project profile has no binding for the selected host")
-            selections.append(selection)
+            selections.append((host, selection))
     if config.machine_config is not None:
-        selections.extend(config.machine_config.clone_overrides.values())
-    for selection in selections:
+        selections.extend((None, clone) for clone in config.machine_config.clone_overrides.values())
+    for host, selection in selections:
         _require_binding(selection.default_model, config.models, "model")
         _require_binding(selection.profile, config.profiles, "profile")
         for plugin_id in (*selection.plugins_enable, *selection.plugins_disable):
-            _require_binding(plugin_id, config.plugins, "plugin")
+            _require_plugin_binding(plugin_id, config.plugins, host)
 
 
 def load_config(
@@ -961,10 +992,10 @@ def merge_preferences(
     # Phase 2 authorizes catalog defaults. These preferences reflect explicit selections.
     plugin_preferences: dict[str, ProvenanceField] = {}
     if config is not None:
-        for selection, source in (
-            (scoped, project_source),
-            (clone, clone_source),
-            (profile, profile_source),
+        for selection, source, target_host in (
+            (scoped, project_source, selected_host),
+            (clone, clone_source, None),
+            (profile, profile_source, selected_host),
         ):
             if selection is not None:
                 for plugin_ids, enabled in (
@@ -972,8 +1003,8 @@ def merge_preferences(
                     (selection.plugins_disable, False),
                 ):
                     for plugin_id in plugin_ids:
-                        _require_binding(plugin_id, config.plugins, "plugin")
-                        if config.plugins[plugin_id].host is selected_host:
+                        plugin = _require_plugin_binding(plugin_id, config.plugins, target_host)
+                        if plugin.host is selected_host:
                             plugin_preferences[plugin_id] = ProvenanceField(enabled, *source)
     provenance.update(
         {f"plugin:{name}": preference for name, preference in plugin_preferences.items()}

@@ -424,9 +424,21 @@ def test_pi_v01_launch(hermetic_env: HermeticEnv) -> None:
         repo = _git_repo(henv.root / "pi-repo", env)
         managed_name = "sheba-managed-extension"
         sibling_name = "sheba-sibling-extension"
+        configured_name = "sheba-configured-extension"
+        package_name = "sheba-package-extension"
         caller_name = "sheba-caller-extension"
         managed = _pi_auto_extension(henv.pi_agent_dir, managed_name)
         sibling = _pi_auto_extension(henv.pi_agent_dir, sibling_name)
+        configured = create_pi_fixture_extension(
+            henv.root / "configured-extension", configured_name
+        )
+        packaged = create_pi_fixture_extension(henv.root / "local-package", package_name)
+        packaged.with_name("package.json").write_text(
+            json.dumps(
+                {"name": package_name, "version": "1.0.0", "pi": {"extensions": [packaged.name]}}
+            ),
+            encoding="utf-8",
+        )
         caller = create_pi_fixture_extension(henv.root / "caller-extension", caller_name)
 
         henv.write_global_config(_public_catalog("pi"))
@@ -460,10 +472,16 @@ enabled_by_default = true
             ),
             encoding="utf-8",
         )
-        (henv.pi_agent_dir / "settings.json").write_text(
-            json.dumps({"defaultProvider": "native-decoy", "defaultModel": "native-default"}),
-            encoding="utf-8",
-        )
+        settings = henv.pi_agent_dir / "settings.json"
+        native_settings = json.dumps(
+            {
+                "defaultProvider": "native-decoy",
+                "defaultModel": "native-default",
+                "extensions": [str(configured)],
+                "packages": [str(packaged.parent)],
+            }
+        ).encode()
+        settings.write_bytes(native_settings)
         _export_shims(henv, repo, env)
 
         shim = henv.sheba_bin_dir / "sheba-pi"
@@ -482,19 +500,19 @@ enabled_by_default = true
                 assert (model["provider"], model["id"]) == (_PUBLIC_PROVIDER, _MODEL)
                 commands = {command["name"] for command in rpc.pi("get_commands")["commands"]}
                 assert (managed_name in commands) is enabled
-                assert {sibling_name, caller_name} <= commands
+                assert {sibling_name, configured_name, package_name, caller_name} <= commands
 
                 child_env = _proc_env(rpc.proc.pid)
                 assert child_env.get("PI_OFFLINE") == "1"
                 assert child_env["PI_CODING_AGENT_DIR"] == str(henv.pi_agent_dir)
                 _assert_t3_env(child_env, env)
+            assert settings.read_bytes() == native_settings
 
         # Pi sets its process title, so /proc/cmdline no longer exposes its original arguments.
         execs = _native_exec_lines(trace_file.read_text(encoding="utf-8"), binary)
         expected_flags = (
             '"--no-extensions"',
-            f'"-e", {json.dumps(str(sibling))}',
-            f'"-e", {json.dumps(str(caller))}',
+            *(f'"-e", {json.dumps(str(path))}' for path in (sibling, configured, packaged, caller)),
         )
         assert any(all(flag in line for flag in expected_flags) for line in execs), execs
 
@@ -887,7 +905,7 @@ def _assert_codex_daemon_isolation(
             for line in trace_file.read_text(encoding="utf-8").splitlines()
         )
 
-        for shim in (default, corp):
+        for shim in (default, corp, optin):
             output = _trace_tui([*trace, "-f", *offline, shim], env, clone_a)
             assert os.fsencode(_MODEL) in output
             observed = trace_file.read_text(encoding="utf-8")
@@ -913,6 +931,54 @@ def _assert_codex_daemon_isolation(
         assert stop.returncode == 0, stop.stderr
 
 
+def _assert_codex_public_discovery_blocks_private_state(
+    binary: Path,
+    offline: list[str],
+    env: dict[str, str],
+    cwd: Path,
+    henv: HermeticEnv,
+    private_plugin: dict[str, Any],
+) -> None:
+    public_home = henv.codex_public_home
+    config_path = public_home / "config.toml"
+    public_config = config_path.read_bytes()
+    trace_file = henv.root / "codex-foreground.strace"
+    trace = _trace_prefix(trace_file, offline, env, cwd)
+    shim = henv.sheba_bin_dir / "sheba-codex"
+
+    def assert_blocked(reason: str) -> None:
+        result = _run([*trace, *offline, shim, "app-server", "--stdio"], env, cwd)
+        assert result.returncode == 4, result.stderr or result.stdout
+        assert reason in result.stderr
+        assert not _native_exec_lines(trace_file.read_text(encoding="utf-8"), binary)
+
+    config_path.write_bytes(
+        public_config + b'\n[profiles.native-private]\nmodel_provider = "corp"\n'
+    )
+    assert_blocked("non-public provider")
+    config_path.write_bytes(public_config)
+
+    # The marketplace is discoverable without enabling or installing its private plugin.
+    market = private_plugin["market_dir"]
+    mixed_market = shutil.copytree(market, public_home / market.name)
+    public_env = env | {"CODEX_HOME": str(public_home)}
+    added = _run([*offline, binary, "plugin", "marketplace", "add", mixed_market], public_env, cwd)
+    assert added.returncode == 0, added.stderr or added.stdout
+    with _codex_rpc([*offline, binary], public_env, cwd, public_home) as rpc:
+        config = rpc.codex("config/read", cwd=str(cwd))["config"]
+        assert private_plugin["plugin_ref"] not in config["plugins"]
+        listing = rpc.codex("plugin/list", cwds=[str(cwd)], marketplaceKinds=["local"])
+        matches = [
+            plugin
+            for marketplace in listing["marketplaces"]
+            for plugin in marketplace["plugins"]
+            if plugin["id"] == private_plugin["plugin_ref"]
+        ]
+        (discovered,) = matches
+        assert discovered["installed"] is False
+    assert_blocked("non-public plugin")
+
+
 def test_codex_v01_launch(hermetic_env: HermeticEnv) -> None:
     henv = hermetic_env
     with _host_evidence("codex") as evidence:
@@ -932,6 +998,10 @@ def test_codex_v01_launch(hermetic_env: HermeticEnv) -> None:
             _CODEX_VERSION if expected_version is None else expected_version,
             explicit_version=expected_version is not None,
         )
+        capability = get_adapter("codex").capability()
+        assert capability.pinned_version == evidence.version == _CODEX_VERSION
+        assert capability.launch_projection_state is CapabilityState.PASSED
+        assert capability.plugin_toggle_state is CapabilityState.PASSED
 
         clone_a = _git_repo(henv.root / "clone-a", env).resolve()
         clone_b = (henv.root / "clone-b").resolve()
@@ -960,6 +1030,20 @@ codex_home = {json.dumps(str(henv.codex_public_home))}
 """
             + _codex_catalog(public["plugin_ref"], corp["plugin_ref"], optin["plugin_ref"])
         )
+        private_config = private_home / "config.toml"
+        assert not private_config.exists()
+        check = _run(
+            [*offline, sys.executable, "-m", "sheba", "check", "--host", "codex", "--json"],
+            env,
+            clone_a,
+        )
+        assert check.returncode == 0, check.stderr or check.stdout
+        on_disk = json.loads(check.stdout)["on_disk"]
+        assert on_disk["config_observe_status"] == "passed"
+        assert on_disk["source"] is None
+        assert on_disk["affected_instances"] == [str(private_home)]
+        assert not private_config.exists()
+
         (clone_a / "sheba.toml").write_text(
             'schema_version = 1\n[hosts.codex]\nplugins_enable = ["clone-a-only"]\n',
             encoding="utf-8",
@@ -984,11 +1068,10 @@ codex_home = {json.dumps(str(henv.codex_public_home))}
 
         for fixture in (corp, optin):
             _install_codex_fixture(native, fixture, env, clone_a)
-        private_config = private_home / "config.toml"
         installed = private_config.read_text(encoding="utf-8")
         optin_table = f'[plugins."{optin["plugin_ref"]}"]\nenabled = '
         private_config.write_text(
-            _codex_native_config(_PUBLIC_PROVIDER)
+            _codex_native_config("corp")
             + f"""[model_providers.corp]
 name = "sheba-corp-route"
 base_url = "{_CORP_URL}"
@@ -1002,6 +1085,12 @@ trust_level = "trusted"
             + installed.replace(optin_table + "true", optin_table + "false"),
             encoding="utf-8",
         )
+
+        # Native foreground discovery exposes the pre-existing private provider and plugin.
+        with _codex_rpc(native, env, clone_a, private_home) as rpc:
+            config, _, _ = _observe_codex_plugin(rpc, clone_a, corp, enabled=True)
+            assert config["model_provider"] == "corp"
+            assert config["model_providers"]["corp"]["base_url"] == _CORP_URL
 
         shim = henv.sheba_bin_dir / "sheba-codex"
         with _codex_rpc([*offline, shim], env, clone_a, henv.codex_public_home) as rpc:
@@ -1044,3 +1133,6 @@ trust_level = "trusted"
             _observe_codex_plugin(rpc, clone_b, public, enabled=False)
 
         _assert_codex_daemon_isolation(binary, offline, env, clone_a, henv)
+        _assert_codex_public_discovery_blocks_private_state(
+            binary, offline, env, clone_a, henv, corp
+        )

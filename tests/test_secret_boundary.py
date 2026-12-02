@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import compileall
 import json
 import os
 import shutil
@@ -11,14 +10,12 @@ import subprocess
 import sys
 from collections.abc import Callable
 from contextlib import suppress
-from importlib.util import cache_from_source
 from pathlib import Path
 from textwrap import dedent
 from unittest.mock import patch
 
 import pytest
 
-import sheba
 from conftest import (
     CanaryFiles,
     DualAuditResult,
@@ -455,8 +452,8 @@ def test_diagnostics_keep_canaries_and_state_lock_closed(
 def test_check_redacts_token_shaped_native_labels(
     audit_cli: AuditCLI, boundary_env: HermeticEnv, configured_repo: Path, host: str
 ) -> None:
-    provider = "glpat-" + "x" * 20
-    model = "npm_" + "x" * 36
+    provider = "-".join(("glpat", "x" * 20))
+    model = "_".join(("npm", "x" * 36))
     if host == "pi":
         native = configured_repo / ".pi" / "settings.json"
         config = json.dumps({"defaultProvider": provider, "defaultModel": model})
@@ -510,63 +507,71 @@ def test_check_skips_unselected_private_ambient_instance(
     _assert_snapshot_preserved(henv, before)
 
 
-@pytest.mark.parametrize(
-    "install", ["read-only-install", "precompiled-writable-install", "uncompiled-writable-install"]
-)
 def test_installed_check_is_read_only_with_cold_python_cache(
     boundary_env: HermeticEnv,
     canaries: CanaryFiles,
     configured_repo: Path,
-    tmp_path_factory: pytest.TempPathFactory,
-    install: str,
+    tmp_path: Path,
 ) -> None:
     henv = boundary_env
-    install_root = tmp_path_factory.mktemp("cold-install")
-    package = install_root / "sheba"
-    shutil.copytree(
-        Path(sheba.__file__).parent, package, ignore=shutil.ignore_patterns("__pycache__", "*.pyc")
+    uv = shutil.which("uv")
+    assert uv is not None, "uv is required to build and install the test wheel"
+    project_root = Path(__file__).resolve().parents[1]
+    wheel_dir = tmp_path / "dist"
+    install_root = tmp_path / "cold-install"
+
+    def run_setup(*argv: str) -> None:
+        result = subprocess.run(
+            argv, cwd=project_root, capture_output=True, text=True, check=False, timeout=60
+        )
+        assert result.returncode == 0, result.stderr
+
+    run_setup(uv, "build", "--wheel", "--offline", "--out-dir", str(wheel_dir))
+    (wheel,) = wheel_dir.glob("sheba-*.whl")
+    # Use a bare stdlib venv so no third-party site hook runs before the launcher.
+    run_setup(sys.executable, "-m", "venv", "--without-pip", str(install_root))
+    run_setup(
+        uv,
+        "pip",
+        "install",
+        "--offline",
+        "--no-build",
+        "--no-deps",
+        "--no-compile",
+        "--link-mode",
+        "copy",
+        "--python",
+        str(install_root / "bin" / "python"),
+        str(wheel),
     )
+    (package,) = install_root.glob("lib/python*/site-packages/sheba")
+    assert package.stat().st_mode & stat.S_IWUSR and os.access(package, os.W_OK)
     assert not list(install_root.rglob("*.pyc"))
     assert not list(henv.root.rglob("*.pyc"))
-    env = henv.env | {"PYTHONPATH": str(install_root)}
+    env = henv.env.copy()
     env.pop("PYTHONDONTWRITEBYTECODE", None)
-    package_dirs = (package, *(path for path in package.rglob("*") if path.is_dir()))
-    try:
-        for directory in package_dirs:
-            directory.chmod(0o555 if install == "read-only-install" else 0o700)
-        if install == "precompiled-writable-install":
-            assert compileall.compile_dir(install_root, quiet=1)
-        before = _snapshot_tree(henv.root)
-        before_install = _snapshot_tree(install_root)
+    env.pop("PYTHONPYCACHEPREFIX", None)
+    before = _snapshot_tree(henv.root, exclude=install_root)
+    before_install = _snapshot_tree(install_root)
 
-        result = subprocess.run(
-            [str(henv.root / "tools" / "sheba"), "check", "--host", "pi", "--json"],
-            cwd=configured_repo,
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=20,
-        )
+    result = subprocess.run(
+        [str(install_root / "bin" / "sheba"), "check", "--host", "pi", "--json"],
+        cwd=configured_repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=20,
+    )
 
-        assert result.returncode == 0, result.stderr
-        assert json.loads(result.stdout)["declared"]["model"] == "boundary-model"
-        _assert_no_echo(result, *canaries.all_tokens)
-        assert _snapshot_tree(henv.root) == before
-        assert not list(henv.root.rglob("*.pyc"))
-        assert not list(henv.root.rglob("state.lock"))
-        install_pycs = set(install_root.rglob("*.pyc"))
-        if install == "uncompiled-writable-install":
-            # CPython can cache the package initializer before executing it.
-            bootstrap = Path(cache_from_source(str(package / "__init__.py"), optimization=""))
-            assert install_pycs <= {bootstrap}
-        else:
-            assert _snapshot_tree(install_root) == before_install
-            if install == "read-only-install":
-                assert not install_pycs
-    finally:
-        for directory in package_dirs:
-            directory.chmod(0o700)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["declared"]["model"] == "boundary-model"
+    _assert_no_echo(result, *canaries.all_tokens)
+    assert not list(install_root.rglob("*.pyc"))
+    assert _snapshot_tree(install_root) == before_install
+    assert _snapshot_tree(henv.root, exclude=install_root) == before
+    assert not list(henv.root.rglob("*.pyc"))
+    assert not list(henv.root.rglob("state.lock"))
 
 
 @pytest.mark.parametrize("create", [False, True], ids=["preserved", "created"])
