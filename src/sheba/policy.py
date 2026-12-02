@@ -9,7 +9,13 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from sheba.config import load_machine_config, merge_preferences, normalize_origin, validate_scope
+from sheba.config import (
+    load_machine_config,
+    merge_preferences,
+    normalize_origin,
+    resolve_config_dir,
+    validate_scope,
+)
 from sheba.git_identity import (
     decide_clone_id_for_grant,
     identity_matches_record,
@@ -20,10 +26,11 @@ from sheba.git_identity import (
 )
 from sheba.safeio import (
     acquire_state_lock,
-    contains_secret_pattern,
+    contains_secret_component,
     ensure_private_dir,
-    redact_secret_label,
+    redact_secret_component,
     reject_path_interpolation,
+    reject_secret_persisted_paths,
     resolve_state_dir,
 )
 from sheba.types import (
@@ -65,7 +72,8 @@ def normalize_scopes(raw_scopes: list[str] | tuple[str, ...] | None) -> tuple[st
     if not raw_scopes:
         return ("*",)
     if any(
-        isinstance(scope, str) and contains_secret_pattern(scope.partition(":")[2])
+        isinstance(scope, str)
+        and (contains_secret_component(scope) or contains_secret_component(scope.partition(":")[2]))
         for scope in raw_scopes
     ):
         raise InvalidInputError(
@@ -80,8 +88,8 @@ def normalize_scopes(raw_scopes: list[str] | tuple[str, ...] | None) -> tuple[st
 def _redact_scope(scope: str) -> str:
     kind, separator, ident = scope.partition(":")
     if separator:
-        return f"{kind}:{redact_secret_label(ident)}"
-    return redact_secret_label(scope)
+        return f"{kind}:{redact_secret_component(ident)}"
+    return redact_secret_component(scope)
 
 
 def grant_covers_scope(grant: CloneGrant | None, typed_scope: str) -> bool:
@@ -638,7 +646,13 @@ def grant_clone(
     scopes = normalize_scopes(raw_scopes)
     identity = _grant_worktree(cwd)
     common_dir_realpath = reject_path_interpolation(identity.common_dir_realpath)
-    with acquire_state_lock(resolve_state_dir(env)):
+    explicit_path = env.get("SHEBA_HOST_CONFIG")
+    host_toml_path = (
+        Path(explicit_path) if explicit_path is not None else resolve_config_dir(env) / "host.toml"
+    ).absolute()
+    state_dir = resolve_state_dir(env)
+    reject_secret_persisted_paths(common_dir_realpath, host_toml_path, state_dir.absolute())
+    with acquire_state_lock(state_dir):
         machine, host_toml_path = load_machine_config(env)
         clone_identities = machine.clone_identities if machine is not None else {}
         grants = machine.grants if machine is not None else {}

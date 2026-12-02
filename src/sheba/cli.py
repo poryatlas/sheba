@@ -235,7 +235,7 @@ def _runtime_readout(
     expected_provider: str | None,
     expected_model: str | None,
 ) -> tuple[dict[str, object], str | None]:
-    from sheba.safeio import redact_secret_label, redact_secret_path
+    from sheba.safeio import redact_secret_component, redact_secret_path
 
     blocker = None
     if evidence is not None and (evidence["entry"], evidence["host"], evidence["cwd"]) != (
@@ -268,10 +268,10 @@ def _runtime_readout(
     return {
         "status": status,
         "evidence_received": evidence is not None,
-        "session_id": redact_secret_label(session_id) if session_id is not None else None,
+        "session_id": redact_secret_component(session_id) if session_id is not None else None,
         "cwd": redact_secret_path(observed_cwd) if observed_cwd is not None else None,
-        "provider": redact_secret_label(provider) if provider is not None else None,
-        "model": redact_secret_label(model) if model is not None else None,
+        "provider": redact_secret_component(provider) if provider is not None else None,
+        "model": redact_secret_component(model) if model is not None else None,
         "evidence_source": "stdin" if evidence is not None else None,
         "missing": missing,
         "candidate_causes": (
@@ -283,21 +283,19 @@ def _runtime_readout(
 
 
 def _redact_scoped_label(label: str) -> str:
-    from sheba.safeio import redact_secret_label
-    from sheba.shim_state import redact_shim_name
+    from sheba.safeio import redact_secret_component
 
-    kind, separator, name = label.partition(":")
+    _, separator, name = label.partition(":")
     if separator:
-        redacted = redact_shim_name(name) if kind == "profile" else redact_secret_label(name)
+        redacted = redact_secret_component(name)
         if redacted != name:
             return redacted
-    return redact_secret_label(label)
+    return redact_secret_component(label)
 
 
 def _declared_report(resolution: EffectiveResolution, config: LoadedConfig) -> dict[str, object]:
     from sheba.policy import effective_visibility
-    from sheba.safeio import redact_secret_label
-    from sheba.shim_state import redact_shim_name
+    from sheba.safeio import redact_secret_component
 
     model, provider, grant = resolution.model, resolution.provider, resolution.grant
     visibility = effective_visibility(resolution, config)
@@ -305,9 +303,11 @@ def _declared_report(resolution: EffectiveResolution, config: LoadedConfig) -> d
     for index, (key, field) in enumerate(resolution.provenance.items(), start=1):
         value: object = field.value
         if isinstance(value, str):
-            value = redact_shim_name(value) if key == "profile" else redact_secret_label(value)
+            value = redact_secret_component(value)
         elif isinstance(value, (list, tuple)):
-            value = [redact_secret_label(item) if isinstance(item, str) else item for item in value]
+            value = [
+                redact_secret_component(item) if isinstance(item, str) else item for item in value
+            ]
         label = _redact_scoped_label(key)
         provenance[key if label == key else f"{label}:{index}"] = {
             "value": value,
@@ -316,8 +316,8 @@ def _declared_report(resolution: EffectiveResolution, config: LoadedConfig) -> d
         }
 
     return {
-        "provider": redact_secret_label(provider.id) if provider is not None else None,
-        "model": redact_secret_label(model.id) if model is not None else None,
+        "provider": redact_secret_component(provider.id) if provider is not None else None,
+        "model": redact_secret_component(model.id) if model is not None else None,
         "visibility": visibility.value if visibility is not None else None,
         "grant": (
             {
@@ -329,10 +329,10 @@ def _declared_report(resolution: EffectiveResolution, config: LoadedConfig) -> d
             else None
         ),
         "plugins_enabled": [
-            redact_secret_label(plugin.id) for plugin in resolution.plugins_enabled
+            redact_secret_component(plugin.id) for plugin in resolution.plugins_enabled
         ],
         "plugins_disabled": [
-            redact_secret_label(plugin.id) for plugin in resolution.plugins_disabled
+            redact_secret_component(plugin.id) for plugin in resolution.plugins_disabled
         ],
         "provenance": provenance,
     }
@@ -346,7 +346,7 @@ def _check(args) -> dict:
     from sheba.git_identity import resolve_worktree_details
     from sheba.hosts import get_adapter
     from sheba.policy import resolve_effective
-    from sheba.safeio import redact_secret_path, resolve_state_dir
+    from sheba.safeio import redact_secret_component, redact_secret_path, resolve_state_dir
     from sheba.shim_state import inspect_shim_status_readonly, redact_shim_name
     from sheba.state import BaselineEvaluation, evaluate_baseline_readonly, load_ledger_readonly
 
@@ -413,7 +413,21 @@ def _check(args) -> dict:
             observed_ino=observation.observed_target_ino,
         )
 
-    blockers = list(observation.blockers)
+    effective_providers = {provider.id: provider} if provider is not None else {}
+    native_providers = ()
+    native_blockers = observation.blockers
+    if (readiness_fn := getattr(adapter, "effective_native_readiness_readonly", None)) is not None:
+        native_readiness = readiness_fn(cwd, env, loaded_config, resolution)
+        native_providers = native_readiness.providers
+        native_blockers += native_readiness.blockers
+    elif (
+        effective_fn := getattr(adapter, "effective_native_providers_readonly", None)
+    ) is not None:
+        native_providers = effective_fn(cwd, env, loaded_config, resolution)
+    for route in native_providers:
+        effective_providers.setdefault(route.id, route)
+
+    blockers = [redact_secret_component(redact_secret_path(blocker)) for blocker in native_blockers]
     if baseline.has_pending:
         blockers.append("unresolved_pending_transaction")
     runtime, evidence_blocker = _runtime_readout(
@@ -432,12 +446,6 @@ def _check(args) -> dict:
     if observation.host_binary_status == "missing":
         blockers.append("missing_host_binary")
 
-    effective_providers = {}
-    if provider is not None:
-        effective_providers[provider.id] = provider
-    if (effective_fn := getattr(adapter, "effective_native_providers_readonly", None)) is not None:
-        for route in effective_fn(cwd, env, loaded_config, resolution):
-            effective_providers.setdefault(route.id, route)
     provider_url_missing = any(
         route.protocol in ("openai-compatible", "anthropic-messages") and not route.base_url
         for route in effective_providers.values()
@@ -497,8 +505,16 @@ def _check(args) -> dict:
         "effective_cwd": display_cwd,
         "declared": declared,
         "on_disk": {
-            "provider": observation.provider,
-            "model": observation.model,
+            "provider": (
+                redact_secret_component(observation.provider)
+                if observation.provider is not None
+                else None
+            ),
+            "model": (
+                redact_secret_component(observation.model)
+                if observation.model is not None
+                else None
+            ),
             "source": redact_secret_path(observation.source)
             if observation.source is not None
             else None,

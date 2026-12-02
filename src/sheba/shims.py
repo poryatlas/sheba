@@ -23,6 +23,7 @@ from sheba.safeio import (
     ensure_private_dir,
     open_publish_dir,
     reject_protected_path,
+    reject_secret_persisted_paths,
     resolve_state_dir,
     sha256_bytes,
     unlink_at,
@@ -165,10 +166,20 @@ def export_shims(
                 raise InvalidInputError("profile shim name collision", code="shim_name_collision")
             desired[name] = profile.host, profile.name
 
+    configured_bin_dir = bin_dir
+    if configured_bin_dir is None and config is not None and config.machine_config is not None:
+        configured_bin_dir = config.machine_config.export_bin_dir
+    if configured_bin_dir is None:
+        configured_bin_dir = env.get("XDG_DATA_HOME") or env["HOME"]
+    state_dir = resolve_state_dir(env)
+    reject_secret_persisted_paths(configured_bin_dir, state_dir.absolute())
+
     directory, required_mode = resolve_bin_dir(env, config, bin_dir)
-    dir_key = str(directory)
+    reject_secret_persisted_paths(directory)
     sheba_bin = resolve_sheba_bin(env)
+    reject_secret_persisted_paths(sheba_bin)
     reject_protected_path(sheba_bin)
+    dir_key = str(directory)
     scripts = {
         name: render_shim_script(sheba_bin, *selection, shim_dir=dir_key)
         for name, selection in desired.items()
@@ -178,7 +189,6 @@ def export_shims(
         for name, (host, profile) in desired.items()
     }
 
-    state_dir = resolve_state_dir(env)
     _check_state_overlap(directory, records, state_dir)
     # Validate persisted state before creating the state lock.
     manifest = load_shim_manifest_readonly(state_dir) or ShimManifest()

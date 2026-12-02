@@ -106,11 +106,29 @@ def contains_secret_component(value: str) -> bool:
     return contains_secret_pattern(value) or bool(_SECRET_SUFFIX_PATTERN.search(value))
 
 
+def redact_secret_component(value: str) -> str:
+    """Replace a credential-shaped component with a fixed placeholder."""
+    return "<redacted>" if contains_secret_component(value) else value
+
+
 def redact_secret_path(path: str) -> str:
     """Redact credential-shaped components while preserving path separators."""
-    return _PATH_COMPONENT.sub(
-        lambda match: "<redacted>" if contains_secret_component(match[0]) else match[0], path
-    )
+    return _PATH_COMPONENT.sub(lambda match: redact_secret_component(match[0]), path)
+
+
+def has_secret_path_component(path: str | Path) -> bool:
+    """Check whether a path has a credential-shaped component."""
+    raw = os.fspath(path)
+    return redact_secret_path(raw) != raw
+
+
+def reject_secret_persisted_paths(*paths: str | Path) -> None:
+    """Reject paths with credential-shaped components before a write."""
+    if any(map(has_secret_path_component, paths)):
+        raise InvalidInputError(
+            "persisted path cannot contain a credential-shaped component",
+            code="invalid_persisted_path",
+        )
 
 
 def redact_secret_label(value: str) -> str:

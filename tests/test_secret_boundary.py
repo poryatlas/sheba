@@ -28,6 +28,7 @@ from conftest import (
     make_fake_host_binary,
     run_cli_with_dual_audit,
 )
+from sheba.hosts._pi_catalog import PI_BUILTIN_MODEL_DATA_GENERATED_AT
 from sheba.safeio import reject_path_interpolation, safe_read_bytes
 from sheba.types import InvalidInputError, PathError
 
@@ -841,12 +842,14 @@ def test_launch_keeps_canaries_closed_through_handoff(
 
 
 @pytest.mark.parametrize("public", [True, False], ids=["allowed", "denied"])
-def test_pi_fallback_preflight_keeps_auth_json_closed(
+@pytest.mark.parametrize("with_store", [False, True], ids=["no-store", "fresh-store"])
+def test_pi_unknown_auth_fallback_and_offline_store_keep_auth_json_closed(
     audit_cli: AuditCLI,
     boundary_env: HermeticEnv,
     canaries: CanaryFiles,
     repo: Path,
     public: bool,
+    with_store: bool,
 ) -> None:
     henv = boundary_env
     visibility = "public" if public else "granted-projects"
@@ -856,15 +859,46 @@ def test_pi_fallback_preflight_keeps_auth_json_closed(
 [providers.openai]
 protocol = "openai-compatible"
 auth_kind = "none"
+visibility = "public"
+
+[providers.anthropic]
+protocol = "anthropic-messages"
+auth_kind = "none"
 visibility = "{visibility}"
 """
     )
     agent_dir = Path(henv.env["PI_CODING_AGENT_DIR"])
     assert canaries.pi_auth == agent_dir / "auth.json"
     assert canaries.pi_auth.is_file()
-    (agent_dir / "settings.json").write_text("{}", encoding="utf-8")
+    assert "OPENAI_API_KEY" not in henv.env
+    (agent_dir / "settings.json").write_text(
+        '{"defaultProvider":"openai","defaultModel":"gpt-4"}', encoding="utf-8"
+    )
     registry = agent_dir / "models.json"
     registry.write_text('{"providers": {}}', encoding="utf-8")
+    expected_reads = {str(registry)}
+    if with_store:
+        store = agent_dir / "models-store.json"
+        store.write_text(
+            json.dumps(
+                {
+                    "openai": {
+                        "lastModified": PI_BUILTIN_MODEL_DATA_GENERATED_AT + 1,
+                        "models": [
+                            {
+                                "provider": "openai",
+                                "id": "gpt-4",
+                                "name": "GPT-4 fixture",
+                                "api": "openai-completions",
+                                "baseUrl": f"{_BOUNDARY_ORIGIN}/v1",
+                            }
+                        ],
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        expected_reads.add(str(store))
     capture = henv.root / "pi-launch.json"
     binary = make_fake_host_binary(
         henv.root / "tools", "pi", capture, version_text="pi 0.85.1", extra_stdout="pi handoff\n"
@@ -872,7 +906,7 @@ visibility = "{visibility}"
 
     result = _launch_boundary_host(audit_cli, henv, repo, "pi")
 
-    assert any(event.resolved_path == str(registry) for event in result.audit_events)
+    assert expected_reads <= {event.resolved_path for event in result.audit_events}
     if public:
         assert result.returncode == 0, result.stderr
         assert result.stdout == "pi handoff\n"
@@ -883,7 +917,7 @@ visibility = "{visibility}"
         _assert_host_not_executed(result, henv, "pi")
     if not result.strace_available:
         pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
-    assert str(registry) in result.strace_opens
+    assert expected_reads <= set(result.strace_opens)
 
 
 @pytest.mark.parametrize("flag", ["--session", "--resume", "--fork"])
@@ -2304,14 +2338,29 @@ def test_diagnostics_ignore_unsafe_trust_and_managed_policy_files(
     }[host]
     outside = henv.root / "outside-host-policy"
     _place_unsafe_file(path, outside, contents, fault)
-    result = audit_cli("check", "--host", host, "--json", cwd=repo, forbidden_paths=(path, outside))
+    setup = ""
+    if host == "codex":
+        system_policy_dir = str(henv.root / "system-codex")
+        setup = f"from sheba.hosts import codex\ncodex._SYSTEM_POLICY_DIR = {system_policy_dir!r}"
+    result = audit_cli(
+        "check",
+        "--host",
+        host,
+        "--json",
+        cwd=repo,
+        forbidden_paths=(path, outside),
+        subprocess_setup=setup,
+    )
     _assert_no_echo(result, str(path), str(outside), "private-managed-model")
     assert result.returncode == 0, result.stderr
-    readiness = json.loads(result.stdout)["readiness"]
+    report = json.loads(result.stdout)
+    readiness = report["readiness"]
     if host == "pi":
         assert readiness["native_trust"] == {"verdict": "unverified", "source": None}
     else:
-        assert readiness["host_managed_policy"] == {"status": "unverified", "source": None}
+        status = "unverified" if sys.platform == "win32" else "none"
+        assert readiness["host_managed_policy"] == {"status": status, "source": None}
+        assert "native_policy_unverified" in report["blockers"]
 
 
 def test_traversal_is_rejected_with_redacted_errors(

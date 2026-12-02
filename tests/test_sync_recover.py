@@ -39,6 +39,7 @@ from sheba.cli import main
 from sheba.config import load_config
 from sheba.hosts import clear_adapters, get_adapter, list_adapters, register_adapter
 from sheba.hosts import pi as pi_host
+from sheba.hosts._pi_catalog import PI_BUILTIN_MODEL_DATA_GENERATED_AT
 from sheba.hosts.base import ManagedFieldSpec, NativeAuthFieldSpec, NativeObservation
 from sheba.hosts.pi import PiAdapter
 from sheba.policy import resolve_effective
@@ -460,6 +461,36 @@ def test_credential_guard_precedes_diff_and_ledger(
     assert re.search(r"credential|api.?key|auth\b|plaintext|reference", output, re.I)
     assert not work.adapter.window_requests
     assert work.snapshot() == before
+
+
+@pytest.mark.parametrize("command", ["claim", "sync"])
+def test_credential_shaped_repo_rejected_before_state_lock(
+    work: _Workspace, cli: CLI, command: str
+) -> None:
+    credential = "-".join(("sk", "live", "synthetic00001"))
+    safe_repo = work.repo
+    work.repo = safe_repo.rename(safe_repo.with_name(f"repo-{credential}"))
+    # Sync can create both desired fields in an existing, unowned settings file.
+    fields = {"theme": "dark"} if command == "sync" else _settings()
+    work.target.write_bytes(_json_bytes(fields))
+    options = ("--yes",) if command == "sync" else ()
+    before = work.snapshot(work.env.xdg_state)
+
+    with patch.object(state, "acquire_state_lock", wraps=state.acquire_state_lock) as acquire_lock:
+        denied = cli(command, "--json", *options)
+
+    _assert_no_echo(_output(denied), credential)
+    _assert_exit(denied, 2)
+    assert json.loads(denied.stderr)["error"]["code"] == "invalid_persisted_path"
+    assert not denied.stdout
+    acquire_lock.assert_not_called()
+    assert not work.lock.exists() and not work.ledger.exists()
+    assert work.snapshot(work.env.xdg_state) == before
+
+    work.repo = work.repo.rename(safe_repo)
+    allowed = cli(command, "--json", *options)
+    _assert_exit(allowed, 0)
+    assert json.loads(allowed.stdout)["status"] == ("committed" if command == "sync" else "claimed")
 
 
 @pytest.mark.parametrize("command", ["claim", "sync"])
@@ -963,6 +994,101 @@ def _affected_models(
     return _models_file(work.env.pi_agent_dir, _PUBLIC_URL), _models_file(secondary, secondary_url)
 
 
+def _models_store_file(agent_dir: Path, last_modified: int, endpoint: str) -> Path:
+    path = agent_dir / "models-store.json"
+    model = {
+        "id": "gpt-4",
+        "name": "GPT-4",
+        "provider": "openai",
+        "baseUrl": endpoint,
+        "api": "openai-responses",
+    }
+    path.write_bytes(_json_bytes({"openai": {"lastModified": last_modified, "models": [model]}}))
+    path.chmod(0o600)
+    return path
+
+
+@pytest.mark.parametrize(
+    ("timestamp_offset", "expected_ok"),
+    [
+        pytest.param(1, False, id="fresh"),
+        pytest.param(0, True, id="at-cutoff"),
+        pytest.param(-1, True, id="older"),
+    ],
+)
+def test_multi_instance_models_store_freshness(
+    work: _Workspace, timestamp_offset: int, expected_ok: bool
+) -> None:
+    work.env.write_global_config(
+        _PUBLIC_CONFIG
+        + """
+[providers.openai]
+protocol = "openai-compatible"
+auth_kind = "none"
+base_url = "https://api.openai.com/v1"
+visibility = "public"
+
+[models.bundled]
+remote_id = "gpt-4"
+provider = "openai"
+visibility = "public"
+"""
+    )
+    work.select("bundled")
+    primary, _ = _affected_models(work)
+    store = _models_store_file(
+        primary.parent,
+        PI_BUILTIN_MODEL_DATA_GENERATED_AT + timestamp_offset,
+        "https://proxy.example/v1",
+    )
+    config = load_config(work.repo, work.env.env)
+
+    checked = work.adapter.check_multi_instance_models(str(work.repo), work.env.env, config)
+
+    assert checked.ok is expected_ok, checked.reason
+    if not expected_ok:
+        assert (
+            checked.reason == "affected Pi model registries define conflicting provider endpoints"
+        )
+    assert checked.models_json_digests[str(store)] == _sha256(store.read_bytes())
+
+
+def test_sync_revalidates_models_store_digest_under_lock(
+    work: _Workspace, cli: CLI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    work.seed_owned()
+    _, secondary = _affected_models(work)
+    store = _models_store_file(
+        secondary.parent, PI_BUILTIN_MODEL_DATA_GENERATED_AT + 1, "https://api.openai.com/v1"
+    )
+    # Change the raw bytes without altering the effective endpoint.
+    concurrent_bytes = store.read_bytes() + b"\n"
+    before = work.snapshot()
+    flock = fcntl.flock
+
+    def edit_at_lock(fd: int, operation: int) -> None:
+        if (
+            operation & fcntl.LOCK_EX
+            and work.lock.exists()
+            and os.path.samestat(os.fstat(fd), work.lock.stat())
+        ):
+            store.write_bytes(concurrent_bytes)
+        flock(fd, operation)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(fcntl, "flock", edit_at_lock)
+        blocked = cli("sync", "--yes", "--json")
+
+    _assert_exit(blocked, 4)
+    assert json.loads(blocked.stderr)["error"]["code"] == "write_snapshot_changed"
+    assert store.read_bytes() == concurrent_bytes
+    assert work.snapshot() == before
+
+    _assert_exit(cli("sync", "--yes"), 0)
+    assert json.loads(work.target.read_bytes()) == _settings(_NEW)
+    _assert_committed(work, _settings(_NEW))
+
+
 @pytest.mark.parametrize(
     "secondary_url",
     [
@@ -1119,17 +1245,7 @@ visibility = "public"
     _assert_committed(work, _settings("alpha"))
 
 
-@pytest.mark.parametrize(
-    ("winner", "primary_loser", "secondary_loser"),
-    [
-        pytest.param("chat-zz", "chat-aa", "chat-ab", id="different-aliases"),
-        pytest.param("chat-ZZ", "chat-z", "chat-z", id="locale-order"),
-        pytest.param("chat-A", "chat-a", "chat-a", id="case-order"),
-    ],
-)
-def test_multi_instance_fuzzy_matches_with_equivalent_winners_allow_sync(
-    work: _Workspace, cli: CLI, winner: str, primary_loser: str, secondary_loser: str
-) -> None:
+def _select_fuzzy_chat(work: _Workspace) -> None:
     work.env.write_global_config(
         _PUBLIC_CONFIG
         + f"""
@@ -1140,6 +1256,21 @@ visibility = "public"
 """
     )
     work.select("chat")
+
+
+@pytest.mark.parametrize(
+    ("winner", "primary_loser", "secondary_loser"),
+    [
+        pytest.param("chat-zz", "chat-aa", "chat-ab", id="different-aliases"),
+        pytest.param("chat-ZZ", "chat-z", "chat-z", id="locale-order"),
+        pytest.param("chat-A", "chat-a", "chat-a", id="case-order"),
+        pytest.param("chat-z", "chat-é", "chat-é", id="accented-loser"),
+    ],
+)
+def test_multi_instance_fuzzy_matches_with_equivalent_winners_allow_sync(
+    work: _Workspace, cli: CLI, winner: str, primary_loser: str, secondary_loser: str
+) -> None:
+    _select_fuzzy_chat(work)
     work.seed_owned()
     primary, secondary = _affected_models(work)
     registry = json.loads(primary.read_bytes())
@@ -1171,6 +1302,34 @@ visibility = "public"
     route["models"][-1]["baseUrl"] = "https://conflict.example/v1"
     secondary.write_bytes(_json_bytes(registry))
     checked = work.adapter.check_multi_instance_models(str(work.repo), work.env.env, config)
+    assert not checked.ok
+
+
+@pytest.mark.parametrize("ambiguous_id", ["chat-ß", "chat-ж"], ids=["sharp-s", "cyrillic"])
+def test_multi_instance_fuzzy_collation_ambiguity_blocks_conflicting_endpoints(
+    work: _Workspace, ambiguous_id: str
+) -> None:
+    _select_fuzzy_chat(work)
+    primary, secondary = _affected_models(work)
+    registry = json.loads(primary.read_bytes())
+    models = [
+        {"id": "chat-a", "baseUrl": _PUBLIC_URL},
+        {"id": ambiguous_id, "baseUrl": _PUBLIC_URL},
+    ]
+    registry["providers"][_PROVIDER]["models"] = models
+    config = load_config(work.repo, work.env.env)
+    for path in (primary, secondary):
+        path.write_bytes(_json_bytes(registry))
+    checked = work.adapter.check_multi_instance_models(str(work.repo), work.env.env, config)
+    assert checked.ok, checked.reason
+
+    # Both instances agree on the same registry, but the winner changes the endpoint.
+    models[1]["baseUrl"] = "https://other.example/v1"
+    for path in (primary, secondary):
+        path.write_bytes(_json_bytes(registry))
+
+    checked = work.adapter.check_multi_instance_models(str(work.repo), work.env.env, config)
+
     assert not checked.ok
 
 

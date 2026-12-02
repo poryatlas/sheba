@@ -72,6 +72,7 @@ class ParsedHostArgs:
     caller_extensions: tuple[str, ...] = ()
     mode_rpc: bool = False
     has_unverifiable_session_workspace: bool = False
+    parsed_groups: tuple[tuple[str, str | None, tuple[str, ...]], ...] = ()
 
     def __post_init__(self) -> None:
         if not _is_subcommand_kind(self.subcommand_kind):
@@ -110,6 +111,14 @@ class NativeObservation:
             or self.host_managed_policy_status not in ("none", "enforced", "unverified")
         ):
             raise InvalidInputError("invalid native observation status", code="invalid_observation")
+
+
+@dataclass(frozen=True)
+class NativeReadiness:
+    """Effective native catalog routes and redacted readiness blockers."""
+
+    providers: tuple[ProviderRoute, ...] = ()
+    blockers: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

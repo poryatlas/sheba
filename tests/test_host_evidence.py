@@ -31,7 +31,13 @@ from conftest import (
     run_sheba_subprocess,
 )
 from sheba.hosts import get_adapter
-from sheba.types import CapabilityState, ExecutionStatus, HostAdapterCapability
+from sheba.shims import launch_host
+from sheba.types import (
+    CapabilityState,
+    ConflictOrDeniedError,
+    ExecutionStatus,
+    HostAdapterCapability,
+)
 
 _TIMEOUT = 20
 _CODEX_VERSION = "0.172.0"
@@ -530,22 +536,43 @@ enabled_by_default = true
         _export_shims(henv, repo, env)
 
         shim = henv.sheba_bin_dir / "sheba-pi"
-        with _rpc_process([*offline, shim, "--mode=rpc", f"-e={caller}"], env, nested) as rpc:
+        trace_file = henv.root / "pi.strace"
+        trace = _trace_prefix(trace_file, offline, env, nested, detached=True)
+        literal_values = ["--mode=rpc", f"-e={caller}", "--name=--", "--system-prompt=--"]
+        with _rpc_process([*trace, *offline, shim, *literal_values], env, nested) as rpc:
             model = rpc.pi("get_state")["model"]
             assert (model["provider"], model["id"]) == (_PUBLIC_PROVIDER, _MODEL)
             commands = {command["name"] for command in rpc.pi("get_commands")["commands"]}
             assert caller_name in commands
+        execs = _native_exec_lines(trace_file.read_text(encoding="utf-8"), binary)
+        assert any('"--name", "--", "--system-prompt", "--"' in line for line in execs), execs
 
-        launch = [*offline, shim, "--mode", "rpc", "-e", caller]
-        trace_file = henv.root / "pi.strace"
-        trace = _trace_prefix(trace_file, offline, env, nested, detached=True)
+        rpc_args = ["--mode", "rpc", "-e", str(caller)]
         for enabled in (True, False):
+            argv = [*offline, shim, *rpc_args]
             if not enabled:
                 (repo / "sheba.toml").write_text(
                     'schema_version = 1\n[hosts.pi]\nplugins_disable = ["managed"]\n',
                     encoding="utf-8",
                 )
-            argv = launch if enabled else [*trace, *launch]
+                denied = _run([*trace, *argv], env, nested)
+                assert denied.returncode == 4, denied.stderr or denied.stdout
+                assert not denied.stdout
+                denied_trace = trace_file.read_text(encoding="utf-8")
+                assert _native_exec_lines(denied_trace, shim)
+                assert not _native_exec_lines(denied_trace, binary)
+
+                # The shim renders the message. Inspect the exception for its structured code.
+                with (
+                    patch("sheba.shims._exec_host") as handoff,
+                    pytest.raises(ConflictOrDeniedError) as error,
+                ):
+                    launch_host("pi", None, rpc_args, env, nested, shim_dir=str(shim.parent))
+                assert error.value.code == "project_trust_unresolved"
+                assert error.value.message in denied.stderr
+                handoff.assert_not_called()
+
+                argv = [*trace, *offline, shim, "--approve", *rpc_args]
             with _rpc_process(argv, env, nested) as rpc:
                 model = rpc.pi("get_state")["model"]
                 assert (model["provider"], model["id"]) == (_PUBLIC_PROVIDER, _MODEL)
@@ -569,6 +596,7 @@ enabled_by_default = true
         # Pi sets its process title, so /proc/cmdline no longer exposes its original arguments.
         execs = _native_exec_lines(trace_file.read_text(encoding="utf-8"), binary)
         expected_flags = (
+            '"--approve"',
             '"--no-extensions"',
             *(
                 f'"-e", {json.dumps(str(path))}'
