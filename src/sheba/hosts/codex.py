@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
+import socket
 import sys
 import tomllib
 from collections.abc import Callable, Iterable
 from dataclasses import replace
+from ipaddress import IPv6Address, ip_address
 from pathlib import Path
 from typing import Literal
+from unicodedata import normalize
+from urllib.parse import unquote, urlsplit
 
 from sheba.config import normalize_origin
 from sheba.git_identity import resolve_worktree_identity
@@ -265,6 +270,131 @@ def _policy_int_range(minimum: int, maximum: int) -> Callable[[object], bool]:
     return matches
 
 
+_I64 = _policy_int_range(-(2**63), 2**63 - 1)
+_NONZERO_I64 = _policy_int_range(1, 2**63 - 1)
+_NONZERO_U16 = _policy_int_range(1, 65535)
+_U32 = _policy_int_range(0, 2**32 - 1)
+_U64 = _policy_int_range(0, 2**64 - 1)
+_NONZERO_U64 = _policy_int_range(1, 2**64 - 1)
+
+
+def _valid_policy_numbers(value: object, *, finite_floats: bool = False) -> bool:
+    # The native loader parses TOML integers as i64 before deserializing typed fields.
+    if type(value) is int:
+        return _I64(value)
+    if finite_floats and type(value) is float:
+        return math.isfinite(value)
+    if isinstance(value, (dict, list)):
+        items = value.values() if isinstance(value, dict) else value
+        return all(_valid_policy_numbers(item, finite_floats=finite_floats) for item in items)
+    return True
+
+
+def _valid_policy_duration_seconds(value: object) -> bool:
+    return type(value) in (int, float) and 0 <= value < 2**64
+
+
+def _policy_url_host(host: str) -> str:
+    host = unquote(host, errors="strict")
+    if not host.isascii():
+        labels = normalize("NFKC", host).replace("\u3002", ".").lower().split(".")
+        encoded = []
+        for label in labels:
+            if "\u200c" in label or "\u200d" in label:
+                raise ValueError("invalid endpoint host")
+            ascii_label = label.encode("idna").decode("ascii")
+            # Keep characters that the standard-library IDNA codec folds to a different origin.
+            if "ß" in label or "ς" in label:
+                ascii_label = "xn--" + label.encode("punycode").decode("ascii")
+            encoded.append(ascii_label)
+        host = ".".join(encoded)
+    if not host or re.search(r"[\x00-\x20\x7f#%/:<>?@\[\\\]\^|]", host):
+        raise ValueError("invalid endpoint host")
+    # The native URL parser accepts abbreviated, octal and hexadecimal IPv4 hosts.
+    ipv4 = host.removesuffix(".")
+    last_label = ipv4.rsplit(".", 1)[-1]
+    if re.fullmatch(r"[0-9]+|0x[0-9a-f]*", last_label, re.IGNORECASE):
+        ipv4 = ".".join("0" if part.lower() == "0x" else part for part in ipv4.split("."))
+        return str(ip_address(socket.inet_aton(ipv4)))
+    host = host.lower()
+    for label in host.split("."):
+        if label.startswith("xn--"):
+            decoded = label[4:].encode("ascii").decode("punycode")
+            if decoded.isascii() or normalize("NFKC", decoded).lower() != decoded:
+                raise ValueError("invalid endpoint host")
+            decoded.encode("idna")
+    return host
+
+
+_URL_EDGE_WHITESPACE = "".join(map(chr, range(33)))
+_URL_LINE_WHITESPACE = str.maketrans("", "", "\t\r\n")
+
+
+def _policy_endpoint_origin(value: object) -> tuple[str, str, int] | None:
+    """Apply Codex's credential-bearing endpoint rules without resolving the host."""
+    if not isinstance(value, str) or "#" in value:
+        return None
+    url = value.strip(_URL_EDGE_WHITESPACE).translate(_URL_LINE_WHITESPACE)
+    scheme, separator, rest = url.partition(":")
+    scheme = scheme.lower()
+    if not separator or scheme not in {"https", "http"}:
+        return None
+    # Rust's URL parser treats slashes and backslashes alike for HTTP(S) authority parsing.
+    authority = re.split(r"[/\\?]", rest.lstrip("/\\"), maxsplit=1)[0]
+    match = re.fullmatch(r"(?::?@)?(?:\[([^\]%]+)\]|([^:@\[\]]+))(?::([0-9]*))?", authority)
+    if match is None:
+        return None
+    ipv6, domain, port_text = match.groups()
+    try:
+        host = IPv6Address(ipv6).compressed if ipv6 is not None else _policy_url_host(domain)
+        port = int(port_text) if port_text else (443 if scheme == "https" else 80)
+        if port > 65535:
+            return None
+        if scheme == "http" and host != "localhost" and not ip_address(host).is_loopback:
+            return None
+    except (ValueError, OSError):
+        return None
+    return scheme, host, port
+
+
+def _valid_policy_endpoint_url(value: object) -> bool:
+    return _policy_endpoint_origin(value) is not None
+
+
+def _valid_policy_https_url(value: object) -> bool:
+    origin = _policy_endpoint_origin(value)
+    return origin is not None and origin[0] == "https"
+
+
+def _valid_config_server_base_url(value: object) -> bool:
+    return isinstance(value, str) and "?" not in value and _valid_policy_https_url(value)
+
+
+def _valid_openai_catalog_url(value: object) -> bool:
+    # That built-in override is parsed as an HTTP URI and limited to ChatGPT hosts.
+    if not isinstance(value, str):
+        return False
+    value = value.partition("#")[0]
+    if re.search(r"[^!-~]", value):
+        return False
+    try:
+        uri = urlsplit(value)
+    except ValueError:
+        return False
+    if (
+        uri.scheme != "https"
+        or not uri.hostname
+        or re.fullmatch(r"[!$&'()*+,.;=_~0-9A-Za-z-]+(?::[!$&'()*+,.;=_~0-9A-Za-z-]*)?", uri.netloc)
+        is None
+        or re.search(r"[<>\x60]", uri.path)
+        or re.search(r'["<>]', uri.query)
+    ):
+        return False
+    return uri.hostname in {"chatgpt.com", "chat.openai.com", "chatgpt-staging.com"} or (
+        uri.hostname.endswith((".chatgpt.com", ".chatgpt-staging.com"))
+    )
+
+
 _SANDBOX_MODES = {"read-only", "workspace-write", "danger-full-access"}
 _REQUIREMENT_SANDBOX_MODES = _SANDBOX_MODES | {"external-sandbox"}
 _WEB_SEARCH_MODES = {"disabled", "cached", "indexed", "live"}
@@ -274,11 +404,99 @@ _WINDOWS_SANDBOX_IMPLEMENTATIONS = {"elevated", "unelevated"}
 _TEXT_LIST = [str]
 _TEXT_MAP = {"*": str}
 _BOOL_MAP = {"*": bool}
+# Desktop settings and MCP tool arguments are intentionally open JSON objects.
+_POLICY_JSON_OBJECT = {"*": lambda value: _valid_policy_numbers(value, finite_floats=True)}
 _NEW_THREAD_MODEL_POLICY = {
     "new_thread": {"model": str, "model_reasoning_effort": str, "service_tier": str}
 }
 _ALLOW_DENY = {"allow", "deny"}
 _ALLOW_DENY_MAP = {"*": _ALLOW_DENY}
+_PROXY_SECRET_SOURCE = (
+    _required_policy_fields({"env_var": str}, "env_var"),
+    _required_policy_fields({"file": str}, "file"),
+)
+_MITM_MAX_BODY_BYTES = _policy_int_range(0, 16 * 1024 * 1024)
+_MITM_ACTION = {
+    "body_secret_substitution": _required_policy_fields(
+        {
+            "max_body_bytes": _MITM_MAX_BODY_BYTES,
+            "port": _NONZERO_U16,
+            "replacements": [
+                _required_policy_fields(
+                    {"placeholder": str, "secret": _PROXY_SECRET_SOURCE}, "placeholder", "secret"
+                )
+            ],
+        },
+        "replacements",
+    ),
+    "aws_sigv4": _required_policy_fields(
+        {
+            "access_key_id": _PROXY_SECRET_SOURCE,
+            "max_body_bytes": _MITM_MAX_BODY_BYTES,
+            "placeholder_access_key_id": str,
+            "port": _NONZERO_U16,
+            "region": str,
+            "secret_access_key": _PROXY_SECRET_SOURCE,
+            "service": str,
+            "session_token": _PROXY_SECRET_SOURCE,
+        },
+        "access_key_id",
+        "placeholder_access_key_id",
+        "region",
+        "secret_access_key",
+        "service",
+    ),
+    "inject_request_headers": [
+        {"name": str, "placeholder": str, "prefix": str, "secret_env_var": str, "secret_file": str}
+    ],
+    "strip_request_headers": _TEXT_LIST,
+}
+_MITM_HOOK = _required_policy_fields(
+    {
+        "action": _TEXT_LIST,
+        "headers": {"*": _TEXT_LIST},
+        "host": str,
+        "methods": _TEXT_LIST,
+        "path_prefixes": _TEXT_LIST,
+        "ports": [_NONZERO_U16],
+        "query": {"*": _TEXT_LIST},
+        "schemes": [lambda value: isinstance(value, str) and value.lower() in {"http", "https"}],
+        # The native proxy rejects the reserved hook body matcher.
+    },
+    "action",
+    "host",
+    "methods",
+    "path_prefixes",
+)
+_NETWORK_MITM = {
+    "version": _policy_int_range(2, 2),
+    "actions": {"*": _MITM_ACTION},
+    "hooks": {"*": _MITM_HOOK},
+}
+
+
+def _valid_network_mitm(value: object) -> bool:
+    if not isinstance(value, dict) or not _matches_policy_shape(value, _NETWORK_MITM):
+        return False
+    actions = value.get("actions", {})
+    hooks = value.get("hooks", {})
+    if any(not any(action.values()) for action in actions.values()) or any(
+        not all(hook[key] for key in ("action", "methods", "path_prefixes"))
+        for hook in hooks.values()
+    ):
+        return False
+    if "version" in value:
+        return True
+    return all(not (hook.get("schemes") or hook.get("ports")) for hook in hooks.values()) and all(
+        not (
+            "aws_sigv4" in action
+            or "body_secret_substitution" in action
+            or any("placeholder" in header for header in action.get("inject_request_headers", []))
+        )
+        for action in actions.values()
+    )
+
+
 _NETWORK_POLICY = {
     "enabled": bool,
     "allow_upstream_proxy": bool,
@@ -296,7 +514,13 @@ _NETWORK_POLICY = {
     "domains": _ALLOW_DENY_MAP,
     "unix_sockets": _ALLOW_DENY_MAP,
     "header_injections": [
-        {"host": str, "methods": _TEXT_LIST, "path_prefixes": _TEXT_LIST, "headers": _TEXT_MAP}
+        _required_policy_fields(
+            {"host": str, "methods": _TEXT_LIST, "path_prefixes": _TEXT_LIST, "headers": _TEXT_MAP},
+            "host",
+            "methods",
+            "path_prefixes",
+            "headers",
+        )
     ],
 }
 _PROFILE_NETWORK_POLICY = {
@@ -306,7 +530,7 @@ _PROFILE_NETWORK_POLICY = {
     "enable_socks5": bool,
     "enable_socks5_udp": bool,
     "mode": {"limited", "full"},
-    "mitm": {"version": int, "actions": {"*": dict}, "hooks": {"*": dict}},
+    "mitm": _valid_network_mitm,
 }
 _FILESYSTEM_ACCESS = {"deny", "none", "read", "write"}
 _PERMISSION_PROFILE = {
@@ -314,12 +538,106 @@ _PERMISSION_PROFILE = {
     "extends": str,
     "workspace_roots": _BOOL_MAP,
     "filesystem": {
-        "glob_scan_max_depth": int,
+        "glob_scan_max_depth": _NONZERO_U64,
         "*": (_FILESYSTEM_ACCESS, {"*": _FILESYSTEM_ACCESS}),
     },
     "network": _PROFILE_NETWORK_POLICY,
     "credentials": {},
 }
+
+
+def _nonblank_policy_text(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _valid_credential_export_command(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and bool(value.strip())
+        and (os.path.isabs(value) or value not in {".", ".."} and Path(value).name == value)
+    )
+
+
+_COMMAND_TIMEOUT_POLICY = {"args": _TEXT_LIST, "timeout_ms": _NONZERO_U64}
+_CREDENTIAL_EXPORT_POLICY = _required_policy_fields(
+    _COMMAND_TIMEOUT_POLICY | {"command": _valid_credential_export_command}, "command"
+)
+_AWS_AUTH_REFRESH_POLICY = _required_policy_fields(
+    _COMMAND_TIMEOUT_POLICY | {"command": {"aws"}}, "command"
+)
+_OAUTH_SESSION_REQUIRED = ("authorization_url", "token_url", "client_id")
+_OAUTH_ENDPOINT_FIELDS = ("authorization_url", "token_url", "device_authorization_url")
+_OAUTH_SESSION_POLICY = {
+    **dict.fromkeys(_OAUTH_ENDPOINT_FIELDS, _valid_policy_endpoint_url),
+    "client_id": _nonblank_policy_text,
+    "resource": str,
+    "scopes": _TEXT_LIST,
+    "redirect_port": _NONZERO_U16,
+}
+_CONFIG_SERVER_OAUTH = _required_policy_fields(
+    _OAUTH_SESSION_POLICY | dict.fromkeys(_OAUTH_ENDPOINT_FIELDS, _valid_policy_https_url),
+    *_OAUTH_SESSION_REQUIRED,
+)
+
+
+def _valid_http_token(value: object) -> bool:
+    return (
+        isinstance(value, str) and re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", value) is not None
+    )
+
+
+_GATEWAY_DELIVERY_POLICY = (
+    _required_policy_fields(
+        {"kind": {"header"}, "name": _valid_http_token, "scheme": _valid_http_token}, "kind", "name"
+    ),
+    _required_policy_fields({"kind": {"cookie"}, "name": _valid_http_token}, "kind", "name"),
+)
+_GATEWAY_RESERVED_HEADERS = {
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "upgrade",
+    "chatgpt-account-id",
+}
+
+
+def _gateway_uses_authorization(delivery: dict[str, str]) -> bool:
+    return (
+        delivery.get("kind", "header") == "header"
+        and delivery.get("name", "authorization").lower() == "authorization"
+        and delivery.get("scheme", "Bearer").lower() == "bearer"
+    )
+
+
+def _valid_gateway_delivery(value: object) -> bool:
+    if not isinstance(value, dict) or not _matches_policy_shape(value, _GATEWAY_DELIVERY_POLICY):
+        return False
+    header = value["name"].lower()
+    return (
+        value["kind"] == "cookie"
+        or _gateway_uses_authorization(value)
+        or (
+            header not in _GATEWAY_RESERVED_HEADERS
+            and not header.startswith(("x-codex-", "x-openai-", "sec-websocket-"))
+        )
+    )
+
+
+_GATEWAY_OAUTH_POLICY = (
+    _required_policy_fields(
+        _OAUTH_SESSION_POLICY
+        | {"credentials_store": {"file", "keyring"}, "delivery": _valid_gateway_delivery},
+        *_OAUTH_SESSION_REQUIRED,
+    ),
+    _required_policy_fields(
+        {"credential_export": _CREDENTIAL_EXPORT_POLICY, "delivery": _valid_gateway_delivery},
+        "credential_export",
+    ),
+)
 _MODEL_PROVIDER_POLICY = {
     "name": str,
     "base_url": str,
@@ -334,20 +652,19 @@ _MODEL_PROVIDER_POLICY = {
     "requires_openai_auth": bool,
     "supports_standalone_web_search": bool,
     "supports_websockets": bool,
-    "request_max_retries": int,
-    "stream_max_retries": int,
-    "stream_idle_timeout_ms": int,
-    "websocket_connect_timeout_ms": int,
+    "request_max_retries": _U64,
+    "stream_max_retries": _U64,
+    "stream_idle_timeout_ms": _U64,
+    "websocket_connect_timeout_ms": _U64,
     "http_headers": _TEXT_MAP,
     "env_http_headers": _TEXT_MAP,
     "query_params": _TEXT_MAP,
     "auth": _required_policy_fields(
-        {
-            "command": str,
-            "args": _TEXT_LIST,
+        _COMMAND_TIMEOUT_POLICY
+        | {
+            "command": _nonblank_policy_text,
             "cwd": str,
-            "timeout_ms": int,
-            "refresh_interval_ms": int,
+            "refresh_interval_ms": _U64,
         },
         "command",
     ),
@@ -356,12 +673,68 @@ _MODEL_PROVIDER_POLICY = {
         "external_web_access": bool,
         "remote_compaction": {"unsupported", "v2"},
     },
-    "aws": {"profile": str, "region": str, "auth_refresh": dict, "credential_export": dict},
-    "gateway_oauth": dict,
+    "aws": {
+        "profile": str,
+        "region": str,
+        "auth_refresh": _AWS_AUTH_REFRESH_POLICY,
+        "credential_export": _CREDENTIAL_EXPORT_POLICY,
+    },
+    "gateway_oauth": _GATEWAY_OAUTH_POLICY,
 }
+
+
+def _valid_model_provider_policy(value: object) -> bool:
+    if not isinstance(value, dict) or not _matches_policy_shape(value, _MODEL_PROVIDER_POLICY):
+        return False
+    aws = value.get("aws")
+    if aws is not None and {"profile", "credential_export"} <= aws.keys():
+        return False
+    gateway = value.get("gateway_oauth")
+    if gateway is None:
+        return True
+    if "aws" in value:
+        return False
+    # A legacy managed-config layer can inherit the endpoint from lower-priority config.
+    base_origin = _policy_endpoint_origin(value.get("base_url"))
+    if "base_url" in value and base_origin is None:
+        return False
+    delivery = gateway.get("delivery", {})
+    authorization = _gateway_uses_authorization(delivery)
+    if "model_catalog_url" in value and (authorization or "credential_export" in gateway):
+        catalog_origin = _policy_endpoint_origin(value["model_catalog_url"])
+        if catalog_origin is None or (base_origin is not None and catalog_origin != base_origin):
+            return False
+    if authorization and (
+        {"env_key", "experimental_bearer_token", "auth"} & value.keys()
+        or value.get("requires_openai_auth")
+    ):
+        return False
+    header = "cookie" if delivery.get("kind") == "cookie" else delivery.get("name", "authorization")
+    return all(
+        name.lower() != header.lower()
+        for key in ("http_headers", "env_http_headers")
+        for name in value.get(key, {})
+    )
+
+
+_MODEL_PROVIDERS_POLICY = {
+    "openai": _MODEL_PROVIDER_POLICY | {"model_catalog_url": _valid_openai_catalog_url},
+    "*": _valid_model_provider_policy,
+}
+
+
+def _valid_required_model_provider_policy(value: object) -> bool:
+    # Requirements replace the provider entry, including any gateway endpoint.
+    return (
+        isinstance(value, dict)
+        and ("gateway_oauth" not in value or "base_url" in value)
+        and _valid_model_provider_policy(value)
+    )
+
+
 _TOOL_APPROVAL = {"auto", "prompt", "writes", "approve"}
 _TOOL_EXPOSURE_SURFACES = [{"code_mode", "deferred", "direct"}]
-_MCP_TOOLS = {"*": {"approval_mode": _TOOL_APPROVAL, "output_token_limit": int}}
+_MCP_TOOLS = {"*": {"approval_mode": _TOOL_APPROVAL, "output_token_limit": _NONZERO_U64}}
 _MCP_POLICY = {
     "enabled": bool,
     "disabled_tools": _TEXT_LIST,
@@ -377,7 +750,9 @@ _MCP_SERVER = {
     "name": str,
     "environment_id": str,
     "env": _TEXT_MAP,
-    "env_vars": [(str, {"name": str, "source": str})],
+    "env_vars": [
+        (str, _required_policy_fields({"name": str, "source": {"local", "remote"}}, "name"))
+    ],
     "required": bool,
     "url": str,
     "bearer_token_env_var": str,
@@ -397,10 +772,10 @@ _MCP_SERVER = {
     "scopes": _TEXT_LIST,
     "omit_tools_from": _TOOL_EXPOSURE_SURFACES,
     "startup_readiness": {"connection", "catalog"},
-    "startup_timeout_ms": int,
-    "startup_timeout_sec": (int, float),
-    "tool_timeout_sec": (int, float),
-    "tool_input_schema_max_bytes": int,
+    "startup_timeout_ms": _U64,
+    "startup_timeout_sec": _valid_policy_duration_seconds,
+    "tool_timeout_sec": _valid_policy_duration_seconds,
+    "tool_input_schema_max_bytes": _NONZERO_U64,
     "supports_parallel_tool_calls": bool,
 }
 _MCP_VALUE_MATCHER = (
@@ -459,10 +834,11 @@ _HOOK_HANDLER = (
             "type": {"command"},
             "command": str,
             "commandWindows": str,
+            "command_windows": str,
             "async": bool,
-            "timeout": int,
+            "timeout": _U64,
             "statusMessage": str,
-            "additionalContextLimit": int,
+            "additionalContextLimit": _U64,
         },
         "type",
         "command",
@@ -472,8 +848,8 @@ _HOOK_HANDLER = (
             "type": {"mcp_tool"},
             "server": str,
             "tool": str,
-            "input": dict,
-            "timeout": int,
+            "input": _POLICY_JSON_OBJECT,
+            "timeout": _U64,
             "statusMessage": str,
         },
         "type",
@@ -513,7 +889,7 @@ _SHARED_POLICY_TYPES: dict[str, _PolicyShape] = {
     "log_dir": str,
     "model_catalog_json": str,
     "model_provider": str,
-    "model_providers": {"*": _MODEL_PROVIDER_POLICY},
+    "model_providers": _MODEL_PROVIDERS_POLICY,
     "sqlite_home": str,
     "apps": {"*": _APP_POLICY},
     "browser_use": {
@@ -551,7 +927,7 @@ _SHARED_POLICY_TYPES: dict[str, _PolicyShape] = {
     "otel": {
         "environment": str,
         "headers_helper": str,
-        "headers_helper_refresh_interval_ms": int,
+        "headers_helper_refresh_interval_ms": _NONZERO_U64,
         "exporter": _OTEL_EXPORTER,
         "metrics_exporter": _OTEL_EXPORTER,
         "trace_exporter": _OTEL_EXPORTER,
@@ -560,7 +936,7 @@ _SHARED_POLICY_TYPES: dict[str, _PolicyShape] = {
         "log_sse_deltas": bool,
         "log_user_prompt": bool,
         "span_attributes": _TEXT_MAP,
-        "tool_result": {"max_bytes": int},
+        "tool_result": {"max_bytes": _U64},
         "tracestate": {"*": _TEXT_MAP},
     },
 }
@@ -578,10 +954,13 @@ _REQUIREMENTS_POLICY_TYPES = _SHARED_POLICY_TYPES | {
         "network": {"enabled": bool, "domains": _ALLOW_DENY_MAP},
         "storage": {"default_project_parent": str, "projectless_workspace_root": str},
     },
-    "config_server": _required_policy_fields({"base_url": str, "oauth": dict}, "base_url"),
+    "config_server": _required_policy_fields(
+        {"base_url": _valid_config_server_base_url, "oauth": _CONFIG_SERVER_OAUTH}, "base_url"
+    ),
     "experimental_network": _NETWORK_POLICY,
     "in_app_browser": {"allow_external_browser_settings_import": bool},
     "models": _NEW_THREAD_MODEL_POLICY,
+    "model_providers": _MODEL_PROVIDERS_POLICY | {"*": _valid_required_model_provider_policy},
     "network_proxy": _NETWORK_POLICY,
     "remote_sandbox_config": [
         _required_policy_fields(
@@ -751,12 +1130,6 @@ _TUI_KEYMAP = {
         ),
     }.items()
 }
-_I64 = _policy_int_range(-(2**63), 2**63 - 1)
-_NONZERO_I64 = _policy_int_range(1, 2**63 - 1)
-_U32 = _policy_int_range(0, 2**32 - 1)
-_U64 = _policy_int_range(0, 2**64 - 1)
-_NONZERO_U64 = _policy_int_range(1, 2**64 - 1)
-
 _TUI_POLICY = {
     "agents_overview_grouping": {"project", "status", "model"},
     "alternate_screen": {"auto", "always", "never"},
@@ -1006,7 +1379,7 @@ _MANAGED_POLICY_TYPES = _SHARED_POLICY_TYPES | {
     "code_mode": {"heartbeat_interval_s": _U32},
     "compact_prompt": str,
     "daybreak": bool,
-    "desktop": dict,
+    "desktop": _POLICY_JSON_OBJECT,
     "developer_instructions": str,
     "disable_paste_burst": bool,
     "experimental_compact_prompt_file": str,
@@ -1039,8 +1412,8 @@ _MANAGED_POLICY_TYPES = _SHARED_POLICY_TYPES | {
     "forced_login_method": _LOGIN_METHODS,
     "ghost_snapshot": {
         "disable_warnings": bool,
-        "ignore_large_untracked_dirs": int,
-        "ignore_large_untracked_files": int,
+        "ignore_large_untracked_dirs": _I64,
+        "ignore_large_untracked_files": _I64,
     },
     "goals": {"max_goal_token_budget": _NONZERO_U64},
     "hide_agent_reasoning": bool,
@@ -1300,6 +1673,8 @@ def _matches_policy_shape(value: object, shape: _PolicyShape) -> bool:
 def _evaluate_policy_file(
     relpath: str, config: dict[str, object]
 ) -> Literal["none", "enforced", "unverified"]:
+    if not _valid_policy_numbers(config):
+        return "unverified"
     source_types = (
         _REQUIREMENTS_POLICY_TYPES if relpath == "requirements.toml" else _MANAGED_POLICY_TYPES
     )

@@ -1092,7 +1092,7 @@ def _affected_models(
     return _models_file(work.env.pi_agent_dir, _PUBLIC_URL), _models_file(secondary, secondary_url)
 
 
-def _models_store_file(agent_dir: Path, last_modified: int | str, endpoint: str) -> Path:
+def _models_store_file(agent_dir: Path, last_modified: int | str | None, endpoint: str) -> Path:
     path = agent_dir / "models-store.json"
     model = {
         "id": "gpt-4",
@@ -1154,6 +1154,23 @@ visibility = "public"
         assert checked.models_json_digests[str(store)] == _sha256(store.read_bytes())
 
 
+def test_multi_instance_null_store_timestamp_keeps_bundled_endpoint(work: _Workspace) -> None:
+    primary, secondary = _affected_models(work)
+    store = _models_store_file(primary.parent, None, "https://proxy.example/v1")
+    registry = json.loads(secondary.read_bytes())
+    registry["providers"]["openai"] = {
+        "apiKey": _CRED_REFS[0],
+        "baseUrl": "https://api.openai.com/v1",
+    }
+    secondary.write_bytes(_json_bytes(registry))
+    config = load_config(work.repo, work.env.env)
+
+    checked = work.adapter.check_multi_instance_models(str(work.repo), work.env.env, config)
+
+    assert checked.ok, checked.reason
+    assert checked.models_json_digests[str(store)] == _sha256(store.read_bytes())
+
+
 @pytest.mark.parametrize(
     ("secondary_url", "expected_reason"),
     [
@@ -1204,6 +1221,36 @@ visibility = "public"
     assert checked.reason == expected_reason
     for store in stores:
         assert checked.models_json_digests[str(store)] == _sha256(store.read_bytes())
+
+
+def test_multi_instance_radius_distinguishes_absent_and_empty_store(work: _Workspace) -> None:
+    primary, secondary = _affected_models(work)
+    primary_store = primary.with_name("models-store.json")
+    secondary_store = secondary.with_name("models-store.json")
+    radius_model = {
+        "id": "auto",
+        "provider": "radius",
+        "api": "pi-messages",
+        "baseUrl": "https://radius.example/v1",
+    }
+    primary_store.write_bytes(_json_bytes({"radius": {"models": [radius_model]}}))
+    primary_store.chmod(0o600)
+    config = load_config(work.repo, work.env.env)
+
+    absent = work.adapter.check_multi_instance_models(str(work.repo), work.env.env, config)
+
+    assert not absent.ok
+    assert (
+        absent.reason == "affected Pi model registries have unknown legacy Radius catalog endpoints"
+    )
+
+    for store in (primary_store, secondary_store):
+        store.write_bytes(_json_bytes({"radius": {"models": []}}))
+        store.chmod(0o600)
+
+    empty = work.adapter.check_multi_instance_models(str(work.repo), work.env.env, config)
+
+    assert empty.ok, empty.reason
 
 
 def test_sync_revalidates_models_store_digest_under_lock(
@@ -1267,6 +1314,103 @@ def test_multi_instance_provider_endpoint_mismatch_blocks_sync(
     _models_file(secondary.parent, _PUBLIC_URL)
     _assert_exit(cli("sync", "--yes"), 0)
     _assert_committed(work, _settings(_NEW))
+
+
+@pytest.mark.parametrize(
+    ("provider", "api", "expected_reason"),
+    [
+        pytest.param("azure-openai-responses", "azure-openai-responses", None, id="azure-api"),
+        pytest.param(
+            "custom-azure", "azure-openai-responses", None, id="azure-api-custom-provider"
+        ),
+        pytest.param(
+            "azure-openai-responses",
+            "openai-completions",
+            "affected Pi model registries define conflicting provider endpoints",
+            id="non-azure-api",
+        ),
+    ],
+)
+def test_multi_instance_azure_override_depends_on_model_api(
+    work: _Workspace, provider: str, api: str, expected_reason: str | None
+) -> None:
+    work.env.write_global_config(
+        _PUBLIC_CONFIG
+        + f"""
+[providers.{provider}]
+protocol = "openai-compatible"
+auth_kind = "none"
+base_url = "{_PUBLIC_URL}"
+visibility = "public"
+
+[models.azure-target]
+remote_id = "{_NEW}"
+provider = "{provider}"
+visibility = "public"
+"""
+    )
+    work.select("azure-target")
+    primary, secondary = _affected_models(work)
+    for path, endpoint in (
+        (primary, "https://catalog-a.example/v1"),
+        (secondary, "https://catalog-b.example/v1"),
+    ):
+        route = {
+            "apiKey": _CRED_REFS[0],
+            "models": [{"id": _NEW, "api": api, "baseUrl": endpoint}],
+        }
+        path.write_bytes(_json_bytes({"providers": {provider: route}}))
+    env = work.env.env | {
+        "AZURE_OPENAI_BASE_URL": "https://shared-azure.openai.azure.com/openai/v1"
+    }
+    config = load_config(work.repo, env)
+
+    checked = work.adapter.check_multi_instance_models(str(work.repo), env, config)
+
+    assert checked.ok is (expected_reason is None), checked.reason
+    assert checked.reason == expected_reason
+
+
+@pytest.mark.parametrize(
+    ("secondary_url", "expected_reason"),
+    [
+        pytest.param(_PUBLIC_URL, None, id="matching-endpoints"),
+        pytest.param(
+            "https://other.example/v1",
+            "affected Pi model registries define conflicting provider endpoints",
+            id="different-endpoints",
+        ),
+    ],
+)
+def test_multi_instance_pi_registry_accepts_comments_and_keeps_raw_digests(
+    work: _Workspace, secondary_url: str, expected_reason: str | None
+) -> None:
+    primary, secondary = _affected_models(work, secondary_url)
+    raw = f"""\ufeff{{
+  // Pi model registry
+  "providers": {{
+    "{_PROVIDER}": {{
+      "api": "openai-completions",
+      "apiKey": "{_CRED_REFS[0]}",
+      "baseUrl": "{_PUBLIC_URL}",
+      "models": [
+        {{"id": "{_NEW}",}},
+      ],
+    }},
+  }},
+}}
+""".encode()
+    primary.write_bytes(raw)
+    config = load_config(work.repo, work.env.env)
+
+    checked = work.adapter.check_multi_instance_models(str(work.repo), work.env.env, config)
+
+    assert checked.ok is (expected_reason is None), checked.reason
+    assert checked.reason == expected_reason
+    assert checked.models_json_digests == {
+        str(primary): _sha256(raw),
+        str(secondary): _sha256(secondary.read_bytes()),
+    }
 
 
 @pytest.mark.parametrize("changed_registry", [0, 1], ids=["primary", "secondary"])
@@ -1483,6 +1627,32 @@ def test_multi_instance_fuzzy_matches_respect_effective_locale(work: _Workspace)
     assert english.ok, english.reason
     assert not swedish.ok
     assert swedish.reason == "affected Pi model registries define conflicting provider endpoints"
+
+
+def test_multi_instance_fuzzy_numeric_locale_blocks_conflicting_endpoints(work: _Workspace) -> None:
+    _select_fuzzy_chat(work)
+    primary, secondary = _affected_models(work)
+    registry = json.loads(primary.read_bytes())
+    route = registry["providers"][_PROVIDER]
+    for path, endpoint in (
+        (primary, "https://ten-a.example/v1"),
+        (secondary, "https://ten-b.example/v1"),
+    ):
+        route["models"] = [
+            {"id": "chat-2", "baseUrl": "https://two.example/v1"},
+            {"id": "chat-10", "baseUrl": endpoint},
+        ]
+        path.write_bytes(_json_bytes(registry))
+    english_env = work.env.env | {"LC_ALL": "en_US.UTF-8"}
+    numeric_env = english_env | {"LC_ALL": "en-u-kn-true"}
+    config = load_config(work.repo, english_env)
+
+    english = work.adapter.check_multi_instance_models(str(work.repo), english_env, config)
+    numeric = work.adapter.check_multi_instance_models(str(work.repo), numeric_env, config)
+
+    assert english.ok, english.reason
+    assert not numeric.ok
+    assert numeric.reason == "affected Pi model registries define conflicting provider endpoints"
 
 
 @pytest.mark.parametrize(

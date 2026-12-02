@@ -481,8 +481,24 @@ def test_diagnostics_keep_private_ambient_instance_closed(
     henv = boundary_env
     provider = "ambient-private-provider"
     model = "ambient-private-model"
+    machine = _CONFIG_V1
+    binary_paths: tuple[Path, ...] = ()
     if host == "pi":
         root = Path(henv.env["PI_CODING_AGENT_DIR"])
+        binary = make_fake_host_binary(root, "pi", version_text="pi 0.85.1")
+        package = root / "package.json"
+        package.write_text(
+            json.dumps(
+                {
+                    "name": "@earendil-works/pi-coding-agent",
+                    "bin": {"pi": "./pi"},
+                    "version": "0.85.1",
+                }
+            ),
+            encoding="utf-8",
+        )
+        binary_paths = (binary, package)
+        machine += f"\n[hosts.pi]\nbinary = {json.dumps(str(binary))}\n"
         native = root / "settings.json"
         config = json.dumps({"defaultProvider": provider, "defaultModel": model})
     else:
@@ -491,18 +507,22 @@ def test_diagnostics_keep_private_ambient_instance_closed(
         config = f'model_provider = "{provider}"\nmodel = "{model}"\n'
     native.write_text(config, encoding="utf-8")
     henv.write_host_toml(
-        _CONFIG_V1
+        machine
         + f"\n[hosts.{host}.instances.private]\n"
         + f"root_dir = {json.dumps(str(root))}\n"
         + 'visibility = "granted-projects"\n'
     )
     before = _snapshot(henv)
 
-    result = audit_cli(command, "--host", host, "--json", cwd=repo, forbidden_paths=(root, native))
+    result = audit_cli(
+        command, "--host", host, "--json", cwd=repo, forbidden_paths=(root, native, *binary_paths)
+    )
 
     assert result.returncode == 0, result.stderr
     report = json.loads(result.stdout)
     assert "private_instance_denied" in report["blockers"]
+    if host == "pi":
+        assert report["readiness"]["host_binary"] == {"status": "unverified", "version": None}
     on_disk = report["on_disk"]
     assert on_disk["config_observe_status"] == "unverified"
     assert on_disk["provider"] is None
@@ -1082,6 +1102,44 @@ def test_pi_session_switching_keeps_session_files_closed(
     assert capture["argv"][-len(args) :] == list(args)
     if not result.strace_available:
         pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
+
+
+@pytest.mark.parametrize("flag", ["--continue", "--resume", "--session"])
+def test_pi_session_restoration_keeps_sessions_and_auth_closed(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, canaries: CanaryFiles, repo: Path, flag: str
+) -> None:
+    henv = boundary_env
+    henv.env["OPENAI_API_KEY"] = "-".join(("synthetic", "openai", "key"))
+    henv.write_host_toml(
+        _CONFIG_V1
+        + """
+[providers.openai]
+protocol = "openai-compatible"
+auth_kind = "none"
+visibility = "public"
+
+[models.private-model]
+provider = "openai"
+remote_id = "gpt-4"
+visibility = "granted-projects"
+"""
+    )
+    settings = henv.pi_agent_dir / "settings.json"
+    settings.write_text('{"defaultProvider":"openai","defaultModel":"gpt-5.5"}', encoding="utf-8")
+    make_fake_host_binary(
+        henv.root / "tools", "pi", henv.root / "pi-launch.json", version_text="pi 0.85.1"
+    )
+    args = (flag, str(canaries.pi_session)) if flag == "--session" else (flag,)
+
+    result = _launch_boundary_host(audit_cli, henv, repo, "pi", *args)
+
+    assert result.returncode == 4, result.stderr
+    assert "Pi session switching requires strictly public bindings" in result.stderr
+    _assert_host_not_executed(result, henv, "pi")
+    assert str(settings) in {event.resolved_path for event in result.audit_events}
+    if not result.strace_available:
+        pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
+    assert str(settings) in result.strace_opens
 
 
 def test_launch_audit_ends_at_handoff_even_when_native_host_fails(
