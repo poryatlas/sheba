@@ -30,6 +30,7 @@ from sheba.hosts.base import (
 )
 from sheba.policy import authorize_native_defaults, unauthorized_host_plugins
 from sheba.safeio import (
+    RUST_TRIM_CHARS,
     _directory_fd,
     is_protected_segment,
     parse_native_toml,
@@ -100,7 +101,7 @@ _REUSED_CONFIG_ROOTS = {
     "approval_policy",
     "web_search",
     "check_for_update_on_startup",
-}
+} | {f"{quote}{key}{quote}" for key in _NATIVE_SELECTION_KEYS for quote in ('"', "'")}
 _ENV_NAME = re.compile(r"\b[A-Z_][A-Z0-9_]*\b")
 _IGNORED_PROJECT_DEFAULTS = {
     "model_provider",
@@ -155,6 +156,32 @@ _VALUE_OPTIONS = (
         "--ws-token-file",
         "--ws-token-sha256",
     }
+)
+_UNIT_OPTIONS = {
+    "--analytics-default-enabled",
+    "--approve-for-me",
+    "--aws-sigv4",
+    "--chatgpt-token-stdin",
+    "--dangerously-bypass-approvals-and-sandbox",
+    "--dangerously-bypass-hook-trust",
+    "--executor-credential-stdin",
+    "--exit-on-stdin-close",
+    "--linux-sandbox-transparent-tcp",
+    "--no-alt-screen",
+    "--no-daemon",
+    "--oss",
+    "--print-startup-config",
+    "--proxy-private-ips-via-upstream",
+    "--registration-bearer-stdin",
+    "--search",
+    "--startup-sign-out",
+    "--stdio",
+    "--strict-config",
+    "--use-agent-identity-auth",
+    "--worktree",
+}
+_SINGLETON_OPTIONS = _UNIT_OPTIONS | (
+    _VALUE_OPTIONS - {"--add-dir", "--config", "--disable", "--enable", "--image"}
 )
 
 
@@ -728,7 +755,13 @@ _ORDINARY_MODEL_PROVIDER_POLICY = _MODEL_PROVIDER_POLICY | {
     "auth": _required_policy_fields(
         _MODEL_PROVIDER_AUTH_OVERLAY_POLICY | _IGNORE_UNKNOWN_FIELDS, "command"
     ),
-    "capabilities": _MODEL_PROVIDER_CAPABILITIES | _IGNORE_UNKNOWN_FIELDS,
+    "capabilities": _MODEL_PROVIDER_CAPABILITIES
+    | _IGNORE_UNKNOWN_FIELDS
+    | {
+        "remote_compaction": lambda value: _matches_native_config_value(
+            value, _MODEL_PROVIDER_CAPABILITIES["remote_compaction"]
+        ),
+    },
     "aws": _MODEL_PROVIDER_AWS_OVERLAY_POLICY
     | _IGNORE_UNKNOWN_FIELDS
     | {
@@ -966,13 +999,17 @@ _MCP_ENTERPRISE_SINGLE_LAYER_KEYS = frozenset(
 
 
 def _valid_mcp_server_policy(
-    value: object, *, base_layers: Sequence[Mapping[str, object]] = ()
+    value: object,
+    *,
+    base_layers: Sequence[Mapping[str, object]] = (),
+    ordinary_config: bool = False,
 ) -> bool:
-    if not isinstance(value, dict) or not _matches_policy_shape(value, _MCP_SERVER):
+    shape = _ORDINARY_MCP_SERVER if ordinary_config else _MCP_SERVER
+    if not isinstance(value, dict) or not _matches_policy_shape(value, shape):
         return False
     layers = (*base_layers, value)
     effective = _merge_codex_config({}, *layers)
-    enterprise = effective.get("auth") == "ema_auth"
+    enterprise = _matches_native_config_value(effective.get("auth"), {"ema_auth"})
     if (
         enterprise
         and sum(not _MCP_ENTERPRISE_SINGLE_LAYER_KEYS.isdisjoint(layer) for layer in layers) > 1
@@ -1023,7 +1060,7 @@ def _has_split_enterprise_mcp(layers: Sequence[Mapping[str, object]]) -> bool:
         ]
         effective = _merge_codex_config({}, *server_layers)
         if (
-            effective.get("auth") == "ema_auth"
+            _matches_native_config_value(effective.get("auth"), {"ema_auth"})
             and sum(
                 not _MCP_ENTERPRISE_SINGLE_LAYER_KEYS.isdisjoint(layer) for layer in server_layers
             )
@@ -1034,7 +1071,10 @@ def _has_split_enterprise_mcp(layers: Sequence[Mapping[str, object]]) -> bool:
 
 
 def _valid_mcp_servers_policy(
-    value: object, *, base_layers: Sequence[Mapping[str, object]] = ()
+    value: object,
+    *,
+    base_layers: Sequence[Mapping[str, object]] = (),
+    ordinary_config: bool = False,
 ) -> bool:
     if not isinstance(value, dict):
         return False
@@ -1044,7 +1084,9 @@ def _valid_mcp_servers_policy(
             servers = layer.get("mcp_servers")
             if isinstance(servers, dict) and isinstance(base_server := servers.get(name), dict):
                 server_layers.append(base_server)
-        if not _valid_mcp_server_policy(server, base_layers=server_layers):
+        if not _valid_mcp_server_policy(
+            server, base_layers=server_layers, ordinary_config=ordinary_config
+        ):
             return False
     return True
 
@@ -1929,6 +1971,7 @@ _NATIVE_PROFILE_STARTUP_TYPES = {
         for key in (
             "approvals_reviewer",
             "model",
+            "model_catalog_json",
             "model_provider",
             "model_reasoning_summary",
             "model_verbosity",
@@ -1953,21 +1996,6 @@ _NATIVE_PROFILE_STARTUP_TYPES = {
         )
     },
 }
-_NATIVE_STARTUP_TYPES = _NATIVE_PROFILE_STARTUP_TYPES | {
-    key: _MANAGED_POLICY_TYPES[key]
-    for key in (
-        "check_for_update_on_startup",
-        "features",
-        "hide_agent_reasoning",
-        "model_auto_compact_token_limit",
-        "model_auto_compact_token_limit_scope",
-        "model_context_window",
-        "model_post_turn_compact_threshold_percent",
-        "openai_base_url",
-        "review_model",
-        "show_raw_agent_reasoning",
-    )
-}
 
 
 def _matches_policy_shape(value: object, shape: _PolicyShape) -> bool:
@@ -1991,14 +2019,321 @@ def _matches_policy_shape(value: object, shape: _PolicyShape) -> bool:
 
 
 def _matches_native_config_value(value: object, shape: _PolicyShape) -> bool:
-    if isinstance(shape, set) and isinstance(value, dict) and len(value) == 1:
-        # Serde accepts a unit enum variant encoded as a single empty table.
-        variant, fields = next(iter(value.items()))
-        return variant in shape and fields == {}
+    if isinstance(shape, set):
+        value = _normalize_native_enums(value, shape)
     return _matches_policy_shape(value, shape)
 
 
-def _valid_native_startup_settings(config: Mapping[str, object]) -> bool:
+def _normalize_native_enums(value: object, shape: _PolicyShape | None) -> object:
+    if not isinstance(value, dict):
+        return value
+    if isinstance(shape, set) and len(value) == 1:
+        # Serde accepts a unit enum variant encoded as a single empty table.
+        variant, fields = next(iter(value.items()))
+        if variant in shape and fields == {}:
+            return variant
+    if isinstance(shape, dict):
+        return {
+            key: _normalize_native_enums(item, shape.get(key, shape.get("*")))
+            for key, item in value.items()
+        }
+    return value
+
+
+def _native_enum(variants: set[str]) -> Callable[[object], bool]:
+    return partial(_matches_native_config_value, shape=variants)
+
+
+def _native_struct_array(
+    *fields: _PolicyShape, minimum_fields: int = 0
+) -> Callable[[object], bool]:
+    # Serde also accepts positional arrays for some of the native structs.
+    def matches(value: object) -> bool:
+        return (
+            isinstance(value, list)
+            and minimum_fields <= len(value) <= len(fields)
+            and all(
+                _matches_policy_shape(item, shape)
+                for item, shape in zip(value, fields, strict=False)
+            )
+        )
+
+    return matches
+
+
+_ORDINARY_MCP_SERVER = (
+    _MCP_SERVER
+    | _IGNORE_UNKNOWN_FIELDS
+    | {
+        "auth": _native_enum(_MCP_SERVER["auth"]),
+        "default_tools_approval_mode": _native_enum(_TOOL_APPROVAL),
+        "oauth": _MCP_SERVER["oauth"]
+        | _IGNORE_UNKNOWN_FIELDS
+        | {
+            "token_endpoint_auth_method": _native_enum(
+                {"client_secret_basic", "client_secret_post"}
+            )
+        },
+        "omit_tools_from": [_native_enum(_TOOL_EXPOSURE_SURFACES[0])],
+        "startup_readiness": _native_enum(_MCP_SERVER["startup_readiness"]),
+        "tools": {
+            "*": _MCP_TOOLS["*"]
+            | _IGNORE_UNKNOWN_FIELDS
+            | {"approval_mode": _native_enum(_TOOL_APPROVAL)}
+        },
+    }
+)
+_ORDINARY_OTEL_TRANSPORT = (
+    _OTEL_TRANSPORT
+    | _IGNORE_UNKNOWN_FIELDS
+    | {"tls": _OTEL_TRANSPORT["tls"] | _IGNORE_UNKNOWN_FIELDS}
+)
+_ORDINARY_OTEL_EXPORTER = (
+    _native_enum({"none", "statsig"}),
+    _required_policy_fields(
+        {
+            "otlp-http": _required_policy_fields(
+                _ORDINARY_OTEL_TRANSPORT | {"protocol": _native_enum({"binary", "json"})},
+                "endpoint",
+                "protocol",
+            )
+        },
+        "otlp-http",
+    ),
+    _required_policy_fields(
+        {"otlp-grpc": _required_policy_fields(_ORDINARY_OTEL_TRANSPORT, "endpoint")}, "otlp-grpc"
+    ),
+)
+_ORDINARY_SHELL_POLICY = (
+    _SHELL_ENVIRONMENT_POLICY
+    | _IGNORE_UNKNOWN_FIELDS
+    | {
+        "inherit": _native_enum(_SHELL_ENVIRONMENT_POLICY["inherit"]),
+        "filters": {"*": _native_enum({"include", "exclude"})},
+    }
+)
+_SHELL_FILTER_KEYS = {"filters", "exclude", "include_only"}
+_ORDINARY_PERMISSIONS = {
+    "*": _PERMISSION_PROFILE
+    | _IGNORE_UNKNOWN_FIELDS
+    | {
+        "filesystem": _PERMISSION_PROFILE["filesystem"] | {"glob_scan_max_depth": _U64},
+        "network": _PROFILE_NETWORK_POLICY | _IGNORE_UNKNOWN_FIELDS,
+    }
+}
+_BUILTIN_PERMISSIONS = {":read-only", ":workspace", ":danger-full-access"}
+_HISTORY_PERSISTENCE = _native_enum(_MANAGED_POLICY_TYPES["history"]["persistence"])
+_TUI_PRESET = _required_policy_fields(
+    {"input": str, "label": str} | _IGNORE_UNKNOWN_FIELDS, "input"
+)
+_TUI_PRESET_ARRAY = _native_struct_array(str, str, minimum_fields=2)
+
+
+def _valid_native_tui_presets(value: object) -> bool:
+    return isinstance(value, dict) and all(
+        len(slot) == 1
+        and slot in "0123456789"
+        and (
+            (_TUI_PRESET(preset) and bool(preset["input"].strip(RUST_TRIM_CHARS)))
+            or (_TUI_PRESET_ARRAY(preset) and bool(preset[0].strip(RUST_TRIM_CHARS)))
+        )
+        for slot, preset in value.items()
+    )
+
+
+_ORDINARY_TUI = (
+    {
+        key: _native_enum(shape) if isinstance(shape, set) else shape
+        for key, shape in _TUI_POLICY.items()
+        if key != "status_line_provider"
+    }
+    | _IGNORE_UNKNOWN_FIELDS
+    | {
+        "effects": (
+            _TUI_POLICY["effects"] | _IGNORE_UNKNOWN_FIELDS,
+            _native_struct_array(*(bool,) * len(_TUI_POLICY["effects"])),
+        ),
+        "keymap": (
+            {context: actions | _IGNORE_UNKNOWN_FIELDS for context, actions in _TUI_KEYMAP.items()}
+            | _IGNORE_UNKNOWN_FIELDS,
+            [dict],
+        ),
+        "presets": _valid_native_tui_presets,
+        "rendering": (
+            _TUI_POLICY["rendering"] | _IGNORE_UNKNOWN_FIELDS,
+            _native_struct_array(*(bool,) * len(_TUI_POLICY["rendering"])),
+        ),
+    }
+)
+_ORDINARY_WEB_SEARCH = _MANAGED_POLICY_TYPES["tools"]["web_search"][1]
+_NATIVE_STARTUP_TYPES = (
+    _NATIVE_PROFILE_STARTUP_TYPES
+    | {
+        key: _MANAGED_POLICY_TYPES[key]
+        for key in (
+            "allow_login_shell",
+            "check_for_update_on_startup",
+            "cli_auth_credentials_store",
+            "default_permissions",
+            "developer_instructions",
+            "disable_paste_burst",
+            "features",
+            "file_opener",
+            "hide_agent_reasoning",
+            "instructions",
+            "log_dir",
+            "mcp_oauth_callback_port",
+            "mcp_oauth_callback_url",
+            "mcp_oauth_credentials_store",
+            "model_auto_compact_token_limit",
+            "model_auto_compact_token_limit_scope",
+            "model_context_window",
+            "model_post_turn_compact_threshold_percent",
+            "notify",
+            "openai_base_url",
+            "project_doc_fallback_filenames",
+            "project_doc_max_bytes",
+            "project_root_markers",
+            "review_model",
+            "show_raw_agent_reasoning",
+            "sqlite_home",
+        )
+    }
+    | {
+        key: (
+            _MANAGED_POLICY_TYPES[key] | _IGNORE_UNKNOWN_FIELDS,
+            _native_struct_array(bool, minimum_fields=1),
+        )
+        for key in ("analytics", "feedback")
+    }
+    | {
+        "agents": _MANAGED_POLICY_TYPES["agents"]
+        | {
+            "default_subagent_reasoning_effort": lambda value: (
+                isinstance(value, str) and bool(value)
+            ),
+            "*": _MANAGED_POLICY_TYPES["agents"]["*"] | _IGNORE_UNKNOWN_FIELDS,
+        },
+        "history": (
+            _MANAGED_POLICY_TYPES["history"]
+            | _IGNORE_UNKNOWN_FIELDS
+            | {"persistence": _HISTORY_PERSISTENCE},
+            _native_struct_array(_HISTORY_PERSISTENCE, _U64),
+        ),
+        "mcp_servers": partial(_valid_mcp_servers_policy, ordinary_config=True),
+        "memories": _MANAGED_POLICY_TYPES["memories"]
+        | _IGNORE_UNKNOWN_FIELDS
+        | {
+            "max_raw_memories_for_consolidation": _U64,
+            "max_rollouts_per_startup": _U64,
+            "min_rate_limit_remaining_percent": _I64,
+            "version": _native_enum({"v1", "v2"}),
+        },
+        "notice": _MANAGED_POLICY_TYPES["notice"]
+        | _IGNORE_UNKNOWN_FIELDS
+        | {
+            "external_config_migration_prompts": (
+                _MANAGED_POLICY_TYPES["notice"]["external_config_migration_prompts"]
+                | _IGNORE_UNKNOWN_FIELDS
+            ),
+        },
+        "otel": _MANAGED_POLICY_TYPES["otel"]
+        | _IGNORE_UNKNOWN_FIELDS
+        | dict.fromkeys(("exporter", "metrics_exporter", "trace_exporter"), _ORDINARY_OTEL_EXPORTER)
+        | {"tool_result": _MANAGED_POLICY_TYPES["otel"]["tool_result"] | _IGNORE_UNKNOWN_FIELDS},
+        "permissions": _ORDINARY_PERMISSIONS,
+        "sandbox_workspace_write": (
+            _MANAGED_POLICY_TYPES["sandbox_workspace_write"] | _IGNORE_UNKNOWN_FIELDS,
+            _native_struct_array(_TEXT_LIST, bool, bool, bool),
+        ),
+        "shell_environment_policy": _ORDINARY_SHELL_POLICY,
+        "tools": _MANAGED_POLICY_TYPES["tools"]
+        | _IGNORE_UNKNOWN_FIELDS
+        | {
+            "client_search_provider": _native_enum({"standalone", "search_mcp"}),
+            "experimental_request_user_input": _FEATURE_TOGGLE | _IGNORE_UNKNOWN_FIELDS,
+            "update_plan": _FEATURE_TOGGLE | _IGNORE_UNKNOWN_FIELDS,
+            "web_search": (
+                bool,
+                _ORDINARY_WEB_SEARCH
+                | _IGNORE_UNKNOWN_FIELDS
+                | {"location": _ORDINARY_WEB_SEARCH["location"] | _IGNORE_UNKNOWN_FIELDS},
+            ),
+        },
+        "tui": _ORDINARY_TUI,
+    }
+)
+
+
+_NATIVE_STARTUP_ENUMS = {
+    key: shape for key, shape in _NATIVE_STARTUP_TYPES.items() if isinstance(shape, set)
+} | {
+    "history": {"persistence": _MANAGED_POLICY_TYPES["history"]["persistence"]},
+    "memories": {"version": _MANAGED_POLICY_TYPES["memories"]["version"]},
+    "model_providers": {"*": {"capabilities": _MODEL_PROVIDER_CAPABILITIES}},
+    "shell_environment_policy": _SHELL_ENVIRONMENT_POLICY,
+    "tui": _TUI_POLICY,
+}
+
+
+def _normalize_native_startup_layer(config: dict[str, object]) -> dict[str, object]:
+    # Unit enums replace the entire previous variant even when written as tables.
+    config = {
+        key: _normalize_native_enums(value, _NATIVE_STARTUP_ENUMS.get(key))
+        for key, value in config.items()
+    }
+    agents = config.get("agents")
+    if isinstance(agents, dict) and "max_threads" in agents:
+        # Each native layer canonicalizes the alias before the layers are merged.
+        agents = dict(agents)
+        agents.setdefault("max_concurrent_threads_per_session", agents.pop("max_threads"))
+        return config | {"agents": agents}
+    return config
+
+
+def _valid_native_permissions(config: Mapping[str, object]) -> bool:
+    profiles = config.get("permissions", {})
+    if any(name.startswith(":") for name in profiles):
+        return False
+    selected = config.get("default_permissions")
+    if selected is None:
+        return not profiles or "sandbox_mode" in config
+    if selected.startswith(":"):
+        return selected in _BUILTIN_PERMISSIONS
+    visited = set()
+    max_depth = None
+    while selected in profiles and selected not in visited:
+        visited.add(selected)
+        profile = profiles[selected]
+        filesystem = profile.get("filesystem", {})
+        if any(
+            path not in {"glob_scan_max_depth", "~"}
+            and not path.startswith(("~/", ":"))
+            and not os.path.isabs(path)
+            for path in filesystem
+        ):
+            return False
+        if max_depth is None:
+            max_depth = filesystem.get("glob_scan_max_depth")
+        selected = profile.get("extends")
+        if selected is None or selected in {":read-only", ":workspace"}:
+            return max_depth != 0
+    return False
+
+
+def _valid_native_startup_settings(layers: Sequence[dict[str, object]]) -> bool:
+    # Codex validates the filter spelling in each layer before merging the shell policy.
+    for layer in layers:
+        shell = layer.get("shell_environment_policy")
+        if isinstance(shell, dict) and (
+            ("filters" in shell and {"exclude", "include_only"} & shell.keys())
+            or any(
+                not _matches_policy_shape(shell[key], _ORDINARY_SHELL_POLICY[key])
+                for key in _SHELL_FILTER_KEYS & shell.keys()
+            )
+        ):
+            return False
+    config = _merge_codex_config({}, *layers)
     if (
         "profile" in config
         or config.get("approval_policy") in ("untrusted", {"untrusted": {}})
@@ -2007,6 +2342,7 @@ def _valid_native_startup_settings(config: Mapping[str, object]) -> bool:
             for key, shape in _NATIVE_STARTUP_TYPES.items()
             if key in config
         )
+        or not _valid_native_permissions(config)
     ):
         return False
     # The merged config deserializes all legacy profile entries, even unused ones.
@@ -2229,7 +2565,7 @@ def _subcommand_path(positionals: list[str]) -> str | None:
 
 
 def _config_root(key: str) -> str:
-    return key.partition(".")[0].strip().strip("\"'")
+    return key.partition(".")[0]
 
 
 def _config_value(value: str) -> object:
@@ -2237,7 +2573,7 @@ def _config_value(value: str) -> object:
     try:
         return parse_native_toml(f"value = {value}")["value"]
     except (ValueError, RecursionError):
-        return value.strip().strip("\"'")
+        return value.strip(RUST_TRIM_CHARS).strip("\"'")
 
 
 def _native_endpoint(config: dict[str, object], provider_id: str, field: str) -> object:
@@ -2274,12 +2610,9 @@ def _check_endpoint_overrides(
     )
     for key, value in overrides.items():
         root, dot, path = key.partition(".")
-        root = _config_root(root)
         if root not in _ENDPOINT_OVERRIDE_ROOTS:
             continue
-        provider_id, _, field = path.rpartition(".")
-        provider_id = provider_id.strip().strip("\"'")
-        field = field.strip()
+        provider_id, _, field = path.partition(".")
         top_level_endpoint = root == "openai_base_url" and not dot
         if top_level_endpoint:
             provider_id, field = _DEFAULT_NATIVE_PROVIDER, root
@@ -2994,7 +3327,7 @@ def _merge_managed_policy(
 def _active_native_defaults(
     codex_home: str,
     cwd: str,
-    config: dict[str, object],
+    base_layers: tuple[dict[str, object], dict[str, object]],
     native_profile: str | None,
     managed_layers: tuple[dict[str, object], ...] = (),
     *,
@@ -3002,6 +3335,8 @@ def _active_native_defaults(
     denied_roots: Sequence[str] = (),
 ) -> tuple[tuple[dict[str, object], ...], bool]:
     """Return native default views and whether the primary config is unverifiable."""
+    base_layers = tuple(map(_normalize_native_startup_layer, base_layers))
+    config = _merge_codex_config(*base_layers)
     legacy_managed = _merge_codex_config({}, *managed_layers[:-2])
     managed = _merge_codex_config(legacy_managed, *managed_layers[-2:])
     profile = (
@@ -3009,16 +3344,17 @@ def _active_native_defaults(
         if native_profile is not None
         else managed.get("profile", config.get("profile"))
     )
-    user_config = config
+    profile_config = {}
     if profile is not None:
         if not isinstance(profile, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", profile):
             raise ValueError("invalid native Codex profile name")
-        user_config = _merge_codex_config(
-            config, _read_optional_toml(codex_home, f"{profile}.config.toml")
+        profile_config = _normalize_native_startup_layer(
+            _read_optional_toml(codex_home, f"{profile}.config.toml")
         )
 
+    user_config = _merge_codex_config(config, profile_config)
     layers = [
-        layer
+        _normalize_native_startup_layer(layer)
         for layer, _ in _trusted_project_codex_configs(
             cwd, _merge_codex_config(user_config, managed), denied_roots=denied_roots
         )
@@ -3036,17 +3372,28 @@ def _active_native_defaults(
     overrides = overrides or {}
     active = []
     for candidate in candidates:
+        active.append(_merge_managed_policy(candidate | overrides, managed_layers))
         profiles = candidate.get("profiles")
         legacy = profiles.get(profile) if isinstance(profiles, dict) else None
         if isinstance(legacy, dict):
-            candidate = _merge_codex_config(candidate, legacy)
-        active.append(_merge_managed_policy(candidate | overrides, managed_layers))
+            # Legacy profile settings are still subject to authorization.
+            legacy_view = _merge_codex_config(candidate, legacy)
+            active.append(_merge_managed_policy(legacy_view | overrides, managed_layers))
     provider_id = _effective_native_provider_id(active[0])
     providers = active[0].get("model_providers")
     # Codex type-checks merged config and resolves the provider after applying requirements.
-    startup_config = _merge_codex_config(candidates[0] | overrides, legacy_managed)
+    startup_layers = (
+        *base_layers,
+        profile_config,
+        *(
+            {key: value for key, value in layer.items() if key not in _IGNORED_PROJECT_DEFAULTS}
+            for layer in layers
+        ),
+        overrides,
+        *map(_normalize_native_startup_layer, managed_layers[:-2]),
+    )
     config_unverified = (
-        not _valid_native_startup_settings(startup_config)
+        not _valid_native_startup_settings(startup_layers)
         or (
             "model_providers" in active[0]
             and not _valid_model_providers_policy(
@@ -3062,17 +3409,17 @@ def _active_native_defaults(
     return tuple(active), config_unverified
 
 
-def _forwarded_profile_overlay(
+def _forwarded_profile_overlays(
     codex_home: str, config: dict[str, object], native_profile: str
-) -> dict[str, object]:
+) -> tuple[dict[str, object], ...]:
     overlay: dict[str, object] = {}
     if re.fullmatch(r"[A-Za-z0-9_.-]+", native_profile):
         overlay = _read_optional_toml(codex_home, f"{native_profile}.config.toml")
     profiles = config.get("profiles")
     legacy = profiles.get(native_profile) if isinstance(profiles, dict) else None
     if isinstance(legacy, dict):
-        overlay = _merge_codex_config(overlay, legacy)
-    return overlay
+        return overlay, _merge_codex_config(overlay, legacy)
+    return (overlay,)
 
 
 def _native_default_overrides(resolution: EffectiveResolution) -> dict[str, object]:
@@ -3092,18 +3439,20 @@ def _authorize_forwarded_profile(
     loaded_config: LoadedConfig,
     resolution: EffectiveResolution,
 ) -> None:
-    overlay = _forwarded_profile_overlay(codex_home, config, native_profile)
-    overlay_model = overlay.get("model")
-    selects_provider = "model_provider" in overlay
-    if selects_provider or isinstance(overlay_model, str):
-        authorize_native_defaults(
-            loaded_config,
-            replace(
-                resolution, provider=None if selects_provider else resolution.provider, model=None
-            ),
-            native_provider=_effective_native_provider_id(config | overrides | overlay),
-            native_model=overlay_model if isinstance(overlay_model, str) else None,
-        )
+    for overlay in _forwarded_profile_overlays(codex_home, config, native_profile):
+        overlay_model = overlay.get("model")
+        selects_provider = "model_provider" in overlay
+        if selects_provider or isinstance(overlay_model, str):
+            authorize_native_defaults(
+                loaded_config,
+                replace(
+                    resolution,
+                    provider=None if selects_provider else resolution.provider,
+                    model=None,
+                ),
+                native_provider=_effective_native_provider_id(config | overrides | overlay),
+                native_model=overlay_model if isinstance(overlay_model, str) else None,
+            )
 
 
 def _authorize_native_candidate(
@@ -3136,7 +3485,7 @@ def _authorize_native_candidate(
 
 def _check_native_defaults(
     codex_home: str,
-    config: dict[str, object],
+    base_layers: tuple[dict[str, object], dict[str, object]],
     loaded_config: LoadedConfig | None,
     resolution: EffectiveResolution,
     native_profile: str | None,
@@ -3148,7 +3497,7 @@ def _check_native_defaults(
     candidates, _ = _active_native_defaults(
         codex_home,
         resolution.effective_cwd,
-        config,
+        base_layers,
         native_profile,
         managed_layers,
         overrides=overrides,
@@ -3159,7 +3508,12 @@ def _check_native_defaults(
 
     if native_profile is not None:
         _authorize_forwarded_profile(
-            codex_home, config, native_profile, overrides, loaded_config, resolution
+            codex_home,
+            _merge_codex_config(*base_layers),
+            native_profile,
+            overrides,
+            loaded_config,
+            resolution,
         )
     provider_ids = tuple(map(_effective_native_provider_id, candidates))
     views = tuple(zip(candidates, provider_ids, strict=True))
@@ -3344,7 +3698,7 @@ class CodexAdapter(HostAdapter):
                 candidates, config_unverified = _active_native_defaults(
                     codex_home,
                     cwd,
-                    config,
+                    (system_config, user_config),
                     native_profile,
                     layers,
                     overrides=overrides,
@@ -3356,6 +3710,10 @@ class CodexAdapter(HostAdapter):
         except (PathError, ValueError, RecursionError, OSError):
             return NativeReadiness(blockers=("native_config_unverified",))
         # The last policy view contains the layers loaded by the pinned native host.
+        # Codex checks the legacy table collision in the main user config before merging.
+        legacy_profiles = user_config.get("profiles")
+        if isinstance(legacy_profiles, dict) and native_profile in legacy_profiles:
+            config_unverified = True
         blockers = {"native_config_unverified"} if config_unverified else set()
         native_env_vars = ()
         pinned_config = views[-1][0][0]
@@ -3369,9 +3727,9 @@ class CodexAdapter(HostAdapter):
             env_key = native_route["env_key"]
             if (
                 not isinstance(env_key, str)
-                or not env_key.strip()
+                or not env_key.strip(RUST_TRIM_CHARS)
                 or "=" in env_key
-                or "\0" in env_key
+                or re.search(r"[\x00-\x1f\x7f-\x9f]", env_key)
             ):
                 blockers.add("native_config_unverified")
             else:
@@ -3580,6 +3938,7 @@ class CodexAdapter(HostAdapter):
         passthrough: list[str] = []
         positionals: list[str] = []
         seen_options: set[str] = set()
+        seen_singletons: set[tuple[str | None, str]] = set()
 
         index = 0
         while index < len(host_args):
@@ -3595,15 +3954,24 @@ class CodexAdapter(HostAdapter):
                 continue
 
             option, attached = _split_option(arg)
-            if option == "--no-daemon" and attached not in (None, "true"):
-                raise InvalidInputError("invalid --no-daemon value", code="invalid_codex_args")
-            if option == "--model" and option in seen_options:
+            if option == "--full-auto":
                 raise InvalidInputError(
-                    "--model cannot be used multiple times", code="invalid_arguments"
+                    "Codex no longer accepts --full-auto", code="invalid_arguments"
                 )
+            if attached is not None and option in _UNIT_OPTIONS | {"--help", "--version"}:
+                raise InvalidInputError(f"{option} does not take a value", code="invalid_arguments")
+            if option in _SINGLETON_OPTIONS:
+                # Codex defines --strict-config separately for the CLI and subcommands.
+                scope = _subcommand_path(positionals) if option == "--strict-config" else None
+                singleton = (scope, option)
+                if singleton in seen_singletons:
+                    raise InvalidInputError(
+                        f"{option} cannot be used multiple times", code="invalid_arguments"
+                    )
+                seen_singletons.add(singleton)
             seen_options.add(option)
             if option not in _VALUE_OPTIONS:
-                passthrough.append(option if option == "--no-daemon" else arg)
+                passthrough.append(arg)
                 continue
 
             value = attached
@@ -3618,7 +3986,8 @@ class CodexAdapter(HostAdapter):
 
             if option == "--config":
                 key, equals, config_value = value.partition("=")
-                key, config_value = key.strip(), config_value.strip()
+                # Codex trims the full key, then splits on each dot literally.
+                key, config_value = key.strip(RUST_TRIM_CHARS), config_value.strip(RUST_TRIM_CHARS)
                 if not key or not equals:
                     raise InvalidInputError("Codex config override must use key=value")
                 root = _config_root(key)
@@ -3829,7 +4198,7 @@ class CodexAdapter(HostAdapter):
                     for layers in _managed_policy_views(managed_layers):
                         candidates, matched = _check_native_defaults(
                             native_home,
-                            config,
+                            (system_config, user_config),
                             loaded_config,
                             resolution,
                             native_profile,

@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tomllib
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Barrier
@@ -34,7 +35,9 @@ from conftest import (
     run_cli_with_dual_audit,
     run_sheba_subprocess,
 )
+from sheba.config import load_config
 from sheba.hosts._pi_catalog import PI_BUILTIN_MODEL_DATA_GENERATED_AT
+from sheba.policy import resolve_effective
 from sheba.safeio import acquire_state_lock
 from sheba.shim_state import inspect_shim_status_readonly
 from sheba.shims import launch_host
@@ -2294,6 +2297,75 @@ def test_required_provider_env_is_checked_after_scrubbing_duplicate_bindings(
     _assert_no_handoff(henv, pi_host, _run_shim(henv, "pi-corp", clone_a), 3)
 
 
+@pytest.mark.parametrize("host", ["codex", "pi"])
+@pytest.mark.parametrize(
+    ("value", "scrubbed", "usable_hosts"),
+    [
+        pytest.param(None, False, (), id="unset"),
+        pytest.param("", False, (), id="empty"),
+        pytest.param("   ", False, (), id="ascii-whitespace"),
+        pytest.param("synthetic-ok", True, (), id="scrubbed"),
+        pytest.param("synthetic-ok", False, ("codex", "pi"), id="usable"),
+        pytest.param("\ufeff", False, ("codex",), id="bom"),
+        pytest.param("\u0085", False, ("pi",), id="nel"),
+    ],
+)
+def test_public_api_key_requires_host_usable_env_at_resolution_and_handoff(
+    isolated_cli: HermeticEnv,
+    clone_a: Path,
+    codex_host: FakeHost,
+    pi_host: FakeHost,
+    host: str,
+    value: str | None,
+    scrubbed: bool,
+    usable_hosts: tuple[str, ...],
+) -> None:
+    henv = isolated_cli
+    fake = codex_host if host == "codex" else pi_host
+    env_var = "OPENAI_API_KEY"
+    if value is not None:
+        henv.env[env_var] = value
+    config = (
+        _CONFIG_V1 + '\n[defaults]\nmodel = "builtin-gpt"\n\n' + _PI_OPENAI_ROUTE + _PI_BUILTIN_GPT
+    )
+    if scrubbed:
+        config += (
+            '\n[mcp_env.shadow]\nenv_var = "OPENAI_API_KEY"\nvisibility = "granted-projects"\n'
+        )
+    henv.write_host_toml(config)
+
+    # Resolution callers can enforce the binding before adapter projection. The
+    # launch command checks the final environment after projection and scrubbing.
+    usable = host in usable_hosts
+    with nullcontext() if usable else pytest.raises(MissingBindingError) as denied:
+        resolution = resolve_effective(
+            load_config(clone_a, henv.env),
+            effective_cwd=str(clone_a),
+            env=henv.env,
+            host=host,
+            enforce_required_env_vars=True,
+        )
+        assert resolution.provider is not None
+        assert resolution.provider.env_var == env_var
+    if denied is not None:
+        assert denied.value.code == "missing_env_var"
+        assert denied.value.exit_code == 3
+
+    result = _launch(henv, host, cwd=clone_a)
+    if usable:
+        _assert_exit(result, 0)
+        assert result.stdout == _NATIVE_STDOUT
+        assert _capture(fake)["env"][env_var] == value
+    else:
+        _assert_exit(result, 3)
+        assert not result.stdout
+        assert not fake.capture.exists()
+        error = _launch_error(henv, host, clone_a, ())
+        assert error.code == "missing_env_var"
+        assert "after sanitization" in error.message
+        assert error.message in result.stderr
+
+
 def _codex_config(argv: list[str]) -> dict[str, Any]:
     config = {}
     for setting in _option_values(argv, "-c", "--config"):
@@ -2348,6 +2420,71 @@ def test_zero_config_codex_preserves_caller_model_and_provider(
     config = _codex_config(capture["argv"])
     assert (config["model"], config["model_provider"]) == (model, "native-route")
     assert not _option_values(capture["argv"], "-m", "--model")
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "scope"),
+    [
+        pytest.param("model", "fixture-model", "model:fixture-model", id="model"),
+        pytest.param("model_provider", "demo", "provider:demo", id="provider"),
+    ],
+)
+@pytest.mark.parametrize("quoted", [True, False], ids=["quoted", "bare"])
+def test_codex_config_model_and_provider_keys_are_literal(
+    isolated_cli: HermeticEnv,
+    clone_a: Path,
+    codex_host: FakeHost,
+    key: str,
+    value: str,
+    scope: str,
+    quoted: bool,
+) -> None:
+    henv = isolated_cli
+    henv.write_host_toml(
+        _CONFIG_V1
+        + """
+[providers.openai]
+protocol = "openai-compatible"
+auth_kind = "none"
+visibility = "public"
+
+[providers.demo]
+protocol = "openai-compatible"
+auth_kind = "none"
+visibility = "granted-projects"
+
+[models.baseline-model]
+provider = "openai"
+remote_id = "baseline-model"
+visibility = "public"
+
+[models.fixture-model]
+provider = "openai"
+remote_id = "fixture-model"
+visibility = "granted-projects"
+"""
+    )
+    (henv.codex_home / "config.toml").write_text(
+        'model = "baseline-model"\nmodel_provider = "openai"\n', encoding="utf-8"
+    )
+    bare = f'{key}="{value}"'
+    if quoted:
+        error = _launch_error(henv, "codex", clone_a, ("-c", bare))
+        assert error.code == f"grant_required:{scope}"
+    else:
+        _grant_clone(henv, clone_a, scope)
+    _assert_exit(_export(henv), 0)
+
+    override = f'"{key}"="{value}"' if quoted else bare
+    result = _run_shim(henv, "sheba-codex", clone_a, "-c", override)
+
+    argv = _assert_handoff(henv, codex_host, result)["argv"]
+    config = _codex_config(argv)
+    if quoted:
+        assert override in _option_values(argv, "-c", "--config")
+        assert key not in config
+    else:
+        assert config[key] == value
 
 
 @pytest.mark.parametrize(
@@ -2409,9 +2546,14 @@ visibility = "{winner}"
         pytest.param(("-m", "first", "--model", "second", "--no-daemon"), id="mixed-aliases"),
         pytest.param(("-m", "same", "-m", "same", "--no-daemon"), id="identical-values"),
         pytest.param(("--model=first", "-m", "second"), id="attached-value"),
+        pytest.param(("-C", ".", "--cd", "."), id="directory-short-first"),
+        pytest.param(("--cd=.", "-C", "."), id="directory-long-first"),
+        pytest.param(("-p", "demo", "--profile=demo"), id="profile-short-first"),
+        pytest.param(("--profile", "demo", "-p", "demo"), id="profile-long-first"),
+        pytest.param(("--no-daemon=true",), id="boolean-value"),
     ],
 )
-def test_codex_rejects_repeated_model_flags_before_projection(
+def test_codex_rejects_invalid_option_counts_and_arity_before_projection(
     isolated_cli: HermeticEnv, clone_a: Path, codex_host: FakeHost, args: tuple[str, ...]
 ) -> None:
     henv = isolated_cli
@@ -2424,6 +2566,28 @@ def test_codex_rejects_repeated_model_flags_before_projection(
     project.assert_not_called()
     assert error.code == "invalid_arguments"
     assert error.message.encode() in result.stderr
+
+
+def test_codex_accepts_repeatable_config_and_option_like_prompt(
+    isolated_cli: HermeticEnv, clone_a: Path, codex_host: FakeHost
+) -> None:
+    henv = isolated_cli
+    _assert_exit(_export(henv), 0)
+    result = _run_shim(
+        henv,
+        "sheba-codex",
+        clone_a,
+        "-c",
+        'model="baseline-model"',
+        "-c",
+        'model="fixture-model"',
+        "--",
+        "--no-daemon=true",
+    )
+
+    argv = _assert_handoff(henv, codex_host, result)["argv"]
+    assert argv[-2:] == ["--", "--no-daemon=true"]
+    assert _codex_config(argv[:-2])["model"] == "fixture-model"
 
 
 @pytest.mark.parametrize(

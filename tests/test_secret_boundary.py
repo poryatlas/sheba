@@ -512,30 +512,63 @@ def test_check_redacts_token_shaped_native_labels(
     _assert_no_echo(result, provider, model)
 
 
+_URL_ENV_KEY_SEGMENT = "a1b2c3d4" * 5
+_URL_ENV_KEY = f"https://example.invalid/{_URL_ENV_KEY_SEGMENT}"
+
+
 @pytest.mark.parametrize("command", ["check", "doctor"])
+@pytest.mark.parametrize("json_output", [True, False], ids=["json", "text"])
+@pytest.mark.parametrize(
+    ("env_var", "present"),
+    [
+        pytest.param("_".join(("SK", "SYNTHETIC", "NATIVE", "FIXTURE")), False, id="token-prefix"),
+        pytest.param(_URL_ENV_KEY, False, id="url-unset"),
+        pytest.param(_URL_ENV_KEY, True, id="url-present"),
+    ],
+)
 def test_diagnostics_redact_codex_native_env_key_without_opening_credentials(
-    audit_cli: AuditCLI, boundary_env: HermeticEnv, repo: Path, command: str
+    audit_cli: AuditCLI,
+    boundary_env: HermeticEnv,
+    repo: Path,
+    command: str,
+    json_output: bool,
+    env_var: str,
+    present: bool,
 ) -> None:
     henv = boundary_env
-    env_var = "_".join(("SK", "SYNTHETIC", "NATIVE", "FIXTURE"))
-    (henv.codex_home / "config.toml").write_text(
+    env_value = "synthetic-ok"
+    if present:
+        henv.env[env_var] = env_value
+    native = henv.codex_home / "config.toml"
+    native.write_text(
         'model_provider = "custom"\n[model_providers.custom]\nname = "Custom"\n'
         f'base_url = "https://api.example.invalid"\nenv_key = "{env_var}"\n',
         encoding="utf-8",
     )
+    make_fake_host_binary(henv.root / "tools", "codex", version_text=_HOST_VERSIONS["codex"])
     before = _snapshot(henv)
 
-    result = audit_cli(command, "--host", "codex", "--json", cwd=repo)
+    output_args = ("--json",) if json_output else ()
+    result = audit_cli(command, "--host", "codex", *output_args, cwd=repo)
 
     assert result.returncode == 0, result.stderr
-    report = json.loads(result.stdout)
-    assert report["readiness"]["env_vars"] == [{"name": "<redacted>", "present": False}]
-    assert "missing_env_var:<redacted>" in report["blockers"]
-    _assert_no_echo(result, env_var)
+    blocker = "missing_env_var:<redacted>"
+    if json_output:
+        report = json.loads(result.stdout)
+        assert report["readiness"]["env_vars"] == [{"name": "<redacted>", "present": present}]
+        assert report["blockers"] == ([] if present else [blocker])
+    else:
+        lines = result.stdout.splitlines()
+        status = "present" if present else "missing"
+        assert f"Environment variable <redacted> is {status}." in lines
+        assert (f"Blocker {blocker}" in lines) is (not present)
+    _assert_no_echo(result, env_var, _URL_ENV_KEY_SEGMENT, env_value)
     _assert_no_write_opens(result)
     _assert_snapshot_preserved(henv, before)
+    assert str(native) in {event.resolved_path for event in result.audit_events}
     if not result.strace_available:
         pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
+    assert str(native) in result.strace_opens
 
 
 @pytest.mark.parametrize("present", [False, True], ids=["unset", "present"])
@@ -562,6 +595,67 @@ def test_check_pi_native_env_key_keeps_auth_json_closed(
     assert report["declared"] is None
     assert report["readiness"]["env_vars"] == [{"name": env_var, "present": present}]
     assert report["blockers"] == ([] if present else [f"missing_env_var:{env_var}"])
+    _assert_no_echo(result, "synthetic-pi-key")
+    _assert_no_write_opens(result)
+    _assert_snapshot_preserved(henv, before)
+    assert all(Path(path).name != "auth.json" for path in result.audit_opens + result.strace_opens)
+    expected_reads = {str(settings), str(registry)}
+    assert expected_reads <= {event.resolved_path for event in result.audit_events}
+    if not result.strace_available:
+        pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
+    assert expected_reads <= set(result.strace_opens)
+
+
+@pytest.mark.parametrize("command", ["check", "doctor"])
+@pytest.mark.parametrize(
+    ("provider", "settings_content"),
+    [
+        pytest.param("openai", "", id="empty-settings"),
+        pytest.param("custom", "", id="sole-custom-provider"),
+        pytest.param(
+            "custom",
+            '{"defaultProvider":"anthropic","defaultModel":"retired-model"}',
+            id="unusable-saved-default",
+        ),
+    ],
+)
+def test_pi_diagnostics_keep_auth_json_closed_during_native_fallback(
+    audit_cli: AuditCLI,
+    boundary_env: HermeticEnv,
+    repo: Path,
+    command: str,
+    provider: str,
+    settings_content: str,
+) -> None:
+    henv = boundary_env
+    settings = henv.pi_agent_dir / "settings.json"
+    settings.write_text(settings_content, encoding="utf-8")
+    route: dict[str, object] = {
+        "apiKey": "$AUDIT_KEY",
+        "headers": {"X-Audit": "$AUDIT_HEADER"},
+    }
+    if provider == "custom":
+        route.update(
+            api="openai-completions",
+            baseUrl=f"{_BOUNDARY_ORIGIN}/v1",
+            models=[{"id": "fixture-model"}],
+        )
+    registry = henv.pi_agent_dir / "models.json"
+    registry.write_text(json.dumps({"providers": {provider: route}}), encoding="utf-8")
+    henv.env["AUDIT_KEY"] = "synthetic-pi-key"
+    _install_pinned_pi(henv)
+    before = _snapshot(henv)
+
+    result = audit_cli(command, "--host", "pi", "--json", cwd=repo)
+
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["declared"] is None
+    assert report["readiness"]["env_vars"] == [
+        {"name": "AUDIT_KEY", "present": True},
+        {"name": "AUDIT_HEADER", "present": False},
+    ]
+    assert report["blockers"] == ["missing_env_var:AUDIT_HEADER"]
     _assert_no_echo(result, "synthetic-pi-key")
     _assert_no_write_opens(result)
     _assert_snapshot_preserved(henv, before)

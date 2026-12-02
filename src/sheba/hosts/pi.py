@@ -43,7 +43,9 @@ from sheba.hosts.base import (
 from sheba.jsonedit import parse_json_object
 from sheba.policy import authorize_native_defaults
 from sheba.safeio import (
+    JS_TRIM_CHARS,
     _directory_fd,
+    is_host_env_value_usable,
     is_protected_segment,
     redact_secret_label,
     reject_protected_path,
@@ -227,10 +229,6 @@ _TRUST_REQUIRING_PROJECT_RESOURCES = (
 _MODELS_STORE = "models-store.json"
 _PI_JSON_COMMENT_RE = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*')
 _PI_JSON_TRAILING_COMMA_RE = re.compile(r'"(?:\\.|[^"\\])*"|,(\s*[}\]])')
-_JS_TRIM_CHARS = (
-    "\t\n\x0b\x0c\r \xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006"
-    "\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
-)
 _AZURE_RESPONSES_API = "azure-openai-responses"
 _AZURE_HOST_SUFFIXES = (".openai.azure.com", ".cognitiveservices.azure.com", ".ai.azure.com")
 _AZURE_DEFAULT_PATHS = frozenset({"", "/", "/openai", "/openai/v1/responses"})
@@ -656,7 +654,7 @@ def _guaranteed_pi_auth_providers(
     agent_models_registry: _ModelRegistry, env: Mapping[str, str]
 ) -> frozenset[str]:
     def has_env(name: str) -> bool:
-        return bool(_js_trim(env.get(name, "")))
+        return is_host_env_value_usable(HostId.PI, env.get(name))
 
     def has_auth(provider_id: str) -> bool:
         route = agent_models_registry.get(provider_id, {})
@@ -667,7 +665,7 @@ def _guaranteed_pi_auth_providers(
             if not isinstance(key, str) or not _js_trim(key):
                 return False
             # Pi's startup auth context requires nonblank values for key templates.
-            return all(_js_trim(env.get(name, "")) for name in _pi_config_value_env_names(key))
+            return all(map(has_env, _pi_config_value_env_names(key)))
         auth_id = "radius" if _uses_radius_catalog(provider_id, route) else provider_id
         return any(
             all(map(has_env, group)) for group in PI_PROVIDER_ENV_AUTH_GROUPS.get(auth_id, ())
@@ -977,7 +975,7 @@ def _fuzzy_floor_matches(
 
 
 def _js_trim(value: str) -> str:
-    return value.strip(_JS_TRIM_CHARS)
+    return value.strip(JS_TRIM_CHARS)
 
 
 def _exact_models(models: Sequence[_CatalogModel], pattern: str) -> list[_CatalogModel]:
@@ -1671,9 +1669,28 @@ def _native_model_catalogs(cwd: str, agent_dir: str) -> tuple[_NativeModelCatalo
             raise ConflictOrDeniedError(
                 "native Pi models-store.json could not be verified", code="native_default_denied"
             ) from None
+        # JavaScript enumerates array-index keys in numeric order before other keys.
+        non_index = 2**32 - 1
+        registry_order = sorted(
+            agent,
+            key=lambda provider_id: (
+                min(int(provider_id), non_index)
+                if re.fullmatch(r"0|[1-9][0-9]{0,9}", provider_id)
+                else non_index
+            ),
+        )
+        # Pi registers configured Radius aliases with its built-in providers.
+        radius_providers = _radius_catalog_providers(agent)
+        provider_order = dict.fromkeys(
+            (
+                *sorted(bundled_provider_ids() | {"radius"}),
+                *(provider_id for provider_id in registry_order if provider_id in radius_providers),
+                *registry_order,
+            )
+        )
         agent_catalog = {
             provider_id: _compose_offline_models(provider_id, agent.get(provider_id), overlay)
-            for provider_id in dict.fromkeys((*sorted(bundled_provider_ids() | {"radius"}), *agent))
+            for provider_id in provider_order
         }
         project_models = {
             provider_id: _compose_route_models(
@@ -1687,11 +1704,7 @@ def _native_model_catalogs(cwd: str, agent_dir: str) -> tuple[_NativeModelCatalo
         ) from None
 
     # Pi loads the agent registry. A project override cannot mask what the agent can select.
-    catalogs = (
-        _NativeModelCatalog(
-            agent, agent_catalog, _radius_catalog_providers(agent) - stored_providers
-        ),
-    )
+    catalogs = (_NativeModelCatalog(agent, agent_catalog, radius_providers - stored_providers),)
     if project_models:
         merged = agent | {
             provider_id: agent.get(provider_id, {}) | route
@@ -2577,11 +2590,13 @@ def _native_readiness_selections(
     *,
     has_active_extensions: bool,
 ) -> Iterator[tuple[str, str]]:
-    available_auth = _guaranteed_pi_auth_providers(catalog.routes, env) - (
+    configured_auth = _guaranteed_pi_auth_providers(catalog.routes, env)
+    available_auth = configured_auth - (
         _CREDENTIAL_FILTERED_PROVIDERS | catalog.unknown_radius_providers
     )
     models = [model for entries in catalog.models.values() for model in entries]
     verified_english = _is_verified_english_locale(env)
+    fallback_reachable = False
     for settings in candidates:
         guaranteed_scope = False
         for pattern in _scoped_patterns(settings, groups):
@@ -2594,18 +2609,42 @@ def _native_readiness_selections(
             )
             guaranteed_scope |= guaranteed
             yield from ((model.provider, model.id) for model in matches)
-        if not guaranteed_scope or has_active_extensions:
-            provider_id, model_id = _native_default_selectors(settings)
-            if (
-                provider_id is not None
-                and model_id is not None
-                and (
-                    has_active_extensions
-                    or provider_id in catalog.unknown_radius_providers
-                    or any(model.id == model_id for model in catalog.models.get(provider_id, ()))
-                )
-            ):
-                yield provider_id, model_id
+        if guaranteed_scope and not has_active_extensions:
+            continue
+        provider_id, model_id = _native_default_selectors(settings)
+        if (
+            provider_id is not None
+            and model_id is not None
+            and (
+                has_active_extensions
+                or provider_id in catalog.unknown_radius_providers
+                or any(model.id == model_id for model in catalog.models.get(provider_id, ()))
+            )
+        ):
+            yield provider_id, model_id
+        fallback_reachable |= not _usable_saved_default(
+            catalog.models, configured_auth, provider_id, model_id
+        )
+
+    if not fallback_reachable:
+        return
+    # Readiness only reports fallback models with auth evidenced by non-secret inputs.
+    # Pi tries predefined defaults before the first available model in catalog order.
+    for provider_id, model_id in _DEFAULT_MODEL_PER_PROVIDER.items():
+        if not _usable_saved_default(catalog.models, configured_auth, provider_id, model_id):
+            continue
+        yield provider_id, model_id
+        # Stored OAuth can filter Copilot's advertised models.
+        if provider_id not in _CREDENTIAL_FILTERED_PROVIDERS:
+            return
+    for provider_id, entries in catalog.models.items():
+        if provider_id not in configured_auth or not entries:
+            continue
+        if provider_id in _CREDENTIAL_FILTERED_PROVIDERS:
+            yield from ((model.provider, model.id) for model in entries)
+            continue
+        yield provider_id, entries[0].id
+        return
 
 
 def _restorable_session_selectors(

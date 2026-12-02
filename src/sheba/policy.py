@@ -28,6 +28,7 @@ from sheba.safeio import (
     acquire_state_lock,
     contains_secret_component,
     ensure_private_dir,
+    is_host_env_value_usable,
     redact_secret_component,
     reject_path_interpolation,
     reject_secret_persisted_paths,
@@ -398,7 +399,9 @@ def resolve_effective(
     if denial is None and enforce_required_env_vars and provider is not None:
         env_var = provider.env_var
         if provider.auth_kind == "api-key" and (
-            not env_var or env_var in scrubbed or not env.get(env_var)
+            not env_var
+            or env_var in scrubbed
+            or not is_host_env_value_usable(merged.host, env.get(env_var))
         ):
             raise MissingBindingError(
                 "required provider environment variable is missing or unauthorized",

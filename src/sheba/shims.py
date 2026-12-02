@@ -22,6 +22,7 @@ from sheba.safeio import (
     atomic_write_bytes,
     ensure_private_dir,
     has_secret_path_component,
+    is_host_env_value_usable,
     open_publish_dir,
     reject_protected_path,
     reject_secret_persisted_paths,
@@ -485,7 +486,10 @@ def launch_host(
         if (
             provider is not None
             and provider.auth_kind == "api-key"
-            and (not provider.env_var or not final_env.get(provider.env_var))
+            and (
+                not provider.env_var
+                or not is_host_env_value_usable(adapter.host_id, final_env.get(provider.env_var))
+            )
         ):
             raise MissingBindingError(
                 "required provider environment variable is missing after sanitization",

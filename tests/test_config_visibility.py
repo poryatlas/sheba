@@ -2489,6 +2489,30 @@ def test_codex_diagnostics_verify_native_provider_ids(
             False,
             id="invalid-known-nested-field",
         ),
+        pytest.param(
+            "custom",
+            'name = "Custom"\ncapabilities.remote_compaction = { v2 = {} }\n',
+            True,
+            id="remote-compaction-v2-table",
+        ),
+        pytest.param(
+            "custom",
+            'name = "Custom"\ncapabilities.remote_compaction = { unsupported = {} }\n',
+            True,
+            id="remote-compaction-unsupported-table",
+        ),
+        pytest.param(
+            "custom",
+            'name = "Custom"\ncapabilities.remote_compaction = "v2"\n',
+            True,
+            id="remote-compaction-v2-string",
+        ),
+        pytest.param(
+            "custom",
+            'name = "Custom"\ncapabilities.remote_compaction = { bogus = {} }\n',
+            False,
+            id="remote-compaction-unknown-table",
+        ),
     ],
 )
 def test_codex_diagnostics_verify_native_provider_definitions(
@@ -2502,7 +2526,7 @@ def test_codex_diagnostics_verify_native_provider_definitions(
         f'model_provider = "{active_provider}"\n'
         f'[model_providers.{provider}]\nbase_url = "{endpoint}"\n{options}',
     )
-    make_fake_host_binary(henv.root / "bin", "codex")
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
 
     for command in ("check", "doctor"):
         result = _diagnose(henv, repo, command, "--host", "codex")
@@ -2576,10 +2600,21 @@ base_url = "https://api.openai.com/v1"
         pytest.param("approval_policy = 42\n", False, id="invalid-approval-policy"),
         pytest.param("model_reasoning_effort = 42\n", False, id="invalid-reasoning-effort"),
         pytest.param('sandbox_mode = "invalid"\n', False, id="invalid-sandbox-mode"),
+        pytest.param('[history]\npersistence = "sometimes"\n', False, id="invalid-history"),
+        pytest.param("model_catalog_json = 3\n", False, id="invalid-model-catalog"),
+        pytest.param(
+            '[sandbox_workspace_write]\nnetwork_access = "yes"\n',
+            False,
+            id="invalid-network-access",
+        ),
+        pytest.param("[agents]\nmax_threads = 0\n", False, id="invalid-max-threads"),
         pytest.param(
             'approval_policy = "never"\n'
             'model_reasoning_effort = "medium"\n'
-            'sandbox_mode = "read-only"\n',
+            'sandbox_mode = "workspace-write"\n'
+            '[history]\npersistence = "save-all"\n'
+            "[sandbox_workspace_write]\nnetwork_access = false\n"
+            "[agents]\nmax_threads = 1\n",
             True,
             id="valid-settings",
         ),
@@ -2589,6 +2624,10 @@ def test_codex_diagnostics_validate_native_startup_settings(
     hermetic_env: HermeticEnv, repo: Path, settings: str, valid: bool
 ) -> None:
     henv = hermetic_env
+    if valid:
+        catalog = henv.codex_home / "fixture-catalog.json"
+        _write_private_text(catalog, '{"models":[]}\n')
+        settings = f"model_catalog_json = {json.dumps(str(catalog))}\n" + settings
     _write_private_text(henv.codex_home / "config.toml", 'model = "gpt-5.4"\n' + settings)
     make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
 
@@ -3529,6 +3568,92 @@ def test_diagnostics_report_only_the_selected_pi_provider_env_key(
         _assert_no_echo(result, "INACTIVE_API_KEY", "synthetic-ok")
 
 
+@pytest.mark.parametrize(
+    ("provider", "settings"),
+    [
+        pytest.param("openai", "", id="empty-settings"),
+        pytest.param("custom", "", id="sole-custom-provider"),
+        pytest.param(
+            "custom",
+            '{"defaultProvider":"anthropic","defaultModel":"retired-model"}',
+            id="unusable-saved-default",
+        ),
+    ],
+)
+def test_pi_diagnostics_report_env_refs_for_native_fallback(
+    hermetic_env: HermeticEnv, repo: Path, provider: str, settings: str
+) -> None:
+    henv = hermetic_env
+    route: dict[str, object] = {
+        "apiKey": "$AUDIT_KEY",
+        "headers": {"X-Audit": "$AUDIT_HEADER"},
+    }
+    if provider == "custom":
+        route.update(
+            api="openai-completions",
+            baseUrl="https://api.example.invalid/v1",
+            models=[{"id": "fixture-model"}],
+        )
+    providers = {provider: route}
+    if provider == "openai":
+        providers["deepseek"] = route | {"headers": {"X-Audit": "$INACTIVE_HEADER"}}
+    _write_private_text(henv.pi_agent_dir / "settings.json", settings)
+    _write_private_text(henv.pi_agent_dir / "models.json", json.dumps({"providers": providers}))
+    henv.env["AUDIT_KEY"] = "synthetic-pi-key"
+    _install_pi_package(henv)
+
+    for command in ("check", "doctor"):
+        result = _diagnose(henv, repo, command, "--host", "pi")
+        report = _report(result)
+        assert report["declared"] is None
+        assert report["readiness"]["env_vars"] == [
+            {"name": "AUDIT_KEY", "present": True},
+            {"name": "AUDIT_HEADER", "present": False},
+        ]
+        assert report["blockers"] == ["missing_env_var:AUDIT_HEADER"]
+        _assert_no_echo(result, "synthetic-pi-key", "INACTIVE_HEADER")
+
+
+@pytest.mark.parametrize(
+    ("host", "value", "present"),
+    [
+        pytest.param("pi", "\ufeff", False, id="pi-bom"),
+        pytest.param("pi", "\u0085", True, id="pi-nel"),
+        pytest.param("pi", "   ", False, id="pi-blank"),
+        pytest.param("pi", "synthetic-ok", True, id="pi-present"),
+        pytest.param("codex", "\u0085", False, id="codex-nel"),
+        pytest.param("codex", "\ufeff", True, id="codex-bom"),
+    ],
+)
+def test_diagnostics_report_env_presence_with_native_whitespace_rules(
+    hermetic_env: HermeticEnv, repo: Path, host: str, value: str, present: bool
+) -> None:
+    henv = hermetic_env
+    henv.env["OPENAI_API_KEY"] = value
+    if host == "pi":
+        _write_private_text(
+            henv.pi_agent_dir / "settings.json",
+            '{"defaultProvider":"openai","defaultModel":"gpt-4"}',
+        )
+        _write_private_text(
+            henv.pi_agent_dir / "models.json",
+            '{"providers":{"openai":{"apiKey":"$OPENAI_API_KEY"}}}',
+        )
+        _install_pi_package(henv)
+    else:
+        _write_private_text(
+            henv.codex_home / "config.toml",
+            'model_provider = "custom"\n[model_providers.custom]\nname = "Custom"\n'
+            'base_url = "https://api.example.invalid/v1"\nenv_key = "OPENAI_API_KEY"\n',
+        )
+        make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+
+    for command in ("check", "doctor"):
+        report = _report(_diagnose(henv, repo, command, "--host", host))
+        assert report["readiness"]["env_vars"] == [{"name": "OPENAI_API_KEY", "present": present}]
+        assert report["blockers"] == ([] if present else ["missing_env_var:OPENAI_API_KEY"])
+
+
 @pytest.mark.parametrize("host", ["pi", "codex"])
 @pytest.mark.parametrize("private_binding", ["provider", "model"])
 def test_diagnostics_report_ungranted_native_defaults_until_clone_is_granted(
@@ -3673,6 +3798,41 @@ visibility = "public"
         assert report["readiness"]["env_vars"] == [{"name": env_var, "present": present}]
         assert report["blockers"] == ([] if present else [f"missing_env_var:{env_var}"])
         _assert_no_echo(result, "synthetic-ok")
+
+
+@pytest.mark.parametrize("present", [False, True], ids=["unset", "present"])
+def test_codex_diagnostics_redact_url_native_env_key(
+    hermetic_env: HermeticEnv, repo: Path, present: bool
+) -> None:
+    henv = hermetic_env
+    hex_segment = "a1b2c3d4" * 5
+    env_key = f"https://example.invalid/{hex_segment}"
+    env_value = "synthetic-ok"
+    if present:
+        henv.env[env_key] = env_value
+    _write_private_text(
+        henv.codex_home / "config.toml",
+        'model_provider = "custom"\n[model_providers.custom]\nname = "Custom"\n'
+        f'base_url = "https://api.example.invalid/v1"\nenv_key = "{env_key}"\n',
+    )
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+
+    for command in ("check", "doctor"):
+        args = (command, "--host", "codex")
+        result = _diagnose(henv, repo, *args)
+        _assert_no_echo(result, env_key, hex_segment, env_value)
+        report = _report(result)
+        assert report["readiness"]["env_vars"] == [{"name": "<redacted>", "present": present}]
+        blocker = "missing_env_var:<redacted>"
+        assert report["blockers"] == ([] if present else [blocker])
+
+        text = run_sheba_subprocess(list(args), henv.env, cwd=repo)
+        assert text.returncode == 0, text.stderr
+        _assert_no_echo(text, env_key, hex_segment, env_value)
+        status = "present" if present else "missing"
+        lines = text.stdout.splitlines()
+        assert f"Environment variable <redacted> is {status}." in lines
+        assert (f"Blocker {blocker}" in lines) is (not present)
 
 
 @pytest.mark.parametrize("env_key", ["", "   "], ids=["empty", "blank"])
@@ -4514,10 +4674,12 @@ instance_id = "public"
     ("profile_settings", "valid"),
     [
         pytest.param("model = [\n", False, id="malformed-profile"),
+        pytest.param('[history]\npersistence = "sometimes"\n', False, id="invalid-history"),
         pytest.param(
             'approval_policy = "never"\n'
             'model_reasoning_effort = "medium"\n'
-            'sandbox_mode = "read-only"\n',
+            'sandbox_mode = "read-only"\n'
+            '[history]\npersistence = "save-all"\n',
             True,
             id="valid-profile-overrides-invalid-base",
         ),
@@ -4541,7 +4703,7 @@ def test_diagnostics_verify_active_codex_profile_with_an_explicit_model(
         # Pinned Codex loads the active profile before validating these settings.
         base_config = (
             'approval_policy = 42\nmodel_reasoning_effort = 42\nsandbox_mode = "invalid"\n'
-            + base_config
+            '[history]\npersistence = "sometimes"\n' + base_config
         )
     _write_private_text(henv.codex_home / "config.toml", base_config)
     _write_private_text(henv.codex_home / "active.config.toml", profile_settings)
@@ -4553,6 +4715,56 @@ def test_diagnostics_verify_active_codex_profile_with_an_explicit_model(
     assert report["declared"]["provider"] == "public_default"
     assert report["on_disk"]["config_observe_status"] == "passed"
     assert report["blockers"] == ([] if valid else ["native_config_unverified"])
+
+
+@pytest.mark.parametrize(
+    ("legacy_profile", "has_v2", "expected_blockers"),
+    [
+        pytest.param("demo", True, {"native_config_unverified"}, id="collision"),
+        pytest.param(
+            "demo", False, {"native_config_unverified", "native_default_denied"}, id="legacy-only"
+        ),
+        pytest.param("unrelated", True, set(), id="unrelated-legacy-table"),
+    ],
+)
+def test_codex_diagnostics_verify_legacy_tables_for_selected_profile(
+    hermetic_env: HermeticEnv,
+    repo: Path,
+    public_catalog: None,
+    legacy_profile: str,
+    has_v2: bool,
+    expected_blockers: set[str],
+) -> None:
+    henv = hermetic_env
+    _append_toml(
+        henv.sheba_global_dir / "config.toml",
+        '\n[models.public-fast.native.codex]\nnative_profile = "demo"\n',
+    )
+    if has_v2:
+        _write_private_text(henv.codex_home / "demo.config.toml", 'approval_policy = "never"\n')
+        legacy_selection = 'model = "gpt-5.4"\n'
+    else:
+        henv.write_host_toml(
+            _CONFIG_V1
+            + _CORP_PROVIDER
+            + 'visibility = "granted-projects"\n'
+            + _CORP_MODEL
+            + 'visibility = "granted-projects"\n'
+        )
+        legacy_selection = 'model_provider = "corp"\nmodel = "corp-fast"\n'
+    _write_private_text(
+        henv.codex_home / "config.toml",
+        '[model_providers.public_default]\nname = "Public default"\n'
+        f"[profiles.{legacy_profile}]\n{legacy_selection}",
+    )
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+
+    for command in ("check", "doctor"):
+        report = _report(
+            _diagnose(henv, repo, command, "--host", "codex", "--model", "public-fast")
+        )
+        assert report["on_disk"]["config_observe_status"] == "passed"
+        assert set(report["blockers"]) == expected_blockers
 
 
 @pytest.mark.parametrize("profile_source", ["legacy-table", "profile-file"])

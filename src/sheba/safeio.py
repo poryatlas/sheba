@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
 
-from sheba.types import ExitCode, InvalidInputError, LockBusyError, PathError
+from sheba.types import ExitCode, HostId, InvalidInputError, LockBusyError, PathError
 
 _PRIVATE_DIR_MODE = 0o700
 _PRIVATE_FILE_MODE = 0o600
@@ -43,6 +43,15 @@ _SECRET_SUFFIX_PATTERN = re.compile(
     rf"(?<=[-_])(?:{_SECRET_TOKEN_PATTERN}|{_RAW_HEX_SECRET.pattern}\Z)", re.IGNORECASE
 )
 _PATH_COMPONENT = re.compile(rf"[^{re.escape(os.sep + '/')}]+")
+_SAFE_ENV_VAR_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
+JS_TRIM_CHARS = (
+    "\t\n\x0b\x0c\r \xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006"
+    "\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+)
+RUST_TRIM_CHARS = (
+    "\t\n\x0b\x0c\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006"
+    "\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
+)
 _PROTECTED_SEGMENTS = {
     "auth.json",
     "sessions",
@@ -125,9 +134,17 @@ def contains_secret_pattern(value: str) -> bool:
     return bool(_SECRET_PATTERN.search(value) or _RAW_HEX_SECRET.fullmatch(value))
 
 
-def contains_secret_component(value: str) -> bool:
-    """Identify credentials in a component, including after hyphen or underscore prefixes."""
+def _contains_secret_segment(value: str) -> bool:
     return contains_secret_pattern(value) or bool(_SECRET_SUFFIX_PATTERN.search(value))
+
+
+def contains_secret_component(value: str) -> bool:
+    """Identify credentials in a component, including path/URL segments or after -/_ prefixes."""
+    if _contains_secret_segment(value):
+        return True
+    if "/" in value or os.sep in value:
+        return any(_contains_secret_segment(match[0]) for match in _PATH_COMPONENT.finditer(value))
+    return False
 
 
 def redact_secret_component(value: str) -> str:
@@ -135,9 +152,27 @@ def redact_secret_component(value: str) -> str:
     return "<redacted>" if contains_secret_component(value) else value
 
 
+def redact_env_var_name(value: str) -> str:
+    """Return a safe display label for an environment variable name."""
+    if not _SAFE_ENV_VAR_NAME.fullmatch(value) or contains_secret_component(value):
+        return "<redacted>"
+    return value
+
+
+def is_host_env_value_usable(host: HostId | None, value: str | None) -> bool:
+    """Check whether a host treats an environment variable value as non-empty."""
+    if not value:
+        return False
+    if host is HostId.PI:
+        return bool(value.strip(JS_TRIM_CHARS))
+    return bool(value.strip(RUST_TRIM_CHARS))
+
+
 def redact_secret_path(path: str) -> str:
     """Redact credential-shaped components while preserving path separators."""
-    return _PATH_COMPONENT.sub(lambda match: redact_secret_component(match[0]), path)
+    return _PATH_COMPONENT.sub(
+        lambda match: "<redacted>" if _contains_secret_segment(match[0]) else match[0], path
+    )
 
 
 def has_secret_path_component(path: str | Path) -> bool:

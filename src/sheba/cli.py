@@ -346,7 +346,13 @@ def _check(args) -> dict:
     from sheba.git_identity import resolve_worktree_details
     from sheba.hosts import get_adapter
     from sheba.policy import resolve_effective
-    from sheba.safeio import redact_secret_component, redact_secret_path, resolve_state_dir
+    from sheba.safeio import (
+        is_host_env_value_usable,
+        redact_env_var_name,
+        redact_secret_component,
+        redact_secret_path,
+        resolve_state_dir,
+    )
     from sheba.shim_state import inspect_shim_status_readonly, redact_shim_name
     from sheba.state import BaselineEvaluation, evaluate_baseline_readonly, load_ledger_readonly
 
@@ -467,27 +473,24 @@ def _check(args) -> dict:
     def _env_present(name: str) -> bool:
         if not name or name in resolution.env_vars_to_scrub:
             return False
-        raw = env.get(name)
-        return bool(raw and raw.strip())
+        return is_host_env_value_usable(host, env.get(name))
 
     env_vars: dict[str, bool] = {}
     for route in effective_providers.values():
         env_var = route.env_var
         present = _env_present(env_var) if env_var else False
         if env_var:
-            display_name = redact_secret_component(env_var)
+            display_name = redact_env_var_name(env_var)
             env_vars[display_name] = env_vars.get(display_name, True) and present
         if route.auth_kind == "api-key" and (not env_var or not present):
             blockers.append(
-                f"missing_env_var:{redact_secret_component(env_var)}"
-                if env_var
-                else "missing_env_var"
+                f"missing_env_var:{redact_env_var_name(env_var)}" if env_var else "missing_env_var"
             )
     for env_var, required in native_env_vars:
         if not env_var:
             continue
         present = _env_present(env_var)
-        display_name = redact_secret_component(env_var)
+        display_name = redact_env_var_name(env_var)
         env_vars[display_name] = env_vars.get(display_name, True) and present
         if required and not present:
             blockers.append(f"missing_env_var:{display_name}")
@@ -562,7 +565,7 @@ def _check(args) -> dict:
             },
             "provider_url_missing": provider_url_missing,
             "env_vars": [
-                {"name": redact_secret_component(name), "present": present}
+                {"name": redact_env_var_name(name), "present": present}
                 for name, present in env_vars.items()
             ],
             "native_oauth": "unverified",
