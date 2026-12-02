@@ -463,14 +463,21 @@ def _check(args) -> dict:
     )
     if provider_url_missing:
         blockers.append("missing_provider_url")
-    env_vars = {}
+
+    def _env_present(name: str) -> bool:
+        if not name or name in resolution.env_vars_to_scrub:
+            return False
+        raw = env.get(name)
+        return bool(raw and raw.strip())
+
+    env_vars: dict[str, bool] = {}
     for route in effective_providers.values():
         env_var = route.env_var
+        present = _env_present(env_var) if env_var else False
         if env_var:
-            env_vars[env_var] = (
-                bool(env.get(env_var)) and env_var not in resolution.env_vars_to_scrub
-            )
-        if route.auth_kind == "api-key" and (not env_var or not env_vars[env_var]):
+            display_name = redact_secret_component(env_var)
+            env_vars[display_name] = env_vars.get(display_name, True) and present
+        if route.auth_kind == "api-key" and (not env_var or not present):
             blockers.append(
                 f"missing_env_var:{redact_secret_component(env_var)}"
                 if env_var
@@ -479,9 +486,9 @@ def _check(args) -> dict:
     for env_var, required in native_env_vars:
         if not env_var:
             continue
-        present = bool(env.get(env_var)) and env_var not in resolution.env_vars_to_scrub
+        present = _env_present(env_var)
         display_name = redact_secret_component(env_var)
-        env_vars.setdefault(display_name, present)
+        env_vars[display_name] = env_vars.get(display_name, True) and present
         if required and not present:
             blockers.append(f"missing_env_var:{display_name}")
 

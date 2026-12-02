@@ -13,6 +13,7 @@ import sys
 import tomllib
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
+from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
 
@@ -60,13 +61,23 @@ _TOML_COMMENT_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _TOML_DATE = r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
 _TOML_HOUR_MINUTE = r"[0-9]{2}:[0-9]{2}"
 _TOML_HEX_ESCAPE = re.compile(r"\\x([0-9A-Fa-f]{2})")
+_TOML_FLOAT_MARKER = re.compile(r"0e\+[0-9]+")
+_TOML_I64_ERROR = "native TOML integer is outside the signed 64-bit range"
 _TOML_TOKEN = re.compile(
     r"""(?P<quote>"{3}|'{3}|["'])"""
     rf"|(?P<trivia>(?:[ \t]+|\r?\n|{_TOML_COMMENT.pattern})+)"
-    rf"|(?P<minute>(?:{_TOML_DATE}[Tt ])?{_TOML_HOUR_MINUTE})"
-    rf"(?P<offset>[Zz]|[+-]{_TOML_HOUR_MINUTE})?(?=$|[ \t\r\n#,}}\]])"
+    rf"|(?P<temporal>(?:{_TOML_DATE}[Tt ])?(?P<minute>{_TOML_HOUR_MINUTE})"
+    rf"(?::(?P<second>[0-9]{{2}})(?:\.[0-9]+)?)?"
+    rf"(?:[Zz]|[+-]{_TOML_HOUR_MINUTE})?|{_TOML_DATE})(?=$|[ \t\r\n#,}}\]])"
     r"""|[^ \t\r\n#"'{}\[\],=]+|."""
 )
+
+
+@dataclass(frozen=True, slots=True)
+class _NativeTomlTemporal:
+    """A TOML date or time outside the range of Python's datetime types."""
+
+    literal: str
 
 
 def resolve_state_dir(env: dict[str, str]) -> Path:
@@ -512,15 +523,35 @@ def parse_native_toml(text: str) -> dict[str, object]:
     """Read native TOML, including syntax used by Codex 0.172.0."""
     text = text.removeprefix("\ufeff")
     try:
-        return tomllib.loads(text)
+        try:
+            document = tomllib.loads(text)
+        except tomllib.TOMLDecodeError:
+            document = _load_normalized_native_toml(text)
     except tomllib.TOMLDecodeError:
-        return tomllib.loads(_normalize_native_toml(text))
+        raise
+    except ValueError:
+        # The interpreter's decimal digit limit can fail before tomllib returns an int.
+        raise tomllib.TOMLDecodeError(_TOML_I64_ERROR) from None
+
+    pending: list[object] = [document]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+        elif type(value) is int and not -(2**63) <= value < 2**63:
+            raise tomllib.TOMLDecodeError(_TOML_I64_ERROR)
+    return document
 
 
-def _normalize_native_toml(text: str) -> str:
-    """Translate TOML 1.1 syntax for the TOML 1.0 parser."""
+def _load_normalized_native_toml(text: str) -> dict[str, object]:
+    """Translate native-only syntax for tomllib."""
     parts: list[str] = []
     containers: list[str] = []
+    temporals: dict[str, _NativeTomlTemporal] = {}
+    reserved_floats: set[str] | None = None
+    marker_index = 0
     inline_depth = 0
     previous = ""
     trailing_comma = None
@@ -536,17 +567,31 @@ def _normalize_native_toml(text: str) -> str:
             parts.append(token)
             continue
 
+        at_value = previous == "=" or (
+            previous in ("[", ",") and containers and containers[-1] == "array"
+        )
         if quote := match["quote"]:
             pos, token = _normalize_native_toml_string(text, match.start(), quote)
-        elif minute := match["minute"]:
-            token = f"{minute}:00{match['offset'] or ''}"
-        elif token in ("[", "{"):
-            containers.append(token)
-            if token == "{":
-                inline_depth += 1
-        elif token == "]" and containers and containers[-1] == "[":
+        elif match["temporal"] is not None and at_value:
+            value = _normalize_native_toml_temporal(match)
+            if isinstance(value, str):
+                token = value
+            else:
+                # An unused float token reaches parse_float only as a value, never a key or string.
+                if reserved_floats is None:
+                    reserved_floats = set(_TOML_FLOAT_MARKER.findall(text))
+                while (token := f"0e+{marker_index}") in reserved_floats:
+                    marker_index += 1
+                temporals[token] = value
+                marker_index += 1
+        elif token == "[":
+            containers.append("array" if at_value else "header")
+        elif token == "{":
+            containers.append("inline")
+            inline_depth += 1
+        elif token == "]" and containers and containers[-1] != "inline":
             containers.pop()
-        elif token == "}" and containers and containers[-1] == "{":
+        elif token == "}" and containers and containers[-1] == "inline":
             if previous == "," and trailing_comma is not None:
                 parts[trailing_comma] = ""
             containers.pop()
@@ -556,8 +601,35 @@ def _normalize_native_toml(text: str) -> str:
             trailing_comma = len(parts) if previous not in ("{", ",") else None
 
         parts.append(token)
-        previous = token
-    return "".join(parts)
+        previous = match[0]
+
+    normalized = "".join(parts)
+    if not temporals:
+        return tomllib.loads(normalized)
+
+    def parse_float(literal: str) -> float | _NativeTomlTemporal:
+        return temporals[literal] if literal in temporals else float(literal)
+
+    return tomllib.loads(normalized, parse_float=parse_float)
+
+
+def _normalize_native_toml_temporal(match: re.Match[str]) -> str | _NativeTomlTemporal:
+    literal = normalized = match[0]
+    second = match["second"]
+    if match["minute"] is not None and second is None:
+        end = match.end("minute") - match.start()
+        normalized = f"{normalized[:end]}:00{normalized[end:]}"
+    if second == "60":
+        start = match.start("second") - match.start()
+        normalized = f"{normalized[:start]}59{normalized[start + 2 :]}"
+    if literal.startswith("0000-"):
+        # Year 2000 has the same Gregorian month lengths as year 0000.
+        normalized = f"2000{normalized[4:]}"
+    if second == "60" or literal.startswith("0000-"):
+        # Validate every other part of the literal before preserving the original.
+        tomllib.loads(f"v = {normalized}")
+        return _NativeTomlTemporal(literal)
+    return normalized
 
 
 def _fold_native_toml_trivia(text: str, pos: int, trivia: str, previous: str) -> str:

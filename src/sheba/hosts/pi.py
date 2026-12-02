@@ -641,11 +641,22 @@ def _post_scrub_env(env: Mapping[str, str], resolution: EffectiveResolution) -> 
     return {name: value for name, value in env.items() if name not in resolution.env_vars_to_scrub}
 
 
+def _pi_config_value_env_names(value: str) -> Iterator[str]:
+    if value.startswith("!"):
+        return
+    for token in _CONFIG_VALUE_TOKEN.finditer(value):
+        braced, bare = token.groups()
+        if bare is not None:
+            yield bare
+        elif braced and _ENV_NAME.fullmatch(braced):
+            yield braced
+
+
 def _guaranteed_pi_auth_providers(
     agent_models_registry: _ModelRegistry, env: Mapping[str, str]
 ) -> frozenset[str]:
     def has_env(name: str) -> bool:
-        return bool(env.get(name))
+        return bool(_js_trim(env.get(name, "")))
 
     def has_auth(provider_id: str) -> bool:
         route = agent_models_registry.get(provider_id, {})
@@ -653,17 +664,10 @@ def _guaranteed_pi_auth_providers(
             # A configured key takes precedence over inherited provider auth. Headers
             # are only applied once Pi has an auth result.
             key = route["apiKey"]
-            if not isinstance(key, str) or not key:
+            if not isinstance(key, str) or not _js_trim(key):
                 return False
-            if key.startswith("!"):
-                # Pi counts command-backed keys as configured before any request runs.
-                return True
-            for token in _CONFIG_VALUE_TOKEN.finditer(key):
-                braced, bare = token.groups()
-                name = bare or (braced if braced and _ENV_NAME.fullmatch(braced) else None)
-                if name is not None and not has_env(name):
-                    return False
-            return True
+            # Pi's startup auth context requires nonblank values for key templates.
+            return all(_js_trim(env.get(name, "")) for name in _pi_config_value_env_names(key))
         auth_id = "radius" if _uses_radius_catalog(provider_id, route) else provider_id
         return any(
             all(map(has_env, group)) for group in PI_PROVIDER_ENV_AUTH_GROUPS.get(auth_id, ())
@@ -737,6 +741,22 @@ def _registry_text(entry: dict[str, object], key: str) -> str | None:
     return value
 
 
+def _pi_route_env_names(route: dict[str, object], model_id: str | None) -> Iterator[str]:
+    if isinstance(api_key := route.get("apiKey"), str):
+        yield from _pi_config_value_env_names(api_key)
+    if isinstance(headers := route.get("headers"), dict):
+        for value in headers.values():
+            yield from _pi_config_value_env_names(value)
+    if model_id is not None:
+        definition = next((model for model in _route_models(route) if model["id"] == model_id), {})
+        overrides = route.get("modelOverrides", {})
+        override = overrides.get(model_id, {}) if isinstance(overrides, dict) else {}
+        # Pi applies the model definition's header values over those in modelOverrides.
+        headers = override.get("headers", {}) | definition.get("headers", {})
+        for value in headers.values():
+            yield from _pi_config_value_env_names(value)
+
+
 def _read_models_store(
     root: str, registry: _ModelRegistry
 ) -> tuple[_ModelCatalog, frozenset[str], str | None]:
@@ -745,7 +765,8 @@ def _read_models_store(
     except FileNotFoundError:
         return {}, frozenset(), None
 
-    stored = _parse_json_object(raw.decode("utf-8"))
+    # Pi's FileModelsStore treats a zero-byte file as an empty store and uses JSON.parse.
+    stored = _parse_json_object(raw.decode("utf-8"), allow_duplicates=True) if raw else {}
     overlay = {}
     for provider_id, entry in stored.items():
         if not isinstance(entry, dict):
@@ -2548,6 +2569,45 @@ def _usable_saved_default(
     return any(model.id == model_id for model in catalog.get(provider_id, ()))
 
 
+def _native_readiness_selections(
+    candidates: Sequence[dict[str, object]],
+    catalog: _NativeModelCatalog,
+    env: Mapping[str, str],
+    groups: tuple[_ArgGroup, ...],
+    *,
+    has_active_extensions: bool,
+) -> Iterator[tuple[str, str]]:
+    available_auth = _guaranteed_pi_auth_providers(catalog.routes, env) - (
+        _CREDENTIAL_FILTERED_PROVIDERS | catalog.unknown_radius_providers
+    )
+    models = [model for entries in catalog.models.values() for model in entries]
+    verified_english = _is_verified_english_locale(env)
+    for settings in candidates:
+        guaranteed_scope = False
+        for pattern in _scoped_patterns(settings, groups):
+            matches, guaranteed = _scoped_pattern_matches(
+                pattern,
+                models,
+                available_auth,
+                glob=any(char in pattern for char in "*?["),
+                verified_english=verified_english,
+            )
+            guaranteed_scope |= guaranteed
+            yield from ((model.provider, model.id) for model in matches)
+        if not guaranteed_scope or has_active_extensions:
+            provider_id, model_id = _native_default_selectors(settings)
+            if (
+                provider_id is not None
+                and model_id is not None
+                and (
+                    has_active_extensions
+                    or provider_id in catalog.unknown_radius_providers
+                    or any(model.id == model_id for model in catalog.models.get(provider_id, ()))
+                )
+            ):
+                yield provider_id, model_id
+
+
 def _restorable_session_selectors(
     config: LoadedConfig,
     catalogs: tuple[_NativeModelCatalog, ...],
@@ -3956,6 +4016,7 @@ class PiAdapter(HostAdapter):
         post_scrub_env = _post_scrub_env(env, resolution)
         providers: dict[ProviderRoute, None] = {}
         blockers: dict[str, None] = {}
+        native_selections: dict[tuple[str, str | None], None] = {}
         catalogs = None
         has_active_extensions = False
         try:
@@ -4023,9 +4084,22 @@ class PiAdapter(HostAdapter):
                     check_route(
                         effective, inherited_model=model_ids is None, scoped_models=model_ids or ()
                     )
+                if model_id is None and catalogs[0].routes:
+                    native_selections.update(
+                        dict.fromkeys(
+                            _native_readiness_selections(
+                                candidates,
+                                catalogs[0],
+                                post_scrub_env,
+                                groups,
+                                has_active_extensions=has_active_extensions,
+                            )
+                        )
+                    )
         except (ShebaError, ValueError, RecursionError, OSError):
             blockers["native_config_unverified"] = None
 
+        native_env_names: dict[str, None] = {}
         if catalogs is not None:
             _authorize_explicit_cli_model(
                 loaded_config,
@@ -4036,9 +4110,47 @@ class PiAdapter(HostAdapter):
                 has_active_extensions=has_active_extensions,
                 blockers=blockers,
             )
+            # Pi loads the agent registry. Project models are considered for policy checks.
+            agent_catalog = catalogs[0]
+            allowed = resolution.authorization_verdict == "allowed"
+            if (
+                allowed
+                and (route := resolution.provider) is not None
+                and route.id in agent_catalog.routes
+            ):
+                winners = []
+                if model_id is not None:
+                    winners, _ = _explicit_cli_winner_models(
+                        route.id,
+                        model_id,
+                        agent_catalog,
+                        verified_english=_is_verified_english_locale(post_scrub_env),
+                    )
+                for selected_model in [winner.id for winner in winners] or [model_id]:
+                    native_selections[route.id, selected_model] = None
+            for provider_id, selected_model in native_selections:
+                if (native_route := agent_catalog.routes.get(provider_id)) is None:
+                    continue
+                try:
+                    authorize_native_defaults(
+                        loaded_config,
+                        resolution,
+                        native_provider=provider_id,
+                        native_model=selected_model,
+                        preserve_selected_authorization=allowed,
+                    )
+                except (ConflictOrDeniedError, MissingBindingError):
+                    continue
+                native_env_names.update(
+                    dict.fromkeys(_pi_route_env_names(native_route, selected_model))
+                )
         if model_id is not None or resolution.provider not in inherited_providers:
             check_route(resolution, inherited_model=model_id is None)
-        return NativeReadiness(providers=tuple(providers), blockers=tuple(blockers))
+        return NativeReadiness(
+            providers=tuple(providers),
+            blockers=tuple(blockers),
+            native_env_vars=tuple((name, True) for name in native_env_names),
+        )
 
     def parse_args(self, host_args: list[str], default_cwd: str) -> ParsedHostArgs:
         selections: dict[str, str] = {}

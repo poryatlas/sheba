@@ -7,7 +7,6 @@ import math
 import os
 import re
 import sys
-import tomllib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from functools import partial
@@ -247,16 +246,22 @@ def _project_trust_level(project: object) -> str:
     return trust_level if trust_level in ("trusted", "untrusted") else "unknown"
 
 
-def _valid_approval_policy(value: object) -> bool:
-    if isinstance(value, str):
-        return value in {"untrusted", "on-request", "never"}
+def _valid_approval_policy(value: object, *, ordinary_config: bool = False) -> bool:
+    policies = {"untrusted", "on-request", "never"}
+    if ordinary_config:
+        if _matches_native_config_value(value, policies | {"on-failure"}):
+            return True
+    elif isinstance(value, str):
+        return value in policies
     required = {"mcp_elicitations", "rules", "sandbox_approval"}
+    fields = required | {"request_permissions", "skill_approval"}
     return (
         isinstance(value, dict)
         and value.keys() == {"granular"}
         and isinstance(granular := value["granular"], dict)
-        and required <= granular.keys() <= required | {"request_permissions", "skill_approval"}
-        and all(type(item) is bool for item in granular.values())
+        and required <= granular.keys()
+        and (ordinary_config or granular.keys() <= fields)
+        and all(type(granular[key]) is bool for key in fields & granular.keys())
     )
 
 
@@ -674,6 +679,11 @@ _MODEL_PROVIDER_AWS_OVERLAY_POLICY = {
     "auth_refresh": _AWS_AUTH_REFRESH_OVERLAY_POLICY,
     "credential_export": _CREDENTIAL_EXPORT_OVERLAY_POLICY,
 }
+_MODEL_PROVIDER_CAPABILITIES = {
+    "cyber_access_programs": bool,
+    "external_web_access": bool,
+    "remote_compaction": {"unsupported", "v2"},
+}
 _MODEL_PROVIDER_POLICY = {
     "name": str,
     "base_url": str,
@@ -696,11 +706,7 @@ _MODEL_PROVIDER_POLICY = {
     "env_http_headers": _TEXT_MAP,
     "query_params": _TEXT_MAP,
     "auth": _required_policy_fields(_MODEL_PROVIDER_AUTH_OVERLAY_POLICY, "command"),
-    "capabilities": {
-        "cyber_access_programs": bool,
-        "external_web_access": bool,
-        "remote_compaction": {"unsupported", "v2"},
-    },
+    "capabilities": _MODEL_PROVIDER_CAPABILITIES,
     "aws": _MODEL_PROVIDER_AWS_OVERLAY_POLICY
     | {
         "auth_refresh": _required_policy_fields(_AWS_AUTH_REFRESH_OVERLAY_POLICY, "command"),
@@ -713,10 +719,42 @@ _MODEL_PROVIDER_OVERLAY_POLICY = _MODEL_PROVIDER_POLICY | {
     "aws": _MODEL_PROVIDER_AWS_OVERLAY_POLICY,
     "gateway_oauth": _GATEWAY_OAUTH_OVERLAY_POLICY,
 }
+# These native provider structs ignore unknown fields while still checking known values.
+_IGNORE_UNKNOWN_FIELDS = {"*": lambda _: True}
+_ORDINARY_CREDENTIAL_EXPORT_POLICY = _required_policy_fields(
+    _CREDENTIAL_EXPORT_OVERLAY_POLICY | _IGNORE_UNKNOWN_FIELDS, "command"
+)
+_ORDINARY_MODEL_PROVIDER_POLICY = _MODEL_PROVIDER_POLICY | {
+    "auth": _required_policy_fields(
+        _MODEL_PROVIDER_AUTH_OVERLAY_POLICY | _IGNORE_UNKNOWN_FIELDS, "command"
+    ),
+    "capabilities": _MODEL_PROVIDER_CAPABILITIES | _IGNORE_UNKNOWN_FIELDS,
+    "aws": _MODEL_PROVIDER_AWS_OVERLAY_POLICY
+    | _IGNORE_UNKNOWN_FIELDS
+    | {
+        "auth_refresh": _required_policy_fields(
+            _AWS_AUTH_REFRESH_OVERLAY_POLICY | _IGNORE_UNKNOWN_FIELDS, "command"
+        ),
+        "credential_export": _ORDINARY_CREDENTIAL_EXPORT_POLICY,
+    },
+    "gateway_oauth": (
+        _GATEWAY_OAUTH_POLICY[0],
+        _required_policy_fields(
+            {
+                "credential_export": _ORDINARY_CREDENTIAL_EXPORT_POLICY,
+                "delivery": _valid_gateway_delivery,
+            },
+            "credential_export",
+        ),
+    ),
+}
 
 
 def _valid_model_provider_policy(
-    value: object, *, base_provider: Mapping[str, object] | None = None
+    value: object,
+    *,
+    base_provider: Mapping[str, object] | None = None,
+    ordinary_config: bool = False,
 ) -> bool:
     if not isinstance(value, dict):
         return False
@@ -725,7 +763,8 @@ def _valid_model_provider_policy(
         if not _matches_policy_shape(value, _MODEL_PROVIDER_OVERLAY_POLICY):
             return False
         effective = _merge_codex_config(base_provider, value)
-    if not _matches_policy_shape(effective, _MODEL_PROVIDER_POLICY):
+    shape = _ORDINARY_MODEL_PROVIDER_POLICY if ordinary_config else _MODEL_PROVIDER_POLICY
+    if not _matches_policy_shape(effective, shape):
         return False
     if "aws" in effective:
         if (
@@ -782,6 +821,13 @@ _BUILTIN_CODEX_PROVIDERS = {
     "lmstudio",
     *_BUILTIN_MODEL_PROVIDER_FIELDS,
 }
+_BUILTIN_PROVIDER_OVERRIDE_DEFAULTS = {
+    "name": "",
+    "wire_api": "responses",
+    "requires_openai_auth": False,
+    "supports_websockets": False,
+    "supports_standalone_web_search": False,
+}
 
 
 def _valid_model_providers_policy(
@@ -803,11 +849,18 @@ def _valid_model_providers_policy(
             provider = {
                 key: item for key, item in provider.items() if key in _MODEL_PROVIDER_POLICY
             }
+            if provider_id in _BUILTIN_CODEX_PROVIDERS:
+                provider = {
+                    key: item
+                    for key, item in provider.items()
+                    if (default := _BUILTIN_PROVIDER_OVERRIDE_DEFAULTS.get(key)) is None
+                    or type(item) is not type(default)
+                    or item != default
+                }
         if provider_id == "openai":
-            shape: dict[str, _PolicyShape] = {"model_catalog_url": _valid_openai_catalog_url}
-            if ordinary_config:
-                shape["wire_api"] = {"responses"}
-            if not _matches_policy_shape(provider, shape):
+            if not _matches_policy_shape(
+                provider, {"model_catalog_url": _valid_openai_catalog_url}
+            ):
                 return False
             continue
         base = base_providers.get(provider_id)
@@ -816,14 +869,16 @@ def _valid_model_providers_policy(
             if (
                 provider.keys() - fields
                 or provider.get("supports_websockets") is True
-                or not _valid_model_provider_policy(provider, base_provider=base_provider)
+                or not _valid_model_provider_policy(
+                    provider, base_provider=base_provider, ordinary_config=ordinary_config
+                )
             ):
                 return False
             if "credential_file" in provider and not os.path.isabs(provider["credential_file"]):
                 return False
             continue
         if "aws" in provider or not _valid_model_provider_policy(
-            provider, base_provider=base_provider
+            provider, base_provider=base_provider, ordinary_config=ordinary_config
         ):
             return False
         base_name = base_provider.get("name") if base_provider is not None else None
@@ -1559,6 +1614,16 @@ _MANAGED_FEATURE_CONFIGS = {
 _TOOL_SUGGEST_ENTRY = _required_policy_fields(
     {"id": str, "type": {"connector", "plugin"}}, "id", "type"
 )
+_MANAGED_FEATURE_TYPES = (
+    _BOOL_MAP
+    | {key: (bool, shape) for key, shape in _MANAGED_FEATURE_CONFIGS.items()}
+    | {
+        "tool_registry": {
+            "error_on_tool_collisions": bool,
+            "turn_metadata_includes_tool_info": bool,
+        }
+    }
+)
 _MANAGED_POLICY_TYPES = _SHARED_POLICY_TYPES | {
     "agents": {
         "enabled": bool,
@@ -1611,14 +1676,7 @@ _MANAGED_POLICY_TYPES = _SHARED_POLICY_TYPES | {
     # The pinned loader rejects this retired setting whenever it is present.
     "experimental_thread_store_endpoint": lambda _: False,
     "experimental_use_unified_exec_tool": bool,
-    "features": _BOOL_MAP
-    | {key: (bool, shape) for key, shape in _MANAGED_FEATURE_CONFIGS.items()}
-    | {
-        "tool_registry": {
-            "error_on_tool_collisions": bool,
-            "turn_metadata_includes_tool_info": bool,
-        }
-    },
+    "features": _MANAGED_FEATURE_TYPES,
     "file_opener": {"vscode", "vscode-insiders", "windsurf", "cursor", "none"},
     "forced_chatgpt_workspace_id": (
         lambda value: isinstance(value, str) and "," not in value,
@@ -1865,6 +1923,52 @@ _MANAGED_POLICY_TYPES["profiles"] = {
     },
 }
 
+_NATIVE_PROFILE_STARTUP_TYPES = {
+    **{
+        key: _MANAGED_POLICY_TYPES[key]
+        for key in (
+            "approvals_reviewer",
+            "model",
+            "model_provider",
+            "model_reasoning_summary",
+            "model_verbosity",
+            "personality",
+            "sandbox_mode",
+            "service_tier",
+            "web_search",
+        )
+    },
+    "approval_policy": partial(_valid_approval_policy, ordinary_config=True),
+    **dict.fromkeys(
+        ("model_reasoning_effort", "plan_mode_reasoning_effort"),
+        lambda value: isinstance(value, str) and bool(value),
+    ),
+    # Codex only enforces the 1–100 threshold when configuring active features.
+    "features": _MANAGED_FEATURE_TYPES
+    | {
+        "async_compaction": (
+            bool,
+            _MANAGED_FEATURE_CONFIGS["async_compaction"]
+            | {"model_async_compact_threshold_percent": _policy_int_range(0, 255)},
+        )
+    },
+}
+_NATIVE_STARTUP_TYPES = _NATIVE_PROFILE_STARTUP_TYPES | {
+    key: _MANAGED_POLICY_TYPES[key]
+    for key in (
+        "check_for_update_on_startup",
+        "features",
+        "hide_agent_reasoning",
+        "model_auto_compact_token_limit",
+        "model_auto_compact_token_limit_scope",
+        "model_context_window",
+        "model_post_turn_compact_threshold_percent",
+        "openai_base_url",
+        "review_model",
+        "show_raw_agent_reasoning",
+    )
+}
+
 
 def _matches_policy_shape(value: object, shape: _PolicyShape) -> bool:
     if isinstance(shape, type):
@@ -1884,6 +1988,38 @@ def _matches_policy_shape(value: object, shape: _PolicyShape) -> bool:
             for key, item in value.items()
         )
     return shape(value)
+
+
+def _matches_native_config_value(value: object, shape: _PolicyShape) -> bool:
+    if isinstance(shape, set) and isinstance(value, dict) and len(value) == 1:
+        # Serde accepts a unit enum variant encoded as a single empty table.
+        variant, fields = next(iter(value.items()))
+        return variant in shape and fields == {}
+    return _matches_policy_shape(value, shape)
+
+
+def _valid_native_startup_settings(config: Mapping[str, object]) -> bool:
+    if (
+        "profile" in config
+        or config.get("approval_policy") in ("untrusted", {"untrusted": {}})
+        or not all(
+            _matches_native_config_value(config[key], shape)
+            for key, shape in _NATIVE_STARTUP_TYPES.items()
+            if key in config
+        )
+    ):
+        return False
+    # The merged config deserializes all legacy profile entries, even unused ones.
+    profiles = config.get("profiles", {})
+    return isinstance(profiles, dict) and all(
+        isinstance(profile, dict)
+        and all(
+            _matches_native_config_value(profile[key], shape)
+            for key, shape in _NATIVE_PROFILE_STARTUP_TYPES.items()
+            if key in profile
+        )
+        for profile in profiles.values()
+    )
 
 
 def _evaluate_policy_file(
@@ -2097,28 +2233,38 @@ def _config_root(key: str) -> str:
 
 
 def _config_value(value: str) -> object:
-    # Codex falls back to a literal string when its TOML value parser fails.
+    # Codex strips surrounding quotes when its TOML value parser fails.
     try:
-        return tomllib.loads(f"value = {value}")["value"]
+        return parse_native_toml(f"value = {value}")["value"]
     except (ValueError, RecursionError):
-        return value
+        return value.strip().strip("\"'")
+
+
+def _native_endpoint(config: dict[str, object], provider_id: str, field: str) -> object:
+    if field == "openai_base_url":
+        return config.get(field)
+    definitions = config.get("model_providers")
+    route = definitions.get(provider_id) if isinstance(definitions, dict) else None
+    return route.get(field) if isinstance(route, dict) else None
 
 
 def _check_endpoint_overrides(
     overrides: dict[str, str],
-    provider: ProviderRoute | None,
     native_views: Sequence[tuple[dict[str, object], tuple[dict[str, object], ...]]],
     *,
     locked_endpoints: Mapping[str, str],
 ) -> None:
     """Allow an endpoint override only when it repeats a verified value."""
     projection = {}
-    if provider is not None and (endpoint := locked_endpoints.get(provider.id)) is not None:
-        projection = (
-            {"openai_base_url": endpoint}
-            if provider.id == _DEFAULT_NATIVE_PROVIDER
-            else {"model_providers": {provider.id: {"base_url": endpoint}}}
-        )
+    custom = {
+        provider_id: {"base_url": endpoint}
+        for provider_id, endpoint in locked_endpoints.items()
+        if provider_id != _DEFAULT_NATIVE_PROVIDER
+    }
+    if custom:
+        projection["model_providers"] = custom
+    if _DEFAULT_NATIVE_PROVIDER in locked_endpoints:
+        projection["openai_base_url"] = locked_endpoints[_DEFAULT_NATIVE_PROVIDER]
     # Managed policy has higher priority than the projected CLI endpoint.
     native_configs = tuple(
         _merge_managed_policy(_merge_codex_config(config, projection), layers)
@@ -2132,40 +2278,40 @@ def _check_endpoint_overrides(
         if root not in _ENDPOINT_OVERRIDE_ROOTS:
             continue
         provider_id, _, field = path.rpartition(".")
+        provider_id = provider_id.strip().strip("\"'")
         field = field.strip()
-        expected_endpoints = []
-        if provider is not None:
-            if (
-                root == "model_providers"
-                and provider_id.strip().strip("\"'") == provider.id
-                and field in {"base_url", "model_catalog_url"}
-                and (field != "base_url" or provider.id != _DEFAULT_NATIVE_PROVIDER)
-            ):
-                for config in native_configs:
-                    providers = config.get("model_providers")
-                    route = providers.get(provider.id) if isinstance(providers, dict) else None
-                    expected_endpoints.append(route.get(field) if isinstance(route, dict) else None)
-            elif root == "openai_base_url" and not dot and provider.id == _DEFAULT_NATIVE_PROVIDER:
-                expected_endpoints = [config.get("openai_base_url") for config in native_configs]
+        top_level_endpoint = root == "openai_base_url" and not dot
+        if top_level_endpoint:
+            provider_id, field = _DEFAULT_NATIVE_PROVIDER, root
+        provider_endpoint = (
+            root == "model_providers"
+            and bool(provider_id)
+            and field in {"base_url", "model_catalog_url"}
+            and (field != "base_url" or provider_id != _DEFAULT_NATIVE_PROVIDER)
+        )
         endpoint = _config_value(value)
         if (
-            expected_endpoints
+            (top_level_endpoint or provider_endpoint)
+            and native_configs
             and isinstance(endpoint, str)
-            and all(endpoint == expected for expected in expected_endpoints)
+            and all(
+                (
+                    provider_id in locked_endpoints
+                    or provider_id == _effective_native_provider_id(config)
+                )
+                and endpoint == _native_endpoint(config, provider_id, field)
+                for config in native_configs
+            )
         ):
-            if field == "model_catalog_url":
-                # An origin lock already verified the catalog in every view.
-                if provider is not None and (
-                    provider.allowed_origins or _policy_endpoint_origin(endpoint) is not None
-                ):
-                    continue
+            normalize = (
+                _catalog_endpoint_origin if field == "model_catalog_url" else normalize_origin
+            )
+            try:
+                normalize(endpoint)
+            except InvalidInputError:
+                pass
             else:
-                try:
-                    normalize_origin(endpoint)
-                except InvalidInputError:
-                    pass
-                else:
-                    continue
+                continue
         raise InvalidInputError(
             "caller config override cannot modify provider endpoint", code="endpoint_lock_violation"
         )
@@ -2184,7 +2330,9 @@ def _locked_endpoint_override(
         builtin_openai
         and isinstance(providers, dict)
         and provider.id in providers
-        and not _matches_policy_shape(route, {"model_catalog_url": _valid_openai_catalog_url})
+        and not _valid_model_providers_policy(
+            {provider.id: route}, is_requirements=False, ordinary_config=True
+        )
     ):
         raise InvalidInputError(
             "native Codex config redefines the built-in OpenAI provider",
@@ -2367,6 +2515,7 @@ def _validate_public_codex_home(
     native_defaults = []
     for effective, layers in views:
         has_managed_policy = any(layers)
+        requirements = _enforced_requirements(layers)
         effective_provider = (
             _effective_native_provider_id({"model_provider": projected_provider} | effective)
             if has_managed_policy
@@ -2379,11 +2528,14 @@ def _validate_public_codex_home(
                 "model_provider" in layer for layer in layers
             ):
                 inherited_provider = projected_provider
-            for index, layer in enumerate(layers):
+            for layer in layers:
                 layer_provider = (
                     _effective_native_provider_id(layer)
                     if "model_provider" in layer
                     else inherited_provider
+                )
+                layer_requirements = (
+                    (layer,) if any(layer is required for required in requirements) else ()
                 )
                 _check_public_config(
                     layer,
@@ -2391,7 +2543,7 @@ def _validate_public_codex_home(
                     resolution,
                     private_plugins,
                     effective_provider=layer_provider,
-                    requirements=(layer,) if index >= len(layers) - 2 else (),
+                    requirements=layer_requirements,
                     scope_error_code="reused_daemon_requires_public",
                 )
                 if "model_provider" in layer:
@@ -2402,7 +2554,7 @@ def _validate_public_codex_home(
                 resolution,
                 private_plugins,
                 effective_provider=effective_provider,
-                requirements=layers[-2:],
+                requirements=requirements,
                 scope_error_code="reused_daemon_requires_public",
             )
         _check_public_plugin_dirs(codex_home, effective, private_plugins)
@@ -2892,10 +3044,9 @@ def _active_native_defaults(
     provider_id = _effective_native_provider_id(active[0])
     providers = active[0].get("model_providers")
     # Codex type-checks merged config and resolves the provider after applying requirements.
+    startup_config = _merge_codex_config(candidates[0] | overrides, legacy_managed)
     config_unverified = (
-        "profile" in user_config
-        or "profile" in legacy_managed
-        or _has_invalid_native_selection(candidates[0] | overrides | legacy_managed)
+        not _valid_native_startup_settings(startup_config)
         or (
             "model_providers" in active[0]
             and not _valid_model_providers_policy(
@@ -2991,9 +3142,9 @@ def _check_native_defaults(
     native_profile: str | None,
     managed_layers: tuple[dict[str, object], ...],
     *,
+    overrides: dict[str, object],
     denied_roots: Sequence[str] = (),
-) -> tuple[dict[str, object], tuple[ProviderRoute, ...]]:
-    overrides = _native_default_overrides(resolution)
+) -> tuple[tuple[dict[str, object], ...], tuple[ProviderRoute, ...]]:
     candidates, _ = _active_native_defaults(
         codex_home,
         resolution.effective_cwd,
@@ -3004,7 +3155,7 @@ def _check_native_defaults(
         denied_roots=denied_roots,
     )
     if loaded_config is None:
-        return candidates[0], ()
+        return candidates, ()
 
     if native_profile is not None:
         _authorize_forwarded_profile(
@@ -3025,7 +3176,7 @@ def _check_native_defaults(
         route = loaded_config.providers.get(effective_provider)
         if route is not None and route.allowed_origins:
             _locked_endpoint_override(effective, route, managed_layers=managed_layers)
-    return candidates[0], _matching_native_providers(loaded_config, *provider_ids)
+    return candidates, _matching_native_providers(loaded_config, *provider_ids)
 
 
 def _native_auth_pointers(config: dict[str, object]) -> set[str]:
@@ -3185,6 +3336,8 @@ class CodexAdapter(HostAdapter):
             compat.native_profile if isinstance(compat, CodexModelNativeCompat) else None
         )
         overrides = _native_default_overrides(resolution)
+        if isinstance(compat, CodexModelNativeCompat) and compat.reasoning_effort:
+            overrides["model_reasoning_effort"] = compat.reasoning_effort
         views = []
         try:
             for layers in policy_views:
@@ -3212,14 +3365,18 @@ class CodexAdapter(HostAdapter):
             if isinstance(definitions, dict)
             else None
         )
-        if (
-            not config_unverified
-            and isinstance(native_route, dict)
-            and isinstance(env_key := native_route.get("env_key"), str)
-            and env_key.strip()
-        ):
-            # Codex checks an explicit env_key before other credential sources.
-            native_env_vars = ((env_key, True),)
+        if not config_unverified and isinstance(native_route, dict) and "env_key" in native_route:
+            env_key = native_route["env_key"]
+            if (
+                not isinstance(env_key, str)
+                or not env_key.strip()
+                or "=" in env_key
+                or "\0" in env_key
+            ):
+                blockers.add("native_config_unverified")
+            else:
+                # Codex checks an explicit env_key before other credential sources.
+                native_env_vars = ((env_key, True),)
         if loaded_config is None:
             return NativeReadiness(
                 blockers=tuple(sorted(blockers)), native_env_vars=native_env_vars
@@ -3440,6 +3597,10 @@ class CodexAdapter(HostAdapter):
             option, attached = _split_option(arg)
             if option == "--no-daemon" and attached not in (None, "true"):
                 raise InvalidInputError("invalid --no-daemon value", code="invalid_codex_args")
+            if option == "--model" and option in seen_options:
+                raise InvalidInputError(
+                    "--model cannot be used multiple times", code="invalid_arguments"
+                )
             seen_options.add(option)
             if option not in _VALUE_OPTIONS:
                 passthrough.append(option if option == "--no-daemon" else arg)
@@ -3529,7 +3690,7 @@ class CodexAdapter(HostAdapter):
             is_standalone_probe=is_probe,
             effective_cwd=cwd,
             cli_profile=selections.get("--profile"),
-            cli_model=selections.get("--model") or config_model,
+            cli_model=selections.get("--model", config_model),
             cli_provider=selections.get("model_provider"),
             cli_config_overrides=overrides,
             passthrough_args=tuple(passthrough),
@@ -3579,6 +3740,7 @@ class CodexAdapter(HostAdapter):
         )
         explicit_providers = (provider,) if provider is not None else ()
         native_defaults = []
+        endpoint_views = []
         extra_scrub_vars: frozenset[str] = frozenset()
         if reused:
             if any(
@@ -3661,17 +3823,23 @@ class CodexAdapter(HostAdapter):
                         code="native_default_denied",
                     )
                 if verify_defaults:
+                    overrides = _native_default_overrides(resolution)
+                    if loaded_config is None and parsed_args.cli_provider is not None:
+                        overrides["model_provider"] = parsed_args.cli_provider
                     for layers in _managed_policy_views(managed_layers):
-                        native_config, matched = _check_native_defaults(
+                        candidates, matched = _check_native_defaults(
                             native_home,
                             config,
                             loaded_config,
                             resolution,
                             native_profile,
                             layers,
+                            overrides=overrides,
                             denied_roots=denied_roots,
                         )
-                        native_defaults.append((native_config, matched, layers))
+                        native_defaults.append((candidates[0], matched, layers))
+                        if has_endpoint_override:
+                            endpoint_views.extend((candidate, layers) for candidate in candidates)
                 elif denied_roots:
                     # Codex still opens project .codex layers with an explicitly projected model.
                     _trusted_project_codex_configs(
@@ -3710,8 +3878,7 @@ class CodexAdapter(HostAdapter):
         if has_endpoint_override:
             _check_endpoint_overrides(
                 parsed_args.cli_config_overrides,
-                effective_provider,
-                tuple((native_config, layers) for native_config, _, layers in native_defaults),
+                endpoint_views,
                 locked_endpoints=locked_endpoints,
             )
         provider_id = provider.id if provider is not None else None

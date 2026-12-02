@@ -16,6 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Barrier
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
@@ -2323,18 +2324,30 @@ def _codex_plugins(config: dict[str, Any], argv: list[str]) -> dict[str, bool]:
     }
 
 
+@pytest.mark.parametrize(
+    ("model_args", "model"),
+    [
+        pytest.param(("--model", "native-v2"), "native-v2", id="model-flag"),
+        pytest.param(("-c", r'model="gpt-5.\x34"'), "gpt-5.4", id="toml-hex-escape"),
+    ],
+)
 def test_zero_config_codex_preserves_caller_model_and_provider(
-    isolated_cli: HermeticEnv, clone_a: Path, codex_host: FakeHost
+    isolated_cli: HermeticEnv,
+    clone_a: Path,
+    codex_host: FakeHost,
+    model_args: tuple[str, ...],
+    model: str,
 ) -> None:
     henv = isolated_cli
     _assert_exit(_export(henv), 0)
     result = _run_shim(
-        henv, "sheba-codex", clone_a, "--model", "native-v2", "-c", 'model_provider="native-route"'
+        henv, "sheba-codex", clone_a, *model_args, "-c", 'model_provider="native-route"'
     )
 
     capture = _assert_handoff(henv, codex_host, result)
     config = _codex_config(capture["argv"])
-    assert (config["model"], config["model_provider"]) == ("native-v2", "native-route")
+    assert (config["model"], config["model_provider"]) == (model, "native-route")
+    assert not _option_values(capture["argv"], "-m", "--model")
 
 
 @pytest.mark.parametrize(
@@ -2342,7 +2355,8 @@ def test_zero_config_codex_preserves_caller_model_and_provider(
     [
         pytest.param(("-m", "gpt-5.4", "-c", 'model="gpt-5.2"'), id="flag-first"),
         pytest.param(("-c", 'model="gpt-5.2"', "-m", "gpt-5.4"), id="flag-last"),
-        pytest.param(("-c", 'model="gpt-5.2"', "-c", 'model="gpt-5.4"'), id="repeated-config"),
+        pytest.param(("-c", "model=gpt-5.2", "-c", "model=gpt-5.4"), id="repeated-config"),
+        pytest.param(("-c", r'model="gpt-5.\x34"'), id="toml-hex-escape"),
     ],
 )
 @pytest.mark.parametrize("winner_public", [True, False], ids=["public-winner", "opt-in-winner"])
@@ -2387,6 +2401,29 @@ visibility = "{winner}"
         error = _launch_error(henv, "codex", clone_a, args)
         assert error.code == "project_opt_in_required:model:gpt-5.4"
         assert error.message.encode() in result.stderr
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        pytest.param(("-m", "first", "--model", "second", "--no-daemon"), id="mixed-aliases"),
+        pytest.param(("-m", "same", "-m", "same", "--no-daemon"), id="identical-values"),
+        pytest.param(("--model=first", "-m", "second"), id="attached-value"),
+    ],
+)
+def test_codex_rejects_repeated_model_flags_before_projection(
+    isolated_cli: HermeticEnv, clone_a: Path, codex_host: FakeHost, args: tuple[str, ...]
+) -> None:
+    henv = isolated_cli
+    _assert_exit(_export(henv), 0)
+    result = _run_shim(henv, "sheba-codex", clone_a, *args)
+
+    _assert_no_handoff(henv, codex_host, result, 2)
+    with patch("sheba.hosts.codex.CodexAdapter.build_launch_projection") as project:
+        error = _launch_error(henv, "codex", clone_a, args)
+    project.assert_not_called()
+    assert error.code == "invalid_arguments"
+    assert error.message.encode() in result.stderr
 
 
 @pytest.mark.parametrize(
@@ -2742,6 +2779,50 @@ def test_codex_standalone_locks_builtin_openai_catalog_and_api_origins(
 
 
 @pytest.mark.parametrize(
+    ("wire_api", "api_origin", "expected_exit"),
+    [
+        pytest.param("responses", "https://api.openai.com", 0, id="default-wire-api"),
+        pytest.param("chat", "https://api.openai.com", 2, id="removed-wire-api"),
+        pytest.param("responses", "https://fixture.example.invalid", 2, id="disallowed-origin"),
+    ],
+)
+def test_codex_standalone_locks_openai_endpoint_with_wire_api_override(
+    isolated_cli: HermeticEnv,
+    clone_a: Path,
+    codex_host: FakeHost,
+    wire_api: str,
+    api_origin: str,
+    expected_exit: int,
+) -> None:
+    henv = isolated_cli
+    henv.write_host_toml(
+        _CONFIG_V1
+        + """
+[providers.openai]
+protocol = "openai-compatible"
+auth_kind = "none"
+visibility = "public"
+allowed_origins = ["https://api.openai.com"]
+base_url = "https://api.openai.com/v1"
+"""
+    )
+    (henv.codex_home / "config.toml").write_text(
+        f'openai_base_url = "{api_origin}/v1"\n[model_providers.openai]\nwire_api = "{wire_api}"\n',
+        encoding="utf-8",
+    )
+    _assert_exit(_export(henv), 0)
+
+    result = _run_shim(henv, "sheba-codex", clone_a)
+
+    if expected_exit == 0:
+        capture = _assert_handoff(henv, codex_host, result)
+        assert _codex_config(capture["argv"])["openai_base_url"] == "https://api.openai.com/v1"
+    else:
+        _assert_no_handoff(henv, codex_host, result, expected_exit)
+        assert _launch_error(henv, "codex", clone_a, ()).code == "endpoint_lock_violation"
+
+
+@pytest.mark.parametrize(
     ("override_url", "expected_exit"),
     [
         pytest.param(f"{_CHATGPT_API}/models", 0, id="identical-url"),
@@ -2835,6 +2916,97 @@ visibility = "public"
         error = _launch_error(henv, "codex", clone_a, args)
         assert error.code == "endpoint_lock_violation"
         assert error.message.encode() in result.stderr
+
+
+@pytest.mark.parametrize("project_path", ["/v1", "/v2"], ids=["same-path", "different-path"])
+def test_codex_standalone_compares_endpoint_overrides_with_trusted_project_config(
+    isolated_cli: HermeticEnv, clone_a: Path, codex_host: FakeHost, project_path: str
+) -> None:
+    henv = isolated_cli
+    origin = "https://fixture.example.invalid"
+    henv.write_host_toml(
+        _CONFIG_V1
+        + f"""
+[providers.fixture]
+protocol = "openai-compatible"
+auth_kind = "none"
+visibility = "public"
+base_url = "{origin}/v1"
+"""
+    )
+    (henv.codex_home / "config.toml").write_text(
+        'model_provider = "fixture"\n'
+        f'[projects.{json.dumps(str(clone_a.resolve()))}]\ntrust_level = "trusted"\n'
+        f'[model_providers.fixture]\nname = "Fixture"\nbase_url = "{origin}/v1"\n',
+        encoding="utf-8",
+    )
+    project_config = clone_a / ".codex" / "config.toml"
+    project_config.parent.mkdir()
+    project_config.write_text(
+        f'[model_providers.fixture]\nbase_url = "{origin}{project_path}"\n',
+        encoding="utf-8",
+    )
+    _assert_exit(_export(henv), 0)
+    args = ("-c", f'model_providers.fixture.base_url="{origin}/v1"')
+
+    result = _run_shim(henv, "sheba-codex", clone_a, *args)
+
+    if project_path == "/v1":
+        _assert_handoff(henv, codex_host, result)
+    else:
+        _assert_no_handoff(henv, codex_host, result, 2)
+        error = _launch_error(henv, "codex", clone_a, args)
+        assert error.code == "endpoint_lock_violation"
+        assert error.message == "caller config override cannot modify provider endpoint"
+        assert error.message.encode() in result.stderr
+
+
+@pytest.mark.parametrize("endpoint_kind", ["zero-config-api", "unlocked-catalog"])
+@pytest.mark.parametrize("mutated", [False, True], ids=["repeat", "changed-character"])
+def test_codex_standalone_requires_exact_repeats_of_native_endpoints(
+    isolated_cli: HermeticEnv,
+    clone_a: Path,
+    codex_host: FakeHost,
+    endpoint_kind: str,
+    mutated: bool,
+) -> None:
+    henv = isolated_cli
+    origin = "https://fixture.example.invalid"
+    if endpoint_kind == "zero-config-api":
+        key = "openai_base_url"
+        endpoint = f"{origin}/v1"
+        native = f'{key} = "{endpoint}"\n'
+    else:
+        henv.write_host_toml(
+            _CONFIG_V1
+            + f"""
+[providers.fixture]
+protocol = "openai-compatible"
+auth_kind = "none"
+visibility = "public"
+base_url = "{origin}/v1"
+"""
+        )
+        key = "model_providers.fixture.model_catalog_url"
+        endpoint = f"{origin}/catalog?k=fixture#part"
+        native = (
+            'model_provider = "fixture"\n[model_providers.fixture]\nname = "Fixture"\n'
+            f'base_url = "{origin}/v1"\nmodel_catalog_url = "{endpoint}"\n'
+        )
+    (henv.codex_home / "config.toml").write_text(native, encoding="utf-8")
+    caller_endpoint = f"{endpoint[:-1]}2" if mutated else endpoint
+    args = ("-c", f'{key}="{caller_endpoint}"')
+    _assert_exit(_export(henv), 0)
+
+    result = _run_shim(henv, "sheba-codex", clone_a, *args)
+
+    if mutated:
+        _assert_no_handoff(henv, codex_host, result, 2)
+        error = _launch_error(henv, "codex", clone_a, args)
+        assert error.code == "endpoint_lock_violation"
+        assert error.message.encode() in result.stderr
+    else:
+        _assert_handoff(henv, codex_host, result)
 
 
 @pytest.mark.parametrize("filename", ["managed_config.toml", "requirements.toml"])
@@ -3488,6 +3660,27 @@ projects = {{
         assert _launch_error(henv, "codex", clone_a, ()).code == "native_default_denied"
     else:
         _assert_handoff(henv, codex_host, result)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param("9223372036854775807", id="i64-max"),
+        pytest.param("-9223372036854775808", id="i64-min"),
+        pytest.param("23:59:60", id="leap-second"),
+        pytest.param("0000-01-01", id="year-zero"),
+    ],
+)
+def test_codex_standalone_accepts_native_toml_boundary_values(
+    isolated_cli: HermeticEnv, clone_a: Path, codex_host: FakeHost, value: str
+) -> None:
+    henv = isolated_cli
+    (henv.codex_home / "config.toml").write_text(
+        f'model = "gpt-5.4"\nfixture = {value}\n', encoding="utf-8"
+    )
+    _assert_exit(_export(henv), 0)
+
+    _assert_handoff(henv, codex_host, _run_shim(henv, "sheba-codex", clone_a))
 
 
 @pytest.mark.parametrize("selection", ["unused", "config", "native-compat"])
@@ -5403,6 +5596,38 @@ def test_pi_launch_rejects_unverifiable_models_store(
 
 
 @pytest.mark.parametrize(
+    ("content", "valid"),
+    [
+        pytest.param("", True, id="zero-byte"),
+        pytest.param('{"openai":{"lastModified":0,"lastModified":1}}', True, id="duplicate-key"),
+        pytest.param(
+            '\ufeff{"openai":{"lastModified":"bad","lastModified":1}}', True, id="bom-object"
+        ),
+        pytest.param(
+            '{"openai":{"lastModified":0,"lastModified":"bad"}}', False, id="invalid-winning-entry"
+        ),
+    ],
+)
+def test_pi_launch_verifies_native_models_store_without_sheba_config(
+    isolated_cli: HermeticEnv, clone_a: Path, pi_host: FakeHost, content: str, valid: bool
+) -> None:
+    henv = isolated_cli
+    (henv.pi_agent_dir / "models-store.json").write_text(content, encoding="utf-8")
+    _assert_exit(_export(henv), 0)
+
+    result = _run_shim(henv, "sheba-pi", clone_a)
+
+    if valid:
+        _assert_handoff(henv, pi_host, result)
+    else:
+        _assert_no_handoff(henv, pi_host, result, 4)
+        error = _launch_error(henv, "pi", clone_a, ())
+        assert error.code == "native_default_denied"
+        assert error.message == "native Pi models-store.json could not be verified"
+        assert error.message.encode() in result.stderr
+
+
+@pytest.mark.parametrize(
     "last_modified",
     [
         pytest.param(str(PI_BUILTIN_MODEL_DATA_GENERATED_AT + 1), id="numeric-string"),
@@ -6047,6 +6272,98 @@ plugins_disable = ["public-tools"]
     assert {ref for ref, enabled in plugins.items() if enabled} == {_PUBLIC_PLUGIN, _TOGGLE_PLUGIN}
     assert _CLONE_PLUGIN not in plugins
     assert _CORP_PLUGIN not in plugins
+
+
+@pytest.mark.parametrize(
+    ("platform", "source", "denial"),
+    [
+        pytest.param("linux", "home", None, id="unix-home-ignored"),
+        pytest.param(
+            "linux",
+            "system",
+            "public Codex config defaults to a non-public model",
+            id="unix-system-enforced",
+        ),
+        pytest.param(
+            "win32",
+            "home",
+            "public Codex config defaults to a non-public model",
+            id="windows-home-enforced",
+        ),
+        pytest.param(
+            "linux",
+            "malformed-home",
+            "public Codex managed policy could not be verified",
+            id="unix-home-malformed",
+        ),
+    ],
+)
+def test_codex_foreground_app_server_authorizes_only_enforced_new_thread_requirements(
+    isolated_cli: HermeticEnv,
+    clone_a: Path,
+    codex_host: FakeHost,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    platform: str,
+    source: str,
+    denial: str | None,
+) -> None:
+    from sheba.cli import main
+    from sheba.hosts import codex
+
+    henv = isolated_cli
+    system = henv.root / "system-codex"
+    system.mkdir(mode=0o700)
+    monkeypatch.setattr(codex, "_SYSTEM_POLICY_DIR", str(system))
+    monkeypatch.setattr(codex, "sys", SimpleNamespace(platform=platform))
+    monkeypatch.chdir(clone_a)
+    henv.write_host_toml(
+        _CONFIG_V1
+        + f"""
+[hosts.codex.public]
+codex_home = {json.dumps(str(henv.codex_public_home))}
+
+[providers.openai]
+protocol = "openai-compatible"
+auth_kind = "none"
+visibility = "public"
+
+[models.public-fast]
+provider = "openai"
+remote_id = "gpt-5.4"
+visibility = "public"
+
+[models.opt-in-fast]
+provider = "openai"
+remote_id = "opt-in-fast"
+visibility = "project-opt-in"
+"""
+    )
+    (henv.codex_public_home / "config.toml").write_text('model = "gpt-5.4"\n', encoding="utf-8")
+    policy_dir = system if source == "system" else henv.codex_public_home
+    policy = '[models.new_thread]\nmodel = "opt-in-fast"\n'
+    if source == "malformed-home":
+        policy = "[models.new_thread\n"
+    (policy_dir / "requirements.toml").write_text(policy, encoding="utf-8")
+    args = ("app-server", "--stdio")
+
+    with patch.dict(os.environ, henv.env, clear=True), patch("sheba.shims._exec_host") as handoff:
+        code = main(["_launch", "--host", "codex", "--", *args])
+
+    if denial is None:
+        assert code == 0
+        handoff.assert_called_once()
+        argv, env, cwd = handoff.call_args.args
+        assert argv == [str(codex_host.binary), *args]
+        assert env["CODEX_HOME"] == str(henv.codex_public_home)
+        assert cwd == str(clone_a.resolve())
+    else:
+        assert code == 4
+        handoff.assert_not_called()
+        error = _launch_error(henv, "codex", clone_a, args)
+        assert error.code == "reused_daemon_requires_public"
+        assert error.message == denial
+        assert denial in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("scope", ["alias-key", "alias-cwd", "nested-cwd"])

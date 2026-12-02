@@ -538,6 +538,41 @@ def test_diagnostics_redact_codex_native_env_key_without_opening_credentials(
         pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
 
 
+@pytest.mark.parametrize("present", [False, True], ids=["unset", "present"])
+def test_check_pi_native_env_key_keeps_auth_json_closed(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, repo: Path, present: bool
+) -> None:
+    henv = boundary_env
+    env_var = "PI_FIXTURE_API_KEY"
+    settings = henv.pi_agent_dir / "settings.json"
+    settings.write_text('{"defaultProvider":"openai","defaultModel":"gpt-4"}', encoding="utf-8")
+    registry = henv.pi_agent_dir / "models.json"
+    registry.write_text(
+        '{"providers":{"openai":{"apiKey":"$PI_FIXTURE_API_KEY"}}}', encoding="utf-8"
+    )
+    _install_pinned_pi(henv)
+    if present:
+        henv.env[env_var] = "synthetic-pi-key"
+    before = _snapshot(henv)
+
+    result = audit_cli("check", "--host", "pi", "--json", cwd=repo)
+
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["declared"] is None
+    assert report["readiness"]["env_vars"] == [{"name": env_var, "present": present}]
+    assert report["blockers"] == ([] if present else [f"missing_env_var:{env_var}"])
+    _assert_no_echo(result, "synthetic-pi-key")
+    _assert_no_write_opens(result)
+    _assert_snapshot_preserved(henv, before)
+    assert all(Path(path).name != "auth.json" for path in result.audit_opens + result.strace_opens)
+    expected_reads = {str(settings), str(registry)}
+    assert expected_reads <= {event.resolved_path for event in result.audit_events}
+    if not result.strace_available:
+        pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
+    assert expected_reads <= set(result.strace_opens)
+
+
 @pytest.mark.parametrize("command", ["check", "doctor"])
 @pytest.mark.parametrize("host", ["pi", "codex"])
 def test_diagnostics_keep_private_ambient_instance_closed(

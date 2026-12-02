@@ -841,6 +841,57 @@ def test_codex_toml11_sync_checks_auth_before_redacted_preview(
     assert work.snapshot(work.env.xdg_state, work.env.codex_home) == before
 
 
+@pytest.mark.parametrize(
+    ("literal", "plaintext", "error_code"),
+    [
+        pytest.param("9223372036854775808", False, "unsafe_native_syntax", id="above-i64-max"),
+        pytest.param("-9223372036854775809", False, "unsafe_native_syntax", id="below-i64-min"),
+        pytest.param("9223372036854775807", False, None, id="i64-max"),
+        pytest.param("-9223372036854775808", False, None, id="i64-min"),
+        pytest.param("23:59:60", False, None, id="leap-second"),
+        pytest.param("0000-01-01", False, None, id="year-zero"),
+        pytest.param("23:59:60", True, "plaintext_native_auth", id="leap-second-with-plaintext"),
+        pytest.param("0000-01-01", True, "plaintext_native_auth", id="year-zero-with-plaintext"),
+    ],
+)
+def test_codex_sync_guards_preview_at_toml_boundaries(
+    work: _Workspace,
+    cli: CLI,
+    pinned_codex_target: Path,
+    literal: str,
+    plaintext: bool,
+    error_code: str | None,
+) -> None:
+    credential = "synthetic-plaintext-credential"
+    config = f'model_provider = "native-provider"\nmodel = "native-model"\nfixture = {literal}\n'
+    if plaintext:
+        config += f'\n[model_providers.fixture]\napi_key = "{credential}"\n'
+    pinned_codex_target.write_text(config, encoding="utf-8")
+    before = work.snapshot(work.env.xdg_state, work.env.codex_home)
+
+    result = cli("sync", "--yes", "--json", host="codex")
+
+    _assert_exit(result, 4)
+    output = _output(result)
+    _assert_no_echo(output, literal, credential, "native-provider", "native-model", _PROVIDER, _NEW)
+    if error_code is not None:
+        assert json.loads(result.stderr)["error"]["code"] == error_code
+        assert not result.stdout
+        assert not _DIFF_LINE.search(output)
+    else:
+        assert not result.stderr
+        report = json.loads(result.stdout)
+        assert report["status"] == "preview"
+        assert report["diff_lines"][0] == "Redacted diff"
+        for pointer in ("/model_provider", "/model"):
+            assert any(
+                re.fullmatch(rf"{pointer} \([^)]+\): <redacted> -> <redacted>", line)
+                for line in report["diff_lines"]
+            )
+    assert not work.lock.exists()
+    assert work.snapshot(work.env.xdg_state, work.env.codex_home) == before
+
+
 @pytest.mark.parametrize("declared", [True, False], ids=["declared-model", "init-only"])
 @pytest.mark.parametrize("auth_location", ["provider", "model-header", "model-override-header"])
 @pytest.mark.parametrize(
