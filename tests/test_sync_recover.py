@@ -415,6 +415,31 @@ def production_pi_cli(work: _Workspace, cli: CLI) -> CLI:
     return cli
 
 
+@pytest.fixture
+def pinned_codex_target(work: _Workspace) -> Path:
+    target = work.env.codex_home / "config.toml"
+    capability = get_adapter("codex").capability()
+    assert capability.pinned_version is not None
+    assert not capability.write_targets[target.name].admitted
+    # Match the pin so admission, independently of version, controls the preview.
+    binary = make_fake_host_binary(
+        work.env.root / "codex-package",
+        "codex.js",
+        version_text=f"codex-cli {capability.pinned_version}",
+    )
+    (binary.parent / "package.json").write_bytes(
+        _json_bytes(
+            {
+                "name": "@openai/codex",
+                "version": capability.pinned_version,
+                "bin": {"codex": binary.name},
+            }
+        )
+    )
+    (work.env.root / "tools" / "codex").symlink_to(binary)
+    return target
+
+
 def _output(result: subprocess.CompletedProcess[str] | DualAuditResult) -> str:
     return result.stdout + "\n" + result.stderr
 
@@ -707,36 +732,21 @@ def test_admitting_a_keeps_b_preview_only(work: _Workspace, cli: CLI, private: b
     ],
 )
 def test_unadmitted_codex_sync_checks_auth_before_redacted_preview(
-    work: _Workspace, cli: CLI, private: bool, credential: str | None, auth_leaf: str
+    work: _Workspace,
+    cli: CLI,
+    pinned_codex_target: Path,
+    private: bool,
+    credential: str | None,
+    auth_leaf: str,
 ) -> None:
     if private:
         work.grant()
         work.select("corp-fast")
         work.lock.unlink(missing_ok=True)  # Start the operation without the setup lock file.
-    target = work.env.codex_home / "config.toml"
-    capability = get_adapter("codex").capability()
-    assert capability.pinned_version is not None
-    assert not capability.write_targets[target.name].admitted
-    # Match the pin so admission, independently of version, controls the preview.
-    binary = make_fake_host_binary(
-        work.env.root / "codex-package",
-        "codex.js",
-        version_text=f"codex-cli {capability.pinned_version}",
-    )
-    (binary.parent / "package.json").write_bytes(
-        _json_bytes(
-            {
-                "name": "@openai/codex",
-                "version": capability.pinned_version,
-                "bin": {"codex": binary.name},
-            }
-        )
-    )
-    (work.env.root / "tools" / "codex").symlink_to(binary)
     config = 'model_provider = "native-provider"\nmodel = "native-model"\n'
     if credential is not None:
         config += f"\n{auth_leaf} = {json.dumps(credential)}\n"
-    target.write_text(config, encoding="utf-8")
+    pinned_codex_target.write_text(config, encoding="utf-8")
     before = work.snapshot(work.env.xdg_state, work.env.codex_home)
 
     result = cli("sync", "--yes", host="codex")
@@ -767,6 +777,66 @@ def test_unadmitted_codex_sync_checks_auth_before_redacted_preview(
             assert "Shared and Git-tracked native files forbid writes of granted-projects" in output
         else:
             assert "edit its settings manually" in output
+    assert not work.lock.exists()
+    assert work.snapshot(work.env.xdg_state, work.env.codex_home) == before
+
+
+@pytest.mark.parametrize(
+    ("headers", "plaintext"),
+    [
+        pytest.param('{\n  Authorization = "$FIXTURE_KEY",\n}', False, id="approved-reference"),
+        pytest.param(
+            rf'{{ "\x41uthorization" = "\x73{_PLAINTEXT_CREDENTIAL[1:]}" }}',
+            True,
+            id="hex-escaped-plaintext",
+        ),
+        pytest.param(
+            f'{{\n  Authorization = "{_PLAINTEXT_CREDENTIAL}",\n}}',
+            True,
+            id="multiline-inline-plaintext",
+        ),
+    ],
+)
+def test_codex_toml11_sync_checks_auth_before_redacted_preview(
+    work: _Workspace, cli: CLI, pinned_codex_target: Path, headers: str, plaintext: bool
+) -> None:
+    pinned_codex_target.write_text(
+        '\ufeffmodel_provider = "native-provider"\n'
+        'model = "native-model-\\x34"\n'
+        '\n[mcp_servers.fixture]\nurl = "https://mcp.example.invalid"\n'
+        f"http_headers = {headers}\n",
+        encoding="utf-8",
+    )
+    before = work.snapshot(work.env.xdg_state, work.env.codex_home)
+
+    result = cli("sync", "--yes", "--json", host="codex")
+
+    _assert_exit(result, 4)
+    output = _output(result)
+    _assert_no_echo(
+        output,
+        "$FIXTURE_KEY",
+        _PLAINTEXT_CREDENTIAL[1:],
+        "native-provider",
+        "native-model",
+        _PROVIDER,
+        _NEW,
+    )
+    if plaintext:
+        assert json.loads(result.stderr)["error"]["code"] == "plaintext_native_auth"
+        assert not result.stdout
+        assert not _DIFF_LINE.search(output)
+    else:
+        assert not result.stderr
+        report = json.loads(result.stdout)
+        assert report["status"] == "preview"
+        assert report["diff_lines"][0] == "Redacted diff"
+        for pointer in ("/model_provider", "/model"):
+            assert any(
+                re.fullmatch(rf"{pointer} \([^)]+\): <redacted> -> <redacted>", line)
+                for line in report["diff_lines"]
+            )
+        assert "native command or edit its settings manually" in report["guidance"]
     assert not work.lock.exists()
     assert work.snapshot(work.env.xdg_state, work.env.codex_home) == before
 
@@ -1097,6 +1167,51 @@ def test_check_reports_unverified_baseline_for_zero_byte_pi_settings(
     assert on_disk["baseline_status"] == "unverified"
     assert on_disk["drifted"] is False
     assert work.snapshot() == before
+
+
+@pytest.mark.parametrize("settings_format", ["bom", "duplicate-default-model"])
+def test_pi_claimed_native_settings_require_strict_json_for_baseline_and_sync(
+    work: _Workspace, production_pi_cli: CLI, settings_format: str
+) -> None:
+    (work.env.pi_agent_dir / "settings.json").write_bytes(
+        _json_bytes({"defaultProjectTrust": "always"})
+    )
+    raw = _json_bytes(_settings())
+    work.target.write_bytes(raw)
+    claim = production_pi_cli("claim", "--json")
+    _assert_exit(claim, 0)
+    assert json.loads(claim.stdout)["status"] == "claimed"
+    _assert_committed(work, _settings())
+
+    identity = _identity(work.target.stat())
+    if settings_format == "bom":
+        changed = b"\xef\xbb\xbf" + raw
+        observed_model = _OLD
+    else:
+        # The second member is visible to Pi but cannot be compared to the baseline.
+        changed = raw.replace(b"\n}", f',\n  "defaultModel": "{_NEW}"\n}}'.encode())
+        observed_model = _NEW
+    work.target.write_bytes(changed)
+    assert _identity(work.target.stat()) == identity
+    before = work.snapshot(work.env.xdg_state)
+
+    for command in ("check", "doctor"):
+        result = production_pi_cli(command, "--json")
+        _assert_exit(result, 0)
+        on_disk = json.loads(result.stdout)["on_disk"]
+        assert on_disk["config_observe_status"] == "passed"
+        assert on_disk["model"] == observed_model
+        assert on_disk["baseline_status"] == "unverified"
+        assert on_disk["drifted"] is False
+        assert work.snapshot(work.env.xdg_state) == before
+
+    result = production_pi_cli("sync", "--yes", "--json")
+
+    _assert_exit(result, 4)
+    assert not result.stdout
+    assert json.loads(result.stderr)["error"]["code"] == "invalid_json_target"
+    assert work.target.read_bytes() == changed
+    assert work.snapshot(work.env.xdg_state) == before
 
 
 @pytest.mark.parametrize("pointer", ["defaultModel", "/defaultModel~2"])

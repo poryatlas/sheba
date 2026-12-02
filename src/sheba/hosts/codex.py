@@ -33,6 +33,7 @@ from sheba.policy import authorize_native_defaults, unauthorized_host_plugins
 from sheba.safeio import (
     _directory_fd,
     is_protected_segment,
+    parse_native_toml,
     redact_secret_label,
     redact_secret_path,
     reject_path_interpolation,
@@ -160,7 +161,7 @@ _VALUE_OPTIONS = (
 
 def _read_toml(root: str, relpath: str) -> tuple[dict[str, object], os.stat_result]:
     text, info = safe_read_text(root, relpath)
-    return tomllib.loads(text), info
+    return parse_native_toml(text), info
 
 
 def _read_optional_toml(root: str, relpath: str) -> dict[str, object]:
@@ -788,6 +789,7 @@ def _valid_model_providers_policy(
     *,
     is_requirements: bool,
     base_providers: Mapping[str, object] | None = None,
+    ordinary_config: bool = False,
 ) -> bool:
     if not isinstance(value, dict):
         return False
@@ -796,10 +798,16 @@ def _valid_model_providers_policy(
     for provider_id, provider in value.items():
         if not isinstance(provider, dict) or provider_id in {"ollama", "lmstudio"}:
             return False
+        if ordinary_config:
+            # Native startup ignores unknown provider fields by default.
+            provider = {
+                key: item for key, item in provider.items() if key in _MODEL_PROVIDER_POLICY
+            }
         if provider_id == "openai":
-            if not _matches_policy_shape(
-                provider, {"model_catalog_url": _valid_openai_catalog_url}
-            ):
+            shape: dict[str, _PolicyShape] = {"model_catalog_url": _valid_openai_catalog_url}
+            if ordinary_config:
+                shape["wire_api"] = {"responses"}
+            if not _matches_policy_shape(provider, shape):
                 return False
             continue
         base = base_providers.get(provider_id)
@@ -1976,6 +1984,13 @@ def _managed_policy_views(
     return (layers,)
 
 
+def _enforced_requirements(
+    layers: tuple[dict[str, object], ...],
+) -> tuple[dict[str, object], ...]:
+    # Pinned Unix Codex enforces only the system requirements file.
+    return layers[-2:] if sys.platform == "win32" else layers[-2:-1]
+
+
 def _observe_managed_policy(
     codex_home: str | None,
     *,
@@ -2092,9 +2107,25 @@ def _config_value(value: str) -> object:
 def _check_endpoint_overrides(
     overrides: dict[str, str],
     provider: ProviderRoute | None,
-    native_configs: Sequence[dict[str, object]],
+    native_views: Sequence[tuple[dict[str, object], tuple[dict[str, object], ...]]],
+    *,
+    locked_endpoints: Mapping[str, str],
 ) -> None:
     """Allow an endpoint override only when it repeats a verified value."""
+    projection = {}
+    if provider is not None and (endpoint := locked_endpoints.get(provider.id)) is not None:
+        projection = (
+            {"openai_base_url": endpoint}
+            if provider.id == _DEFAULT_NATIVE_PROVIDER
+            else {"model_providers": {provider.id: {"base_url": endpoint}}}
+        )
+    # Managed policy has higher priority than the projected CLI endpoint.
+    native_configs = tuple(
+        _merge_managed_policy(_merge_codex_config(config, projection), layers)
+        if projection
+        else config
+        for config, layers in native_views
+    )
     for key, value in overrides.items():
         root, dot, path = key.partition(".")
         root = _config_root(root)
@@ -2108,22 +2139,13 @@ def _check_endpoint_overrides(
                 root == "model_providers"
                 and provider_id.strip().strip("\"'") == provider.id
                 and field in {"base_url", "model_catalog_url"}
+                and (field != "base_url" or provider.id != _DEFAULT_NATIVE_PROVIDER)
             ):
-                if field == "base_url" and provider.base_url is not None:
-                    expected_endpoints = [provider.base_url]
-                elif provider.allowed_origins or field == "base_url":
-                    for config in native_configs:
-                        providers = config.get("model_providers")
-                        route = providers.get(provider.id) if isinstance(providers, dict) else None
-                        expected_endpoints.append(
-                            route.get(field) if isinstance(route, dict) else None
-                        )
-            elif (
-                root == "openai_base_url"
-                and not dot
-                and provider.id == _DEFAULT_NATIVE_PROVIDER
-                and provider.allowed_origins
-            ):
+                for config in native_configs:
+                    providers = config.get("model_providers")
+                    route = providers.get(provider.id) if isinstance(providers, dict) else None
+                    expected_endpoints.append(route.get(field) if isinstance(route, dict) else None)
+            elif root == "openai_base_url" and not dot and provider.id == _DEFAULT_NATIVE_PROVIDER:
                 expected_endpoints = [config.get("openai_base_url") for config in native_configs]
         endpoint = _config_value(value)
         if (
@@ -2132,13 +2154,18 @@ def _check_endpoint_overrides(
             and all(endpoint == expected for expected in expected_endpoints)
         ):
             if field == "model_catalog_url":
-                continue  # The endpoint lock already verified the catalog in every view.
-            try:
-                normalize_origin(endpoint)
-            except InvalidInputError:
-                pass
+                # An origin lock already verified the catalog in every view.
+                if provider is not None and (
+                    provider.allowed_origins or _policy_endpoint_origin(endpoint) is not None
+                ):
+                    continue
             else:
-                continue
+                try:
+                    normalize_origin(endpoint)
+                except InvalidInputError:
+                    pass
+                else:
+                    continue
         raise InvalidInputError(
             "caller config override cannot modify provider endpoint", code="endpoint_lock_violation"
         )
@@ -2869,6 +2896,12 @@ def _active_native_defaults(
         "profile" in user_config
         or "profile" in legacy_managed
         or _has_invalid_native_selection(candidates[0] | overrides | legacy_managed)
+        or (
+            "model_providers" in active[0]
+            and not _valid_model_providers_policy(
+                providers, is_requirements=False, ordinary_config=True
+            )
+        )
         or not provider_id
         or (
             provider_id not in _BUILTIN_CODEX_PROVIDERS
@@ -2979,13 +3012,14 @@ def _check_native_defaults(
         )
     provider_ids = tuple(map(_effective_native_provider_id, candidates))
     views = tuple(zip(candidates, provider_ids, strict=True))
+    requirements = _enforced_requirements(managed_layers)
     for effective in reversed(candidates):
         _authorize_native_candidate(
             effective,
             loaded_config,
             resolution,
             model_override=overrides.get("model"),
-            requirements=managed_layers[-2:],
+            requirements=requirements,
         )
     for effective, effective_provider in views[1:]:
         route = loaded_config.providers.get(effective_provider)
@@ -3170,8 +3204,26 @@ class CodexAdapter(HostAdapter):
             return NativeReadiness(blockers=("native_config_unverified",))
         # The last policy view contains the layers loaded by the pinned native host.
         blockers = {"native_config_unverified"} if config_unverified else set()
+        native_env_vars = ()
+        pinned_config = views[-1][0][0]
+        definitions = pinned_config.get("model_providers")
+        native_route = (
+            definitions.get(_effective_native_provider_id(pinned_config))
+            if isinstance(definitions, dict)
+            else None
+        )
+        if (
+            not config_unverified
+            and isinstance(native_route, dict)
+            and isinstance(env_key := native_route.get("env_key"), str)
+            and env_key.strip()
+        ):
+            # Codex checks an explicit env_key before other credential sources.
+            native_env_vars = ((env_key, True),)
         if loaded_config is None:
-            return NativeReadiness(blockers=tuple(sorted(blockers)))
+            return NativeReadiness(
+                blockers=tuple(sorted(blockers)), native_env_vars=native_env_vars
+            )
 
         explicit_providers = (resolution.provider,) if resolution.provider is not None else ()
         if native_profile is not None:
@@ -3186,6 +3238,7 @@ class CodexAdapter(HostAdapter):
 
         matched: dict[str, ProviderRoute] = {}
         for candidates, layers in views:
+            requirements = _enforced_requirements(layers)
             provider_ids = tuple(map(_effective_native_provider_id, candidates))
             routes = _matching_native_providers(loaded_config, *provider_ids)
             primary_routes = tuple(dict.fromkeys((*explicit_providers, *routes)))
@@ -3203,7 +3256,7 @@ class CodexAdapter(HostAdapter):
                         loaded_config,
                         resolution,
                         model_override=overrides.get("model"),
-                        requirements=layers[-2:],
+                        requirements=requirements,
                     )
                 except (ConflictOrDeniedError, InvalidInputError, MissingBindingError) as exc:
                     blockers.add(exc.code)
@@ -3221,7 +3274,11 @@ class CodexAdapter(HostAdapter):
         )
         if len(providers) != len(matched):
             blockers.add("host_provider_mismatch")
-        return NativeReadiness(providers=providers, blockers=tuple(sorted(blockers)))
+        return NativeReadiness(
+            providers=providers,
+            blockers=tuple(sorted(blockers)),
+            native_env_vars=native_env_vars,
+        )
 
     def observe_readonly(
         self,
@@ -3360,6 +3417,7 @@ class CodexAdapter(HostAdapter):
     def parse_args(self, host_args: list[str], default_cwd: str) -> ParsedHostArgs:
         is_probe = len(host_args) == 1 and host_args[0] in ("--version", "-V", "--help", "-h")
         selections: dict[str, str] = {}
+        config_model: str | None = None
         overrides: dict[str, str] = {}
         conflicting_endpoint_overrides = False
         passthrough: list[str] = []
@@ -3414,7 +3472,10 @@ class CodexAdapter(HostAdapter):
                         raise InvalidInputError(
                             "Codex model and provider overrides require strings"
                         )
-                    selections["--model" if root == "model" else "model_provider"] = selection
+                    if root == "model":
+                        config_model = selection
+                    else:
+                        selections["model_provider"] = selection
                     continue
                 if root in _ENDPOINT_OVERRIDE_ROOTS or root == "plugins":
                     # These overrides are checked according to the subcommand and provider.
@@ -3468,7 +3529,7 @@ class CodexAdapter(HostAdapter):
             is_standalone_probe=is_probe,
             effective_cwd=cwd,
             cli_profile=selections.get("--profile"),
-            cli_model=selections.get("--model"),
+            cli_model=selections.get("--model") or config_model,
             cli_provider=selections.get("model_provider"),
             cli_config_overrides=overrides,
             passthrough_args=tuple(passthrough),
@@ -3495,6 +3556,10 @@ class CodexAdapter(HostAdapter):
 
         kind = parsed_args.subcommand_kind
         standalone = kind == "requires_no_daemon" and parsed_args.subcommand is None
+        has_endpoint_override = standalone and any(
+            _config_root(key) in _ENDPOINT_OVERRIDE_ROOTS
+            for key in parsed_args.cli_config_overrides
+        )
         reused = kind == "spawned_reused_daemon" and parsed_args.subcommand == "app-server"
         if (
             not (standalone or reused)
@@ -3586,19 +3651,7 @@ class CodexAdapter(HostAdapter):
                 check_defaults = check_defaults or (
                     loaded_config is not None and (bool(system_config) or any(managed_layers))
                 )
-                verify_defaults = (
-                    check_defaults
-                    or endpoint_locked
-                    or (
-                        provider is not None
-                        and provider.base_url is None
-                        and any(
-                            _config_root(key) == "model_providers"
-                            and key.rpartition(".")[2].strip() == "base_url"
-                            for key in parsed_args.cli_config_overrides
-                        )
-                    )
-                )
+                verify_defaults = check_defaults or endpoint_locked or has_endpoint_override
                 if (verify_defaults or denied_roots) and any(
                     _config_root(key) in {"profile", "profiles", "projects", "project_root_markers"}
                     for key in parsed_args.cli_config_overrides
@@ -3654,11 +3707,12 @@ class CodexAdapter(HostAdapter):
                     )
                     if endpoint is not None:
                         locked_endpoints[route.id] = endpoint
-        if standalone:
+        if has_endpoint_override:
             _check_endpoint_overrides(
                 parsed_args.cli_config_overrides,
                 effective_provider,
-                tuple(native_config for native_config, _, _ in native_defaults),
+                tuple((native_config, layers) for native_config, _, layers in native_defaults),
+                locked_endpoints=locked_endpoints,
             )
         provider_id = provider.id if provider is not None else None
         model_id = (resolution.remote_model_id or model.id) if model is not None else None

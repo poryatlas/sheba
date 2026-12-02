@@ -513,6 +513,32 @@ def test_check_redacts_token_shaped_native_labels(
 
 
 @pytest.mark.parametrize("command", ["check", "doctor"])
+def test_diagnostics_redact_codex_native_env_key_without_opening_credentials(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, repo: Path, command: str
+) -> None:
+    henv = boundary_env
+    env_var = "_".join(("SK", "SYNTHETIC", "NATIVE", "FIXTURE"))
+    (henv.codex_home / "config.toml").write_text(
+        'model_provider = "custom"\n[model_providers.custom]\nname = "Custom"\n'
+        f'base_url = "https://api.example.invalid"\nenv_key = "{env_var}"\n',
+        encoding="utf-8",
+    )
+    before = _snapshot(henv)
+
+    result = audit_cli(command, "--host", "codex", "--json", cwd=repo)
+
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["readiness"]["env_vars"] == [{"name": "<redacted>", "present": False}]
+    assert "missing_env_var:<redacted>" in report["blockers"]
+    _assert_no_echo(result, env_var)
+    _assert_no_write_opens(result)
+    _assert_snapshot_preserved(henv, before)
+    if not result.strace_available:
+        pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
+
+
+@pytest.mark.parametrize("command", ["check", "doctor"])
 @pytest.mark.parametrize("host", ["pi", "codex"])
 def test_diagnostics_keep_private_ambient_instance_closed(
     audit_cli: AuditCLI, boundary_env: HermeticEnv, repo: Path, command: str, host: str

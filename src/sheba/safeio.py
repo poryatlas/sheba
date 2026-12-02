@@ -10,6 +10,7 @@ import os
 import re
 import stat
 import sys
+import tomllib
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from functools import cache
@@ -54,6 +55,18 @@ _PROTECTED_SEGMENTS = {
     ".netrc",
     "login.keychain-db",
 }
+_TOML_COMMENT = re.compile(r"#[^\r\n]*")
+_TOML_COMMENT_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_TOML_DATE = r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
+_TOML_HOUR_MINUTE = r"[0-9]{2}:[0-9]{2}"
+_TOML_HEX_ESCAPE = re.compile(r"\\x([0-9A-Fa-f]{2})")
+_TOML_TOKEN = re.compile(
+    r"""(?P<quote>"{3}|'{3}|["'])"""
+    rf"|(?P<trivia>(?:[ \t]+|\r?\n|{_TOML_COMMENT.pattern})+)"
+    rf"|(?P<minute>(?:{_TOML_DATE}[Tt ])?{_TOML_HOUR_MINUTE})"
+    rf"(?P<offset>[Zz]|[+-]{_TOML_HOUR_MINUTE})?(?=$|[ \t\r\n#,}}\]])"
+    r"""|[^ \t\r\n#"'{}\[\],=]+|."""
+)
 
 
 def resolve_state_dir(env: dict[str, str]) -> Path:
@@ -493,6 +506,108 @@ def safe_read_text(
         return data.decode("utf-8"), info
     except UnicodeDecodeError:
         raise PathError("file is not valid UTF-8") from None
+
+
+def parse_native_toml(text: str) -> dict[str, object]:
+    """Read native TOML, including syntax used by Codex 0.172.0."""
+    text = text.removeprefix("\ufeff")
+    try:
+        return tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        return tomllib.loads(_normalize_native_toml(text))
+
+
+def _normalize_native_toml(text: str) -> str:
+    """Translate TOML 1.1 syntax for the TOML 1.0 parser."""
+    parts: list[str] = []
+    containers: list[str] = []
+    inline_depth = 0
+    previous = ""
+    trailing_comma = None
+    pos = 0
+    while pos < len(text):
+        match = _TOML_TOKEN.match(text, pos)
+        assert match is not None  # The lexer has a fallback for every character.
+        token = match[0]
+        pos = match.end()
+        if match["trivia"] is not None:
+            if inline_depth:
+                token = _fold_native_toml_trivia(text, pos, token, previous)
+            parts.append(token)
+            continue
+
+        if quote := match["quote"]:
+            pos, token = _normalize_native_toml_string(text, match.start(), quote)
+        elif minute := match["minute"]:
+            token = f"{minute}:00{match['offset'] or ''}"
+        elif token in ("[", "{"):
+            containers.append(token)
+            if token == "{":
+                inline_depth += 1
+        elif token == "]" and containers and containers[-1] == "[":
+            containers.pop()
+        elif token == "}" and containers and containers[-1] == "{":
+            if previous == "," and trailing_comma is not None:
+                parts[trailing_comma] = ""
+            containers.pop()
+            inline_depth -= 1
+        elif token == ",":
+            # Preserve invalid empty entries, including {,} and {a = 1,,}.
+            trailing_comma = len(parts) if previous not in ("{", ",") else None
+
+        parts.append(token)
+        previous = token
+    return "".join(parts)
+
+
+def _fold_native_toml_trivia(text: str, pos: int, trivia: str, previous: str) -> str:
+    if _TOML_COMMENT_CONTROL.search(trivia):
+        return trivia
+    # Line breaks cannot split dotted keys or replace the space within a datetime.
+    if "\n" in trivia and (
+        previous.endswith(".")
+        or text.startswith(".", pos)
+        or (
+            re.fullmatch(_TOML_DATE, previous)
+            and re.fullmatch(_TOML_HOUR_MINUTE, text[pos : pos + 5])
+        )
+    ):
+        return trivia
+    return _TOML_COMMENT.sub("", trivia).replace("\r\n", " ").replace("\n", " ")
+
+
+def _normalize_native_toml_string(text: str, start: int, quote: str) -> tuple[int, str]:
+    parts: list[str] = []
+    chunk_start = start
+    pos = start + len(quote)
+    while pos < len(text):
+        if text.startswith(quote, pos):
+            pos += len(quote)
+            if len(quote) == 3:
+                # Multiline strings can end with up to two content quotes before the delimiter.
+                for _ in range(2):
+                    if text.startswith(quote[0], pos):
+                        pos += 1
+            break
+        if quote[0] != '"' or text[pos] != "\\":
+            pos += 1
+            continue
+
+        if match := _TOML_HEX_ESCAPE.match(text, pos):
+            replacement = rf"\u00{match[1]}"
+            end = match.end()
+        elif text.startswith(r"\e", pos):
+            replacement = r"\u001b"
+            end = pos + 2
+        else:
+            # Skip the character after a backslash, including escaped quotes and backslashes.
+            pos = min(pos + 2, len(text))
+            continue
+        parts.extend((text[chunk_start:pos], replacement))
+        pos = chunk_start = end
+
+    parts.append(text[chunk_start:pos])
+    return pos, "".join(parts)
 
 
 def safe_stat(root: str | Path, relpath: str) -> os.stat_result | None:

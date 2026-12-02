@@ -26,6 +26,7 @@ from sheba.safeio import (
     inspect_interrupted_staged_link,
     is_protected_segment,
     normalize_json_sha256,
+    parse_native_toml,
     redact_secret_component,
     replace_staged_file,
     resolve_state_dir,
@@ -806,10 +807,8 @@ def _guarded_native_document(
     if raw is None:
         return None
     if relative_path.endswith(".toml"):
-        import tomllib
-
         try:
-            native_config = tomllib.loads(raw.decode("utf-8"))
+            native_config = parse_native_toml(raw.decode("utf-8"))
         except (ValueError, RecursionError):
             raise ConflictOrDeniedError(
                 "unsafe native target syntax", code="unsafe_native_syntax"

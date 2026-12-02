@@ -2338,6 +2338,58 @@ def test_zero_config_codex_preserves_caller_model_and_provider(
 
 
 @pytest.mark.parametrize(
+    "args",
+    [
+        pytest.param(("-m", "gpt-5.4", "-c", 'model="gpt-5.2"'), id="flag-first"),
+        pytest.param(("-c", 'model="gpt-5.2"', "-m", "gpt-5.4"), id="flag-last"),
+        pytest.param(("-c", 'model="gpt-5.2"', "-c", 'model="gpt-5.4"'), id="repeated-config"),
+    ],
+)
+@pytest.mark.parametrize("winner_public", [True, False], ids=["public-winner", "opt-in-winner"])
+def test_codex_standalone_projects_and_authorizes_the_winning_model(
+    isolated_cli: HermeticEnv,
+    clone_a: Path,
+    codex_host: FakeHost,
+    args: tuple[str, ...],
+    winner_public: bool,
+) -> None:
+    henv = isolated_cli
+    winner, loser = ("public", "project-opt-in") if winner_public else ("project-opt-in", "public")
+    henv.write_host_toml(
+        _CONFIG_V1
+        + f"""
+[providers.openai]
+protocol = "openai-compatible"
+auth_kind = "none"
+visibility = "public"
+
+[models."gpt-5.2"]
+provider = "openai"
+remote_id = "gpt-5.2"
+visibility = "{loser}"
+
+[models."gpt-5.4"]
+provider = "openai"
+remote_id = "gpt-5.4"
+visibility = "{winner}"
+"""
+    )
+    _assert_exit(_export(henv), 0)
+
+    result = _run_shim(henv, "sheba-codex", clone_a, *args)
+
+    if winner_public:
+        capture = _assert_handoff(henv, codex_host, result)
+        assert _codex_config(capture["argv"])["model"] == "gpt-5.4"
+        assert not _option_values(capture["argv"], "-m", "--model")
+    else:
+        _assert_no_handoff(henv, codex_host, result, 4)
+        error = _launch_error(henv, "codex", clone_a, args)
+        assert error.code == "project_opt_in_required:model:gpt-5.4"
+        assert error.message.encode() in result.stderr
+
+
+@pytest.mark.parametrize(
     "flags,equals",
     [
         pytest.param(("-p", "-m", "-c", "-C"), False, id="short"),
@@ -2719,6 +2771,65 @@ def test_codex_standalone_only_accepts_unchanged_locked_catalog_override(
 
     if expected_exit == 0:
         _assert_handoff(henv, codex_host, result)
+    else:
+        _assert_no_handoff(henv, codex_host, result, expected_exit)
+        error = _launch_error(henv, "codex", clone_a, args)
+        assert error.code == "endpoint_lock_violation"
+        assert error.message.encode() in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("lock_origin", "caller_path", "expected_exit"),
+    [
+        pytest.param(False, "/v2", 0, id="repeat-native-endpoint"),
+        pytest.param(False, "/v1", 2, id="reject-unprojected-endpoint"),
+        pytest.param(True, "/v1", 0, id="repeat-projected-endpoint"),
+    ],
+)
+def test_codex_standalone_compares_overrides_with_the_effective_endpoint(
+    isolated_cli: HermeticEnv,
+    clone_a: Path,
+    codex_host: FakeHost,
+    lock_origin: bool,
+    caller_path: str,
+    expected_exit: int,
+) -> None:
+    henv = isolated_cli
+    origin = "https://api.example.invalid"
+    route = f"""
+[providers.p]
+protocol = "openai-compatible"
+auth_kind = "none"
+visibility = "public"
+base_url = "{origin}/v1"
+"""
+    if lock_origin:
+        route += f'allowed_origins = ["{origin}"]\n'
+    henv.write_host_toml(
+        _CONFIG_V1
+        + route
+        + """
+[models.fixture]
+provider = "p"
+remote_id = "gpt-5.4"
+visibility = "public"
+"""
+    )
+    (henv.codex_home / "config.toml").write_text(
+        f'model_provider = "p"\n[model_providers.p]\nname = "P"\nbase_url = "{origin}/v2"\n',
+        encoding="utf-8",
+    )
+    _assert_exit(_export(henv), 0)
+    endpoint_key = "model_providers.p.base_url"
+    args = ("-m", "fixture", "-c", f'{endpoint_key}="{origin}{caller_path}"')
+
+    result = _run_shim(henv, "sheba-codex", clone_a, *args)
+
+    if expected_exit == 0:
+        capture = _assert_handoff(henv, codex_host, result)
+        assert _codex_config(capture["argv"]).get(endpoint_key) == (
+            f"{origin}/v1" if lock_origin else None
+        )
     else:
         _assert_no_handoff(henv, codex_host, result, expected_exit)
         error = _launch_error(henv, "codex", clone_a, args)
@@ -3263,14 +3374,29 @@ visibility = "granted-projects"
     assert error.message in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("in_requirements", [False, True], ids=["user-config", "requirements"])
+@pytest.mark.parametrize(
+    ("source", "denial"),
+    [
+        ("user-config", None),
+        pytest.param(
+            "home-requirements",
+            None,
+            marks=pytest.mark.skipif(
+                sys.platform == "win32", reason="Unix requirements precedence"
+            ),
+        ),
+        ("malformed-home-requirements", "native Codex managed policy could not be verified"),
+        ("system-requirements", "native default model requires authorization"),
+    ],
+)
 def test_codex_standalone_authorizes_new_thread_model_from_requirements(
     isolated_cli: HermeticEnv,
     clone_a: Path,
     codex_host: FakeHost,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    in_requirements: bool,
+    source: str,
+    denial: str | None,
 ) -> None:
     from sheba.cli import main
     from sheba.hosts import codex
@@ -3302,26 +3428,66 @@ visibility = "project-opt-in"
     )
     model = 'model = "public-fast"\n'
     new_thread = '\n[models.new_thread]\nmodel = "opt-in-fast"\n'
-    if in_requirements:
+    if source == "system-requirements":
         (system / "requirements.toml").write_text(new_thread, encoding="utf-8")
-    else:
+    elif source == "home-requirements":
+        (henv.codex_home / "requirements.toml").write_text(new_thread, encoding="utf-8")
+    elif source == "malformed-home-requirements":
+        (henv.codex_home / "requirements.toml").write_text("[models.new_thread\n", encoding="utf-8")
+    elif source == "user-config":
         model += new_thread
     (henv.codex_home / "config.toml").write_text(model, encoding="utf-8")
 
     with patch.dict(os.environ, henv.env, clear=True), patch("sheba.shims._exec_host") as handoff:
         result = main(["_launch", "--host", "codex", "--"])
 
-    if in_requirements:
+    if denial is not None:
         assert result == 4
         handoff.assert_not_called()
         error = _launch_error(henv, "codex", clone_a, ())
         assert error.code == "native_default_denied"
-        assert error.message == "native default model requires authorization"
+        assert error.message == denial
         assert error.message in capsys.readouterr().err
     else:
         assert result == 0
         handoff.assert_called_once()
         assert handoff.call_args.args[0][0] == str(codex_host.binary)
+
+
+@pytest.mark.parametrize(
+    "invalid_entry",
+    [
+        pytest.param("", id="native-toml"),
+        pytest.param(r'fixture_bad_escape = "\xZZ"', id="invalid-hex-escape"),
+        pytest.param("fixture_bad_table = {,}", id="empty-inline-entry"),
+    ],
+)
+def test_codex_standalone_reads_native_toml(
+    isolated_cli: HermeticEnv, clone_a: Path, codex_host: FakeHost, invalid_entry: str
+) -> None:
+    henv = isolated_cli
+    project_key = json.dumps(str(clone_a.resolve()), ensure_ascii=False)
+    native = (
+        "\ufeff"
+        + rf"""model = "gpt-5.\x34"
+fixture_time = 12:34
+fixture_literal = '\x34'
+projects = {{
+    {project_key} = {{ trust_level = "trusted", }}, # project trust
+}}
+{invalid_entry}
+"""
+    )
+    (henv.codex_home / "config.toml").write_text(native, encoding="utf-8")
+    _assert_exit(_export(henv), 0)
+
+    result = _run_shim(henv, "sheba-codex", clone_a)
+
+    if invalid_entry:
+        _assert_no_handoff(henv, codex_host, result, 4)
+        assert _launch_error(henv, "codex", clone_a, ()).code == "native_default_denied"
+    else:
+        _assert_handoff(henv, codex_host, result)
 
 
 @pytest.mark.parametrize("selection", ["unused", "config", "native-compat"])
@@ -3392,6 +3558,49 @@ def test_pi_shim_treats_only_exact_zero_bytes_as_empty_settings(
         error = _launch_error(henv, "pi", clone_a, ())
         assert error.code == "native_default_denied"
         assert error.message == "native Pi defaults could not be verified"
+        assert error.message.encode() in result.stderr
+
+
+@pytest.mark.parametrize("last_model", ["gpt-5.4", "old-model"], ids=["public-last", "opt-in-last"])
+def test_pi_shim_authorizes_last_duplicate_default_model(
+    isolated_cli: HermeticEnv, clone_a: Path, last_model: str
+) -> None:
+    henv = isolated_cli
+    pi = _fake_host(henv, "pi", "pi 0.85.1")
+    henv.env["OPENAI_API_KEY"] = "synthetic-openai-key"
+    henv.write_host_toml(
+        _CONFIG_V1
+        + _PI_OPENAI_ROUTE
+        + """
+[models.old-model]
+provider = "openai"
+remote_id = "old-model"
+visibility = "project-opt-in"
+
+[models."gpt-5.4"]
+provider = "openai"
+remote_id = "gpt-5.4"
+visibility = "public"
+"""
+    )
+    first_model = "old-model" if last_model == "gpt-5.4" else "gpt-5.4"
+    (henv.pi_agent_dir / "settings.json").write_text(
+        '{"defaultProvider": "openai", '
+        f'"defaultModel": "{first_model}", "defaultModel": "{last_model}"}}',
+        encoding="utf-8",
+    )
+    _assert_exit(_export(henv), 0)
+
+    result = _run_shim(henv, "sheba-pi", clone_a)
+
+    if last_model == "gpt-5.4":
+        capture = _assert_handoff(henv, pi, result)
+        assert not _option_values(capture["argv"], "--model")
+    else:
+        _assert_no_handoff(henv, pi, result, 4)
+        error = _launch_error(henv, "pi", clone_a, ())
+        assert error.code == "native_default_denied"
+        assert error.message == "native default model requires authorization"
         assert error.message.encode() in result.stderr
 
 

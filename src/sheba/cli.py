@@ -416,10 +416,12 @@ def _check(args) -> dict:
 
     effective_providers = {provider.id: provider} if provider is not None else {}
     native_providers = ()
+    native_env_vars: tuple[tuple[str, bool], ...] = ()
     native_blockers = observation.blockers
     if (readiness_fn := getattr(adapter, "effective_native_readiness_readonly", None)) is not None:
         native_readiness = readiness_fn(cwd, env, loaded_config, resolution)
         native_providers = native_readiness.providers
+        native_env_vars = native_readiness.native_env_vars
         native_blockers += native_readiness.blockers
     elif (
         effective_fn := getattr(adapter, "effective_native_providers_readonly", None)
@@ -446,6 +448,14 @@ def _check(args) -> dict:
         blockers.append("runtime_mismatch")
     if observation.host_binary_status == "missing":
         blockers.append("missing_host_binary")
+    pinned_version = adapter.capability().pinned_version
+    if (
+        host is HostId.CODEX
+        and pinned_version is not None
+        and observation.host_binary_status == "available"
+        and observation.host_binary_version != pinned_version
+    ):
+        blockers.append("unsupported_codex_backend")
 
     provider_url_missing = any(
         route.protocol in ("openai-compatible", "anthropic-messages") and not route.base_url
@@ -466,6 +476,14 @@ def _check(args) -> dict:
                 if env_var
                 else "missing_env_var"
             )
+    for env_var, required in native_env_vars:
+        if not env_var:
+            continue
+        present = bool(env.get(env_var)) and env_var not in resolution.env_vars_to_scrub
+        display_name = redact_secret_component(env_var)
+        env_vars.setdefault(display_name, present)
+        if required and not present:
+            blockers.append(f"missing_env_var:{display_name}")
 
     shim = inspect_shim_status_readonly(env, loaded_config, host=host, profile=selected_profile)
     shim["path"] = redact_secret_path(shim["path"])

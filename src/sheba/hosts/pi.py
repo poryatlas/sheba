@@ -40,6 +40,7 @@ from sheba.hosts.base import (
     ParsedHostArgs,
     validate_host_adapter_capability,
 )
+from sheba.jsonedit import parse_json_object
 from sheba.policy import authorize_native_defaults
 from sheba.safeio import (
     _directory_fd,
@@ -370,12 +371,12 @@ def _parse_json_object(
 
 
 def _read_json_object(
-    root: str | Path, path: str, *, allow_empty: bool = False
+    root: str | Path, path: str, *, allow_empty: bool = False, allow_duplicates: bool = False
 ) -> tuple[dict[str, object], os.stat_result]:
     text, info = safe_read_text(root, path)
     if allow_empty and text == "":
         return {}, info
-    return _parse_json_object(text), info
+    return _parse_json_object(text, allow_duplicates=allow_duplicates), info
 
 
 def _worktree_root(cwd: str) -> str:
@@ -1376,7 +1377,7 @@ def _observe_trust(
     source: str | None = "pi-agent/trust.json"
     try:
         project = Path(os.path.realpath(cwd))
-        trust, _ = _read_json_object(agent_dir, "trust.json")
+        trust, _ = _read_json_object(agent_dir, "trust.json", allow_duplicates=True)
     except FileNotFoundError:
         trust, source = {}, None
     except (PathError, ValueError, RecursionError):
@@ -1391,7 +1392,9 @@ def _observe_trust(
                 return "unverified", None
             return ("trusted" if decision else "untrusted"), source
     try:
-        settings, _ = _read_json_object(agent_dir, "settings.json", allow_empty=True)
+        settings, _ = _read_json_object(
+            agent_dir, "settings.json", allow_empty=True, allow_duplicates=True
+        )
     except FileNotFoundError:
         pass
     except (PathError, ValueError, RecursionError):
@@ -1463,7 +1466,9 @@ def _project_trust_override(
 
 def _has_pre_trust_extensions(agent_dir: str) -> bool:
     try:
-        settings, _ = _read_json_object(agent_dir, "settings.json", allow_empty=True)
+        settings, _ = _read_json_object(
+            agent_dir, "settings.json", allow_empty=True, allow_duplicates=True
+        )
     except FileNotFoundError:
         settings = {}
     except (PathError, ValueError, RecursionError, OSError):
@@ -1529,7 +1534,7 @@ def _native_settings_candidates(
 ) -> tuple[dict[str, object], list[dict[str, object]]]:
     def read(root: str, path: str) -> dict[str, object]:
         try:
-            return _read_json_object(root, path, allow_empty=True)[0]
+            return _read_json_object(root, path, allow_empty=True, allow_duplicates=True)[0]
         except FileNotFoundError:
             return {}
         except (PathError, ValueError, RecursionError, OSError):
@@ -3340,7 +3345,9 @@ def _settings_extension_sources(
     # Native Pi registers project packages before global packages, then explicit and auto paths.
     for directory, relative_root, discovered in scopes:
         try:
-            data, _ = _read_json_object(directory, "settings.json", allow_empty=True)
+            data, _ = _read_json_object(
+                directory, "settings.json", allow_empty=True, allow_duplicates=True
+            )
         except FileNotFoundError:
             data = {}
         except (PathError, ValueError, RecursionError):
@@ -3806,51 +3813,66 @@ class PiAdapter(HostAdapter):
         target_blockers: list[str] = []
         selection_blockers: list[str] = []
 
-        def read_settings(
-            root: str, path: str, blockers: list[str], *, for_ledger: bool = False
-        ) -> tuple[dict[str, object], os.stat_result | None, bool]:
+        def read_settings(root: str, path: str) -> dict[str, object]:
             try:
-                if for_ledger:
-                    text, info = safe_read_text(root, path)
-                    if text == "":
-                        # Pi accepts this layer, but there is no JSON object to compare.
-                        return {}, None, True
-                    return _parse_json_object(text), info, False
-                data, info = _read_json_object(root, path, allow_empty=True)
-                return data, info, False
+                return _read_json_object(root, path, allow_empty=True, allow_duplicates=True)[0]
             except FileNotFoundError:
-                return {}, None, False
+                pass
             except (PathError, OSError):
-                blockers.append("Pi settings cannot be read safely")
+                selection_blockers.append("Pi settings cannot be read safely")
             except (ValueError, RecursionError):
-                blockers.append("Invalid Pi settings JSON")
-            return {}, None, True
+                selection_blockers.append("Invalid Pi settings JSON")
+            return {}
 
-        target_data, target_info, target_unreadable = read_settings(
-            worktree_root, _PROJECT_SETTINGS, target_blockers, for_ledger=True
-        )
+        target_data: dict[str, object] = {}
+        target_info = None
+        target_unreadable = False
+        worktree_native_data: dict[str, object] = {}
+        try:
+            raw, info = safe_read_bytes(worktree_root, _PROJECT_SETTINGS)
+        except FileNotFoundError:
+            pass
+        except (PathError, OSError):
+            target_unreadable = True
+            target_blockers.append("Pi settings cannot be read safely")
+        else:
+            # Compare the baseline using the same parser as sync.
+            try:
+                target_data = parse_json_object(raw).value
+            except (ShebaError, ValueError, RecursionError):
+                target_unreadable = True
+            else:
+                target_info = info
+            try:
+                if raw:
+                    worktree_native_data = _parse_json_object(
+                        raw.decode("utf-8"), allow_duplicates=True
+                    )
+            except (ValueError, RecursionError):
+                target_blockers.append("Invalid Pi settings JSON")
+
         fields = {
             field.pointer: target_data[field.pointer[1:]]
             for field in _MANAGED_FIELDS
             if field.pointer[1:] in target_data
         }
-        agent_data, _, _ = read_settings(agent_dir, "settings.json", selection_blockers)
+        agent_data = read_settings(agent_dir, "settings.json")
         cwd_data = {}
         if trust_verdict != "untrusted":
             if os.path.realpath(cwd) == os.path.realpath(worktree_root):
-                cwd_data = target_data
+                cwd_data = worktree_native_data
                 selection_blockers.extend(target_blockers)
             else:
-                cwd_data, _, _ = read_settings(cwd, _PROJECT_SETTINGS, selection_blockers)
+                cwd_data = read_settings(cwd, _PROJECT_SETTINGS)
 
         merged_data = agent_data | cwd_data
         active_data = merged_data if trust_verdict == "trusted" else agent_data
         uncertain_trust = trust_verdict not in ("trusted", "untrusted")
         candidates = (agent_data, merged_data) if uncertain_trust else (active_data,)
         if any(
-            value is not None and not isinstance(value, str)
+            key in candidate and not isinstance(candidate[key], str)
             for candidate in candidates
-            for value in (candidate.get("defaultProvider"), candidate.get("defaultModel"))
+            for key in ("defaultProvider", "defaultModel")
         ):
             selection_blockers.append("native_config_unverified")
 
