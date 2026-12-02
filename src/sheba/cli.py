@@ -199,7 +199,7 @@ def _read_evidence(source: str | None) -> dict | None:
         or evidence["host"] not in (HostId.PI, HostId.CODEX)
         or not _valid_evidence_label(evidence["entry"])
         or not _valid_evidence_label(session_id)
-        or not session_id.strip()
+        or len(session_id) == 0
         or not isinstance(cwd, str)
         or not cwd.startswith("/")
         or "\0" in cwd
@@ -372,12 +372,12 @@ def _check(args) -> dict:
     authorized_instance = resolution.instance
     declared = _declared_report(resolution, loaded_config) if loaded_config is not None else None
 
-    entry = args.entry
-    if entry is None:
-        entry = (
-            selected_profile.shim_name if selected_profile is not None else f"sheba-{host.value}"
-        )
-    observe = get_adapter(host).observe_readonly
+    shim_entry = (
+        selected_profile.shim_name if selected_profile is not None else f"sheba-{host.value}"
+    )
+    entry = args.entry if args.entry is not None else shim_entry
+    adapter = get_adapter(host)
+    observe = adapter.observe_readonly
     parameters = signature(observe).parameters
     if "authorized_instance" in parameters or any(
         p.kind is Parameter.VAR_KEYWORD for p in parameters.values()
@@ -426,21 +426,30 @@ def _check(args) -> dict:
         blockers.append("runtime_mismatch")
     if observation.host_binary_status == "missing":
         blockers.append("missing_host_binary")
-    provider_url_missing = (
-        provider is not None
-        and provider.protocol in ("openai-compatible", "anthropic-messages")
-        and not provider.base_url
+
+    effective_providers = {}
+    if provider is not None:
+        effective_providers[provider.id] = provider
+    elif (
+        effective_fn := getattr(adapter, "effective_native_providers_readonly", None)
+    ) is not None:
+        for route in effective_fn(cwd, env, loaded_config, resolution):
+            effective_providers.setdefault(route.id, route)
+    provider_url_missing = any(
+        route.protocol in ("openai-compatible", "anthropic-messages") and not route.base_url
+        for route in effective_providers.values()
     )
     if provider_url_missing:
         blockers.append("missing_provider_url")
-    env_var = provider.env_var if provider is not None else None
-    env_present = (
-        env_var is not None
-        and bool(env.get(env_var))
-        and env_var not in resolution.env_vars_to_scrub
-    )
-    if provider is not None and provider.auth_kind == "api-key" and not env_present:
-        blockers.append(f"missing_env_var:{env_var}" if env_var else "missing_env_var")
+    env_vars = {}
+    for route in effective_providers.values():
+        env_var = route.env_var
+        if env_var:
+            env_vars[env_var] = (
+                bool(env.get(env_var)) and env_var not in resolution.env_vars_to_scrub
+            )
+        if route.auth_kind == "api-key" and (not env_var or not env_vars[env_var]):
+            blockers.append(f"missing_env_var:{env_var}" if env_var else "missing_env_var")
 
     shim = inspect_shim_status_readonly(env, loaded_config, host=host, profile=selected_profile)
     shim_name = shim["name"]
@@ -485,7 +494,7 @@ def _check(args) -> dict:
         "profile": redact_secret_label(selected_profile.name)
         if selected_profile is not None
         else None,
-        "entry": redacted_shim_name if entry == shim_name else redact_secret_label(entry),
+        "entry": redacted_shim_name if entry == shim_entry else redact_secret_label(entry),
         "effective_cwd": cwd,
         "declared": declared,
         "on_disk": {
@@ -503,7 +512,7 @@ def _check(args) -> dict:
                 "version": observation.host_binary_version,
             },
             "provider_url_missing": provider_url_missing,
-            "env_vars": [{"name": env_var, "present": env_present}] if env_var else [],
+            "env_vars": [{"name": name, "present": present} for name, present in env_vars.items()],
             "native_oauth": "unverified",
             "native_trust": {
                 "verdict": observation.native_trust_verdict,
@@ -569,7 +578,7 @@ def _init(cwd: str | None) -> dict[str, object]:
 
 
 def _grant(args) -> dict[str, object]:
-    from sheba.policy import grant_clone, revoke_clone
+    from sheba.policy import _redact_scope, grant_clone, revoke_clone
 
     cwd = _resolve_cwd(args.cwd)
     env = _environment()
@@ -579,7 +588,7 @@ def _grant(args) -> dict[str, object]:
         "status": result.status,
         "clone_id": result.clone_id,
         "common_dir_realpath": result.common_dir_realpath,
-        "scopes": list(result.scopes),
+        "scopes": [_redact_scope(scope) for scope in result.scopes],
         "granted_at": result.granted_at,
     }
 

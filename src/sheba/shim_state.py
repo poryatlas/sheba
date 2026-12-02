@@ -11,6 +11,7 @@ from contextlib import suppress
 from pathlib import Path
 
 from sheba.safeio import (
+    contains_secret_pattern,
     find_executable_in_path,
     is_protected_segment,
     open_publish_dir,
@@ -392,13 +393,13 @@ def resolve_sheba_bin(env: dict[str, str]) -> str:
     """Find the executable console entry point used by generated launchers."""
     invoked = Path(sys.argv[0])
     if invoked.name == "sheba" and invoked.is_file() and os.access(invoked, os.X_OK):
-        return "/" + os.path.abspath(invoked).lstrip("/")
+        return "/" + os.path.realpath(invoked).lstrip("/")
     installed = find_executable_in_path("sheba", env.get("PATH", ""))
     if installed is not None:
-        return "/" + os.path.abspath(installed).lstrip("/")
+        return "/" + os.path.realpath(installed).lstrip("/")
     adjacent = Path(sys.executable).with_name("sheba")
     if adjacent.is_file() and os.access(adjacent, os.X_OK):
-        return "/" + os.path.abspath(adjacent).lstrip("/")
+        return "/" + os.path.realpath(adjacent).lstrip("/")
     raise HostUnavailableError(
         "Sheba console executable could not be found", code="missing_sheba_binary"
     )
@@ -454,8 +455,12 @@ def inspect_shim_status_readonly(
 ) -> dict[str, str]:
     """Report an exported shim's ownership and freshness without mutating state."""
     name = profile.shim_name if profile is not None else f"sheba-{host.value}"
-    _reject_protected_shim_name(name)
     directory, required_mode = resolve_bin_dir(env, loaded_config)
+    if profile is not None and (
+        contains_secret_pattern(profile.name) or contains_secret_pattern(name)
+    ):
+        return {"name": "<redacted>", "path": str(directory / "<redacted>"), "status": "conflict"}
+    _reject_protected_shim_name(name)
     manifest = load_shim_manifest_readonly(resolve_state_dir(env))
     record = manifest.directories.get(str(directory), {}).get(name) if manifest else None
     status = "conflict"

@@ -71,6 +71,7 @@ class ParsedHostArgs:
     has_oss_or_local_provider: bool = False
     caller_extensions: tuple[str, ...] = ()
     mode_rpc: bool = False
+    has_unverifiable_session_workspace: bool = False
 
     def __post_init__(self) -> None:
         if not _is_subcommand_kind(self.subcommand_kind):
@@ -120,6 +121,7 @@ class LaunchProjection:
     extra_scrub_vars: frozenset[str] = frozenset()
     effective_cwd: str = ""
     effective_provider: ProviderRoute | None = None
+    effective_providers: tuple[ProviderRoute, ...] = ()
 
 
 class WriteWindowHandle(Protocol):

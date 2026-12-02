@@ -92,6 +92,8 @@ def _matches_hex(value: object, pattern: re.Pattern[str]) -> bool:
 
 
 def _parse_fields(data: object) -> dict[str, FieldBaseline]:
+    from sheba.jsonedit import parse_json_pointer
+
     if not isinstance(data, dict):
         raise _corrupt_ledger()
 
@@ -101,15 +103,14 @@ def _parse_fields(data: object) -> dict[str, FieldBaseline]:
             not isinstance(entry, dict)
             or entry.keys() != {"pointer", "value_type", "normalized_sha256"}
             or entry["pointer"] != pointer
-            or not pointer.startswith("/")
-            or re.search(r"~(?![01])", pointer)
             or not isinstance(entry["value_type"], str)
             or not _matches_hex(entry["normalized_sha256"], HEX64_RE)
         ):
             raise _corrupt_ledger()
         try:
+            parse_json_pointer(pointer)
             value_type = JsonValueType(entry["value_type"])
-        except ValueError:
+        except (ShebaError, ValueError):
             raise _corrupt_ledger() from None
         fields[pointer] = FieldBaseline(pointer, value_type, entry["normalized_sha256"])
     return fields

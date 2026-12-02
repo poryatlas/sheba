@@ -21,6 +21,7 @@ from sheba.git_identity import (
 from sheba.safeio import (
     acquire_state_lock,
     ensure_private_dir,
+    redact_secret_label,
     reject_path_interpolation,
     resolve_state_dir,
 )
@@ -66,6 +67,13 @@ def normalize_scopes(raw_scopes: list[str] | tuple[str, ...] | None) -> tuple[st
         return tuple(sorted({validate_scope(scope) for scope in raw_scopes}))
     except InvalidInputError:
         raise InvalidInputError("invalid grant scope syntax", code="invalid_scope") from None
+
+
+def _redact_scope(scope: str) -> str:
+    kind, separator, ident = scope.partition(":")
+    if separator:
+        return f"{kind}:{redact_secret_label(ident)}"
+    return redact_secret_label(scope)
 
 
 def grant_covers_scope(grant: CloneGrant | None, typed_scope: str) -> bool:
@@ -132,6 +140,7 @@ class _VisibilityPolicy:
     def denial(
         self, scope: str, visibility: Visibility, *, missing_scopes: tuple[str, ...]
     ) -> ConflictOrDeniedError:
+        scope = _redact_scope(scope)
         if self.reused_daemon_public_only:
             return ConflictOrDeniedError(
                 "reused daemons require public visibility",
@@ -161,7 +170,9 @@ class _VisibilityPolicy:
                 hint="Run `sheba grant` in this copied clone to allocate an independent clone ID.",
             )
         if self.grant is not None:
-            scopes = " ".join(sorted(set(self.grant.scopes).union(missing_scopes)))
+            scopes = " ".join(
+                sorted({_redact_scope(item) for item in (*self.grant.scopes, *missing_scopes)})
+            )
             return ConflictOrDeniedError(
                 "the clone grant does not cover the selected item",
                 code=f"grant_scope_missing:{scope}",

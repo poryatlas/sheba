@@ -6,7 +6,7 @@ import json
 import os
 import re
 import tomllib
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Literal
 
@@ -44,7 +44,6 @@ from sheba.types import (
     JsonValueType,
     LoadedConfig,
     MachineConfig,
-    ModelBinding,
     PathError,
     ProviderRoute,
     TargetPurpose,
@@ -55,52 +54,6 @@ from sheba.types import (
 _CONFIG_PATH = "config.toml"
 _CONFIG_SOURCE = "CODEX_HOME/config.toml"
 _SYSTEM_POLICY_DIR = "/etc/codex"
-_REQUIREMENTS_POLICY_TYPES = {
-    "allowed_approval_policies": list,
-    "allowed_approvals_reviewers": list,
-    "allowed_chatgpt_workspaces": list,
-    "allowed_login_methods": list,
-    "allowed_permission_profiles": list,
-    "allowed_sandbox_modes": list,
-    "allowed_web_search_modes": list,
-    "allow_appshots": bool,
-    "allow_browser_and_computer_use": bool,
-    "allow_login_shell": bool,
-    "allow_managed_hooks_only": bool,
-    "allow_remote_control": bool,
-    "application": dict,
-    "approval_policy": (str, dict),
-    "apps": dict,
-    "auto_review": dict,
-    "browser_use": dict,
-    "computer_use": dict,
-    "config_server": dict,
-    "default_permissions": dict,
-    "enforce_residency": bool,
-    "experimental_network": dict,
-    "feature_requirements": dict,
-    "forced_chatgpt_workspace_id": str,
-    "forced_login_method": str,
-    "hooks": dict,
-    "in_app_browser": dict,
-    "marketplaces": dict,
-    "mcp_servers": dict,
-    "network_proxy": dict,
-    "permissions": dict,
-    "plugins": dict,
-    "remote_sandbox_config": dict,
-    "rules": dict,
-    "sandbox_mode": (str, dict),
-    "web_search": str,
-}
-_POLICY_TYPES = _REQUIREMENTS_POLICY_TYPES | {
-    "approvals_reviewer": str,
-    "features": dict,
-    "model": str,
-    "model_provider": str,
-    "model_providers": dict,
-    "models": dict,
-}
 _MANAGED_FIELDS = (
     ManagedFieldSpec("/model_provider", JsonValueType.STRING),
     ManagedFieldSpec("/model", JsonValueType.STRING),
@@ -251,25 +204,490 @@ def _native_trust_verdict(projects: object, cwd: str) -> str:
     return trust_level if trust_level in ("trusted", "untrusted") else "unknown"
 
 
+def _valid_approval_policy(value: object) -> bool:
+    if isinstance(value, str):
+        return value in {"untrusted", "on-request", "never"}
+    required = {"mcp_elicitations", "rules", "sandbox_approval"}
+    return (
+        isinstance(value, dict)
+        and value.keys() == {"granular"}
+        and isinstance(granular := value["granular"], dict)
+        and required <= granular.keys() <= required | {"request_permissions", "skill_approval"}
+        and all(type(item) is bool for item in granular.values())
+    )
+
+
+def _valid_policy_port(value: object) -> bool:
+    return type(value) is int and 0 <= value <= 65535
+
+
+# Shapes for the policy-bearing keys in the pinned Codex 0.172.0 schemas.
+# A list describes array items, a tuple describes alternatives, and "*" describes table entries.
+type _PolicyShape = (
+    type
+    | set[str]
+    | list[_PolicyShape]
+    | tuple[_PolicyShape, ...]
+    | dict[str, _PolicyShape]
+    | Callable[[object], bool]
+)
+
+
+def _required_policy_fields(
+    shape: dict[str, _PolicyShape], *required: str
+) -> Callable[[object], bool]:
+    def matches(value: object) -> bool:
+        return (
+            isinstance(value, dict)
+            and all(key in value for key in required)
+            and _matches_policy_shape(value, shape)
+        )
+
+    return matches
+
+
+_SANDBOX_MODES = {"read-only", "workspace-write", "danger-full-access"}
+_WEB_SEARCH_MODES = {"disabled", "cached", "indexed", "live"}
+_LOGIN_METHODS = {"chatgpt", "api"}
+_APPROVALS_REVIEWERS = {"user", "auto_review", "guardian_subagent"}
+_WINDOWS_SANDBOX_IMPLEMENTATIONS = {"elevated", "unelevated", "mxc"}
+_TEXT_LIST = [str]
+_TEXT_MAP = {"*": str}
+_BOOL_MAP = {"*": bool}
+_ALLOW_DENY = {"allow", "deny"}
+_ALLOW_DENY_MAP = {"*": _ALLOW_DENY}
+_NETWORK_POLICY = {
+    "enabled": bool,
+    "allow_upstream_proxy": bool,
+    "allow_local_binding": bool,
+    "dangerously_allow_non_loopback_proxy": bool,
+    "dangerously_allow_all_unix_sockets": bool,
+    "transparent_tcp": bool,
+    "managed_allowed_domains_only": bool,
+    "http_port": _valid_policy_port,
+    "socks_port": _valid_policy_port,
+    "allowed_domains": _TEXT_LIST,
+    "denied_domains": _TEXT_LIST,
+    "review_domains": _TEXT_LIST,
+    "allow_unix_sockets": _TEXT_LIST,
+    "domains": _ALLOW_DENY_MAP,
+    "unix_sockets": _ALLOW_DENY_MAP,
+    "header_injections": [
+        {"host": str, "methods": _TEXT_LIST, "path_prefixes": _TEXT_LIST, "headers": _TEXT_MAP}
+    ],
+}
+_PROFILE_NETWORK_POLICY = {
+    **_NETWORK_POLICY,
+    "proxy_url": str,
+    "socks_url": str,
+    "enable_socks5": bool,
+    "enable_socks5_udp": bool,
+    "mode": {"limited", "full"},
+    "mitm": {"version": int, "actions": {"*": dict}, "hooks": {"*": dict}},
+}
+_FILESYSTEM_ACCESS = {"deny", "none", "read", "write"}
+_PERMISSION_PROFILE = {
+    "description": str,
+    "extends": str,
+    "workspace_roots": _BOOL_MAP,
+    "filesystem": {
+        "glob_scan_max_depth": int,
+        "*": (_FILESYSTEM_ACCESS, {"*": _FILESYSTEM_ACCESS}),
+    },
+    "network": _PROFILE_NETWORK_POLICY,
+    "credentials": {},
+}
+_MODEL_PROVIDER_POLICY = {
+    "name": str,
+    "base_url": str,
+    "env_key": str,
+    "env_key_instructions": str,
+    "experimental_bearer_token": str,
+    "model_catalog_url": str,
+    "credential_file": str,
+    "project_id": str,
+    "location": str,
+    "wire_api": {"responses"},
+    "requires_openai_auth": bool,
+    "supports_standalone_web_search": bool,
+    "supports_websockets": bool,
+    "request_max_retries": int,
+    "stream_max_retries": int,
+    "stream_idle_timeout_ms": int,
+    "websocket_connect_timeout_ms": int,
+    "http_headers": _TEXT_MAP,
+    "env_http_headers": _TEXT_MAP,
+    "query_params": _TEXT_MAP,
+    "auth": _required_policy_fields(
+        {
+            "command": str,
+            "args": _TEXT_LIST,
+            "cwd": str,
+            "timeout_ms": int,
+            "refresh_interval_ms": int,
+        },
+        "command",
+    ),
+    "capabilities": {
+        "cyber_access_programs": bool,
+        "external_web_access": bool,
+        "remote_compaction": {"unsupported", "v2"},
+    },
+    "aws": {"profile": str, "region": str, "auth_refresh": dict, "credential_export": dict},
+    "gateway_oauth": dict,
+}
+_TOOL_APPROVAL = {"auto", "prompt", "writes", "approve"}
+_TOOL_EXPOSURE_SURFACES = [{"code_mode", "deferred", "direct"}]
+_MCP_TOOLS = {"*": {"approval_mode": _TOOL_APPROVAL, "output_token_limit": int}}
+_MCP_POLICY = {
+    "enabled": bool,
+    "disabled_tools": _TEXT_LIST,
+    "enabled_tools": _TEXT_LIST,
+    "default_tools_approval_mode": _TOOL_APPROVAL,
+    "tools": _MCP_TOOLS,
+}
+_MCP_SERVER = {
+    **_MCP_POLICY,
+    "command": str,
+    "args": _TEXT_LIST,
+    "cwd": str,
+    "name": str,
+    "environment_id": str,
+    "env": _TEXT_MAP,
+    "env_vars": [(str, {"name": str, "source": str})],
+    "required": bool,
+    "url": str,
+    "bearer_token_env_var": str,
+    "http_headers": _TEXT_MAP,
+    "env_http_headers": _TEXT_MAP,
+    "http_headers_helper": str,
+    "auth": {"oauth", "chatgpt", "ema_auth"},
+    "oauth": {
+        "authorization_server_issuer": str,
+        "callback_port": _valid_policy_port,
+        "callback_url": str,
+        "client_id": str,
+        "client_secret": str,
+        "token_endpoint_auth_method": {"client_secret_basic", "client_secret_post"},
+    },
+    "oauth_resource": str,
+    "scopes": _TEXT_LIST,
+    "omit_tools_from": _TOOL_EXPOSURE_SURFACES,
+    "startup_readiness": {"connection", "catalog"},
+    "startup_timeout_ms": int,
+    "startup_timeout_sec": (int, float),
+    "tool_timeout_sec": (int, float),
+    "tool_input_schema_max_bytes": int,
+    "supports_parallel_tool_calls": bool,
+}
+_MCP_VALUE_MATCHER = (
+    _required_policy_fields({"match": {"exact", "prefix"}, "value": str}, "match", "value"),
+    _required_policy_fields({"match": {"regex"}, "expression": str}, "match", "expression"),
+)
+_MCP_COMMAND_MATCHER = _required_policy_fields(
+    {"executable": str, "args": [_MCP_VALUE_MATCHER]}, "executable", "args"
+)
+_MCP_REQUIREMENTS = {
+    "*": _required_policy_fields(
+        {
+            "identity": (
+                _required_policy_fields({"command": (str, _MCP_COMMAND_MATCHER)}, "command"),
+                _required_policy_fields({"url": (str, *_MCP_VALUE_MATCHER)}, "url"),
+            ),
+        },
+        "identity",
+    ),
+}
+_APP_POLICY = {
+    "enabled": bool,
+    "approvals_reviewer": _APPROVALS_REVIEWERS,
+    "default_tools_approval_mode": _TOOL_APPROVAL,
+    "default_tools_enabled": bool,
+    "destructive_enabled": bool,
+    "open_world_enabled": bool,
+    "omit_tools_from": _TOOL_EXPOSURE_SURFACES,
+    "links": {
+        "*": {
+            "approvals_reviewer": _APPROVALS_REVIEWERS,
+            "default_tools_approval_mode": _TOOL_APPROVAL,
+        },
+    },
+    "tools": {
+        "*": {
+            "approval_mode": _TOOL_APPROVAL,
+            "enabled": bool,
+            "approvals_reviewer": _APPROVALS_REVIEWERS,
+            "analytics_result_source": {"format": str, "type": str},
+        },
+    },
+}
+_BROWSER_ORIGIN_POLICY = {
+    "access": _ALLOW_DENY,
+    "downloads": _ALLOW_DENY,
+    "uploads": _ALLOW_DENY,
+    "full_cdp_access": _ALLOW_DENY,
+    "auto_review": _ALLOW_DENY,
+    "persistent_approval": bool,
+    "access_approval_lifetime": {"turn", "thread"},
+}
+_HOOK_HANDLER = (
+    _required_policy_fields(
+        {
+            "type": {"command"},
+            "command": str,
+            "commandWindows": str,
+            "async": bool,
+            "timeout": int,
+            "statusMessage": str,
+            "additionalContextLimit": int,
+        },
+        "type",
+        "command",
+    ),
+    _required_policy_fields(
+        {
+            "type": {"mcp_tool"},
+            "server": str,
+            "tool": str,
+            "input": dict,
+            "timeout": int,
+            "statusMessage": str,
+        },
+        "type",
+        "server",
+        "tool",
+    ),
+    _required_policy_fields({"type": {"prompt", "agent"}}, "type"),
+)
+_HOOK_GROUP = _required_policy_fields({"matcher": str, "hooks": [_HOOK_HANDLER]}, "hooks")
+_OTEL_TRANSPORT = {
+    "endpoint": str,
+    "headers": _TEXT_MAP,
+    "tls": {"ca-certificate": str, "client-certificate": str, "client-private-key": str},
+}
+_OTEL_EXPORTER = (
+    {"none", "statsig"},
+    _required_policy_fields(
+        {
+            "otlp-http": _required_policy_fields(
+                _OTEL_TRANSPORT | {"protocol": {"binary", "json"}}, "endpoint", "protocol"
+            ),
+        },
+        "otlp-http",
+    ),
+    _required_policy_fields(
+        {"otlp-grpc": _required_policy_fields(_OTEL_TRANSPORT, "endpoint")}, "otlp-grpc"
+    ),
+)
+_SHARED_POLICY_TYPES: dict[str, _PolicyShape] = {
+    "approval_policy": _valid_approval_policy,
+    "sandbox_mode": _SANDBOX_MODES,
+    "web_search": _WEB_SEARCH_MODES,
+    "forced_login_method": _LOGIN_METHODS,
+    "cli_auth_credentials_store": {"file", "keyring", "auto", "ephemeral"},
+    "enforce_residency": {"us"},
+    "allow_appshots": bool,
+    "allow_browser_and_computer_use": bool,
+    "allow_login_shell": bool,
+    "allow_managed_hooks_only": bool,
+    "allow_remote_control": bool,
+    "check_for_update_on_startup": bool,
+    "additional_developer_instructions": str,
+    "chatgpt_base_url": str,
+    "default_permissions": str,
+    "forced_chatgpt_workspace_id": str,
+    "log_dir": str,
+    "model_catalog_json": str,
+    "model_provider": str,
+    "sqlite_home": str,
+    "application": {
+        "network": {"enabled": bool, "domains": _ALLOW_DENY_MAP},
+        "storage": {"default_project_parent": str, "projectless_workspace_root": str},
+    },
+    "apps": {"*": _APP_POLICY},
+    "browser_use": {
+        "allow_webmcp": bool,
+        "allow_history_access": bool,
+        "disable_auto_review": bool,
+        "allow_global_persistent_approval": bool,
+        "default_origin_policy": _BROWSER_ORIGIN_POLICY,
+        "origins": {"*": _BROWSER_ORIGIN_POLICY},
+        "extension": {"request_headers": [{"name": str, "value": str}]},
+    },
+    "computer_use": {
+        "allow_locked_computer_use": bool,
+        "allow_persistent_approval": bool,
+        "default_app_access": _ALLOW_DENY,
+        "macos": {"bundle_ids": _ALLOW_DENY_MAP},
+        "windows": {
+            "aumids": _ALLOW_DENY_MAP,
+            "exes": [
+                {
+                    "publisher_name": str,
+                    "product_name": str,
+                    "binary_name": str,
+                    "access": _ALLOW_DENY,
+                }
+            ],
+        },
+    },
+    "config_server": _required_policy_fields({"base_url": str, "oauth": dict}, "base_url"),
+    "experimental_network": _NETWORK_POLICY,
+    "feedback": {"enabled": bool},
+    "hooks": {
+        "managed_dir": str,
+        "windows_managed_dir": str,
+        "state": {"*": {"enabled": bool, "trusted_hash": str, "trusted_content_hash": str}},
+        "*": [_HOOK_GROUP],
+    },
+    "in_app_browser": {"allow_external_browser_settings_import": bool},
+    "model_providers": {"*": _MODEL_PROVIDER_POLICY},
+    "models": {"new_thread": {"model": str, "model_reasoning_effort": str, "service_tier": str}},
+    "network": _PROFILE_NETWORK_POLICY,
+    "network_proxy": _NETWORK_POLICY,
+    "otel": {
+        "environment": str,
+        "headers_helper": str,
+        "headers_helper_refresh_interval_ms": int,
+        "exporter": _OTEL_EXPORTER,
+        "metrics_exporter": _OTEL_EXPORTER,
+        "trace_exporter": _OTEL_EXPORTER,
+        "log_agent_responses": bool,
+        "log_guardian_assessments": bool,
+        "log_sse_deltas": bool,
+        "log_user_prompt": bool,
+        "span_attributes": _TEXT_MAP,
+        "tool_result": {"max_bytes": int},
+        "tracestate": {"*": _TEXT_MAP},
+    },
+    "remote_sandbox_config": {
+        "hostname_patterns": _TEXT_LIST,
+        "allowed_sandbox_modes": [_SANDBOX_MODES],
+    },
+    "rules": {
+        "prefix_rules": [
+            _required_policy_fields(
+                {
+                    "canonical_matching": bool,
+                    "pattern": [
+                        (
+                            _required_policy_fields({"token": str}, "token"),
+                            _required_policy_fields({"any_of": _TEXT_LIST}, "any_of"),
+                        ),
+                    ],
+                    "decision": {"prompt", "prompt-user", "forbidden"},
+                    "justification": str,
+                },
+                "pattern",
+                "decision",
+            ),
+        ],
+    },
+}
+_REQUIREMENTS_POLICY_TYPES = _SHARED_POLICY_TYPES | {
+    "allowed_approval_policies": [_valid_approval_policy],
+    "allowed_approvals_reviewers": [_APPROVALS_REVIEWERS],
+    "allowed_chatgpt_workspaces": _TEXT_LIST,
+    "allowed_login_methods": [_LOGIN_METHODS],
+    "allowed_permission_profiles": _BOOL_MAP,
+    "allowed_sandbox_modes": [_SANDBOX_MODES],
+    "allowed_web_search_modes": [_WEB_SEARCH_MODES],
+    "allowed_windows_sandbox_implementations": [_WINDOWS_SANDBOX_IMPLEMENTATIONS],
+    "auto_review": {"required_on_models": _TEXT_LIST, "ignore_rules": _TEXT_LIST},
+    "feature_requirements": _BOOL_MAP,
+    "marketplaces": {
+        "restrict_to_allowed_sources": bool,
+        "allowed_sources": {
+            "*": {
+                "source": {"git", "host_pattern", "local"},
+                "url": str,
+                "ref": str,
+                "host_pattern": str,
+                "path": str,
+            },
+        },
+    },
+    "mcp_servers": _MCP_REQUIREMENTS,
+    "permissions": {
+        "filesystem": {"deny_read": _TEXT_LIST},
+        "network": _NETWORK_POLICY,
+        "credentials": {},
+        "*": _PERMISSION_PROFILE,
+    },
+    "plugins": {"*": {"mcp_servers": _MCP_REQUIREMENTS}},
+    "windows": {
+        "allowed_sandbox_implementations": [_WINDOWS_SANDBOX_IMPLEMENTATIONS],
+        "allow_mxc": bool,
+        "require_mxc": bool,
+    },
+}
+_MANAGED_POLICY_TYPES = _SHARED_POLICY_TYPES | {
+    "approvals_reviewer": _APPROVALS_REVIEWERS,
+    "features": _BOOL_MAP,
+    "model": str,
+    "marketplaces": {
+        "*": {
+            "source_type": {"git", "local"},
+            "source": str,
+            "ref": str,
+            "auto_update": bool,
+            "last_revision": str,
+            "last_updated": str,
+            "sparse_paths": _TEXT_LIST,
+        },
+    },
+    "mcp_servers": {"*": _MCP_SERVER},
+    "permissions": {"*": _PERMISSION_PROFILE},
+    "plugins": {
+        "*": {
+            "enabled": bool,
+            "auto_provision": bool,
+            "release_id": str,
+            "remote_plugin_id": str,
+            "apps": {"*": _APP_POLICY},
+            "mcp_servers": {"*": _MCP_POLICY},
+        },
+    },
+}
+
+
+def _matches_policy_shape(value: object, shape: _PolicyShape) -> bool:
+    if isinstance(shape, type):
+        return type(value) is shape
+    if isinstance(shape, set):
+        return isinstance(value, str) and value in shape
+    if isinstance(shape, tuple):
+        return any(_matches_policy_shape(value, choice) for choice in shape)
+    if isinstance(shape, list):
+        return isinstance(value, list) and all(
+            _matches_policy_shape(item, shape[0]) for item in value
+        )
+    if isinstance(shape, dict):
+        return isinstance(value, dict) and all(
+            (field := shape.get(key, shape.get("*"))) is not None
+            and _matches_policy_shape(item, field)
+            for key, item in value.items()
+        )
+    return shape(value)
+
+
 def _evaluate_policy_file(
     relpath: str, config: dict[str, object]
 ) -> Literal["none", "enforced", "unverified"]:
-    source_types = _REQUIREMENTS_POLICY_TYPES if relpath == "requirements.toml" else _POLICY_TYPES
+    source_types = (
+        _REQUIREMENTS_POLICY_TYPES if relpath == "requirements.toml" else _MANAGED_POLICY_TYPES
+    )
     enforced = False
     for key, value in config.items():
-        expected_type = _POLICY_TYPES.get(key)
-        if expected_type is None:
+        shape = source_types.get(key)
+        if shape is None:
             continue
-        if (
-            not isinstance(value, expected_type)
-            or (isinstance(value, str) and not value.strip())
-            or (
-                isinstance(value, list)
-                and not all(isinstance(item, str) and item.strip() for item in value)
-            )
+        if not _matches_policy_shape(value, shape) or (
+            isinstance(value, str) and not value.strip()
         ):
             return "unverified"
-        if key in source_types and (isinstance(value, bool) or value):
+        # The recognized root arrays are allowlists, including empty deny-all lists.
+        if isinstance(value, (bool, list)) or value:
             enforced = True
     return "enforced" if enforced else "none"
 
@@ -516,6 +934,29 @@ def _check_public_defaults(provider: object, model_id: object, loaded_config: Lo
         )
 
 
+def _matching_native_providers(
+    loaded_config: LoadedConfig, *configs: dict[str, object]
+) -> tuple[ProviderRoute, ...]:
+    for config in configs:
+        provider = config.get("model_provider")
+        model_id = config.get("model")
+        if isinstance(provider, str):
+            route = loaded_config.providers.get(provider)
+            if route is not None:
+                return (route,)
+        elif provider is None and isinstance(model_id, str):
+            routes = {
+                route.id: route
+                for model in loaded_config.models.values()
+                if (not model.hosts or HostId.CODEX in model.hosts)
+                and model_id in (model.id, model.remote_id)
+                and (route := loaded_config.providers.get(model.provider)) is not None
+            }
+            if routes:
+                return tuple(routes.values())
+    return ()
+
+
 def _non_public_env_vars(config: LoadedConfig) -> frozenset[str]:
     return frozenset(
         item.env_var
@@ -702,14 +1143,24 @@ def _toml_str(value: str) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
-def _endpoint_config_override(provider_id: str, endpoint: str) -> str:
-    value = _toml_str(endpoint)
-    if provider_id == "openai":
-        return f"openai_base_url={value}"
-    if "." in provider_id:
+def _endpoint_config_overrides(endpoints: dict[str, str]) -> list[str]:
+    overrides = []
+    custom = {provider_id: url for provider_id, url in endpoints.items() if provider_id != "openai"}
+    if "openai" in endpoints:
+        overrides.append(f"openai_base_url={_toml_str(endpoints['openai'])}")
+    if any("." in provider_id for provider_id in custom):
         # Codex splits dotted override keys literally, including within provider IDs.
-        return f"model_providers={{{_toml_str(provider_id)}={{base_url={value}}}}}"
-    return f"model_providers.{provider_id}.base_url={value}"
+        entries = ", ".join(
+            f"{_toml_str(provider_id)}={{base_url={_toml_str(url)}}}"
+            for provider_id, url in custom.items()
+        )
+        overrides.append("model_providers={" + entries + "}")
+    else:
+        overrides.extend(
+            f"model_providers.{provider_id}.base_url={_toml_str(url)}"
+            for provider_id, url in custom.items()
+        )
+    return overrides
 
 
 def _trusted_project_codex_configs(
@@ -770,22 +1221,51 @@ def _merge_codex_config(base: dict[str, object], overlay: dict[str, object]) -> 
     return merged
 
 
-def _legacy_default_candidates(
-    config: dict[str, object], profile: str | None, caller_profile: str | None
-) -> list[dict[str, object]]:
-    candidates = [config]
+def _active_native_defaults(
+    codex_home: str, cwd: str, config: dict[str, object], native_profile: str | None
+) -> tuple[dict[str, object], ...]:
+    configured = config.get("profile")
+    profile = native_profile or (configured if isinstance(configured, str) and configured else None)
+    user_config = config
+    if profile and re.fullmatch(r"[A-Za-z0-9_.-]+", profile):
+        user_config = _merge_codex_config(
+            config, _read_optional_toml(codex_home, f"{profile}.config.toml")
+        )
+
+    layers = _trusted_project_codex_configs(cwd, user_config)
+    merged = user_config
+    for layer in layers:
+        merged = _merge_codex_config(merged, layer)
+    candidates = (merged,)
+    if any(_IGNORED_PROJECT_DEFAULTS & layer.keys() for layer in layers):
+        # Prefer the route from the view Codex loads and retain the trusted project
+        # declarations for authorization.
+        native = user_config | {
+            key: value for key, value in merged.items() if key not in _IGNORED_PROJECT_DEFAULTS
+        }
+        candidates = (native, merged)
+
+    active = []
+    for candidate in candidates:
+        profiles = candidate.get("profiles")
+        legacy = profiles.get(profile) if isinstance(profiles, dict) else None
+        active.append(
+            _merge_codex_config(candidate, legacy) if isinstance(legacy, dict) else candidate
+        )
+    return tuple(active)
+
+
+def _forwarded_profile_overlay(
+    codex_home: str, config: dict[str, object], native_profile: str
+) -> dict[str, object]:
+    overlay: dict[str, object] = {}
+    if re.fullmatch(r"[A-Za-z0-9_.-]+", native_profile):
+        overlay = _read_optional_toml(codex_home, f"{native_profile}.config.toml")
     profiles = config.get("profiles")
-    if isinstance(profiles, dict):
-        configured = config.get("profile")
-        for name in (configured, profile, caller_profile):
-            legacy = profiles.get(name) if isinstance(name, str) else None
-            if isinstance(legacy, dict):
-                candidate = _merge_codex_config(config, legacy)
-                if name == configured:
-                    candidates.insert(0, candidate)
-                else:
-                    candidates.append(candidate)
-    return candidates
+    legacy = profiles.get(native_profile) if isinstance(profiles, dict) else None
+    if isinstance(legacy, dict):
+        overlay = _merge_codex_config(overlay, legacy)
+    return overlay
 
 
 def _check_native_defaults(
@@ -793,67 +1273,42 @@ def _check_native_defaults(
     config: dict[str, object],
     loaded_config: LoadedConfig | None,
     resolution: EffectiveResolution,
-    profile: str | None,
-    caller_profile: str | None,
-) -> tuple[dict[str, object], ProviderRoute | None, ModelBinding | None]:
-    candidates: list[dict[str, object]] = []
-    primary = native_primary = config
-    for name in dict.fromkeys((None, profile, caller_profile)):
-        user_config = config
-        if name is not None and re.fullmatch(r"[A-Za-z0-9_-]+", name):
-            user_config = _merge_codex_config(
-                config, _read_optional_toml(codex_home, f"{name}.config.toml")
-            )
-        try:
-            layers = _trusted_project_codex_configs(resolution.effective_cwd, user_config)
-            effective = user_config
-            for project_config in layers:
-                effective = _merge_codex_config(effective, project_config)
-        except (OSError, PathError, ValueError, RecursionError):
-            raise ConflictOrDeniedError(
-                "native Codex project defaults could not be verified", code="native_default_denied"
-            ) from None
-        merged_candidates = _legacy_default_candidates(effective, profile, caller_profile)
-        candidates.extend(merged_candidates)
-        native_candidates = merged_candidates
-        if any(_IGNORED_PROJECT_DEFAULTS & layer.keys() for layer in layers):
-            # Codex ignores project-local provider and profile keys. Check the view
-            # it loads as well, so those keys cannot hide an inherited route.
-            native = (
-                user_config | {"model": effective["model"]} if "model" in effective else user_config
-            )
-            native_candidates = _legacy_default_candidates(native, profile, caller_profile)
-            candidates.extend(native_candidates)
-        if name == profile:
-            primary = merged_candidates[0]
-            native_primary = native_candidates[0]
+    native_profile: str | None,
+) -> tuple[dict[str, object], tuple[ProviderRoute, ...]]:
+    from dataclasses import replace
 
-    primary_bindings: tuple[ProviderRoute | None, ModelBinding | None] = (None, None)
-    native_bindings = primary_bindings
-    for effective in candidates:
+    candidates = _active_native_defaults(
+        codex_home, resolution.effective_cwd, config, native_profile
+    )
+    if native_profile is not None and loaded_config is not None:
+        overlay = _forwarded_profile_overlay(codex_home, config, native_profile)
+        overlay_provider = overlay.get("model_provider")
+        overlay_model = overlay.get("model")
+        authorize_native_defaults(
+            loaded_config,
+            replace(resolution, provider=None, model=None),
+            native_provider=overlay_provider if isinstance(overlay_provider, str) else None,
+            native_model=overlay_model if isinstance(overlay_model, str) else None,
+        )
+    for effective in reversed(candidates):
         provider = effective.get("model_provider")
         model = effective.get("model")
-        bindings = authorize_native_defaults(
+        authorize_native_defaults(
             loaded_config,
             resolution,
             native_provider=provider if isinstance(provider, str) else None,
             native_model=model if isinstance(model, str) else None,
         )
-        if effective is primary:
-            primary_bindings = bindings
-        if effective is native_primary:
-            native_bindings = bindings
-    matched_provider, matched_model = (
-        native_bindings if native_bindings != (None, None) else primary_bindings
-    )
-    effective_provider = resolution.provider or matched_provider
-    if (
-        native_primary is not primary
-        and effective_provider is not None
-        and effective_provider.allowed_origins
-    ):
-        _locked_endpoint_override(native_primary, effective_provider)
-    return primary, matched_provider, matched_model
+    providers = ()
+    if resolution.provider is not None:
+        providers = (resolution.provider,)
+    elif loaded_config is not None:
+        providers = _matching_native_providers(loaded_config, *candidates)
+    for effective in candidates[1:]:
+        for provider in providers:
+            if provider.allowed_origins:
+                _locked_endpoint_override(effective, provider)
+    return candidates[0], providers
 
 
 def _native_auth_pointers(config: dict[str, object]) -> set[str]:
@@ -949,6 +1404,34 @@ class CodexAdapter(HostAdapter):
                 code="private_instance_denied",
             )
         return root
+
+    def effective_native_providers_readonly(
+        self,
+        cwd: str,
+        env: dict[str, str],
+        loaded_config: LoadedConfig | None,
+        resolution: EffectiveResolution,
+    ) -> tuple[ProviderRoute, ...]:
+        """Find catalog routes inherited from the active native config layers."""
+        if loaded_config is None or resolution.provider is not None:
+            return ()
+        compat = resolution.model.native.get(self.host_id) if resolution.model is not None else None
+        native_profile = (
+            compat.native_profile if isinstance(compat, CodexModelNativeCompat) else None
+        )
+        try:
+            codex_home = self.native_config_root(
+                cwd, env, loaded_config, authorized_instance=resolution.instance
+            )
+            config = _read_optional_toml(codex_home, _CONFIG_PATH)
+            candidates = _active_native_defaults(codex_home, cwd, config, native_profile)
+        except (ConflictOrDeniedError, PathError, ValueError, RecursionError, OSError):
+            return ()
+        return tuple(
+            route
+            for route in _matching_native_providers(loaded_config, *candidates)
+            if not route.hosts or self.host_id in route.hosts
+        )
 
     def observe_readonly(
         self,
@@ -1163,7 +1646,7 @@ class CodexAdapter(HostAdapter):
         native_profile = (
             compat.native_profile if isinstance(compat, CodexModelNativeCompat) else None
         )
-        effective_provider = provider
+        effective_providers = (provider,) if provider is not None else ()
         extra_scrub_vars: frozenset[str] = frozenset()
         if reused:
             if any(
@@ -1194,6 +1677,13 @@ class CodexAdapter(HostAdapter):
             native_config = _validate_public_codex_home(
                 codex_home, parsed_args.effective_cwd, loaded_config, env, resolution
             )
+            if provider is None:
+                effective_providers = _matching_native_providers(loaded_config, native_config)
+                if any(route.visibility is not Visibility.PUBLIC for route in effective_providers):
+                    raise ConflictOrDeniedError(
+                        "public Codex config defaults to a non-public provider",
+                        code="reused_daemon_requires_public",
+                    )
             extra_scrub_vars = _non_public_env_vars(loaded_config)
         else:
             codex_home = _codex_home_override(env, loaded_config, instance)
@@ -1210,7 +1700,9 @@ class CodexAdapter(HostAdapter):
                         code="private_instance_denied",
                     )
 
-            check_defaults = loaded_config is not None and (provider is None or model is None)
+            check_defaults = loaded_config is not None and (
+                provider is None or model is None or native_profile is not None
+            )
             endpoint_locked = provider is not None and bool(provider.allowed_origins)
             if (check_defaults or endpoint_locked) and any(
                 _config_root(key) in {"profile", "profiles", "projects", "project_root_markers"}
@@ -1226,15 +1718,14 @@ class CodexAdapter(HostAdapter):
             if endpoint_locked or check_defaults:
                 try:
                     native_config = _read_optional_toml(native_home, _CONFIG_PATH)
-                    native_config, matched_provider, _ = _check_native_defaults(
+                    native_config, effective_providers = _check_native_defaults(
                         native_home,
                         native_config,
                         loaded_config,
                         resolution,
                         native_profile,
-                        parsed_args.cli_profile,
                     )
-                except (PathError, ValueError, RecursionError):
+                except (PathError, ValueError, RecursionError, OSError):
                     if check_defaults:
                         raise ConflictOrDeniedError(
                             "native Codex defaults could not be verified",
@@ -1244,14 +1735,16 @@ class CodexAdapter(HostAdapter):
                         "native Codex provider endpoint could not be verified",
                         code="endpoint_lock_violation",
                     ) from None
-                effective_provider = provider or matched_provider
+        effective_provider = effective_providers[0] if effective_providers else None
+        if standalone:
             _check_endpoint_overrides(parsed_args.cli_config_overrides, effective_provider)
 
-        locked_endpoint = (
-            _locked_endpoint_override(native_config, effective_provider)
-            if effective_provider is not None and effective_provider.allowed_origins
-            else None
-        )
+        locked_endpoints = {
+            route.id: endpoint
+            for route in effective_providers
+            if route.allowed_origins
+            and (endpoint := _locked_endpoint_override(native_config, route)) is not None
+        }
         provider_id = provider.id if provider is not None else None
         model_id = (resolution.remote_model_id or model.id) if model is not None else None
         if loaded_config is None:
@@ -1263,8 +1756,8 @@ class CodexAdapter(HostAdapter):
             argv.append("--no-daemon")
         if provider_id is not None:
             argv.extend(("-c", f"model_provider={_toml_str(provider_id)}"))
-        if effective_provider is not None and locked_endpoint is not None:
-            argv.extend(("-c", _endpoint_config_override(effective_provider.id, locked_endpoint)))
+        for override in _endpoint_config_overrides(locked_endpoints):
+            argv.extend(("-c", override))
         if model_id is not None:
             argv.extend(("-c", f"model={_toml_str(model_id)}"))
         if standalone and native_profile:
@@ -1302,6 +1795,7 @@ class CodexAdapter(HostAdapter):
             extra_scrub_vars=extra_scrub_vars,
             effective_cwd=parsed_args.effective_cwd,
             effective_provider=effective_provider,
+            effective_providers=effective_providers,
         )
 
     def check_multi_instance_models(

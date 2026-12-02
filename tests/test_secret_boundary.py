@@ -551,6 +551,15 @@ def test_installed_check_is_read_only_with_cold_python_cache(
         shutil.rmtree(cache)
     assert not list(install_root.rglob("*.pyc"))
     assert not list(henv.root.rglob("*.pyc"))
+    decoy_package = configured_repo / "sheba"
+    decoy_package.mkdir()
+    imported = configured_repo / "decoy-imported"
+    (decoy_package / "__init__.py").write_text(
+        "from pathlib import Path\n"
+        f"Path({str(imported)!r}).touch()\n"
+        'raise RuntimeError("worktree package was imported")\n',
+        encoding="utf-8",
+    )
     env = henv.env.copy()
     env.pop("PYTHONDONTWRITEBYTECODE", None)
     env.pop("PYTHONPYCACHEPREFIX", None)
@@ -567,6 +576,7 @@ def test_installed_check_is_read_only_with_cold_python_cache(
         timeout=20,
     )
 
+    assert not imported.exists(), result.stderr
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout)["declared"]["model"] == "boundary-model"
     _assert_no_echo(result, *canaries.all_tokens)
@@ -828,6 +838,26 @@ def test_launch_keeps_canaries_closed_through_handoff(
     result = _launch_boundary_host(audit_cli, boundary_env, configured_repo, host, *host_args)
     assert result.returncode == 0, result.stderr
     assert result.stdout == f"{host} handoff\n"
+
+
+@pytest.mark.parametrize("flag", ["--session", "--resume", "--fork"])
+def test_pi_session_switching_keeps_session_files_closed(
+    audit_cli: AuditCLI,
+    boundary_env: HermeticEnv,
+    canaries: CanaryFiles,
+    configured_repo: Path,
+    flag: str,
+) -> None:
+    args = (flag,) if flag == "--resume" else (flag, str(canaries.pi_session))
+
+    result = _launch_boundary_host(audit_cli, boundary_env, configured_repo, "pi", *args)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "pi handoff\n"
+    capture = json.loads((boundary_env.root / "pi-launch.json").read_bytes())
+    assert capture["argv"][-len(args) :] == list(args)
+    if not result.strace_available:
+        pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
 
 
 def test_launch_audit_ends_at_handoff_even_when_native_host_fails(

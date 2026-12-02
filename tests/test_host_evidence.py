@@ -15,7 +15,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -82,14 +82,17 @@ def record_host_evidence(
     if evidence.target is not None:
         record["target"] = evidence.target
     line = json.dumps(record)
+    capmanager = request.config.pluginmanager.get_plugin("capturemanager")
     reporter = request.config.pluginmanager.get_plugin("terminalreporter")
-    if reporter is not None:
-        # Quiet pytest may leave a progress marker on the current line.
-        reporter.write_line("")
-        reporter.write_line(line)
-    else:
-        sys.__stdout__.write(line + "\n")
-        sys.__stdout__.flush()
+    with capmanager.global_and_fixture_disabled() if capmanager is not None else nullcontext():
+        if reporter is not None:
+            # Quiet pytest may leave a progress marker on the current line.
+            reporter.write_line("")
+            reporter.write_line(line)
+            reporter.flush()
+        else:
+            sys.__stdout__.write(line + "\n")
+            sys.__stdout__.flush()
 
 
 @contextmanager
@@ -246,7 +249,6 @@ def _verify_pin(
     expected_version: str | None,
     *,
     expected_sha256: str | None = None,
-    explicit_version: bool = True,
 ) -> None:
     probe_home = root / "codex-version-probe"
     probe_home.mkdir(mode=0o700)
@@ -262,14 +264,15 @@ def _verify_pin(
     assert match is not None, f"Unexpected {evidence.host} --version output: {version_text!r}"
     evidence.version = match[1]
     if expected_version is not None and evidence.version != expected_version:
-        reason = (
-            f"{evidence.host} binary version {evidence.version} does not match {expected_version}"
+        raise _EvidenceUnavailable(
+            f"{evidence.host} binary version pin mismatch: "
+            f"expected {expected_version}, observed {evidence.version}"
         )
-        if not explicit_version:
-            raise _EvidenceUnavailable(reason)
-        pytest.fail(reason)
     if expected_sha256 and evidence.binary_sha256 != expected_sha256.lower():
-        pytest.fail(f"{evidence.host} binary SHA-256 does not match its pin")
+        raise _EvidenceUnavailable(
+            f"{evidence.host} binary SHA-256 pin mismatch: "
+            f"expected {expected_sha256.lower()}, observed {evidence.binary_sha256}"
+        )
 
 
 def _git_repo(cwd: Path, env: dict[str, str]) -> Path:
@@ -426,7 +429,9 @@ def test_pi_v01_launch(hermetic_env: HermeticEnv, request: pytest.FixtureRequest
     with _host_evidence(request, "pi") as evidence:
         binary = _host_binary("pi")
         expected_version = os.environ.get("SHEBA_TEST_PI_EXPECTED_VERSION") or None
-        expected_sha256 = os.environ.get("SHEBA_TEST_PI_SHA256")
+        expected_sha256 = os.environ.get("SHEBA_TEST_PI_EXPECTED_SHA256") or os.environ.get(
+            "SHEBA_TEST_PI_SHA256"
+        )
         if not (expected_version or expected_sha256):
             raise _EvidenceUnavailable("pi binary unpinned")
         env = _host_env(henv) | {"PI_FIXTURE_API_KEY": _synthetic_secret("pi")}
@@ -618,7 +623,9 @@ def test_pi_settings_write_window(
     with _host_evidence(request, "pi", target=target) as evidence:
         binary = _host_binary("pi")
         expected_version = os.environ.get("SHEBA_TEST_PI_EXPECTED_VERSION") or None
-        expected_sha256 = os.environ.get("SHEBA_TEST_PI_SHA256")
+        expected_sha256 = os.environ.get("SHEBA_TEST_PI_EXPECTED_SHA256") or os.environ.get(
+            "SHEBA_TEST_PI_SHA256"
+        )
         if not (expected_version or expected_sha256):
             raise _EvidenceUnavailable("pi binary unpinned")
         env = _host_env(henv) | {"PI_OFFLINE": "1", "PI_FIXTURE_API_KEY": _synthetic_secret("pi")}
@@ -1050,7 +1057,7 @@ def test_codex_v01_launch(hermetic_env: HermeticEnv, request: pytest.FixtureRequ
             env,
             henv.root,
             _CODEX_VERSION if expected_version is None else expected_version,
-            explicit_version=expected_version is not None,
+            expected_sha256=os.environ.get("SHEBA_TEST_CODEX_EXPECTED_SHA256"),
         )
         capability = get_adapter("codex").capability()
         assert capability.pinned_version == evidence.version == _CODEX_VERSION

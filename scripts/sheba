@@ -28,4 +28,4 @@ else
     python=python3
 fi
 
-exec "$python" -B -c 'import sys; sys.argv = sys.argv[1:]; from sheba.cli import main; raise SystemExit(main())' "$bindir/sheba" "$@"
+exec "$python" -B -P -c 'import sys; sys.argv = sys.argv[1:]; from sheba.cli import main; raise SystemExit(main())' "$bindir/sheba" "$@"

@@ -51,6 +51,7 @@ from sheba.types import (
     LedgerTarget,
     LoadedConfig,
     PendingIntent,
+    StateIOError,
     TargetPurpose,
     Visibility,
     WriteTargetAdmission,
@@ -628,11 +629,16 @@ def test_unadmitted_codex_sync_checks_auth_before_redacted_preview(
 
 
 @pytest.mark.parametrize("declared", [True, False], ids=["declared-model", "init-only"])
+@pytest.mark.parametrize("auth_location", ["provider", "model-header", "model-override-header"])
 @pytest.mark.parametrize(
     "credential", [_PLAINTEXT_CREDENTIAL, *_CRED_REFS], ids=["plaintext", "plain-ref", "braced-ref"]
 )
 def test_unadmitted_pi_registry_checks_auth_before_redacted_preview(
-    work: _Workspace, production_pi_cli: CLI, credential: str, declared: bool
+    work: _Workspace,
+    production_pi_cli: CLI,
+    credential: str,
+    auth_location: str,
+    declared: bool,
 ) -> None:
     if not declared:
         work.project.unlink()
@@ -641,9 +647,14 @@ def test_unadmitted_pi_registry_checks_auth_before_redacted_preview(
         _assert_exit(production_pi_cli("init", host=None), 0)
     relative_path = ".pi/models.json"
     native_url = "https://native.sync-fixture.invalid/v1"
-    (work.repo / relative_path).write_bytes(
-        _json_bytes({"providers": {_PROVIDER: {"apiKey": credential, "baseUrl": native_url}}})
-    )
+    route: dict[str, object] = {"baseUrl": native_url}
+    if auth_location == "model-header":
+        route["models"] = [{"id": _NEW, "headers": {"Authorization": credential}}]
+    elif auth_location == "model-override-header":
+        route["modelOverrides"] = {_NEW: {"headers": {"X-Api-Key": credential}}}
+    else:
+        route["apiKey"] = credential
+    (work.repo / relative_path).write_bytes(_json_bytes({"providers": {_PROVIDER: route}}))
     assert not get_adapter("pi").capability().write_targets[relative_path].admitted
     before = work.snapshot(work.env.xdg_state, work.env.pi_agent_dir)
 
@@ -1108,6 +1119,79 @@ visibility = "public"
     _assert_committed(work, _settings("alpha"))
 
 
+def test_multi_instance_fuzzy_matches_with_equivalent_winners_allow_sync(
+    work: _Workspace, cli: CLI
+) -> None:
+    work.env.write_global_config(
+        _PUBLIC_CONFIG
+        + f"""
+[models.chat]
+remote_id = "chat"
+provider = "{_PROVIDER}"
+visibility = "public"
+"""
+    )
+    work.select("chat")
+    work.seed_owned()
+    primary, secondary = _affected_models(work)
+    registry = json.loads(primary.read_bytes())
+    route = registry["providers"][_PROVIDER]
+    # Pi's CLI picks chat-zz, while the saved default falls back to the first entry.
+    for path, first_model in ((primary, "chat-aa"), (secondary, "chat-ab")):
+        route["models"] = [
+            {"id": first_model, "baseUrl": _PUBLIC_URL},
+            {"id": "chat-zz", "baseUrl": "https://other.sync-fixture.invalid/v1"},
+        ]
+        path.write_bytes(_json_bytes(registry))
+    models_before = (_fingerprint(primary), _fingerprint(secondary))
+
+    result = cli("sync", "--yes", "--json")
+
+    _assert_exit(result, 0)
+    assert json.loads(result.stdout)["status"] == "committed"
+    assert json.loads(work.target.read_bytes()) == _settings("chat")
+    _assert_committed(work, _settings("chat"))
+    assert (_fingerprint(primary), _fingerprint(secondary)) == models_before
+
+
+@pytest.mark.parametrize("secondary_registry", [False, True], ids=["absent", "omits-openai"])
+def test_multi_instance_bundled_fallback_blocks_sync(
+    work: _Workspace, cli: CLI, secondary_registry: bool
+) -> None:
+    work.env.write_global_config(
+        _PUBLIC_CONFIG
+        + f"""
+[providers.openai]
+protocol = "openai-compatible"
+auth_kind = "none"
+base_url = "{_PUBLIC_URL}"
+visibility = "public"
+
+[models.bundled]
+remote_id = "gpt-5.5"
+provider = "openai"
+visibility = "public"
+"""
+    )
+    work.select("bundled")
+    work.seed_owned()
+    primary, secondary = _affected_models(work)
+    registry = json.loads(primary.read_bytes())
+    registry["providers"]["openai"] = {"baseUrl": _PUBLIC_URL, "apiKey": _CRED_REFS[0]}
+    primary.write_bytes(_json_bytes(registry))
+    if not secondary_registry:
+        secondary.unlink()
+    roots = (primary.parent, secondary.parent, work.env.xdg_state)
+    before = work.snapshot(*roots)
+
+    result = cli("sync", "--yes", "--json")
+
+    _assert_exit(result, 4)
+    assert json.loads(result.stderr)["error"]["code"] == "multi_instance_models_mismatch"
+    assert not work.lock.exists()
+    assert work.snapshot(*roots) == before
+
+
 def test_multi_instance_display_name_override_mismatch_blocks_sync(
     work: _Workspace, cli: CLI
 ) -> None:
@@ -1359,7 +1443,15 @@ def test_claim_rejects_unverified_pi_version_before_state_lock(
 
 
 @pytest.mark.parametrize(
-    "fault", ["missing-ledger", "invalid-json", "bad-schema", "oversized", "protected-path"]
+    "fault",
+    [
+        "missing-ledger",
+        "invalid-json",
+        "bad-schema",
+        "oversized",
+        "protected-path",
+        "surrogate-pointer",
+    ],
 )
 def test_claim_invalidation_vs_corrupt_ledger(work: _Workspace, cli: CLI, fault: str) -> None:
     work.seed_owned()
@@ -1369,11 +1461,20 @@ def test_claim_invalidation_vs_corrupt_ledger(work: _Workspace, cli: CLI, fault:
         work.ledger.write_bytes(work.ledger.read_bytes().ljust(4 * 1024 * 1024 + 1))
     elif fault == "protected-path":
         work.save(work.entry({}, ".pi/credentials/models.json"))
+    elif fault == "surrogate-pointer":
+        # Keep the field key and its baseline pointer equal to exercise pointer validation.
+        work.ledger.write_bytes(
+            work.ledger.read_bytes().replace(b'"/defaultModel"', rb'"/defaultModel\uD800"')
+        )
     else:
         bad_schema = b'{"schema_version":2,"targets":{}}'
         work.ledger.write_bytes(b"{" if fault == "invalid-json" else bad_schema)
     before = work.snapshot(work.env.xdg_state)
 
+    if fault == "surrogate-pointer":
+        with pytest.raises(StateIOError) as error:
+            work.read()
+        assert error.value.code == "corrupt_ledger"
     result = cli("sync", "--yes", "--json")
 
     if fault == "missing-ledger":

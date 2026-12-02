@@ -20,6 +20,7 @@ from sheba.safeio import (
     acquire_state_lock,
     atomic_write_at,
     atomic_write_bytes,
+    contains_secret_pattern,
     ensure_private_dir,
     open_publish_dir,
     reject_protected_path,
@@ -151,6 +152,11 @@ def export_shims(
     if config is not None:
         for profile in sorted(config.profiles.values(), key=lambda item: item.name):
             name = profile.shim_name
+            if contains_secret_pattern(profile.name) or contains_secret_pattern(name):
+                raise InvalidInputError(
+                    "profile or shim identifier contains a credential pattern",
+                    code="invalid_shim_name",
+                )
             _reject_protected_shim_name(name)
             if not ID_RE.fullmatch(name):
                 raise InvalidInputError("invalid profile shim name", code="invalid_shim_name")
@@ -376,6 +382,9 @@ def launch_host(
         )
 
     config = _load_worktree_config(parsed.effective_cwd, env)
+    public_only = (
+        adapter.host_id is HostId.CODEX and parsed.subcommand_kind == "spawned_reused_daemon"
+    ) or parsed.has_unverifiable_session_workspace
     resolution = resolve_effective(
         config,
         effective_cwd=parsed.effective_cwd,
@@ -385,8 +394,7 @@ def launch_host(
         cli_profile=parsed.cli_profile if parsed.cli_profile is not None else profile,
         cli_model=parsed.cli_model,
         cli_provider=parsed.cli_provider,
-        reused_daemon_public_only=adapter.host_id is HostId.CODEX
-        and parsed.subcommand_kind == "spawned_reused_daemon",
+        reused_daemon_public_only=public_only,
         enforce_required_env_vars=False,
         raise_on_denied=True,
     )
@@ -401,7 +409,10 @@ def launch_host(
         raise ConflictOrDeniedError(
             "launch environment still contains scrubbed bindings", code="env_scrub_violation"
         )
-    for provider in (resolution.provider, projection.effective_provider):
+    providers = dict.fromkeys(
+        (resolution.provider, projection.effective_provider, *projection.effective_providers)
+    )
+    for provider in providers:
         if (
             provider is not None
             and provider.auth_kind == "api-key"
