@@ -369,8 +369,12 @@ def _parse_json_object(
     return data
 
 
-def _read_json_object(root: str | Path, path: str) -> tuple[dict[str, object], os.stat_result]:
+def _read_json_object(
+    root: str | Path, path: str, *, allow_empty: bool = False
+) -> tuple[dict[str, object], os.stat_result]:
     text, info = safe_read_text(root, path)
+    if allow_empty and text == "":
+        return {}, info
     return _parse_json_object(text), info
 
 
@@ -1387,7 +1391,7 @@ def _observe_trust(
                 return "unverified", None
             return ("trusted" if decision else "untrusted"), source
     try:
-        settings, _ = _read_json_object(agent_dir, "settings.json")
+        settings, _ = _read_json_object(agent_dir, "settings.json", allow_empty=True)
     except FileNotFoundError:
         pass
     except (PathError, ValueError, RecursionError):
@@ -1459,7 +1463,7 @@ def _project_trust_override(
 
 def _has_pre_trust_extensions(agent_dir: str) -> bool:
     try:
-        settings, _ = _read_json_object(agent_dir, "settings.json")
+        settings, _ = _read_json_object(agent_dir, "settings.json", allow_empty=True)
     except FileNotFoundError:
         settings = {}
     except (PathError, ValueError, RecursionError, OSError):
@@ -1525,7 +1529,7 @@ def _native_settings_candidates(
 ) -> tuple[dict[str, object], list[dict[str, object]]]:
     def read(root: str, path: str) -> dict[str, object]:
         try:
-            return _read_json_object(root, path)[0]
+            return _read_json_object(root, path, allow_empty=True)[0]
         except FileNotFoundError:
             return {}
         except (PathError, ValueError, RecursionError, OSError):
@@ -3336,7 +3340,7 @@ def _settings_extension_sources(
     # Native Pi registers project packages before global packages, then explicit and auto paths.
     for directory, relative_root, discovered in scopes:
         try:
-            data, _ = _read_json_object(directory, "settings.json")
+            data, _ = _read_json_object(directory, "settings.json", allow_empty=True)
         except FileNotFoundError:
             data = {}
         except (PathError, ValueError, RecursionError):
@@ -3803,63 +3807,67 @@ class PiAdapter(HostAdapter):
         selection_blockers: list[str] = []
 
         def read_settings(
-            root: str, path: str, blockers: list[str]
-        ) -> tuple[dict[str, object], os.stat_result | None]:
+            root: str, path: str, blockers: list[str], *, for_ledger: bool = False
+        ) -> tuple[dict[str, object], os.stat_result | None, bool]:
             try:
-                return _read_json_object(root, path)
+                if for_ledger:
+                    text, info = safe_read_text(root, path)
+                    if text == "":
+                        # Pi accepts this layer, but there is no JSON object to compare.
+                        return {}, None, True
+                    return _parse_json_object(text), info, False
+                data, info = _read_json_object(root, path, allow_empty=True)
+                return data, info, False
             except FileNotFoundError:
-                pass
+                return {}, None, False
             except (PathError, OSError):
                 blockers.append("Pi settings cannot be read safely")
             except (ValueError, RecursionError):
                 blockers.append("Invalid Pi settings JSON")
-            return {}, None
+            return {}, None, True
 
-        target_data, target_info = read_settings(worktree_root, _PROJECT_SETTINGS, target_blockers)
-        target_unreadable = bool(target_blockers)
+        target_data, target_info, target_unreadable = read_settings(
+            worktree_root, _PROJECT_SETTINGS, target_blockers, for_ledger=True
+        )
         fields = {
             field.pointer: target_data[field.pointer[1:]]
             for field in _MANAGED_FIELDS
             if field.pointer[1:] in target_data
         }
-        agent_data, _ = read_settings(agent_dir, "settings.json", selection_blockers)
+        agent_data, _, _ = read_settings(agent_dir, "settings.json", selection_blockers)
         cwd_data = {}
         if trust_verdict != "untrusted":
             if os.path.realpath(cwd) == os.path.realpath(worktree_root):
                 cwd_data = target_data
                 selection_blockers.extend(target_blockers)
             else:
-                cwd_data, _ = read_settings(cwd, _PROJECT_SETTINGS, selection_blockers)
+                cwd_data, _, _ = read_settings(cwd, _PROJECT_SETTINGS, selection_blockers)
 
-        agent_provider = _sanitize_native_label(agent_data.get("defaultProvider"))
-        agent_model = _sanitize_native_label(agent_data.get("defaultModel"))
-        agent_source = (
-            "pi-agent/settings.json" if (agent_provider, agent_model) != (None, None) else None
-        )
         merged_data = agent_data | cwd_data
-        merged_provider = _sanitize_native_label(merged_data.get("defaultProvider"))
-        merged_model = _sanitize_native_label(merged_data.get("defaultModel"))
-        cwd_selects = any(
-            _sanitize_native_label(cwd_data.get(key)) is not None
-            for key in ("defaultProvider", "defaultModel")
-        )
-        merged_source = _PROJECT_SETTINGS if cwd_selects else agent_source
-        if merged_provider is None and merged_model is None:
-            merged_source = None
+        active_data = merged_data if trust_verdict == "trusted" else agent_data
+        uncertain_trust = trust_verdict not in ("trusted", "untrusted")
+        candidates = (agent_data, merged_data) if uncertain_trust else (active_data,)
+        if any(
+            value is not None and not isinstance(value, str)
+            for candidate in candidates
+            for value in (candidate.get("defaultProvider"), candidate.get("defaultModel"))
+        ):
+            selection_blockers.append("native_config_unverified")
 
+        raw_selection = _native_default_selectors(active_data)
         provider = model = selection_source = None
         config_observe_status = self.capability().config_observe_state
         if selection_blockers:
             config_observe_status = CapabilityState.FAILED
-        elif trust_verdict == "trusted":
-            provider, model, selection_source = merged_provider, merged_model, merged_source
-        elif trust_verdict == "untrusted" or (merged_provider, merged_model) == (
-            agent_provider,
-            agent_model,
-        ):
-            provider, model, selection_source = agent_provider, agent_model, agent_source
-        else:
+        elif uncertain_trust and raw_selection != _native_default_selectors(merged_data):
             config_observe_status = CapabilityState.UNVERIFIED
+        elif any(raw_selection):
+            provider, model = map(_sanitize_native_label, raw_selection)
+            selection_source = (
+                _PROJECT_SETTINGS
+                if trust_verdict == "trusted" and any(_native_default_selectors(cwd_data))
+                else "pi-agent/settings.json"
+            )
         return NativeObservation(
             provider=provider,
             model=model,

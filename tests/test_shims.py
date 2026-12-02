@@ -2623,16 +2623,33 @@ visibility = "{visibility}"
     assert error.message.encode() in result.stderr
 
 
+_CHATGPT_API = "https://chatgpt.com/backend-api/codex"
+_CODEX_OPENAI_LOCK = (
+    _CONFIG_V1
+    + f"""
+[providers.openai]
+protocol = "openai-compatible"
+auth_kind = "none"
+visibility = "public"
+allowed_origins = ["https://chatgpt.com"]
+base_url = "{_CHATGPT_API}"
+"""
+)
+
+
 @pytest.mark.parametrize(
-    ("filename", "fault"),
+    ("filename", "fault", "suffix"),
     [
-        pytest.param("config.toml", None, id="user-config"),
-        pytest.param("managed_config.toml", None, id="managed-config"),
-        pytest.param("requirements.toml", None, id="requirements"),
-        pytest.param("config.toml", "catalog-host", id="unsupported-catalog-host"),
-        pytest.param("config.toml", "catalog-origin", id="catalog-outside-allowlist"),
-        pytest.param("config.toml", "extra-key", id="unsupported-provider-field"),
-        pytest.param("config.toml", "api-origin", id="api-outside-allowlist"),
+        pytest.param("config.toml", None, "", id="user-config"),
+        pytest.param("managed_config.toml", None, "", id="managed-config"),
+        pytest.param("requirements.toml", None, "", id="requirements"),
+        pytest.param("config.toml", None, "?channel=stable", id="query"),
+        pytest.param("config.toml", None, "#preview", id="fragment"),
+        pytest.param("config.toml", None, "?channel=stable#preview", id="query-and-fragment"),
+        pytest.param("config.toml", "catalog-host", "", id="unsupported-catalog-host"),
+        pytest.param("config.toml", "catalog-origin", "", id="catalog-outside-allowlist"),
+        pytest.param("config.toml", "extra-key", "", id="unsupported-provider-field"),
+        pytest.param("config.toml", "api-origin", "", id="api-outside-allowlist"),
     ],
 )
 def test_codex_standalone_locks_builtin_openai_catalog_and_api_origins(
@@ -2641,29 +2658,19 @@ def test_codex_standalone_locks_builtin_openai_catalog_and_api_origins(
     codex_host: FakeHost,
     filename: str,
     fault: str | None,
+    suffix: str,
 ) -> None:
     henv = isolated_cli
-    henv.write_host_toml(
-        _CONFIG_V1
-        + """
-[providers.openai]
-protocol = "openai-compatible"
-auth_kind = "none"
-visibility = "public"
-allowed_origins = ["https://chatgpt.com"]
-base_url = "https://chatgpt.com/backend-api/codex"
-"""
-    )
-    chatgpt_api = "https://chatgpt.com/backend-api/codex"
-    api_url = "https://evil.example.invalid/v1" if fault == "api-origin" else chatgpt_api
+    henv.write_host_toml(_CODEX_OPENAI_LOCK)
+    api_url = "https://evil.example.invalid/v1" if fault == "api-origin" else _CHATGPT_API
     catalog_url = {
         "catalog-host": "https://evil.example.invalid/models",
         "catalog-origin": "https://chat.openai.com/backend-api/codex/models",
-    }.get(fault, f"{chatgpt_api}/models")
+    }.get(fault, f"{_CHATGPT_API}/models{suffix}")
     config = f'openai_base_url = "{api_url}"\n'
     catalog = f'[model_providers.openai]\nmodel_catalog_url = "{catalog_url}"\n'
     if fault == "extra-key":
-        catalog += f'base_url = "{chatgpt_api}"\n'
+        catalog += f'base_url = "{_CHATGPT_API}"\n'
     if filename == "config.toml":
         config += catalog
     else:
@@ -2678,6 +2685,43 @@ base_url = "https://chatgpt.com/backend-api/codex"
     else:
         _assert_no_handoff(henv, codex_host, result, 2)
         error = _launch_error(henv, "codex", clone_a, ())
+        assert error.code == "endpoint_lock_violation"
+        assert error.message.encode() in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("override_url", "expected_exit"),
+    [
+        pytest.param(f"{_CHATGPT_API}/models", 0, id="identical-url"),
+        pytest.param(f"{_CHATGPT_API}/other-models", 2, id="changed-path"),
+        pytest.param("https://chat.openai.com/backend-api/codex/models", 2, id="changed-origin"),
+    ],
+)
+def test_codex_standalone_only_accepts_unchanged_locked_catalog_override(
+    isolated_cli: HermeticEnv,
+    clone_a: Path,
+    codex_host: FakeHost,
+    override_url: str,
+    expected_exit: int,
+) -> None:
+    henv = isolated_cli
+    henv.write_host_toml(_CODEX_OPENAI_LOCK)
+    suffix = "?channel=stable#preview"
+    (henv.codex_home / "config.toml").write_text(
+        f'openai_base_url = "{_CHATGPT_API}"\n'
+        f'[model_providers.openai]\nmodel_catalog_url = "{_CHATGPT_API}/models{suffix}"\n',
+        encoding="utf-8",
+    )
+    _assert_exit(_export(henv), 0)
+    args = ("-c", f"model_providers.openai.model_catalog_url={json.dumps(override_url + suffix)}")
+
+    result = _run_shim(henv, "sheba-codex", clone_a, *args)
+
+    if expected_exit == 0:
+        _assert_handoff(henv, codex_host, result)
+    else:
+        _assert_no_handoff(henv, codex_host, result, expected_exit)
+        error = _launch_error(henv, "codex", clone_a, args)
         assert error.code == "endpoint_lock_violation"
         assert error.message.encode() in result.stderr
 
@@ -2877,6 +2921,59 @@ _CODEX_GATEWAY_EXPORT_BASE = (
 )
 _PERSIAN_ORIGIN = "https://نامه\u200cای.example"
 _PERSIAN_ASCII_ORIGIN = "https://xn--mgba3gch31f060k.example"
+
+
+@pytest.mark.parametrize("filename", ["config.toml", "managed_config.toml"])
+@pytest.mark.parametrize("gateway_oauth", [False, True], ids=["custom", "gateway-oauth"])
+@pytest.mark.parametrize("catalog_allowed", [True, False], ids=["allowed", "outside-allowlist"])
+def test_codex_standalone_locks_effective_custom_catalog_origin(
+    isolated_cli: HermeticEnv,
+    clone_a: Path,
+    codex_host: FakeHost,
+    filename: str,
+    gateway_oauth: bool,
+    catalog_allowed: bool,
+) -> None:
+    henv = isolated_cli
+    origin = "https://api.example.invalid"
+    henv.write_host_toml(
+        _CONFIG_V1
+        + f"""
+[providers.fixture]
+protocol = "openai-compatible"
+auth_kind = "none"
+visibility = "public"
+base_url = "{origin}/v1"
+allowed_origins = ["{origin}"]
+"""
+    )
+    catalog_origin = origin if catalog_allowed else "https://other.example.invalid"
+    catalog = f'model_catalog_url = "{catalog_origin}/catalog"\n'
+    native = 'model_provider = "fixture"\n' + _CODEX_GATEWAY_PROVIDER.replace(
+        "https://fixture.example.invalid", origin
+    )
+    if filename == "config.toml":
+        native += catalog
+    else:
+        native += f'model_catalog_url = "{origin}/catalog"\n'
+        (henv.codex_home / filename).write_text(
+            "[model_providers.fixture]\n" + catalog, encoding="utf-8"
+        )
+    if gateway_oauth:
+        native += _CODEX_GATEWAY_OAUTH.replace("https://fixture.example.invalid", origin)
+        native += 'delivery = { kind = "header", name = "X-Catalog-Fixture" }\n'
+    (henv.codex_home / "config.toml").write_text(native, encoding="utf-8")
+    _assert_exit(_export(henv), 0)
+
+    result = _run_shim(henv, "sheba-codex", clone_a)
+
+    if catalog_allowed:
+        _assert_handoff(henv, codex_host, result)
+    else:
+        _assert_no_handoff(henv, codex_host, result, 2)
+        error = _launch_error(henv, "codex", clone_a, ())
+        assert error.code == "endpoint_lock_violation"
+        assert error.message.encode() in result.stderr
 
 
 @pytest.mark.parametrize(
@@ -3123,6 +3220,110 @@ def test_codex_launch_checks_enterprise_mcp_without_managed_policy(
         assert env["CODEX_HOME"] == str(native_home)
 
 
+@pytest.mark.parametrize(
+    "args",
+    [pytest.param((), id="standalone"), pytest.param(("app-server", "--stdio"), id="app-server")],
+)
+def test_codex_launch_rejects_private_system_policy_root(
+    isolated_cli: HermeticEnv,
+    clone_a: Path,
+    codex_host: FakeHost,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    args: tuple[str, ...],
+) -> None:
+    from sheba.cli import main
+    from sheba.hosts import codex
+
+    henv = isolated_cli
+    system = henv.root / "system-codex"
+    system.mkdir(mode=0o700)
+    monkeypatch.setattr(codex, "_SYSTEM_POLICY_DIR", str(system))
+    monkeypatch.chdir(clone_a)
+    for name in ("config.toml", "managed_config.toml", "requirements.toml"):
+        (system / name).write_text("# Fixture system configuration\n", encoding="utf-8")
+    henv.write_host_toml(
+        _CONFIG_V1
+        + f"""
+[hosts.codex.public]
+codex_home = {json.dumps(str(henv.codex_public_home))}
+
+[hosts.codex.instances.private]
+root_dir = {json.dumps(str(system))}
+visibility = "granted-projects"
+"""
+    )
+
+    with patch.dict(os.environ, henv.env, clear=True), patch("sheba.shims._exec_host") as handoff:
+        assert main(["_launch", "--host", "codex", "--", *args]) == 4
+    handoff.assert_not_called()
+    assert not codex_host.capture.exists()
+    error = _launch_error(henv, "codex", clone_a, args)
+    assert error.code == "private_instance_denied"
+    assert error.message in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("in_requirements", [False, True], ids=["user-config", "requirements"])
+def test_codex_standalone_authorizes_new_thread_model_from_requirements(
+    isolated_cli: HermeticEnv,
+    clone_a: Path,
+    codex_host: FakeHost,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    in_requirements: bool,
+) -> None:
+    from sheba.cli import main
+    from sheba.hosts import codex
+
+    henv = isolated_cli
+    system = henv.root / "system-codex"
+    system.mkdir(mode=0o700)
+    monkeypatch.setattr(codex, "_SYSTEM_POLICY_DIR", str(system))
+    monkeypatch.chdir(clone_a)
+    henv.write_host_toml(
+        _CONFIG_V1
+        + """
+[providers.openai]
+protocol = "openai-compatible"
+auth_kind = "none"
+base_url = "https://api.openai.com/v1"
+visibility = "public"
+
+[models.public-fast]
+provider = "openai"
+remote_id = "public-fast"
+visibility = "public"
+
+[models.opt-in-fast]
+provider = "openai"
+remote_id = "opt-in-fast"
+visibility = "project-opt-in"
+"""
+    )
+    model = 'model = "public-fast"\n'
+    new_thread = '\n[models.new_thread]\nmodel = "opt-in-fast"\n'
+    if in_requirements:
+        (system / "requirements.toml").write_text(new_thread, encoding="utf-8")
+    else:
+        model += new_thread
+    (henv.codex_home / "config.toml").write_text(model, encoding="utf-8")
+
+    with patch.dict(os.environ, henv.env, clear=True), patch("sheba.shims._exec_host") as handoff:
+        result = main(["_launch", "--host", "codex", "--"])
+
+    if in_requirements:
+        assert result == 4
+        handoff.assert_not_called()
+        error = _launch_error(henv, "codex", clone_a, ())
+        assert error.code == "native_default_denied"
+        assert error.message == "native default model requires authorization"
+        assert error.message in capsys.readouterr().err
+    else:
+        assert result == 0
+        handoff.assert_called_once()
+        assert handoff.call_args.args[0][0] == str(codex_host.binary)
+
+
 @pytest.mark.parametrize("selection", ["unused", "config", "native-compat"])
 def test_codex_standalone_checks_only_selected_native_profile(
     native_defaults_catalog: HermeticEnv, clone_a: Path, codex_host: FakeHost, selection: str
@@ -3160,6 +3361,38 @@ native_profile = "private_native"
         assert not _option_values(capture["argv"], "-p", "--profile")
     else:
         _assert_no_handoff(henv, codex_host, result, 4)
+
+
+@pytest.mark.parametrize("location", ["project", "agent"])
+@pytest.mark.parametrize(
+    "content", ["", "   ", "{bad"], ids=["zero-byte", "whitespace", "malformed"]
+)
+def test_pi_shim_treats_only_exact_zero_bytes_as_empty_settings(
+    isolated_cli: HermeticEnv, clone_a: Path, location: str, content: str
+) -> None:
+    henv = isolated_cli
+    pi = _fake_host(henv, "pi", "pi 0.85.1")
+    henv.env["OPENAI_API_KEY"] = "synthetic-openai-key"
+    project = clone_a / ".pi"
+    project.mkdir()
+    (henv.pi_agent_dir / "trust.json").write_text(
+        json.dumps({str(clone_a.resolve()): True}), encoding="utf-8"
+    )
+    for layer, directory in (("agent", henv.pi_agent_dir), ("project", project)):
+        settings = content if layer == location else json.dumps(_PI_OPENAI_DEFAULT)
+        (directory / "settings.json").write_text(settings, encoding="utf-8")
+    _assert_exit(_export(henv), 0)
+
+    result = _run_shim(henv, "sheba-pi", clone_a)
+
+    if content == "":
+        _assert_handoff(henv, pi, result)
+    else:
+        _assert_no_handoff(henv, pi, result, 4)
+        error = _launch_error(henv, "pi", clone_a, ())
+        assert error.code == "native_default_denied"
+        assert error.message == "native Pi defaults could not be verified"
+        assert error.message.encode() in result.stderr
 
 
 @pytest.mark.parametrize("private_layer", ["agent", "project"])

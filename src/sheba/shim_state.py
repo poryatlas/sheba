@@ -287,30 +287,43 @@ def read_pi_package_version(binary_path: str, *, denied_roots: Sequence[str] = (
 
 
 def read_codex_package_version(binary_path: str, *, denied_roots: Sequence[str] = ()) -> str | None:
-    """Read the version for a resolved npm Codex launcher without executing it."""
+    """Read npm or standalone Codex version metadata without executing the binary."""
     _reject_denied_host_paths((binary_path,), denied_roots, kind="package")
     executable = Path(binary_path)
     for directory in executable.parents[:2]:
-        _reject_denied_host_paths(
-            (directory, directory / "package.json"), denied_roots, kind="package"
-        )
-        try:
-            data, _ = safe_read_bytes(directory, "package.json")
-            package = json.loads(data, object_pairs_hook=_unique_object)
-        except FileNotFoundError:
-            continue
-        except (PathError, ValueError, RecursionError):
-            return None
-        if not isinstance(package, dict) or package.get("name") != "@openai/codex":
-            return None
-        bin_value = package.get("bin")
-        if isinstance(bin_value, dict):
-            bin_value = bin_value.get("codex")
         entry = executable.relative_to(directory).as_posix()
-        if bin_value not in (entry, f"./{entry}"):
-            return None
-        version = package.get("version")
-        return version if isinstance(version, str) else None
+        entrypoints = (entry, f"./{entry}")
+        for filename in ("package.json", "codex-package.json"):
+            _reject_denied_host_paths(
+                (directory, directory / filename), denied_roots, kind="package"
+            )
+            try:
+                data, _ = safe_read_bytes(directory, filename)
+                package = json.loads(data, object_pairs_hook=_unique_object)
+            except FileNotFoundError:
+                continue
+            except (PathError, ValueError, RecursionError):
+                return None
+            if not isinstance(package, dict):
+                return None
+            version = package.get("version")
+            if not isinstance(version, str):
+                return None
+            if filename == "codex-package.json":
+                if (
+                    type(package.get("layoutVersion")) is int
+                    and package["layoutVersion"] == 1
+                    and package.get("variant") == "codex"
+                    and package.get("entrypoint") in entrypoints
+                ):
+                    return version
+                return None
+            if package.get("name") != "@openai/codex":
+                return None
+            bin_value = package.get("bin")
+            if isinstance(bin_value, dict):
+                bin_value = bin_value.get("codex")
+            return version if bin_value in entrypoints else None
     return None
 
 

@@ -1064,6 +1064,41 @@ def test_strict_json_rejection_preserves_disk_and_ledger(
     assert work.snapshot() == before
 
 
+@pytest.mark.parametrize(
+    "args",
+    [pytest.param(("sync", "--yes"), id="sync"), pytest.param(("claim",), id="claim")],
+)
+def test_zero_byte_pi_settings_reject_mutation(
+    work: _Workspace, cli: CLI, args: tuple[str, ...]
+) -> None:
+    work.seed_owned()
+    work.target.write_bytes(b"")
+    before = work.snapshot()
+
+    result = cli(*args, "--json")
+
+    _assert_exit(result, 4)
+    assert json.loads(result.stderr)["error"]["code"] == "invalid_json_target"
+    assert work.target.read_bytes() == b""
+    assert work.snapshot() == before
+
+
+def test_check_reports_unverified_baseline_for_zero_byte_pi_settings(
+    work: _Workspace, cli: CLI
+) -> None:
+    work.seed_owned()
+    work.target.write_bytes(b"")
+    before = work.snapshot()
+
+    result = cli("check", "--json")
+
+    _assert_exit(result, 0)
+    on_disk = json.loads(result.stdout)["on_disk"]
+    assert on_disk["baseline_status"] == "unverified"
+    assert on_disk["drifted"] is False
+    assert work.snapshot() == before
+
+
 @pytest.mark.parametrize("pointer", ["defaultModel", "/defaultModel~2"])
 def test_invalid_rfc6901_pointer_fails_closed(work: _Workspace, cli: CLI, pointer: str) -> None:
     work.adapter.invalid_pointer = pointer

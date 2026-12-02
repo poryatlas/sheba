@@ -1051,6 +1051,87 @@ visibility = "public"
 
 
 @pytest.mark.parametrize(
+    ("command", "host_args"),
+    [
+        pytest.param("check", (), id="check"),
+        pytest.param("doctor", (), id="doctor"),
+        pytest.param("_launch", (), id="standalone"),
+        pytest.param("_launch", ("app-server", "--stdio"), id="app-server"),
+    ],
+)
+def test_codex_keeps_unauthorized_system_policy_root_closed(
+    audit_cli: AuditCLI,
+    boundary_env: HermeticEnv,
+    repo: Path,
+    command: str,
+    host_args: tuple[str, ...],
+) -> None:
+    henv = boundary_env
+    system = henv.root / "system-codex"
+    system.mkdir(mode=0o700)
+    configs = {
+        "config.toml": 'model = "system-fixture-model"\n',
+        "managed_config.toml": 'model = "managed-fixture-model"\n',
+        "requirements.toml": 'allowed_sandbox_modes = ["read-only"]\n',
+    }
+    for name, content in configs.items():
+        (system / name).write_text(content, encoding="utf-8")
+    binary = make_fake_host_binary(
+        henv.root / "tools",
+        "codex",
+        henv.root / "codex-launch.json",
+        version_text=_HOST_VERSIONS["codex"],
+    )
+    henv.write_host_toml(
+        _CONFIG_V1
+        + f"""
+[hosts.codex.public]
+codex_home = {json.dumps(str(henv.codex_public_home))}
+
+[hosts.codex.instances.private]
+root_dir = {json.dumps(str(system))}
+visibility = "granted-projects"
+"""
+    )
+    launching = command == "_launch"
+    args = ("--", *host_args) if launching else ("--json",)
+
+    result = audit_cli(
+        command,
+        "--host",
+        "codex",
+        *args,
+        cwd=repo,
+        stop_at_binary=binary if launching else None,
+        forbidden_paths=(system, *(system / name for name in configs)),
+        subprocess_setup=(
+            f"from sheba.hosts import codex\ncodex._SYSTEM_POLICY_DIR = {str(system)!r}"
+        ),
+    )
+
+    if launching:
+        assert result.returncode == 4, result.stderr
+        assert "native system root overlaps an unauthorized private instance" in result.stderr
+        assert not result.stdout
+        _assert_host_not_executed(result, henv, "codex")
+    else:
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout)["blockers"] == ["private_instance_denied"]
+    _assert_no_echo(result, str(system), "system-fixture-model", "managed-fixture-model")
+    for layer, events in (
+        ("Python audit hook", result.audit_events),
+        ("strace", result.strace_events),
+    ):
+        opened = [event.resolved_path or event.path for event in events]
+        denied_opens = [path for path in opened if Path(path).is_relative_to(system)]
+        assert not denied_opens, (
+            f"{layer} opened paths under the private system root: {denied_opens}"
+        )
+    if not result.strace_available:
+        pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
+
+
+@pytest.mark.parametrize(
     ("host", "host_args"),
     [
         pytest.param("pi", ("--mode", "rpc"), id="pi-rpc"),
@@ -2247,6 +2328,19 @@ def test_public_profile_never_opens_the_private_binary_root(
     binary = make_fake_host_binary(
         private_root / "bin", host, capture, version_text=version, extra_stdout="native handoff\n"
     )
+    manifest = private_root / "codex-package.json"
+    if host == "codex":
+        manifest.write_text(
+            json.dumps(
+                {
+                    "layoutVersion": 1,
+                    "variant": "codex",
+                    "entrypoint": "bin/codex",
+                    "version": "0.172.0",
+                }
+            ),
+            encoding="utf-8",
+        )
     public_root = henv.pi_agent_dir if host == "pi" else henv.codex_public_home
     public_path = json.dumps(str(public_root))
     public = (
@@ -2297,6 +2391,19 @@ instance_id = "private"
     assert not capture.exists()
     for result in audited:
         _assert_no_readable_opens_under(result, private_root)
+
+    if host == "codex":
+        allowed_check = audit_cli(
+            "check", "--host", host, "--profile", "private-instance", "--json", cwd=repo
+        )
+        assert allowed_check.returncode == 0, allowed_check.stderr
+        host_binary = json.loads(allowed_check.stdout)["readiness"]["host_binary"]
+        assert host_binary == {"status": "available", "version": "0.172.0"}
+        assert any(event.resolved_path == str(manifest) for event in allowed_check.audit_events)
+        if allowed_check.strace_available:
+            assert str(manifest) in allowed_check.strace_opens
+        assert not capture.exists()
+        audited.append(allowed_check)
 
     allowed = audit_cli(
         "_launch",
