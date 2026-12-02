@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import stat
 import subprocess
@@ -472,9 +473,10 @@ def test_check_redacts_token_shaped_native_labels(
     _assert_no_echo(result, provider, model)
 
 
+@pytest.mark.parametrize("command", ["check", "doctor"])
 @pytest.mark.parametrize("host", ["pi", "codex"])
-def test_check_skips_unselected_private_ambient_instance(
-    audit_cli: AuditCLI, boundary_env: HermeticEnv, repo: Path, host: str
+def test_diagnostics_keep_private_ambient_instance_closed(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, repo: Path, command: str, host: str
 ) -> None:
     henv = boundary_env
     provider = "ambient-private-provider"
@@ -496,16 +498,27 @@ def test_check_skips_unselected_private_ambient_instance(
     )
     before = _snapshot(henv)
 
-    result = audit_cli("check", "--host", host, "--json", cwd=repo, forbidden_paths=(native,))
+    result = audit_cli(command, "--host", host, "--json", cwd=repo, forbidden_paths=(root, native))
 
     assert result.returncode == 0, result.stderr
-    on_disk = json.loads(result.stdout)["on_disk"]
+    report = json.loads(result.stdout)
+    assert "private_instance_denied" in report["blockers"]
+    on_disk = report["on_disk"]
     assert on_disk["config_observe_status"] == "unverified"
     assert on_disk["provider"] is None
     assert on_disk["model"] is None
+    for layer, events in (
+        ("Python audit hook", result.audit_events),
+        ("strace", result.strace_events),
+    ):
+        for event in events:
+            path = Path(event.resolved_path or event.path)
+            assert not path.is_relative_to(root), f"{layer} opened {path} under private root"
     _assert_no_echo(result, provider, model)
     _assert_no_write_opens(result)
     _assert_snapshot_preserved(henv, before)
+    if not result.strace_available:
+        pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
 
 
 def test_installed_check_is_read_only_with_cold_python_cache(
@@ -989,6 +1002,66 @@ visibility = "granted-projects"
     assert result.stdout == "pi handoff\n"
     if not result.strace_available:
         pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
+
+
+def test_pi_command_backed_key_keeps_shell_and_auth_json_unused(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, repo: Path
+) -> None:
+    henv = boundary_env
+    marker = repo / "key-command-ran"
+    command = "echo fixture-key"
+    registry = henv.pi_agent_dir / "models.json"
+    registry.write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "boundary": {
+                        "baseUrl": f"{_BOUNDARY_ORIGIN}/v1",
+                        "api": "openai-completions",
+                        "apiKey": f"!{command} > {shlex.quote(str(marker))}; {command}",
+                        "models": [{"id": "boundary-model"}],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (henv.pi_agent_dir / "settings.json").write_text(
+        '{"defaultProvider":"openai","defaultModel":"gpt-4"}', encoding="utf-8"
+    )
+    henv.write_host_toml(
+        _CONFIG_V1
+        + """
+[providers.boundary]
+protocol = "openai-compatible"
+auth_kind = "none"
+visibility = "public"
+
+[providers.openai]
+protocol = "openai-compatible"
+auth_kind = "api-key"
+env_var = "OPENAI_API_KEY"
+visibility = "public"
+"""
+    )
+    make_fake_host_binary(
+        henv.root / "tools", "pi", version_text="pi 0.85.1", extra_stdout="pi handoff\n"
+    )
+
+    result = _launch_boundary_host(
+        audit_cli, henv, repo, "pi", "--models", "boundary/boundary-model"
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "pi handoff\n"
+    assert not marker.exists()
+    assert str(registry) in {event.resolved_path for event in result.audit_events}
+    assert all(Path(path).name != "auth.json" for path in result.audit_opens + result.strace_opens)
+    if not result.strace_available:
+        pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
+    assert str(registry) in result.strace_opens
+    trace = henv.root / "audit-logs" / ".sheba-test-strace.log"
+    assert command not in trace.read_text(encoding="utf-8", errors="replace")
 
 
 @pytest.mark.parametrize("flag", ["--session", "--resume", "--fork"])
@@ -1757,7 +1830,9 @@ def test_launch_enforces_native_provider_endpoint_lock(
         native = henv.pi_agent_dir / "models.json"
         route: dict[str, object] = {"baseUrl": allowed if model_override else endpoint}
         if model_override:
-            route["models"] = [{"id": "boundary-v1", "baseUrl": endpoint}]
+            route["models"] = [
+                {"id": "boundary-v1", "api": "openai-completions", "baseUrl": endpoint}
+            ]
         native.write_text(json.dumps({"providers": {"boundary": route}}), encoding="utf-8")
     else:
         native = henv.codex_home / "config.toml"
@@ -1810,6 +1885,7 @@ def test_pi_launch_checks_model_routes_for_native_matches_and_unset_model(
     blocked = "https://unexpected.example.invalid/v1"
     route = {
         "baseUrl": blocked if blocked_provider_url else allowed,
+        "api": "openai-completions",
         "models": [{"id": registry_model, "baseUrl": allowed if blocked_provider_url else blocked}],
     }
     native = henv.pi_agent_dir / "models.json"
@@ -1889,6 +1965,7 @@ visibility = "public"
     blocked = "https://unexpected.example.invalid/v1"
     route: dict[str, object] = {
         "baseUrl": allowed,
+        "api": "openai-completions",
         "models": [
             {"baseUrl": allowed, **first_model},
             {"baseUrl": blocked, **second_model},
@@ -1984,13 +2061,15 @@ visibility = "public"
     allowed = f"{_BOUNDARY_ORIGIN}/v1"
     blocked = "https://unexpected.example.invalid/v1"
     first, second = (allowed, blocked) if first_allowed else (blocked, allowed)
-    route = {
+    route: dict[str, object] = {
         "baseUrl": allowed if provider_allowed else blocked,
         "models": [
             {"id": "fallback-first", "baseUrl": first},
             {"id": second_id, "baseUrl": second},
         ],
     }
+    if provider_id == "boundary":
+        route["api"] = "openai-completions"
     native = henv.pi_agent_dir / "models.json"
     native.write_text(json.dumps({"providers": {provider_id: route}}), encoding="utf-8")
 

@@ -233,10 +233,6 @@ def _valid_policy_port(value: object) -> bool:
     return type(value) is int and 0 <= value <= 65535
 
 
-def _valid_policy_unsigned_int(value: object) -> bool:
-    return type(value) is int and value >= 0
-
-
 # Shapes for the policy-bearing keys in the pinned Codex 0.172.0 schemas.
 # A list describes array items, a tuple describes alternatives, and "*" describes table entries.
 type _PolicyShape = (
@@ -258,6 +254,13 @@ def _required_policy_fields(
             and all(key in value for key in required)
             and _matches_policy_shape(value, shape)
         )
+
+    return matches
+
+
+def _policy_int_range(minimum: int, maximum: int) -> Callable[[object], bool]:
+    def matches(value: object) -> bool:
+        return type(value) is int and minimum <= value <= maximum
 
     return matches
 
@@ -660,6 +663,9 @@ _MANAGED_REASONING_EFFORTS = {
 _MANAGED_FREE_TEXT_KEYS = {
     "compact_prompt",
     "developer_instructions",
+    "experimental_realtime_start_instructions",
+    "experimental_realtime_ws_backend_prompt",
+    "experimental_realtime_ws_startup_context",
     "instructions",
     "service_tier",
 }
@@ -745,6 +751,12 @@ _TUI_KEYMAP = {
         ),
     }.items()
 }
+_I64 = _policy_int_range(-(2**63), 2**63 - 1)
+_NONZERO_I64 = _policy_int_range(1, 2**63 - 1)
+_U32 = _policy_int_range(0, 2**32 - 1)
+_U64 = _policy_int_range(0, 2**64 - 1)
+_NONZERO_U64 = _policy_int_range(1, 2**64 - 1)
+
 _TUI_POLICY = {
     "agents_overview_grouping": {"project", "status", "model"},
     "alternate_screen": {"auto", "always", "never"},
@@ -789,49 +801,379 @@ _TUI_POLICY = {
         _required_policy_fields({"server": str, "tool": str}, "server", "tool"),
     ),
     "status_line_use_colors": bool,
-    "terminal_resize_reflow_max_rows": _valid_policy_unsigned_int,
+    "terminal_resize_reflow_max_rows": _U64,
     "terminal_title": _TEXT_LIST,
     "theme": str,
     "vim_mode_default": bool,
 }
+_MICROPHONE_CHANNEL = _policy_int_range(1, 65535)
+_FEATURE_TOGGLE = {"enabled": bool}
+_GUARDIAN_TOKEN_LIMIT = _policy_int_range(100, 100_000)
+_GUARDIAN_ELASTIC_SECTION = _required_policy_fields(
+    {
+        "max_section_entry_tokens": _U64,
+        "max_total_section_tokens": _U64,
+        "min_total_section_tokens": _U64,
+        "nested_tool_names": _TEXT_LIST,
+    },
+    "max_section_entry_tokens",
+    "min_total_section_tokens",
+)
+_AGENT_WAIT_TIMEOUT_MS = _policy_int_range(0, 3_600_000)
+# ConfigToml and ConfigProfile both accept these structured FeaturesToml entries.
+_MANAGED_FEATURE_CONFIGS = {
+    "apps_mcp_path_override": _FEATURE_TOGGLE | {"path": str},
+    "async_compaction": _FEATURE_TOGGLE
+    | {"model_async_compact_threshold_percent": _policy_int_range(1, 100)},
+    "code_mode": _FEATURE_TOGGLE
+    | {
+        "default_exec_yield_time_ms": _U64,
+        "direct_only_tool_namespaces": _TEXT_LIST,
+        "excluded_tool_namespaces": _TEXT_LIST,
+        "experimental_show_cell_overhead": bool,
+        "tool_input_schema_max_bytes": _NONZERO_U64,
+    },
+    "code_mode_host": _FEATURE_TOGGLE | {"disable_in_process_fallback": bool},
+    "context_management": {"experimental_mode": bool},
+    "current_time_reminder": _FEATURE_TOGGLE
+    | {
+        "clock_source": {"system", "external"},
+        "delivery_mode": {"any_inference", "after_user_or_tool_output"},
+        "reminder_interval_seconds": _U64,
+        "sleep_tool": bool,
+    },
+    "guardianv2": _FEATURE_TOGGLE
+    | {
+        "async_classifier_conversation_token_limit": _NONZERO_U64,
+        "async_classifier_mode": {"snapshot", "conversation"},
+        "async_elastic_budgeting": bool,
+        "async_elastic_sections": {"*": _GUARDIAN_ELASTIC_SECTION},
+        "classifier_instructions": str,
+        "free_guardian": bool,
+        "max_action_tokens": _GUARDIAN_TOKEN_LIMIT,
+        "max_classifier_instruction_tokens": _GUARDIAN_TOKEN_LIMIT,
+        "max_parent_compaction_tokens": _GUARDIAN_TOKEN_LIMIT,
+        "max_tool_call_lag": _U64,
+        "persist_scores": bool,
+        "reasoning_effort": _MANAGED_REASONING_EFFORTS,
+        "reuse_parent_compaction": bool,
+        "review_scope": {"computer_use_only": bool, "sandboxed_exec_commands": bool},
+        "review_threshold": lambda value: type(value) in (int, float) and 0 <= value <= 1,
+        "sync_elastic_budgeting": bool,
+        "sync_elastic_sections": {"*": _GUARDIAN_ELASTIC_SECTION},
+        "thread_context": bool,
+        "transcript": {
+            "include_images": bool,
+            "max_message_entry_tokens": _GUARDIAN_TOKEN_LIMIT,
+            "max_message_transcript_tokens": _GUARDIAN_TOKEN_LIMIT,
+            "max_recent_non_user_entries": _NONZERO_U64,
+            "max_tool_entry_tokens": _GUARDIAN_TOKEN_LIMIT,
+            "max_tool_transcript_tokens": _GUARDIAN_TOKEN_LIMIT,
+            "sources": [{"tool_calls", "tool_outputs", "reasoning"}],
+        },
+        "transcript_mode": {"line", "json"},
+    },
+    "guardianv3": _FEATURE_TOGGLE
+    | {
+        "housekeeper": {
+            "batch_timeout_ms": _policy_int_range(1, 2**32 - 1),
+            "routing_instructions": str,
+        },
+        "max_instruction_tokens": _U64,
+        "message_board_in_memory": bool,
+        "reviewer": {"retrieval_instructions": str},
+    },
+    "multi_agent_v2": _FEATURE_TOGGLE
+    | {
+        "default_wait_timeout_ms": _AGENT_WAIT_TIMEOUT_MS,
+        "disable_direct_message": bool,
+        "disable_native_tools": bool,
+        "expose_spawn_agent_model_overrides": bool,
+        "hide_spawn_agent_metadata": bool,
+        "interrupt_at_item_boundary": bool,
+        "max_concurrent_threads_per_session": _NONZERO_U64,
+        "max_wait_timeout_ms": _AGENT_WAIT_TIMEOUT_MS,
+        "message_board_in_memory": bool,
+        "message_board_remote": _required_policy_fields(
+            {"bearer_token": str, "bearer_token_env_var": str, "url": str}, "url"
+        ),
+        "min_wait_timeout_ms": _AGENT_WAIT_TIMEOUT_MS,
+        "multi_agent_mode_hint_text": str,
+        "non_code_mode_only": bool,
+        "preserve_fork_prefix": bool,
+        "root_agent_usage_hint_text": str,
+        "subagent_developer_instructions": str,
+        "subagent_usage_hint_text": str,
+        "tool_namespace": lambda value: (
+            isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", value) is not None
+        ),
+        "usage_hint_enabled": bool,
+        "usage_hint_text": str,
+        "wait_agent_enabled": bool,
+    },
+    "network_proxy": _FEATURE_TOGGLE
+    | {
+        "allow_local_binding": bool,
+        "allow_upstream_proxy": bool,
+        "credential_broker": bool,
+        "credentials": {
+            "*": {
+                "auth": [{"bearer", "token", "basic", "header"}],
+                "env": _TEXT_LIST,
+                "header": str,
+                "patterns": _TEXT_LIST,
+                "prefix": str,
+                "url_prefix_from_env": str,
+                "url_prefixes": _TEXT_LIST,
+            }
+        },
+        "dangerously_allow_all_unix_sockets": bool,
+        "dangerously_allow_non_loopback_proxy": bool,
+        "domains": _ALLOW_DENY_MAP,
+        "enable_socks5": bool,
+        "enable_socks5_udp": bool,
+        "mode": {"limited", "full"},
+        "proxy_url": str,
+        "socks_url": str,
+        "transparent_tcp": bool,
+        "unix_sockets": _ALLOW_DENY_MAP,
+    },
+    "non_prefixed_mcp_tool_names": _FEATURE_TOGGLE | {"server_names": _TEXT_LIST},
+    "rollout_budget": _FEATURE_TOGGLE
+    | {
+        "enforce_limit": bool,
+        "limit_budget": lambda value: type(value) in (int, float) and 0 < value < float("inf"),
+        "limit_tokens": _NONZERO_I64,
+        "prefill_token_weight": lambda value: (
+            type(value) in (int, float) and 0 <= value < float("inf")
+        ),
+        "reminder_at_context_start": bool,
+        "reminder_at_remaining_tokens": [_I64],
+        "sampling_token_weight": lambda value: (
+            type(value) in (int, float) and 0 <= value < float("inf")
+        ),
+    },
+    "runtime_agent_instances": _FEATURE_TOGGLE | {"mode": {"dual_header", "assertion_only"}},
+    "sleep_tool": _FEATURE_TOGGLE | {"mode": {"model_driven", "always_on"}},
+    "token_budget": _FEATURE_TOGGLE
+    | {
+        "auto_compact_fallback_buffer_tokens": _NONZERO_I64,
+        "auto_compact_fallback_prompt": lambda value: isinstance(value, str) and len(value) <= 2000,
+        "context_window_as_tool_output": bool,
+        "guidance_message": lambda value: isinstance(value, str) and len(value) <= 2000,
+        "reminder_message_template": lambda value: (
+            isinstance(value, str) and 1 <= len(value) <= 2000
+        ),
+        "reminder_threshold_tokens": _NONZERO_I64,
+        "use_history_notes_extension": bool,
+    },
+}
+_TOOL_SUGGEST_ENTRY = _required_policy_fields(
+    {"id": str, "type": {"connector", "plugin"}}, "id", "type"
+)
 _MANAGED_POLICY_TYPES = _SHARED_POLICY_TYPES | {
+    "agents": {
+        "enabled": bool,
+        # The pinned alias and canonical field both require a positive usize.
+        "max_threads": _NONZERO_U64,
+        "max_concurrent_threads_per_session": _NONZERO_U64,
+        "max_depth": _policy_int_range(-(2**31), 2**31 - 1),
+        "job_max_runtime_seconds": _U64,
+        "default_subagent_model": str,
+        "default_subagent_reasoning_effort": _MANAGED_REASONING_EFFORTS,
+        "interrupt_message": bool,
+        "*": {"description": str, "config_file": str, "nickname_candidates": _TEXT_LIST},
+    },
     "allow_symlinked_codex_home": bool,
-    "analytics": {"enabled": bool},
+    "analytics": _FEATURE_TOGGLE,
     "approval_policy": _valid_approval_policy,
     "approvals_reviewer": _APPROVALS_REVIEWERS,
+    "apps_mcp_product_sku": str,
+    "audio": {
+        "microphone": str,
+        "microphone_channel": (_MICROPHONE_CHANNEL, [_MICROPHONE_CHANNEL]),
+        "speaker": str,
+    },
+    "auto_review": {
+        "circuit_break_action": {"default", "strict"},
+        "conversation_history_max_output_tokens": _NONZERO_U64,
+        "experimental_conversation_history_prompt": str,
+        "policy": str,
+        "timeout_ms": _U32,
+    },
+    "background_terminal_max_timeout": _U64,
+    "cloud": {"skills": _FEATURE_TOGGLE},
+    "code_mode": {"heartbeat_interval_s": _U32},
     "compact_prompt": str,
+    "daybreak": bool,
+    "desktop": dict,
     "developer_instructions": str,
     "disable_paste_burst": bool,
+    "experimental_compact_prompt_file": str,
+    "experimental_realtime_start_instructions": str,
+    "experimental_realtime_webrtc_call_base_url": str,
+    "experimental_realtime_ws_backend_prompt": str,
+    "experimental_realtime_ws_base_url": str,
+    "experimental_realtime_ws_model": str,
+    "experimental_realtime_ws_startup_context": str,
+    "experimental_thread_store": (
+        _required_policy_fields({"type": {"local"}}, "type"),
+        _required_policy_fields({"type": {"in_memory"}, "id": str}, "type", "id"),
+    ),
+    # The pinned loader rejects this retired setting whenever it is present.
+    "experimental_thread_store_endpoint": lambda _: False,
+    "experimental_use_unified_exec_tool": bool,
+    "features": _BOOL_MAP
+    | {key: (bool, shape) for key, shape in _MANAGED_FEATURE_CONFIGS.items()}
+    | {
+        "tool_registry": {
+            "error_on_tool_collisions": bool,
+            "turn_metadata_includes_tool_info": bool,
+        }
+    },
     "file_opener": {"vscode", "vscode-insiders", "windsurf", "cursor", "none"},
-    "forced_chatgpt_workspace_id": str,
+    "forced_chatgpt_workspace_id": (
+        lambda value: isinstance(value, str) and "," not in value,
+        _TEXT_LIST,
+    ),
     "forced_login_method": _LOGIN_METHODS,
     "ghost_snapshot": {
         "disable_warnings": bool,
         "ignore_large_untracked_dirs": int,
         "ignore_large_untracked_files": int,
     },
+    "goals": {"max_goal_token_budget": _NONZERO_U64},
     "hide_agent_reasoning": bool,
     "history": {
-        "max_bytes": _valid_policy_unsigned_int,
+        "max_bytes": _U64,
         "persistence": {"save-all", "none"},
     },
+    "include_apps_instructions": bool,
+    "include_collaboration_mode_instructions": bool,
+    "include_environment_context": bool,
+    "include_environment_context_time": bool,
+    "include_permissions_instructions": bool,
     "instructions": str,
+    "js_repl_node_module_dirs": _TEXT_LIST,
+    "js_repl_node_path": str,
+    "mcp_enterprise_managed_auth": _required_policy_fields(
+        {
+            "idp": _required_policy_fields(
+                {
+                    "client_id": str,
+                    "client_secret": str,
+                    "issuer": str,
+                    "token_endpoint_auth_method": {"client_secret_basic", "client_secret_post"},
+                },
+                "client_id",
+                "issuer",
+            ),
+        },
+        "idp",
+    ),
+    "mcp_oauth_callback_port": _valid_policy_port,
+    "mcp_oauth_callback_url": str,
+    "mcp_oauth_credentials_store": {"auto", "file", "keyring"},
+    "mcp_optional_startup_grace_ms": _U64,
+    "memories": {
+        "consolidation_model": str,
+        "consolidation_service_tier": str,
+        "dedicated_tools": bool,
+        "disable_on_external_context": bool,
+        "dual_write": bool,
+        "extract_model": str,
+        "generate_memories": bool,
+        "max_raw_memories_for_consolidation": _policy_int_range(1, 4096),
+        "max_rollout_age_days": _I64,
+        "max_rollouts_per_startup": _policy_int_range(1, 128),
+        "max_unused_days": _I64,
+        "min_rate_limit_remaining_percent": _policy_int_range(0, 100),
+        "min_rollout_idle_hours": _I64,
+        "use_memories": bool,
+        "version": {"v1", "v2"},
+    },
     "model": str,
-    "model_auto_compact_token_limit": int,
-    "model_context_window": int,
+    "model_auto_compact_token_limit": _I64,
+    "model_auto_compact_token_limit_scope": {"total", "body_after_prefix"},
+    "model_context_window": _I64,
     "model_instructions_file": str,
+    "model_post_turn_compact_threshold_percent": _policy_int_range(0, 100),
     "model_reasoning_effort": _MANAGED_REASONING_EFFORTS,
     "model_reasoning_summary": {"auto", "concise", "detailed", "none"},
     "model_verbosity": {"low", "medium", "high"},
+    "notice": {
+        "external_config_migration_prompts": {
+            "home": bool,
+            "home_last_prompted_at": _I64,
+            "project_last_prompted_at": {"*": _I64},
+            "projects": _BOOL_MAP,
+        },
+        "fast_default_opt_out": bool,
+        "hide_full_access_warning": bool,
+        "hide_gov_cloud_guidance": bool,
+        "hide_gpt-5.1-codex-max_migration_prompt": bool,
+        "hide_gpt5_1_migration_prompt": bool,
+        "hide_rate_limit_model_nudge": bool,
+        "hide_world_writable_warning": bool,
+        "model_migrations": _TEXT_MAP,
+    },
     "notify": _TEXT_LIST,
     "openai_base_url": str,
+    "orchestrator": {"mcp": _FEATURE_TOGGLE, "skills": _FEATURE_TOGGLE},
     "oss_provider": str,
     "personality": {"none", "friendly", "pragmatic"},
     "plan_mode_reasoning_effort": _MANAGED_REASONING_EFFORTS,
     "profile": str,
     "project_doc_fallback_filenames": _TEXT_LIST,
-    "project_doc_max_bytes": _valid_policy_unsigned_int,
+    "project_doc_max_bytes": _U64,
     "project_root_markers": _TEXT_LIST,
+    "projects": {"*": {"trust_level": {"trusted", "untrusted"}}},
+    "realtime": {
+        "transport": {"webrtc", "websocket"},
+        "type": {"conversational", "transcription"},
+        "version": {"v1", "v2", "v3"},
+        "voice": {
+            "alloy",
+            "arbor",
+            "ash",
+            "aube",
+            "ballad",
+            "breeze",
+            "bubbie",
+            "cedar",
+            "coral",
+            "cove",
+            "echo",
+            "ember",
+            "haetsal",
+            "hanul",
+            "himari",
+            "juniper",
+            "leher",
+            "maple",
+            "marin",
+            "miko",
+            "neer",
+            "porto",
+            "rindo",
+            "rio",
+            "rivage",
+            "sage",
+            "selva",
+            "shimmer",
+            "sol",
+            "sonna",
+            "spruce",
+            "tinta",
+            "vale",
+            "verse",
+            "viola",
+        },
+    },
+    "responses": {"process_mode": {"streaming", "after_complete_response"}},
+    "responses_api_metadata": _TEXT_MAP,
+    "review_model": str,
+    "rollout_trace": {"max_bytes": _U64, "max_payload_bytes": _U64},
     "sandbox_mode": _SANDBOX_MODES,
     "sandbox_workspace_write": {
         "exclude_slash_tmp": bool,
@@ -842,8 +1184,19 @@ _MANAGED_POLICY_TYPES = _SHARED_POLICY_TYPES | {
     "service_tier": str,
     "shell_environment_policy": _valid_shell_environment_policy,
     "show_raw_agent_reasoning": bool,
+    "skills": {
+        "bundled": _FEATURE_TOGGLE,
+        "config": [_required_policy_fields({"enabled": bool, "name": str, "path": str}, "enabled")],
+        "include_instructions": bool,
+        "max_context_tokens": _NONZERO_U64,
+    },
     "suppress_unstable_features_warning": bool,
-    "tool_output_token_limit": _valid_policy_unsigned_int,
+    "thread_unload_delay_secs": _U64,
+    "tool_output_token_limit": _U64,
+    "tool_suggest": {
+        "disabled_tools": [_TOOL_SUGGEST_ENTRY],
+        "discoverables": [_TOOL_SUGGEST_ENTRY],
+    },
     "tools": {
         "client_search_provider": {"standalone", "search_mcp"},
         "experimental_request_user_input": {"enabled": bool},
@@ -859,6 +1212,7 @@ _MANAGED_POLICY_TYPES = _SHARED_POLICY_TYPES | {
     },
     "tui": _TUI_POLICY,
     "web_search": _WEB_SEARCH_MODES,
+    "windows": {"allow_mxc": bool, "sandbox": _WINDOWS_SANDBOX_IMPLEMENTATIONS | {"mxc"}},
     "marketplaces": {
         "*": {
             "source_type": {"git", "local"},
@@ -881,6 +1235,44 @@ _MANAGED_POLICY_TYPES = _SHARED_POLICY_TYPES | {
             "apps": {"*": _APP_POLICY},
             "mcp_servers": {"*": _MCP_POLICY},
         },
+    },
+}
+# ConfigProfile accepts a subset of ConfigToml, with a smaller TUI table.
+_MANAGED_POLICY_TYPES["profiles"] = {
+    "*": {
+        **{
+            key: _MANAGED_POLICY_TYPES[key]
+            for key in (
+                "analytics",
+                "approval_policy",
+                "approvals_reviewer",
+                "chatgpt_base_url",
+                "experimental_compact_prompt_file",
+                "experimental_use_unified_exec_tool",
+                "features",
+                "include_apps_instructions",
+                "include_collaboration_mode_instructions",
+                "include_environment_context",
+                "include_environment_context_time",
+                "include_permissions_instructions",
+                "model",
+                "model_catalog_json",
+                "model_instructions_file",
+                "model_provider",
+                "model_reasoning_effort",
+                "model_reasoning_summary",
+                "model_verbosity",
+                "oss_provider",
+                "personality",
+                "plan_mode_reasoning_effort",
+                "sandbox_mode",
+                "service_tier",
+                "tools",
+                "web_search",
+                "windows",
+            )
+        },
+        "tui": {"session_picker_view": _TUI_POLICY["session_picker_view"]},
     },
 }
 
@@ -1686,6 +2078,55 @@ def _native_default_overrides(resolution: EffectiveResolution) -> dict[str, obje
     return overrides
 
 
+def _authorize_forwarded_profile(
+    codex_home: str,
+    config: dict[str, object],
+    native_profile: str,
+    overrides: dict[str, object],
+    loaded_config: LoadedConfig,
+    resolution: EffectiveResolution,
+) -> None:
+    overlay = _forwarded_profile_overlay(codex_home, config, native_profile)
+    overlay_model = overlay.get("model")
+    selects_provider = "model_provider" in overlay
+    if selects_provider or isinstance(overlay_model, str):
+        authorize_native_defaults(
+            loaded_config,
+            replace(
+                resolution, provider=None if selects_provider else resolution.provider, model=None
+            ),
+            native_provider=_effective_native_provider_id(config | overrides | overlay),
+            native_model=overlay_model if isinstance(overlay_model, str) else None,
+        )
+
+
+def _authorize_native_candidate(
+    effective: dict[str, object],
+    loaded_config: LoadedConfig,
+    resolution: EffectiveResolution,
+    *,
+    model_override: object,
+) -> None:
+    provider = resolution.provider
+    effective_provider = _effective_native_provider_id(effective)
+    same_provider = provider is not None and effective_provider == provider.id
+    if (route := loaded_config.providers.get(effective_provider)) is not None:
+        _check_codex_provider_host(route)
+    for native_model in _native_models(effective):
+        authorize_native_defaults(
+            loaded_config,
+            replace(
+                resolution,
+                provider=provider if same_provider else None,
+                model=resolution.model
+                if same_provider and native_model == model_override
+                else None,
+            ),
+            native_provider=effective_provider,
+            native_model=native_model,
+        )
+
+
 def _check_native_defaults(
     codex_home: str,
     config: dict[str, object],
@@ -1694,7 +2135,6 @@ def _check_native_defaults(
     native_profile: str | None,
     managed_layers: tuple[dict[str, object], ...],
 ) -> tuple[dict[str, object], tuple[ProviderRoute, ...]]:
-    provider, model = resolution.provider, resolution.model
     overrides = _native_default_overrides(resolution)
     candidates = _active_native_defaults(
         codex_home,
@@ -1708,36 +2148,15 @@ def _check_native_defaults(
         return candidates[0], ()
 
     if native_profile is not None:
-        overlay = _forwarded_profile_overlay(codex_home, config, native_profile)
-        overlay_model = overlay.get("model")
-        selects_provider = "model_provider" in overlay
-        if selects_provider or isinstance(overlay_model, str):
-            effective_provider = _effective_native_provider_id(config | overrides | overlay)
-            authorize_native_defaults(
-                loaded_config,
-                replace(resolution, provider=None if selects_provider else provider, model=None),
-                native_provider=effective_provider,
-                native_model=overlay_model if isinstance(overlay_model, str) else None,
-            )
+        _authorize_forwarded_profile(
+            codex_home, config, native_profile, overrides, loaded_config, resolution
+        )
     provider_ids = tuple(map(_effective_native_provider_id, candidates))
     views = tuple(zip(candidates, provider_ids, strict=True))
-    for effective, effective_provider in reversed(views):
-        same_provider = provider is not None and effective_provider == provider.id
-        if (route := loaded_config.providers.get(effective_provider)) is not None:
-            _check_codex_provider_host(route)
-        for native_model in _native_models(effective):
-            authorize_native_defaults(
-                loaded_config,
-                replace(
-                    resolution,
-                    provider=provider if same_provider else None,
-                    model=model
-                    if same_provider and native_model == overrides.get("model")
-                    else None,
-                ),
-                native_provider=effective_provider,
-                native_model=native_model,
-            )
+    for effective in reversed(candidates):
+        _authorize_native_candidate(
+            effective, loaded_config, resolution, model_override=overrides.get("model")
+        )
     for effective, effective_provider in views[1:]:
         route = loaded_config.providers.get(effective_provider)
         if route is not None and route.allowed_origins:
@@ -1827,16 +2246,15 @@ class CodexAdapter(HostAdapter):
     ) -> str:
         """Select the native config root for descriptor-relative, read-only access."""
         codex_home = _codex_home_override(env, loaded_config, authorized_instance)
-        root = os.path.join(cwd, codex_home or _default_codex_home(env))
-        if (
-            authorized_instance is None
-            and loaded_config is not None
-            and _uses_private_instance_root(loaded_config.instances.values(), root)
-        ):
-            raise ConflictOrDeniedError(
-                "ambient native root belongs to an unauthorized private instance",
-                code="private_instance_denied",
-            )
+        default_home = _default_codex_home(env)
+        root = os.path.join(cwd, codex_home or default_home)
+        if authorized_instance is None and loaded_config is not None:
+            ambient = os.path.join(cwd, env.get("CODEX_HOME") or default_home)
+            if _uses_private_instance_root(loaded_config.instances.values(), ambient, root):
+                raise ConflictOrDeniedError(
+                    "ambient native root belongs to an unauthorized private instance",
+                    code="private_instance_denied",
+                )
         return root
 
     def effective_native_providers_readonly(
@@ -1862,7 +2280,9 @@ class CodexAdapter(HostAdapter):
             codex_home = self.native_config_root(
                 cwd, env, loaded_config, authorized_instance=resolution.instance
             )
-        except (ConflictOrDeniedError, PathError, ValueError, RecursionError, OSError):
+        except ConflictOrDeniedError as exc:
+            return NativeReadiness(blockers=(exc.code,))
+        except (PathError, ValueError, RecursionError, OSError):
             return NativeReadiness(blockers=("native_config_unverified",))
         try:
             policy_views = _managed_policy_views(_load_managed_policy_layers(codex_home))
@@ -1893,6 +2313,16 @@ class CodexAdapter(HostAdapter):
 
         explicit_providers = (resolution.provider,) if resolution.provider is not None else ()
         blockers: set[str] = set()
+        if native_profile is not None:
+            try:
+                _authorize_forwarded_profile(
+                    codex_home, config, native_profile, overrides, loaded_config, resolution
+                )
+            except (ConflictOrDeniedError, InvalidInputError, MissingBindingError) as exc:
+                blockers.add(exc.code)
+            except (PathError, ValueError, RecursionError, OSError):
+                return NativeReadiness(blockers=("native_config_unverified",))
+
         matched: dict[str, ProviderRoute] = {}
         for candidates, layers in views:
             provider_ids = tuple(map(_effective_native_provider_id, candidates))
@@ -1906,6 +2336,15 @@ class CodexAdapter(HostAdapter):
                 for alternate, provider_id in zip(candidates[1:], provider_ids[1:], strict=True)
             )
             for native_config, view_routes in endpoint_views:
+                try:
+                    _authorize_native_candidate(
+                        native_config,
+                        loaded_config,
+                        resolution,
+                        model_override=overrides.get("model"),
+                    )
+                except (ConflictOrDeniedError, InvalidInputError, MissingBindingError) as exc:
+                    blockers.add(exc.code)
                 for route in view_routes:
                     if not route.allowed_origins:
                         continue
@@ -1930,21 +2369,15 @@ class CodexAdapter(HostAdapter):
         *,
         authorized_instance: HostInstance | None = None,
     ) -> NativeObservation:
-        machine_config = loaded_config.machine_config if loaded_config else None
-        binary_status, binary_version, binary_blockers = _observe_binary(cwd, env, machine_config)
         try:
             codex_home = self.native_config_root(
                 cwd, env, loaded_config, authorized_instance=authorized_instance
             )
         except ConflictOrDeniedError:
-            policy_status, policy_source = _observe_managed_policy(None)
-            return NativeObservation(
-                host_binary_status=binary_status,
-                host_binary_version=binary_version,
-                host_managed_policy_status=policy_status,
-                host_managed_policy_source=policy_source,
-                blockers=binary_blockers,
-            )
+            # The Codex installation and policy files can also live under the denied root.
+            return NativeObservation()
+        machine_config = loaded_config.machine_config if loaded_config else None
+        binary_status, binary_version, binary_blockers = _observe_binary(cwd, env, machine_config)
         config: dict[str, object] = {}
         target_info = None
         source = None
@@ -2172,18 +2605,9 @@ class CodexAdapter(HostAdapter):
             extra_scrub_vars = _non_public_env_vars(loaded_config)
         else:
             codex_home = _codex_home_override(env, loaded_config, instance)
-            default_home = _default_codex_home(env)
-            cwd = parsed_args.effective_cwd
-            native_home = os.path.join(cwd, codex_home or default_home)
-            if instance is None and loaded_config is not None:
-                ambient = os.path.join(cwd, env.get("CODEX_HOME") or default_home)
-                if _uses_private_instance_root(
-                    loaded_config.instances.values(), ambient, native_home
-                ):
-                    raise ConflictOrDeniedError(
-                        "ambient native root belongs to an unauthorized private instance",
-                        code="private_instance_denied",
-                    )
+            native_home = self.native_config_root(
+                parsed_args.effective_cwd, env, loaded_config, authorized_instance=instance
+            )
 
             endpoint_locked = provider is not None and bool(provider.allowed_origins)
             if not endpoint_locked:

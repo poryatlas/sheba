@@ -318,6 +318,10 @@ def test_codex_project_trust_is_observed_separately_from_managed_policy(
                 ('model_reasoning_effort = "high"', "enforced"),
                 ("model_reasoning_effort = false", "unverified"),
                 ('model_reasoning_effort = "invalid"', "unverified"),
+                ("[agents]\nmax_concurrent_threads_per_session = 4\n", "enforced"),
+                ('[agents]\nmax_concurrent_threads_per_session = "four"\n', "unverified"),
+                ("[agents]\nmax_concurrent_threads_per_session = 0\n", "unverified"),
+                ("[agents]\nmax_concurrent_threads_per_session = -1\n", "unverified"),
             ),
             id="managed-config",
         ),
@@ -1768,6 +1772,70 @@ hosts = ["{host}"]
     assert runtime["provider"] is None and runtime["model"] is None
 
 
+@pytest.mark.parametrize("host", ["pi", "codex"])
+@pytest.mark.parametrize("private_binding", ["provider", "model"])
+def test_diagnostics_report_ungranted_native_defaults_until_clone_is_granted(
+    hermetic_env: HermeticEnv, repo: Path, host: str, private_binding: str
+) -> None:
+    henv = hermetic_env
+    provider_visibility = "granted-projects" if private_binding == "provider" else "public"
+    model_visibility = "granted-projects" if private_binding == "model" else "public"
+    henv.env["OPENAI_API_KEY"] = "synthetic-native-default-key"
+    henv.write_host_toml(
+        _CONFIG_V1
+        + f"""
+[providers.openai]
+protocol = "openai-compatible"
+auth_kind = "api-key"
+env_var = "OPENAI_API_KEY"
+base_url = "https://api.openai.com/v1"
+visibility = "{provider_visibility}"
+
+[models.saved-default]
+provider = "openai"
+remote_id = "gpt-5.5"
+visibility = "{model_visibility}"
+"""
+    )
+    if host == "pi":
+        _write_private_text(
+            henv.pi_agent_dir / "settings.json",
+            '{"defaultProvider":"openai","defaultModel":"gpt-5.5"}',
+        )
+    else:
+        _write_private_text(
+            henv.codex_home / "config.toml", 'model_provider = "openai"\nmodel = "gpt-5.5"\n'
+        )
+    version = "pi 0.85.1" if host == "pi" else "codex-cli 0.172.0"
+    make_fake_host_binary(
+        henv.root / "bin", host, version_text=version, extra_stdout="native handoff\n"
+    )
+    host_args = ("--host", host)
+
+    denied = run_sheba_subprocess(["_launch", *host_args, "--"], henv.env, cwd=repo)
+    _assert_exit(denied, 4)
+    assert f"native default {private_binding} requires authorization" in denied.stderr
+    assert not denied.stdout
+
+    for command in ("check", "doctor"):
+        report = _report(_diagnose(henv, repo, command, *host_args))
+        assert report["declared"]["provider"] is None
+        assert report["declared"]["model"] is None
+        assert "native_default_denied" in report["blockers"]
+
+    scope = "provider:openai" if private_binding == "provider" else "model:saved-default"
+    assert _report(_grant(henv, repo, scope))["scopes"] == [scope]
+    before = _snapshot(henv.root)
+    for command in ("check", "doctor"):
+        report = _report(run_sheba_subprocess([command, *host_args, "--json"], henv.env, cwd=repo))
+        assert "native_default_denied" not in report["blockers"]
+    assert _snapshot(henv.root) == before
+
+    allowed = run_sheba_subprocess(["_launch", *host_args, "--"], henv.env, cwd=repo)
+    _assert_exit(allowed, 0)
+    assert allowed.stdout == "native handoff\n"
+
+
 @pytest.mark.parametrize("command", ["check", "doctor"])
 @pytest.mark.parametrize("scrubbed", [False, True], ids=["absent-env", "post-scrub-env"])
 def test_diagnostics_include_implicit_codex_openai_env(
@@ -1882,7 +1950,17 @@ hosts = ["{host}"]
     if policy_file is None:
         _write_private_text(
             henv.pi_agent_dir / "models.json",
-            json.dumps({"providers": {"pub_b": {"baseUrl": origin, "models": [{"id": "b"}]}}}),
+            json.dumps(
+                {
+                    "providers": {
+                        "pub_b": {
+                            "baseUrl": origin,
+                            "api": "openai-completions",
+                            "models": [{"id": "b"}],
+                        }
+                    }
+                }
+            ),
         )
         _write_private_text(henv.pi_agent_dir / "settings.json", '{"enabledModels":["pub_b/b"]}')
     else:
@@ -1951,6 +2029,82 @@ def test_diagnostics_report_redacted_native_verification_blockers(
 
     _assert_no_echo(result, credential, str(path), str(outside))
     assert blocker in _report(result)["blockers"]
+
+
+@pytest.mark.parametrize("command", ["check", "doctor"])
+@pytest.mark.parametrize("auth_header", [True, "yes"], ids=["valid", "wrong-type"])
+def test_diagnostics_verify_pi_models_json_schema(
+    hermetic_env: HermeticEnv, repo: Path, command: str, auth_header: bool | str
+) -> None:
+    henv = hermetic_env
+    secret = "_".join(("pk", "test", "syntheticschemacheck001"))
+    henv.env["FIXTURE_MODELS_KEY"] = secret
+    henv.write_host_toml(
+        _CONFIG_V1
+        + """
+[providers.fixture]
+protocol = "openai-compatible"
+auth_kind = "api-key"
+env_var = "FIXTURE_MODELS_KEY"
+base_url = "https://fixture.example.invalid/v1"
+visibility = "public"
+"""
+    )
+    registry = henv.pi_agent_dir / "models.json"
+    route = {
+        "baseUrl": "https://fixture.example.invalid/v1",
+        "api": "openai-completions",
+        "apiKey": secret,
+        "authHeader": auth_header,
+        "models": [{"id": "fixture-model"}],
+    }
+    _write_private_text(registry, json.dumps({"providers": {"fixture": route}}))
+    _write_private_text(
+        henv.pi_agent_dir / "settings.json", '{"enabledModels":["fixture/fixture-model"]}'
+    )
+
+    result = _diagnose(henv, repo, command, "--host", "pi")
+
+    _assert_no_echo(result, secret, str(registry))
+    report = _report(result)
+    if auth_header is True:
+        assert "native_models_unverified" not in report["blockers"]
+        assert report["readiness"]["env_vars"] == [{"name": "FIXTURE_MODELS_KEY", "present": True}]
+    else:
+        assert "native_models_unverified" in report["blockers"]
+        assert report["readiness"]["env_vars"] == []
+
+
+@pytest.mark.parametrize("command", ["check", "doctor"])
+@pytest.mark.parametrize("host", ["pi", "codex"])
+def test_diagnostics_report_denied_private_ambient_instance(
+    hermetic_env: HermeticEnv, repo: Path, command: str, host: str
+) -> None:
+    henv = hermetic_env
+    root = henv.root / "ambient-private"
+    provider = "private-native-provider"
+    model = "private-native-model"
+    if host == "pi":
+        henv.env["PI_CODING_AGENT_DIR"] = str(root)
+        _write_private_text(
+            root / "settings.json", json.dumps({"defaultProvider": provider, "defaultModel": model})
+        )
+    else:
+        henv.env["CODEX_HOME"] = str(root)
+        _write_private_text(
+            root / "config.toml", f'model_provider = "{provider}"\nmodel = "{model}"\n'
+        )
+    henv.write_host_toml(
+        _CONFIG_V1
+        + f"\n[hosts.{host}.instances.private]\n"
+        + f"root_dir = {json.dumps(str(root))}\n"
+        + 'visibility = "granted-projects"\n'
+    )
+
+    result = _diagnose(henv, repo, command, "--host", host)
+
+    assert "private_instance_denied" in _report(result)["blockers"]
+    _assert_no_echo(result, provider, model)
 
 
 @pytest.mark.parametrize("command", ["check", "doctor"])
@@ -2045,6 +2199,64 @@ def test_diagnostics_verify_pi_native_routes(
     report = _report(_diagnose(henv, repo, command, "--host", "pi"))
 
     assert blocker in report["blockers"]
+
+
+_AZURE_ORIGIN = "https://my-azure.openai.azure.com"
+_AZURE_ROGUE_URL = "https://rogue.example/openai/v1"
+
+
+@pytest.mark.parametrize("command", ["check", "doctor"])
+@pytest.mark.parametrize(
+    ("base_url", "resource_name", "scrub_base_url", "violation"),
+    [
+        pytest.param(f"{_AZURE_ORIGIN}/openai/v1", "rogue", False, False, id="approved-base-url"),
+        pytest.param(_AZURE_ROGUE_URL, "my-azure", False, True, id="rogue-base-url"),
+        pytest.param(None, "my-azure", False, False, id="resource-name"),
+        pytest.param(_AZURE_ROGUE_URL, "my-azure", True, False, id="scrubbed-base-url"),
+    ],
+)
+def test_diagnostics_verify_pi_azure_endpoint_after_environment_scrubbing(
+    hermetic_env: HermeticEnv,
+    repo: Path,
+    command: str,
+    base_url: str | None,
+    resource_name: str,
+    scrub_base_url: bool,
+    violation: bool,
+) -> None:
+    henv = hermetic_env
+    henv.env["AZURE_OPENAI_API_KEY"] = "synthetic-azure-key"
+    henv.env["AZURE_OPENAI_RESOURCE_NAME"] = resource_name
+    if base_url is not None:
+        henv.env["AZURE_OPENAI_BASE_URL"] = base_url
+    config = (
+        _CONFIG_V1
+        + f"""
+[providers.azure-openai-responses]
+protocol = "openai-compatible"
+auth_kind = "api-key"
+env_var = "AZURE_OPENAI_API_KEY"
+base_url = "{_AZURE_ORIGIN}/openai/v1"
+allowed_origins = ["{_AZURE_ORIGIN}"]
+visibility = "public"
+"""
+    )
+    if scrub_base_url:
+        config += """
+[mcp_env.azure-shadow]
+env_var = "AZURE_OPENAI_BASE_URL"
+visibility = "granted-projects"
+"""
+    henv.write_host_toml(config)
+    _write_private_text(
+        henv.pi_agent_dir / "settings.json",
+        '{"defaultProvider":"azure-openai-responses","defaultModel":"gpt-5.4"}',
+    )
+
+    report = _report(_diagnose(henv, repo, command, "--host", "pi"))
+
+    assert report["readiness"]["env_vars"] == [{"name": "AZURE_OPENAI_API_KEY", "present": True}]
+    assert ("endpoint_lock_violation" in report["blockers"]) is violation
 
 
 @pytest.mark.parametrize("command", ["check", "doctor"])

@@ -72,6 +72,7 @@ class ParsedHostArgs:
     caller_extensions: tuple[str, ...] = ()
     mode_rpc: bool = False
     has_unverifiable_session_workspace: bool = False
+    can_restore_session_model: bool = False
     parsed_groups: tuple[tuple[str, str | None, tuple[str, ...]], ...] = ()
 
     def __post_init__(self) -> None:

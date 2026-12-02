@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import NoReturn, TypedDict
 
-from sheba.config import load_config, load_machine_host_settings
+from sheba.config import load_config, load_machine_host_settings, load_machine_probe_settings
 from sheba.git_identity import resolve_worktree_details
 from sheba.hosts import get_adapter
 from sheba.policy import resolve_effective
@@ -99,6 +99,15 @@ def _validate_manifest_persisted_paths(manifest: ShimManifest) -> None:
         ):
             raise InvalidInputError(
                 "persisted shim manifest cannot contain credential-shaped path components",
+                code="invalid_persisted_path",
+            )
+        if any(
+            record.profile is not None
+            and is_credential_shaped_shim_name(record.profile, record.host)
+            for record in records.values()
+        ):
+            raise InvalidInputError(
+                "persisted shim manifest cannot contain credential-shaped profile names",
                 code="invalid_persisted_path",
             )
 
@@ -383,12 +392,17 @@ def launch_host(
     except (OSError, ValueError):
         raise InvalidInputError("cwd must be an existing directory", code="invalid_cwd") from None
     adapter = get_adapter(host)
-    machine, _ = load_machine_host_settings(env)
+    standalone_probe = len(host_args) == 1 and host_args[0] in _PROBES
+    machine, _ = (
+        load_machine_probe_settings(env, adapter.host_id)
+        if standalone_probe
+        else load_machine_host_settings(env)
+    )
     real_binary = _resolve_native_binary(
         adapter.host_id, adapter.binary_name, initial_cwd, env, machine, shim_dir=shim_dir
     )
 
-    if len(host_args) == 1 and host_args[0] in _PROBES:
+    if standalone_probe:
         _exec_host([real_binary, *host_args], _probe_env(env), initial_cwd)
 
     parsed = adapter.parse_args(host_args, initial_cwd)

@@ -20,6 +20,7 @@ from sheba.safeio import (
     _directory_fd,
     acquire_state_lock,
     atomic_write_bytes,
+    contains_secret_component,
     has_secret_path_component,
     inspect_interrupted_staged_link,
     is_protected_segment,
@@ -392,16 +393,42 @@ def _require_supported_size(data: bytes) -> None:
         )
 
 
+def _validate_ledger_pointers(pointers: Iterable[str]) -> None:
+    from sheba.jsonedit import parse_json_pointer
+
+    for pointer in pointers:
+        try:
+            tokens = parse_json_pointer(pointer)
+        except ConflictOrDeniedError:
+            raise _corrupt_ledger() from None
+        if any(
+            contains_secret_component(component) or has_secret_path_component(component)
+            for component in (pointer, *tokens)
+        ):
+            raise InvalidInputError(
+                "persisted ledger cannot contain credential-shaped fields",
+                code="invalid_persisted_path",
+            )
+
+
 def _validate_ledger_persisted_paths(ledger: dict[str, LedgerTarget]) -> None:
     for target in ledger.values():
         paths = (target.worktree_root, target.git_dir, target.relative_path)
+        field_maps = (target.fields,)
         if target.pending is not None:
             paths += (target.pending.temp_name,)
+            field_maps += (target.pending.next_fields,)
         if any(map(has_secret_path_component, paths)):
             raise InvalidInputError(
                 "persisted ledger cannot contain credential-shaped path components",
                 code="invalid_persisted_path",
             )
+        _validate_ledger_pointers(
+            pointer
+            for fields in field_maps
+            for key, baseline in fields.items()
+            for pointer in (key, baseline.pointer)
+        )
 
 
 def save_ledger_locked(
@@ -875,6 +902,71 @@ def _require_claim_admission(context: _TargetContext) -> None:
         )
 
 
+def _plan_claim(
+    context: _TargetContext,
+    target: LedgerTarget,
+    native: _NativeRead,
+    native_config: dict[str, object] | None,
+    *,
+    accept_current: bool,
+) -> LedgerTarget:
+    _require_authorized(context.resolution)
+    info = native.info
+    if info is None:
+        raise ConflictOrDeniedError("native target is missing", code="no_claimable_fields")
+    specs, desired = _managed_plan(context)
+    current = _managed_values(target, native_config, specs, desired)
+    identity = (info.st_dev, info.st_ino)
+    baselines = _valid_baselines(target, identity)
+    decisions = evaluate_11_row_decisions(
+        target,
+        current,
+        desired,
+        observed_identity=identity,
+        managed_pointers=(spec.pointer for spec in specs),
+    )
+    states = set(decisions.values())
+    if accept_current:
+        claimable = {FieldDecisionState.CONVERGED_UNRECORDED}
+        # Unchanged siblings need no baseline action.
+        blocked = bool(states - claimable - {FieldDecisionState.NOOP, FieldDecisionState.IGNORE})
+    else:
+        claimable = _NEEDS_CLAIM
+        blocked = bool(
+            states
+            & {
+                FieldDecisionState.UNMANAGED,
+                FieldDecisionState.DRIFTED,
+                FieldDecisionState.CONFLICT,
+                FieldDecisionState.CONVERGED_UNRECORDED,
+            }
+        ) or any(
+            decision is FieldDecisionState.ORPHANED
+            and (
+                pointer not in current
+                or _field_baseline(pointer, current[pointer]) != baselines[pointer]
+            )
+            for pointer, decision in decisions.items()
+        )
+    if blocked or (accept_current and not states & claimable):
+        raise ConflictOrDeniedError(
+            "no claim can be applied to this field group", code="claim_conflict"
+        )
+
+    claimed = {
+        pointer: _field_baseline(pointer, current[pointer])
+        for pointer, decision in decisions.items()
+        if decision in claimable and pointer in current
+    }
+    if not claimed:
+        raise ConflictOrDeniedError(
+            "no existing declared managed fields to claim", code="no_claimable_fields"
+        )
+    return replace(
+        target, fields=baselines | claimed, target_dev=info.st_dev, target_ino=info.st_ino
+    )
+
+
 def claim_target(
     cwd: str | Path,
     env: dict[str, str],
@@ -887,11 +979,14 @@ def claim_target(
     state_dir = resolve_state_dir(env)
     ledger = load_ledger_readonly(state_dir) or {}
     worktree = _require_worktree(cwd)
-    context, target, _, _ = _preflight_native_auth(
+    context, target, native, native_config = _preflight_native_auth(
         cwd, env, ledger, worktree, host, target_relpath=target_relpath, check_version=True
     )
     _validate_ledger_persisted_paths(ledger | {target.target_key: target})
     _require_claim_admission(context)
+    # Check the new pointers before locking, then replan from the locked inputs.
+    planned = _plan_claim(context, target, native, native_config, accept_current=accept_current)
+    _validate_ledger_pointers(planned.fields)
 
     with acquire_state_lock(state_dir):
         ledger = load_ledger_readonly(state_dir) or {}
@@ -900,62 +995,8 @@ def claim_target(
             cwd, env, ledger, worktree, host, target_relpath=target_relpath, check_version=True
         )
         _require_claim_admission(context)
-        _require_authorized(context.resolution)
-        info = native.info
-        if info is None:
-            raise ConflictOrDeniedError("native target is missing", code="no_claimable_fields")
-        specs, desired = _managed_plan(context)
-        current = _managed_values(target, native_config, specs, desired)
-        identity = (info.st_dev, info.st_ino)
-        baselines = _valid_baselines(target, identity)
-        decisions = evaluate_11_row_decisions(
-            target,
-            current,
-            desired,
-            observed_identity=identity,
-            managed_pointers=(spec.pointer for spec in specs),
-        )
-        states = set(decisions.values())
-        if accept_current:
-            claimable = {FieldDecisionState.CONVERGED_UNRECORDED}
-            # Unchanged siblings need no baseline action.
-            blocked = bool(
-                states - claimable - {FieldDecisionState.NOOP, FieldDecisionState.IGNORE}
-            )
-        else:
-            claimable = _NEEDS_CLAIM
-            blocked = bool(
-                states
-                & {
-                    FieldDecisionState.UNMANAGED,
-                    FieldDecisionState.DRIFTED,
-                    FieldDecisionState.CONFLICT,
-                    FieldDecisionState.CONVERGED_UNRECORDED,
-                }
-            ) or any(
-                decision is FieldDecisionState.ORPHANED
-                and (
-                    pointer not in current
-                    or _field_baseline(pointer, current[pointer]) != baselines[pointer]
-                )
-                for pointer, decision in decisions.items()
-            )
-        if blocked or (accept_current and not states & claimable):
-            raise ConflictOrDeniedError(
-                "no claim can be applied to this field group", code="claim_conflict"
-            )
-
-        claimed = {
-            pointer: _field_baseline(pointer, current[pointer])
-            for pointer, decision in decisions.items()
-            if decision in claimable and pointer in current
-        }
-        if not claimed:
-            raise ConflictOrDeniedError(
-                "no existing declared managed fields to claim", code="no_claimable_fields"
-            )
-        ledger[target.target_key] = replace(
-            target, fields=baselines | claimed, target_dev=info.st_dev, target_ino=info.st_ino
+        ledger[target.target_key] = _plan_claim(
+            context, target, native, native_config, accept_current=accept_current
         )
         save_ledger_locked(state_dir, ledger)
     return TargetOperationResult("claimed")
@@ -1418,6 +1459,7 @@ def sync_target(
     }
     if updates:
         _validate_ledger_persisted_paths(ledger | {target.target_key: target})
+        _validate_ledger_pointers(updates)
         check_private_write_fence(context.admission.purpose, context.resolution)
     preflight = _snapshot(context, env, target, _digest(raw_ledger), native_read=native)
     edited = None

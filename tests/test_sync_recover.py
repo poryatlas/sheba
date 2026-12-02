@@ -532,6 +532,47 @@ def test_retained_credential_shaped_ledger_path_blocks_write(
     assert work.snapshot(work.env.xdg_state) == before
 
 
+@pytest.mark.parametrize("command", ["claim", "sync"])
+@pytest.mark.parametrize("field_map", ["fields", "pending"])
+@pytest.mark.parametrize("escaped", [False, True], ids=["literal", "escaped"])
+def test_retained_credential_shaped_ledger_pointer_blocks_write(
+    work: _Workspace, cli: CLI, command: str, field_map: str, escaped: bool
+) -> None:
+    credential = "-".join(("sk", "live", "1234567890abcdef1234"))
+    # The escaped token exposes the credential component only after decoding ~1.
+    pointer = f"/scope~1{credential}" if escaped else f"/{credential}"
+    sibling = _stage(work.repo / _B, work.sibling_entry())
+    credential_field = {pointer: replace(sibling.fields["/defaultModel"], pointer=pointer)}
+    if field_map == "fields":
+        tainted = replace(sibling, fields=sibling.fields | credential_field)
+    else:
+        pending = _intent(sibling)
+        tainted = replace(
+            sibling, pending=replace(pending, next_fields=pending.next_fields | credential_field)
+        )
+    work.save(tainted)
+    fields = {"theme": "dark"} if command == "sync" else _settings()
+    work.target.write_bytes(_json_bytes(fields))
+    before = work.snapshot(work.env.xdg_state)
+    options = ("--yes",) if command == "sync" else ()
+
+    denied = cli(command, "--json", *options)
+
+    _assert_no_echo(_output(denied), credential, pointer)
+    _assert_exit(denied, 2)
+    assert json.loads(denied.stderr)["error"]["code"] == "invalid_persisted_path"
+    assert not denied.stdout
+    assert work.snapshot(work.env.xdg_state) == before
+
+    # The same sibling can be retained with its SHA-256 digests in both field maps.
+    work.save(sibling)
+    allowed = cli(command, "--json", *options)
+
+    _assert_exit(allowed, 0)
+    assert json.loads(allowed.stdout)["status"] == ("committed" if command == "sync" else "claimed")
+    assert work.read()[sibling.target_key] == sibling
+
+
 def test_claim_allows_transient_credential_shaped_registry_path(work: _Workspace, cli: CLI) -> None:
     credential = _PLAINTEXT_CREDENTIAL
     agent_dir = work.env.pi_agent_dir / credential
@@ -735,7 +776,7 @@ def test_unadmitted_pi_registry_checks_auth_before_redacted_preview(
         _assert_exit(production_pi_cli("init", host=None), 0)
     relative_path = ".pi/models.json"
     native_url = "https://native.sync-fixture.invalid/v1"
-    route: dict[str, object] = {"baseUrl": native_url}
+    route: dict[str, object] = {"api": "openai-completions", "baseUrl": native_url}
     if auth_location == "model-header":
         route["models"] = [{"id": _NEW, "headers": {"Authorization": credential}}]
     elif auth_location == "model-override-header":
@@ -1113,6 +1154,58 @@ visibility = "public"
         assert checked.models_json_digests[str(store)] == _sha256(store.read_bytes())
 
 
+@pytest.mark.parametrize(
+    ("secondary_url", "expected_reason"),
+    [
+        pytest.param(
+            "https://radius-b.example/v1",
+            "affected Pi model registries define conflicting provider endpoints",
+            id="different-endpoints",
+        ),
+        pytest.param("https://radius-a.example/v1", None, id="matching-endpoints"),
+    ],
+)
+def test_multi_instance_radius_uses_cached_models_without_last_modified(
+    work: _Workspace, secondary_url: str, expected_reason: str | None
+) -> None:
+    work.env.write_global_config(
+        _PUBLIC_CONFIG
+        + """
+[providers.radius]
+protocol = "openai-compatible"
+auth_kind = "none"
+base_url = "https://radius-a.example/v1"
+visibility = "public"
+
+[models.radius-auto]
+remote_id = "auto"
+provider = "radius"
+visibility = "public"
+"""
+    )
+    work.select("radius-auto")
+    registries = _affected_models(work)
+    stores = [registry.with_name("models-store.json") for registry in registries]
+    for store, endpoint in zip(stores, ("https://radius-a.example/v1", secondary_url), strict=True):
+        model = {
+            "id": "auto",
+            "name": "Auto",
+            "provider": "radius",
+            "baseUrl": endpoint,
+            "api": "openai-completions",
+        }
+        store.write_bytes(_json_bytes({"radius": {"models": [model]}}))
+        store.chmod(0o600)
+    config = load_config(work.repo, work.env.env)
+
+    checked = work.adapter.check_multi_instance_models(str(work.repo), work.env.env, config)
+
+    assert checked.ok is (expected_reason is None), checked.reason
+    assert checked.reason == expected_reason
+    for store in stores:
+        assert checked.models_json_digests[str(store)] == _sha256(store.read_bytes())
+
+
 def test_sync_revalidates_models_store_digest_under_lock(
     work: _Workspace, cli: CLI, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1362,6 +1455,34 @@ def test_multi_instance_fuzzy_matches_use_secondary_collation(
         assert (
             checked.reason == "affected Pi model registries define conflicting provider endpoints"
         )
+
+
+def test_multi_instance_fuzzy_matches_respect_effective_locale(work: _Workspace) -> None:
+    _select_fuzzy_chat(work)
+    primary, secondary = _affected_models(work)
+    registry = json.loads(primary.read_bytes())
+    route = registry["providers"][_PROVIDER]
+    for path, endpoint in (
+        (primary, "https://a1.example/v1"),
+        (secondary, "https://a2.example/v1"),
+    ):
+        # Both instances also use the same first model as the saved-default fallback.
+        route["models"] = [
+            {"id": "chat-z", "baseUrl": "https://z.example/v1"},
+            {"id": "chat-ä", "baseUrl": endpoint},
+        ]
+        path.write_bytes(_json_bytes(registry))
+    english_env = work.env.env | {"LANG": "en_US.UTF-8"}
+    english_env.pop("LC_ALL")
+    swedish_env = english_env | {"LC_ALL": "sv_SE.UTF-8", "LANG": "sv_SE.UTF-8"}
+    config = load_config(work.repo, english_env)
+
+    english = work.adapter.check_multi_instance_models(str(work.repo), english_env, config)
+    swedish = work.adapter.check_multi_instance_models(str(work.repo), swedish_env, config)
+
+    assert english.ok, english.reason
+    assert not swedish.ok
+    assert swedish.reason == "affected Pi model registries define conflicting provider endpoints"
 
 
 @pytest.mark.parametrize(

@@ -466,6 +466,15 @@ def _same_codex_root(public_home: str, private_home: str) -> bool:
         raise PathError("cannot inspect Codex directory identity") from None
 
 
+def _host_binary(table: TomlTable) -> str | None:
+    if "binary" not in table:
+        return None
+    path = table["binary"]
+    if not isinstance(path, str) or not path.startswith("/") or path.startswith("//"):
+        raise InvalidInputError("host binary must be an absolute path", code="invalid_host_binary")
+    return _path(path, "binary")
+
+
 def _machine_hosts(data: TomlTable) -> dict[HostId, HostHostConfig]:
     hosts = {}
     for key, value in _table(data.get("hosts", {}), "machine hosts", {"pi", "codex"}).items():
@@ -474,14 +483,7 @@ def _machine_hosts(data: TomlTable) -> dict[HostId, HostHostConfig]:
             {"agent_dir", "offline"} if host is HostId.PI else {"codex_home", "public"}
         )
         table = _table(value, "machine host", keys)
-        binary = None
-        if "binary" in table:
-            path = table["binary"]
-            if not isinstance(path, str) or not path.startswith("/") or path.startswith("//"):
-                raise InvalidInputError(
-                    "host binary must be an absolute path", code="invalid_host_binary"
-                )
-            binary = _path(path, "binary")
+        binary = _host_binary(table)
         instances = {}
         for name, instance in _entries(table, "instances", {"root_dir", "visibility"}):
             if host is HostId.CODEX and name == "public":
@@ -731,6 +733,25 @@ def load_machine_host_settings(env: Mapping[str, str]) -> tuple[MachineConfig | 
     """Read machine settings needed to resolve a trusted native executable."""
     data, path = _read_machine_config(env)
     return (_parse_machine_host_settings(data) if data is not None else None), path
+
+
+def load_machine_probe_settings(
+    env: Mapping[str, str], host: HostId
+) -> tuple[MachineConfig | None, Path | None]:
+    """Read only the trusted binary and export directory for a standalone probe."""
+    data, path = _read_machine_config(env)
+    if data is None:
+        return None, None
+    schema_version = _schema_version(data)
+    hosts = data.get("hosts")
+    host_settings = hosts.get(host.value) if isinstance(hosts, dict) else None
+    binary = _host_binary(host_settings) if isinstance(host_settings, dict) else None
+    export = data.get("export")
+    return MachineConfig(
+        schema_version=schema_version,
+        hosts={host: HostHostConfig(binary=binary)} if binary is not None else {},
+        export_bin_dir=_optional_path(export, "bin_dir") if isinstance(export, dict) else None,
+    ), path
 
 
 def _require_binding[K, V](key: K | None, bindings: dict[K, V], kind: str) -> None:
