@@ -471,8 +471,9 @@ def authorize_native_defaults(
     *,
     native_provider: str | None = None,
     native_model: str | None = None,
+    authorize_explicit_aliases: bool = False,
 ) -> tuple[ProviderRoute | None, ModelBinding | None]:
-    """Authorize and return catalog bindings for selectors inherited from native config."""
+    """Authorize catalog bindings for native selectors and optional explicit aliases."""
     if config is None:
         return None, None
 
@@ -482,7 +483,7 @@ def authorize_native_defaults(
         if resolution.provider is None
         else None
     )
-    if resolution.model is not None or native_model is None:
+    if native_model is None or (resolution.model is not None and not authorize_explicit_aliases):
         return matched_provider, None
 
     effective_provider = (
@@ -490,8 +491,10 @@ def authorize_native_defaults(
     )
     matched_model = None
     for model in config.models.values():
+        # The selected model already passed policy with its project opt-in, if any.
         if (
-            (model.hosts and resolution.host not in model.hosts)
+            model is resolution.model
+            or (model.hosts and resolution.host not in model.hosts)
             or (effective_provider is not None and effective_provider != model.provider)
             or native_model not in (model.id, model.remote_id)
         ):

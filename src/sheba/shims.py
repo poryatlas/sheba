@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import stat
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from contextlib import ExitStack, suppress
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -31,6 +31,7 @@ from sheba.safeio import (
 )
 from sheba.shim_state import (
     _MANIFEST_PATH,
+    _denied_machine_instance_roots,
     _file_identity,
     _owns_shim,
     _read_existing_shim,
@@ -51,6 +52,7 @@ from sheba.types import (
     RESERVED_DEFAULT_SHIM_NAMES,
     ConflictOrDeniedError,
     HostId,
+    HostInstance,
     HostUnavailableError,
     InvalidInputError,
     LoadedConfig,
@@ -298,8 +300,17 @@ def _resolve_native_binary(
     machine: MachineConfig | None,
     *,
     shim_dir: str | None = None,
+    authorized_instance: HostInstance | None = None,
 ) -> str:
-    return resolve_trusted_host_binary(host, binary_name, cwd, env, machine, shim_dir=shim_dir)
+    return resolve_trusted_host_binary(
+        host,
+        binary_name,
+        cwd,
+        env,
+        machine,
+        shim_dir=shim_dir,
+        authorized_instance=authorized_instance,
+    )
 
 
 def _probe_env(env: dict[str, str]) -> dict[str, str]:
@@ -340,10 +351,15 @@ def _probe_codex_version(binary: str, pinned_version: str, env: dict[str, str]) 
 
 
 def _require_codex_pin(
-    binary: str, pinned_version: str | None, env: dict[str, str], *, backend: str
+    binary: str,
+    pinned_version: str | None,
+    env: dict[str, str],
+    *,
+    backend: str,
+    denied_roots: Sequence[str],
 ) -> None:
     if pinned_version is not None:
-        version = read_codex_package_version(binary)
+        version = read_codex_package_version(binary, denied_roots=denied_roots)
         if version == pinned_version or (
             version is None and _probe_codex_version(binary, pinned_version, env)
         ):
@@ -393,16 +409,11 @@ def launch_host(
         raise InvalidInputError("cwd must be an existing directory", code="invalid_cwd") from None
     adapter = get_adapter(host)
     standalone_probe = len(host_args) == 1 and host_args[0] in _PROBES
-    machine, _ = (
-        load_machine_probe_settings(env, adapter.host_id)
-        if standalone_probe
-        else load_machine_host_settings(env)
-    )
-    real_binary = _resolve_native_binary(
-        adapter.host_id, adapter.binary_name, initial_cwd, env, machine, shim_dir=shim_dir
-    )
-
     if standalone_probe:
+        machine, _ = load_machine_probe_settings(env, adapter.host_id)
+        real_binary = _resolve_native_binary(
+            adapter.host_id, adapter.binary_name, initial_cwd, env, machine, shim_dir=shim_dir
+        )
         _exec_host([real_binary, *host_args], _probe_env(env), initial_cwd)
 
     parsed = adapter.parse_args(host_args, initial_cwd)
@@ -434,6 +445,16 @@ def launch_host(
         enforce_required_env_vars=False,
         raise_on_denied=True,
     )
+    machine = config.machine_config if config is not None else load_machine_host_settings(env)[0]
+    real_binary = _resolve_native_binary(
+        adapter.host_id,
+        adapter.binary_name,
+        initial_cwd,
+        env,
+        machine,
+        shim_dir=shim_dir,
+        authorized_instance=resolution.instance,
+    )
     projection = adapter.build_launch_projection(parsed, resolution, env, config, real_binary)
 
     scrubbed = resolution.env_vars_to_scrub | projection.extra_scrub_vars
@@ -460,5 +481,14 @@ def launch_host(
             )
     if adapter.host_id is HostId.CODEX:
         backend = "foreground app-server" if parsed.subcommand == "app-server" else "standalone"
-        _require_codex_pin(real_binary, adapter.capability().pinned_version, env, backend=backend)
+        denied_roots = _denied_machine_instance_roots(
+            machine, authorized_instance=resolution.instance
+        )
+        _require_codex_pin(
+            real_binary,
+            adapter.capability().pinned_version,
+            env,
+            backend=backend,
+            denied_roots=denied_roots,
+        )
     _exec_host(list(projection.argv), final_env, projection.effective_cwd)

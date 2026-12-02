@@ -42,6 +42,7 @@ from sheba.hosts import pi as pi_host
 from sheba.hosts._pi_catalog import PI_BUILTIN_MODEL_DATA_GENERATED_AT
 from sheba.hosts.base import ManagedFieldSpec, NativeAuthFieldSpec, NativeObservation
 from sheba.hosts.pi import PiAdapter
+from sheba.jsonedit import parse_json_object
 from sheba.policy import resolve_effective
 from sheba.state import json_value_type, load_ledger_readonly
 from sheba.types import (
@@ -68,6 +69,10 @@ _TXID = "1" * 16
 _OTHER_TXID = "2" * 16
 _PRIVATE_URL = "https://private.sync-fixture.invalid/v1"
 _PUBLIC_URL = "https://public.sync-fixture.invalid/v1"
+_AZURE_API = "azure-openai-responses"
+_AZURE_ROOT = "https://fixture-res.openai.azure.com"
+_AZURE_V1 = f"{_AZURE_ROOT}/openai/v1"
+_PI_ENDPOINT_CONFLICT = "affected Pi model registries define conflicting provider endpoints"
 _CRED_REFS = ("$CORP_API_KEY", "${CORP_API_KEY}")
 _PLAINTEXT_CREDENTIAL = "-".join(("sk", "synthetic", "plaintext", "1234567890"))
 _DIFF_LINE = re.compile(r"(?im)^\s*(?:(?:redacted )?diff(?:\s|:)|---\s|\+\+\+\s|@@|[+-]\s)")
@@ -1369,6 +1374,102 @@ visibility = "public"
 
     assert checked.ok is (expected_reason is None), checked.reason
     assert checked.reason == expected_reason
+
+
+@pytest.mark.parametrize(
+    ("primary_url", "secondary_url", "api", "expected_reason"),
+    [
+        pytest.param(_AZURE_ROOT, _AZURE_V1, _AZURE_API, None, id="host-root"),
+        pytest.param(f"{_AZURE_ROOT}/", _AZURE_V1, _AZURE_API, None, id="root-slash"),
+        pytest.param(f"{_AZURE_ROOT}/openai", _AZURE_V1, _AZURE_API, None, id="openai"),
+        pytest.param(f"{_AZURE_V1}/responses", _AZURE_V1, _AZURE_API, None, id="responses"),
+        pytest.param(
+            "https://fixture-res.cognitiveservices.azure.com",
+            "https://fixture-res.cognitiveservices.azure.com/openai/v1",
+            _AZURE_API,
+            None,
+            id="cognitive-services",
+        ),
+        pytest.param(
+            "https://fixture-res.ai.azure.com",
+            "https://fixture-res.ai.azure.com/openai/v1",
+            _AZURE_API,
+            None,
+            id="azure-ai",
+        ),
+        pytest.param(
+            "https://res-a.openai.azure.com",
+            "https://res-b.openai.azure.com/openai/v1",
+            _AZURE_API,
+            _PI_ENDPOINT_CONFLICT,
+            id="different-hosts",
+        ),
+        pytest.param(
+            f"{_AZURE_ROOT}/custom", _AZURE_V1, _AZURE_API, _PI_ENDPOINT_CONFLICT, id="custom-path"
+        ),
+        pytest.param(
+            _AZURE_ROOT, _AZURE_V1, "openai-completions", _PI_ENDPOINT_CONFLICT, id="non-azure-api"
+        ),
+    ],
+)
+def test_multi_instance_azure_responses_normalizes_default_paths(
+    work: _Workspace, primary_url: str, secondary_url: str, api: str, expected_reason: str | None
+) -> None:
+    primary, secondary = _affected_models(work)
+    for path, url in ((primary, primary_url), (secondary, secondary_url)):
+        registry = json.loads(path.read_bytes())
+        registry["providers"][_PROVIDER]["models"] = [{"id": _NEW, "api": api, "baseUrl": url}]
+        path.write_bytes(_json_bytes(registry))
+    config = load_config(work.repo, work.env.env)
+
+    checked = work.adapter.check_multi_instance_models(str(work.repo), work.env.env, config)
+
+    assert checked.ok is (expected_reason is None), checked.reason
+    assert checked.reason == expected_reason
+
+
+def test_multi_instance_azure_resource_name_overrides_catalog_host(work: _Workspace) -> None:
+    # The secondary uses its catalog URL even when the Azure resource is set.
+    primary, _ = _affected_models(work, _AZURE_V1)
+    registry = json.loads(primary.read_bytes())
+    registry["providers"][_PROVIDER]["models"] = [
+        {"id": _NEW, "api": _AZURE_API, "baseUrl": "https://catalog-res.openai.azure.com"}
+    ]
+    primary.write_bytes(_json_bytes(registry))
+    config = load_config(work.repo, work.env.env)
+
+    mismatched = work.adapter.check_multi_instance_models(str(work.repo), work.env.env, config)
+    assert mismatched.ok is False
+    assert mismatched.reason == _PI_ENDPOINT_CONFLICT
+
+    env = work.env.env | {"AZURE_OPENAI_RESOURCE_NAME": "fixture-res"}
+    checked = work.adapter.check_multi_instance_models(str(work.repo), env, config)
+    assert checked.ok is True, checked.reason
+
+
+@pytest.mark.parametrize(
+    ("secondary_url", "expected_reason"),
+    [
+        pytest.param(_PUBLIC_URL, None, id="last-value"),
+        pytest.param("https://first.example/v1", _PI_ENDPOINT_CONFLICT, id="first-value"),
+    ],
+)
+def test_multi_instance_pi_registry_uses_last_duplicate_base_url(
+    work: _Workspace, secondary_url: str, expected_reason: str | None
+) -> None:
+    primary, _ = _affected_models(work, secondary_url)
+    raw = primary.read_bytes().replace(
+        b'"baseUrl": ', b'"baseUrl": "https://first.example/v1", "baseUrl": ', 1
+    )
+    primary.write_bytes(raw)
+    config = load_config(work.repo, work.env.env)
+
+    checked = work.adapter.check_multi_instance_models(str(work.repo), work.env.env, config)
+
+    assert checked.ok is (expected_reason is None), checked.reason
+    assert checked.reason == expected_reason
+    with pytest.raises(ConflictOrDeniedError, match="invalid JSON object target"):
+        parse_json_object(raw)
 
 
 @pytest.mark.parametrize(

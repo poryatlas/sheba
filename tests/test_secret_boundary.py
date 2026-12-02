@@ -1105,14 +1105,21 @@ def test_pi_session_switching_keeps_session_files_closed(
 
 
 @pytest.mark.parametrize("flag", ["--continue", "--resume", "--session"])
+@pytest.mark.parametrize("source", ["bundled", "explicit", "auto-discovered", "disabled"])
 def test_pi_session_restoration_keeps_sessions_and_auth_closed(
-    audit_cli: AuditCLI, boundary_env: HermeticEnv, canaries: CanaryFiles, repo: Path, flag: str
+    audit_cli: AuditCLI,
+    boundary_env: HermeticEnv,
+    canaries: CanaryFiles,
+    repo: Path,
+    flag: str,
+    source: str,
 ) -> None:
     henv = boundary_env
     henv.env["OPENAI_API_KEY"] = "-".join(("synthetic", "openai", "key"))
+    model = "gpt-4" if source == "bundled" else "fixture-extension-private-v1"
     henv.write_host_toml(
         _CONFIG_V1
-        + """
+        + f"""
 [providers.openai]
 protocol = "openai-compatible"
 auth_kind = "none"
@@ -1120,22 +1127,53 @@ visibility = "public"
 
 [models.private-model]
 provider = "openai"
-remote_id = "gpt-4"
+remote_id = "{model}"
 visibility = "granted-projects"
 """
     )
     settings = henv.pi_agent_dir / "settings.json"
     settings.write_text('{"defaultProvider":"openai","defaultModel":"gpt-5.5"}', encoding="utf-8")
     make_fake_host_binary(
-        henv.root / "tools", "pi", henv.root / "pi-launch.json", version_text="pi 0.85.1"
+        henv.root / "tools",
+        "pi",
+        henv.root / "pi-launch.json",
+        version_text="pi 0.85.1",
+        extra_stdout="pi handoff\n",
     )
     args = (flag, str(canaries.pi_session)) if flag == "--session" else (flag,)
+    if source != "bundled":
+        directory = henv.root if source == "explicit" else henv.pi_agent_dir / "extensions"
+        directory.mkdir(exist_ok=True)
+        extension = directory / "register-model.ts"
+        extension.write_text(
+            f"""
+export default (pi) => pi.registerProvider("openai", {{
+  baseUrl: "https://api.openai.com/v1",
+  api: "openai-completions",
+  apiKey: "OPENAI_API_KEY",
+  models: [{{
+    id: "{model}", name: "Extension model", input: ["text"], reasoning: false,
+    contextWindow: 16384, maxTokens: 4096,
+    cost: {{input: 0, output: 0, cacheRead: 0, cacheWrite: 0}},
+  }}],
+}});
+""",
+            encoding="utf-8",
+        )
+        if source == "explicit":
+            args += ("-e", str(extension))
+        if source == "disabled":
+            args += ("--no-extensions",)
 
     result = _launch_boundary_host(audit_cli, henv, repo, "pi", *args)
 
-    assert result.returncode == 4, result.stderr
-    assert "Pi session switching requires strictly public bindings" in result.stderr
-    _assert_host_not_executed(result, henv, "pi")
+    if source == "disabled":
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == "pi handoff\n"
+    else:
+        assert result.returncode == 4, result.stderr
+        assert "Pi session switching requires strictly public bindings" in result.stderr
+        _assert_host_not_executed(result, henv, "pi")
     assert str(settings) in {event.resolved_path for event in result.audit_events}
     if not result.strace_available:
         pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
@@ -1862,6 +1900,101 @@ visibility = "granted-projects"
     _assert_host_not_executed(result, henv, host)
     if not result.strace_available:
         pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
+
+
+@pytest.mark.parametrize("host", ["pi", "codex"])
+def test_public_profile_never_opens_the_private_binary_root(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, repo: Path, host: str
+) -> None:
+    henv = boundary_env
+    private_root = henv.root / "private-instance"
+    private_root.mkdir(mode=0o700)
+    capture = henv.root / f"{host}-launch.json"
+    version = "pi 0.85.1" if host == "pi" else _HOST_VERSIONS["codex"]
+    binary = make_fake_host_binary(
+        private_root / "bin", host, capture, version_text=version, extra_stdout="native handoff\n"
+    )
+    public_root = henv.pi_agent_dir if host == "pi" else henv.codex_public_home
+    public_path = json.dumps(str(public_root))
+    public = (
+        f'[hosts.pi.instances.public]\nroot_dir = {public_path}\nvisibility = "public"\n'
+        if host == "pi"
+        else f"[hosts.codex.public]\ncodex_home = {public_path}\n"
+    )
+    henv.write_host_toml(
+        _CONFIG_V1
+        + f"""
+[hosts.{host}]
+binary = {json.dumps(str(binary))}
+
+[hosts.{host}.instances.private]
+root_dir = {json.dumps(str(private_root))}
+visibility = "granted-projects"
+
+{public}
+[profiles.public-instance]
+host = "{host}"
+instance_id = "public"
+
+[profiles.private-instance]
+host = "{host}"
+instance_id = "private"
+"""
+    )
+    public_args = ("--host", host, "--profile", "public-instance")
+    audited = []
+    for command in ("check", "doctor"):
+        result = audit_cli(command, *public_args, "--json", cwd=repo)
+        audited.append(result)
+        assert result.returncode == 0, result.stderr
+        report = json.loads(result.stdout)
+        assert "private_instance_denied" in report["blockers"]
+        assert report["readiness"]["host_binary"] == {"status": "unverified", "version": None}
+
+    denied = audit_cli("_launch", *public_args, "--", cwd=repo, stop_at_binary=binary)
+    audited.append(denied)
+    assert denied.returncode == 4, denied.stderr
+    assert "native host binary lies inside an unauthorized private instance" in denied.stderr
+    assert not denied.strace_handoff
+    assert not capture.exists()
+    for result in audited:
+        for layer, events in (
+            ("Python audit hook", result.audit_events),
+            ("strace", result.strace_events),
+        ):
+            for event in events:
+                path = Path(event.resolved_path or event.path)
+                if not path.is_relative_to(private_root):
+                    continue
+                flags = event.flags
+                nonreadable = (
+                    bool(flags & (os.O_WRONLY | getattr(os, "O_PATH", 0)))
+                    if isinstance(flags, int)
+                    else bool({"O_WRONLY", "O_PATH"}.intersection(flags.split("|")))
+                )
+                assert nonreadable, f"{layer} recorded a readable open under {private_root}: {path}"
+
+    grant = audit_cli("grant", "--scope", "instance:private", "--json", cwd=repo)
+    assert grant.returncode == 0, grant.stderr
+    assert json.loads(grant.stdout)["scopes"] == ["instance:private"]
+    allowed = audit_cli(
+        "_launch",
+        "--host",
+        host,
+        "--profile",
+        "private-instance",
+        "--",
+        cwd=repo,
+        stop_at_binary=binary,
+    )
+    assert allowed.returncode == 0, allowed.stderr
+    assert allowed.stdout == "native handoff\n"
+    native_root_var = "PI_CODING_AGENT_DIR" if host == "pi" else "CODEX_HOME"
+    assert json.loads(capture.read_bytes())["env"][native_root_var] == str(private_root)
+
+    for result in (*audited, allowed):
+        if not result.strace_available:
+            pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
 
 
 @pytest.mark.parametrize("drift", [False, True], ids=["allowed", "outside-allowed-origins"])

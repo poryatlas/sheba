@@ -7,8 +7,10 @@ import os
 import re
 import stat
 import sys
+from collections.abc import Iterable, Sequence
 from contextlib import suppress
 from pathlib import Path
+from typing import Literal
 
 from sheba.safeio import (
     contains_secret_component,
@@ -30,6 +32,7 @@ from sheba.types import (
     SHIM_MARKER,
     ConflictOrDeniedError,
     HostId,
+    HostInstance,
     HostUnavailableError,
     InvalidInputError,
     LoadedConfig,
@@ -39,6 +42,7 @@ from sheba.types import (
     ShimManifest,
     ShimRecord,
     StateIOError,
+    Visibility,
 )
 
 _MANIFEST_PATH = "v1/shims.json"
@@ -184,10 +188,81 @@ def resolve_bin_dir(
     return resolved, 0o700 if resolved == default_dir else None
 
 
-def read_pi_package_version(binary_path: str) -> str | None:
+def denied_private_instance_roots(
+    instances: Iterable[HostInstance],
+    *,
+    authorized_instance: HostInstance | None = None,
+    host: HostId | None = None,
+) -> tuple[str, ...]:
+    """Return non-public roots outside the authorized instance selection."""
+    return tuple(
+        instance.root_dir
+        for instance in instances
+        if (host is None or instance.host is host)
+        and instance.visibility is not Visibility.PUBLIC
+        and not (
+            authorized_instance is not None
+            and authorized_instance.visibility is not Visibility.PUBLIC
+            and instance.host is authorized_instance.host
+            and instance.id == authorized_instance.id
+        )
+    )
+
+
+def _denied_machine_instance_roots(
+    machine: MachineConfig | None, *, authorized_instance: HostInstance | None
+) -> tuple[str, ...]:
+    if machine is None:
+        return ()
+    instances = (
+        instance for settings in machine.hosts.values() for instance in settings.instances.values()
+    )
+    return denied_private_instance_roots(instances, authorized_instance=authorized_instance)
+
+
+def path_uses_denied_instance_root(
+    paths: Iterable[str | Path],
+    denied_roots: Sequence[str],
+    *,
+    check_overlap: bool = False,
+) -> bool:
+    """Check both lexical and symlink-resolved paths against denied roots."""
+    if not denied_roots:
+        return False
+    try:
+        denied_paths = tuple(
+            denied
+            for root in denied_roots
+            for denied in (Path(os.path.abspath(root)), Path(os.path.realpath(root)))
+        )
+        return any(
+            candidate.is_relative_to(denied) or (check_overlap and denied.is_relative_to(candidate))
+            for path in paths
+            for candidate in (Path(os.path.abspath(path)), Path(os.path.realpath(path)))
+            for denied in denied_paths
+        )
+    except (OSError, ValueError):
+        return True
+
+
+def _reject_denied_host_paths(
+    paths: Iterable[str | Path], denied_roots: Sequence[str], *, kind: Literal["binary", "package"]
+) -> None:
+    if path_uses_denied_instance_root(paths, denied_roots):
+        raise ConflictOrDeniedError(
+            f"native host {kind} lies inside an unauthorized private instance",
+            code="private_instance_denied",
+        )
+
+
+def read_pi_package_version(binary_path: str, *, denied_roots: Sequence[str] = ()) -> str | None:
     """Read the version for a resolved npm Pi launcher without executing it."""
+    _reject_denied_host_paths((binary_path,), denied_roots, kind="package")
     executable = Path(binary_path)
     for directory in executable.parents[:3]:
+        _reject_denied_host_paths(
+            (directory, directory / "package.json"), denied_roots, kind="package"
+        )
         try:
             data, _ = safe_read_bytes(directory, "package.json")
             package = json.loads(data, object_pairs_hook=_unique_object)
@@ -211,10 +286,14 @@ def read_pi_package_version(binary_path: str) -> str | None:
     return None
 
 
-def read_codex_package_version(binary_path: str) -> str | None:
+def read_codex_package_version(binary_path: str, *, denied_roots: Sequence[str] = ()) -> str | None:
     """Read the version for a resolved npm Codex launcher without executing it."""
+    _reject_denied_host_paths((binary_path,), denied_roots, kind="package")
     executable = Path(binary_path)
     for directory in executable.parents[:2]:
+        _reject_denied_host_paths(
+            (directory, directory / "package.json"), denied_roots, kind="package"
+        )
         try:
             data, _ = safe_read_bytes(directory, "package.json")
             package = json.loads(data, object_pairs_hook=_unique_object)
@@ -329,10 +408,10 @@ def resolve_trusted_host_binary(
     machine: MachineConfig | None,
     *,
     shim_dir: str | None = None,
+    authorized_instance: HostInstance | None = None,
 ) -> str:
     """Resolve a native executable using read-only identity and recursion checks."""
-    manifest = load_shim_manifest_readonly(resolve_state_dir(env)) or ShimManifest()
-    directories = _shim_directories(env, machine, manifest, shim_dir)
+    denied_roots = _denied_machine_instance_roots(machine, authorized_instance=authorized_instance)
     host_config = machine.hosts.get(host) if machine is not None else None
     configured = host_config.binary if host_config is not None else None
     if configured is not None:
@@ -355,12 +434,14 @@ def resolve_trusted_host_binary(
     if candidate is None:
         raise HostUnavailableError(missing, code="missing_host_binary")
 
+    _reject_denied_host_paths((candidate,), denied_roots, kind="binary")
     reject_protected_path(candidate)
     entry = Path(os.path.abspath(candidate))
     try:
         info = os.lstat(candidate)
         # A PATH directory can also be a symlink, so check the resolved path in either case.
         binary = Path(os.path.realpath(candidate, strict=True))
+        _reject_denied_host_paths((entry, binary), denied_roots, kind="binary")
         reject_protected_path(binary)
         if binary != entry or stat.S_ISLNK(info.st_mode):
             info = binary.lstat()
@@ -369,6 +450,8 @@ def resolve_trusted_host_binary(
     except (OSError, ValueError):
         raise HostUnavailableError(missing, code="missing_host_binary") from None
 
+    manifest = load_shim_manifest_readonly(resolve_state_dir(env)) or ShimManifest()
+    directories = _shim_directories(env, machine, manifest, shim_dir)
     if any(
         entry.is_relative_to(directory) or binary.is_relative_to(directory)
         for directory in directories
@@ -387,7 +470,8 @@ def resolve_trusted_host_binary(
             )
             root_owned = info.st_uid == 0 and os.geteuid() != 0
             if stat.S_IMODE(info.st_mode) & 0o022 or (
-                not root_owned and read_package_version(str(binary)) is None
+                not root_owned
+                and read_package_version(str(binary), denied_roots=denied_roots) is None
             ):
                 raise ConflictOrDeniedError(
                     "multiply-linked host binary cannot be verified safely",

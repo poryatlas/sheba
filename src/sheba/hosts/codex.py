@@ -9,8 +9,9 @@ import re
 import socket
 import sys
 import tomllib
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Mapping
 from dataclasses import replace
+from functools import partial
 from ipaddress import IPv6Address, ip_address
 from pathlib import Path
 from typing import Literal
@@ -38,7 +39,12 @@ from sheba.safeio import (
     safe_read_bytes_at,
     safe_read_text,
 )
-from sheba.shim_state import read_codex_package_version, resolve_trusted_host_binary
+from sheba.shim_state import (
+    denied_private_instance_roots,
+    path_uses_denied_instance_root,
+    read_codex_package_version,
+    resolve_trusted_host_binary,
+)
 from sheba.types import (
     CapabilityState,
     CodexModelNativeCompat,
@@ -65,6 +71,7 @@ _CONFIG_SOURCE = "CODEX_HOME/config.toml"
 _DEFAULT_NATIVE_PROVIDER = "openai"
 _DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 _SYSTEM_POLICY_DIR = "/etc/codex"
+_SYSTEM_CONFIG_SOURCE = "/etc/codex/config.toml"
 _MANAGED_POLICY_FILES = ("managed_config.toml", "requirements.toml")
 _MANAGED_FIELDS = (
     ManagedFieldSpec("/model_provider", JsonValueType.STRING),
@@ -159,6 +166,12 @@ def _read_optional_toml(root: str, relpath: str) -> dict[str, object]:
     except FileNotFoundError:
         return {}
     return config
+
+
+def _read_base_codex_config(codex_home: str) -> tuple[dict[str, object], dict[str, object]]:
+    system_config = _read_optional_toml(_SYSTEM_POLICY_DIR, _CONFIG_PATH)
+    user_config = _read_optional_toml(codex_home, _CONFIG_PATH)
+    return system_config, _merge_codex_config(system_config, user_config)
 
 
 def _effective_native_provider_id(config: dict[str, object]) -> str:
@@ -683,12 +696,17 @@ _MODEL_PROVIDER_POLICY = {
 }
 
 
-def _valid_model_provider_policy(value: object) -> bool:
+def _valid_model_provider_policy(
+    value: object, *, base_provider: Mapping[str, object] | None = None
+) -> bool:
     if not isinstance(value, dict) or not _matches_policy_shape(value, _MODEL_PROVIDER_POLICY):
         return False
     aws = value.get("aws")
-    if aws is not None and {"profile", "credential_export"} <= aws.keys():
-        return False
+    if aws is not None:
+        base_aws = base_provider.get("aws") if base_provider is not None else None
+        aws_keys = aws.keys() | (base_aws.keys() if isinstance(base_aws, dict) else ())
+        if {"profile", "credential_export"} <= aws_keys:
+            return False
     gateway = value.get("gateway_oauth")
     if gateway is None:
         return True
@@ -717,12 +735,6 @@ def _valid_model_provider_policy(value: object) -> bool:
     )
 
 
-_MODEL_PROVIDERS_POLICY = {
-    "openai": _MODEL_PROVIDER_POLICY | {"model_catalog_url": _valid_openai_catalog_url},
-    "*": _valid_model_provider_policy,
-}
-
-
 def _valid_required_model_provider_policy(value: object) -> bool:
     # Requirements replace the provider entry, including any gateway endpoint.
     return (
@@ -730,6 +742,57 @@ def _valid_required_model_provider_policy(value: object) -> bool:
         and ("gateway_oauth" not in value or "base_url" in value)
         and _valid_model_provider_policy(value)
     )
+
+
+_BUILTIN_PROVIDER_FIELDS = {"base_url", "auth", "http_headers", "wire_api", "supports_websockets"}
+_BEDROCK_PROVIDER_FIELDS = _BUILTIN_PROVIDER_FIELDS | {"aws"}
+_GCP_PROVIDER_FIELDS = _BUILTIN_PROVIDER_FIELDS | {"project_id", "location", "credential_file"}
+_BUILTIN_MODEL_PROVIDER_FIELDS = {
+    "amazon-bedrock": _BEDROCK_PROVIDER_FIELDS,
+    "amazon-bedrock-runtime": _BEDROCK_PROVIDER_FIELDS,
+    "gcp": _GCP_PROVIDER_FIELDS,
+}
+
+
+def _valid_model_providers_policy(
+    value: object,
+    *,
+    is_requirements: bool,
+    base_providers: Mapping[str, object] | None = None,
+) -> bool:
+    if not isinstance(value, dict):
+        return False
+    base_providers = {} if is_requirements else base_providers or {}
+    validate_custom = (
+        _valid_required_model_provider_policy if is_requirements else _valid_model_provider_policy
+    )
+    for provider_id, provider in value.items():
+        if not isinstance(provider, dict) or provider_id in {"ollama", "lmstudio"}:
+            return False
+        if provider_id == "openai":
+            if not _matches_policy_shape(
+                provider, {"model_catalog_url": _valid_openai_catalog_url}
+            ):
+                return False
+            continue
+        base = base_providers.get(provider_id)
+        base_provider = base if isinstance(base, Mapping) else None
+        if (fields := _BUILTIN_MODEL_PROVIDER_FIELDS.get(provider_id)) is not None:
+            if (
+                provider.keys() - fields
+                or provider.get("supports_websockets") is True
+                or not _valid_model_provider_policy(provider, base_provider=base_provider)
+            ):
+                return False
+            if "credential_file" in provider and not os.path.isabs(provider["credential_file"]):
+                return False
+            continue
+        if "aws" in provider or not validate_custom(provider):
+            return False
+        base_name = base_provider.get("name") if base_provider is not None else None
+        if not _nonblank_policy_text(provider.get("name", base_name)):
+            return False
+    return True
 
 
 _TOOL_APPROVAL = {"auto", "prompt", "writes", "approve"}
@@ -778,6 +841,59 @@ _MCP_SERVER = {
     "tool_input_schema_max_bytes": _NONZERO_U64,
     "supports_parallel_tool_calls": bool,
 }
+_MCP_STDIO_KEYS = {"command", "args", "env", "env_vars", "cwd"}
+_MCP_HTTP_KEYS = {
+    "url",
+    "bearer_token_env_var",
+    "http_headers",
+    "env_http_headers",
+    "http_headers_helper",
+    "auth",
+    "oauth",
+    "oauth_resource",
+}
+
+
+def _valid_mcp_server_policy(value: object, *, base_server: object = None) -> bool:
+    if not isinstance(value, dict) or not _matches_policy_shape(value, _MCP_SERVER):
+        return False
+    effective = _merge_codex_config(base_server, value) if isinstance(base_server, dict) else value
+    if ("command" in effective) == ("url" in effective):
+        return False
+    transport, incompatible_keys = (
+        ("command", _MCP_HTTP_KEYS) if "command" in effective else ("url", _MCP_STDIO_KEYS)
+    )
+    if not isinstance(effective[transport], str) or incompatible_keys & effective.keys():
+        return False
+    if "http_headers_helper" in effective and (
+        "environment_id" in effective or not _nonblank_policy_text(effective["http_headers_helper"])
+    ):
+        return False
+    oauth = effective.get("oauth", {})
+    if not isinstance(oauth, dict):
+        return False
+    has_secret = "client_secret" in oauth
+    secret = oauth.get("client_secret")
+    if has_secret and (not isinstance(secret, str) or not secret or "client_id" not in oauth):
+        return False
+    if "token_endpoint_auth_method" in oauth and not has_secret:
+        return False
+    return effective.get("auth") == "ema_auth" or {
+        "authorization_server_issuer",
+        "token_endpoint_auth_method",
+    }.isdisjoint(oauth)
+
+
+def _valid_mcp_servers_policy(
+    value: object, *, base_servers: Mapping[str, object] | None = None
+) -> bool:
+    base_servers = base_servers or {}
+    return isinstance(value, dict) and all(
+        _valid_mcp_server_policy(server, base_server=base_servers.get(name))
+        for name, server in value.items()
+    )
+
+
 _MCP_VALUE_MATCHER = (
     _required_policy_fields({"match": {"exact", "prefix"}, "value": str}, "match", "value"),
     _required_policy_fields({"match": {"regex"}, "expression": str}, "match", "expression"),
@@ -889,7 +1005,6 @@ _SHARED_POLICY_TYPES: dict[str, _PolicyShape] = {
     "log_dir": str,
     "model_catalog_json": str,
     "model_provider": str,
-    "model_providers": _MODEL_PROVIDERS_POLICY,
     "sqlite_home": str,
     "apps": {"*": _APP_POLICY},
     "browser_use": {
@@ -960,7 +1075,7 @@ _REQUIREMENTS_POLICY_TYPES = _SHARED_POLICY_TYPES | {
     "experimental_network": _NETWORK_POLICY,
     "in_app_browser": {"allow_external_browser_settings_import": bool},
     "models": _NEW_THREAD_MODEL_POLICY,
-    "model_providers": _MODEL_PROVIDERS_POLICY | {"*": _valid_required_model_provider_policy},
+    "model_providers": partial(_valid_model_providers_policy, is_requirements=True),
     "network_proxy": _NETWORK_POLICY,
     "remote_sandbox_config": [
         _required_policy_fields(
@@ -1597,7 +1712,8 @@ _MANAGED_POLICY_TYPES = _SHARED_POLICY_TYPES | {
             "sparse_paths": _TEXT_LIST,
         },
     },
-    "mcp_servers": {"*": _MCP_SERVER},
+    "mcp_servers": _valid_mcp_servers_policy,
+    "model_providers": partial(_valid_model_providers_policy, is_requirements=False),
     "permissions": {"*": _PERMISSION_PROFILE},
     "plugins": {
         "*": {
@@ -1671,18 +1787,28 @@ def _matches_policy_shape(value: object, shape: _PolicyShape) -> bool:
 
 
 def _evaluate_policy_file(
-    relpath: str, config: dict[str, object]
+    relpath: str,
+    config: dict[str, object],
+    *,
+    base_config: Mapping[str, object] | None = None,
 ) -> Literal["none", "enforced", "unverified"]:
     if not _valid_policy_numbers(config):
         return "unverified"
-    source_types = (
-        _REQUIREMENTS_POLICY_TYPES if relpath == "requirements.toml" else _MANAGED_POLICY_TYPES
-    )
+    is_requirements = relpath == "requirements.toml"
+    source_types = _REQUIREMENTS_POLICY_TYPES if is_requirements else _MANAGED_POLICY_TYPES
+    base_config = base_config or {}
     enforced = False
     for key, value in config.items():
         shape = source_types.get(key)
         if shape is None:
             continue
+        if not is_requirements and isinstance(base := base_config.get(key), dict):
+            if key == "model_providers":
+                shape = partial(
+                    _valid_model_providers_policy, is_requirements=False, base_providers=base
+                )
+            elif key == "mcp_servers":
+                shape = partial(_valid_mcp_servers_policy, base_servers=base)
         allow_blank = relpath == "managed_config.toml" and key in _MANAGED_FREE_TEXT_KEYS
         if not _matches_policy_shape(value, shape) or (
             isinstance(value, str) and not value.strip() and not allow_blank
@@ -1694,7 +1820,9 @@ def _evaluate_policy_file(
     return "enforced" if enforced else "none"
 
 
-def _load_managed_policy_layers(codex_home: str) -> tuple[dict[str, object], ...]:
+def _load_managed_policy_layers(
+    codex_home: str, *, base_config: dict[str, object]
+) -> tuple[dict[str, object], ...]:
     """Read policy in overlay order, with the two requirements files last."""
     layers = []
     try:
@@ -1702,7 +1830,9 @@ def _load_managed_policy_layers(codex_home: str) -> tuple[dict[str, object], ...
             for root in (_SYSTEM_POLICY_DIR, codex_home):
                 config = _read_optional_toml(root, relpath)
                 # Validate routing settings in either source before composing launch defaults.
-                if _evaluate_policy_file(relpath, config) == "unverified" or any(
+                if _evaluate_policy_file(
+                    relpath, config, base_config=base_config
+                ) == "unverified" or any(
                     key in config and not _matches_policy_shape(config[key], shape)
                     for key, shape in (
                         ("model", str),
@@ -1736,7 +1866,9 @@ def _managed_policy_views(
     return (layers,)
 
 
-def _observe_managed_policy(codex_home: str | None) -> tuple[str, str | None]:
+def _observe_managed_policy(
+    codex_home: str | None, *, base_config: dict[str, object]
+) -> tuple[str, str | None]:
     roots = ((_SYSTEM_POLICY_DIR, "/etc/codex"),)
     if sys.platform == "win32" and codex_home is not None:
         roots += ((codex_home, "CODEX_HOME"),)
@@ -1745,7 +1877,7 @@ def _observe_managed_policy(codex_home: str | None) -> tuple[str, str | None]:
         for relpath in ("requirements.toml", "managed_config.toml"):
             try:
                 config = _read_optional_toml(root, relpath)
-                status = _evaluate_policy_file(relpath, config)
+                status = _evaluate_policy_file(relpath, config, base_config=base_config)
             except (PathError, ValueError, RecursionError, OSError):
                 return "unverified", None
             if status == "unverified":
@@ -1758,15 +1890,33 @@ def _observe_managed_policy(codex_home: str | None) -> tuple[str, str | None]:
 
 
 def _observe_binary(
-    cwd: str, env: dict[str, str], machine_config: MachineConfig | None
+    cwd: str,
+    env: dict[str, str],
+    machine_config: MachineConfig | None,
+    *,
+    authorized_instance: HostInstance | None = None,
 ) -> tuple[str, str | None, tuple[str, ...]]:
     try:
-        executable = resolve_trusted_host_binary(HostId.CODEX, "codex", cwd, env, machine_config)
+        executable = resolve_trusted_host_binary(
+            HostId.CODEX, "codex", cwd, env, machine_config, authorized_instance=authorized_instance
+        )
+        denied_roots = (
+            denied_private_instance_roots(
+                (
+                    instance
+                    for host in machine_config.hosts.values()
+                    for instance in host.instances.values()
+                ),
+                authorized_instance=authorized_instance,
+            )
+            if machine_config is not None
+            else ()
+        )
+        version = read_codex_package_version(executable, denied_roots=denied_roots)
     except HostUnavailableError:
         return "missing", None, ()
     except (InvalidInputError, ConflictOrDeniedError) as exc:
         return "unverified", None, (exc.code,)
-    version = read_codex_package_version(executable)
     if not version or not _VERSION.fullmatch(version) or redact_secret_label(version) != version:
         return "unverified", None, ()
     return "available", version, ()
@@ -1901,21 +2051,6 @@ def _codex_home_override(
     return env.get("CODEX_HOME")
 
 
-def _uses_private_instance_root(instances: Iterable[HostInstance], *roots: str) -> bool:
-    private_roots = [
-        instance.root_dir
-        for instance in instances
-        if instance.host is HostId.CODEX and instance.visibility is not Visibility.PUBLIC
-    ]
-    if not private_roots:
-        return False
-    try:
-        canonical = {os.path.realpath(root) for root in roots}
-        return any(os.path.realpath(root) in canonical for root in private_roots)
-    except (OSError, ValueError):
-        return True
-
-
 def _directories_overlap(first: str, second: str) -> bool:
     first_path = Path(os.path.realpath(first))
     second_path = Path(os.path.realpath(second))
@@ -1936,11 +2071,7 @@ def _validate_public_codex_home(
 ) -> tuple[tuple[dict[str, object], tuple[ProviderRoute, ...], tuple[dict[str, object], ...]], ...]:
     machine = loaded_config.machine_config
     host = machine.hosts.get(HostId.CODEX) if machine is not None else None
-    private_roots = {
-        instance.root_dir
-        for instance in loaded_config.instances.values()
-        if instance.host is HostId.CODEX and instance.visibility is not Visibility.PUBLIC
-    }
+    private_roots = set(denied_private_instance_roots(loaded_config.instances.values()))
     private_roots.add(env.get("CODEX_HOME") or _default_codex_home(env))
     if host is not None and host.codex_home is not None:
         private_roots.add(host.codex_home)
@@ -1959,7 +2090,7 @@ def _validate_public_codex_home(
         )
 
     try:
-        config = _read_optional_toml(codex_home, _CONFIG_PATH)
+        system_config, config = _read_base_codex_config(codex_home)
     except (PathError, ValueError, RecursionError, OSError):
         raise ConflictOrDeniedError(
             "Codex public discovery config could not be verified",
@@ -1972,7 +2103,7 @@ def _validate_public_codex_home(
         for ref in (plugin.native_ref, plugin.native_ref.partition("@")[0])
     }
     try:
-        managed_layers = _load_managed_policy_layers(codex_home)
+        managed_layers = _load_managed_policy_layers(codex_home, base_config=config)
         views = tuple(
             (_merge_managed_policy(config, layers), layers)
             for layers in _managed_policy_views(managed_layers)
@@ -1984,6 +2115,16 @@ def _validate_public_codex_home(
         ) from None
     projected_provider = resolution.provider.id if resolution.provider is not None else None
     base_provider = _effective_native_provider_id({"model_provider": projected_provider} | config)
+    if system_config:
+        _check_public_config(
+            system_config,
+            loaded_config,
+            resolution,
+            private_plugins,
+            effective_provider=_effective_native_provider_id(
+                {"model_provider": base_provider} | system_config
+            ),
+        )
     _check_public_config(
         config, loaded_config, resolution, private_plugins, effective_provider=base_provider
     )
@@ -2623,9 +2764,12 @@ class CodexAdapter(HostAdapter):
         codex_home = _codex_home_override(env, loaded_config, authorized_instance)
         default_home = _default_codex_home(env)
         root = os.path.join(cwd, codex_home or default_home)
-        if authorized_instance is None and loaded_config is not None:
+        if loaded_config is not None:
             ambient = os.path.join(cwd, env.get("CODEX_HOME") or default_home)
-            if _uses_private_instance_root(loaded_config.instances.values(), ambient, root):
+            denied_roots = denied_private_instance_roots(
+                loaded_config.instances.values(), authorized_instance=authorized_instance
+            )
+            if path_uses_denied_instance_root((ambient, root), denied_roots, check_overlap=True):
                 raise ConflictOrDeniedError(
                     "ambient native root belongs to an unauthorized private instance",
                     code="private_instance_denied",
@@ -2655,12 +2799,15 @@ class CodexAdapter(HostAdapter):
             codex_home = self.native_config_root(
                 cwd, env, loaded_config, authorized_instance=resolution.instance
             )
+            _, config = _read_base_codex_config(codex_home)
         except ConflictOrDeniedError as exc:
             return NativeReadiness(blockers=(exc.code,))
         except (PathError, ValueError, RecursionError, OSError):
             return NativeReadiness(blockers=("native_config_unverified",))
         try:
-            policy_views = _managed_policy_views(_load_managed_policy_layers(codex_home))
+            policy_views = _managed_policy_views(
+                _load_managed_policy_layers(codex_home, base_config=config)
+            )
         except (ConflictOrDeniedError, RecursionError):
             return NativeReadiness(blockers=("native_policy_unverified",))
 
@@ -2671,7 +2818,6 @@ class CodexAdapter(HostAdapter):
         )
         overrides = _native_default_overrides(resolution)
         try:
-            config = _read_optional_toml(codex_home, _CONFIG_PATH)
             views = tuple(
                 (
                     _active_native_defaults(
@@ -2748,21 +2894,23 @@ class CodexAdapter(HostAdapter):
             codex_home = self.native_config_root(
                 cwd, env, loaded_config, authorized_instance=authorized_instance
             )
-        except ConflictOrDeniedError:
+        except ConflictOrDeniedError as exc:
             # The Codex installation and policy files can also live under the denied root.
-            return NativeObservation()
+            return NativeObservation(host_binary_status="unverified", blockers=(exc.code,))
         machine_config = loaded_config.machine_config if loaded_config else None
-        binary_status, binary_version, binary_blockers = _observe_binary(cwd, env, machine_config)
-        config: dict[str, object] = {}
+        binary_status, binary_version, binary_blockers = _observe_binary(
+            cwd, env, machine_config, authorized_instance=authorized_instance
+        )
+        user_config: dict[str, object] = {}
         target_info = None
         source = None
         status = self.capability().config_observe_state
         blockers: tuple[str, ...] = ()
         try:
-            config, target_info = _read_toml(codex_home, _CONFIG_PATH)
+            user_config, target_info = _read_toml(codex_home, _CONFIG_PATH)
         except FileNotFoundError:
             pass
-        except PathError:
+        except (PathError, OSError):
             status = CapabilityState.FAILED
             blockers = (f"{_CONFIG_SOURCE} could not be read safely",)
         except (ValueError, RecursionError):
@@ -2772,24 +2920,37 @@ class CodexAdapter(HostAdapter):
         else:
             source = _CONFIG_SOURCE
 
-        trust_verdict = _native_trust_verdict(config.get("projects"), cwd)
-        policy_status, policy_source = _observe_managed_policy(codex_home)
+        effective_config: dict[str, object] = {}
+        try:
+            system_config = _read_optional_toml(_SYSTEM_POLICY_DIR, _CONFIG_PATH)
+            if not blockers:
+                effective_config = _merge_codex_config(system_config, user_config)
+                if source is None and system_config:
+                    source = _SYSTEM_CONFIG_SOURCE
+        except (PathError, ValueError, RecursionError, OSError):
+            status = CapabilityState.FAILED
+            blockers += (f"{_SYSTEM_CONFIG_SOURCE} could not be verified safely",)
+
+        trust_verdict = _native_trust_verdict(effective_config.get("projects"), cwd)
+        policy_status, policy_source = _observe_managed_policy(
+            codex_home, base_config=effective_config
+        )
         return NativeObservation(
-            provider=_sanitize_native_label(config.get("model_provider")),
-            model=_sanitize_native_label(config.get("model")),
+            provider=_sanitize_native_label(effective_config.get("model_provider")),
+            model=_sanitize_native_label(effective_config.get("model")),
             source=source,
             config_observe_status=status,
             affected_instances=(os.path.abspath(codex_home),),
             host_binary_status=binary_status,
             host_binary_version=binary_version,
             native_trust_verdict=trust_verdict,
-            native_trust_source=_CONFIG_SOURCE if trust_verdict != "unverified" else None,
+            native_trust_source=source if trust_verdict != "unverified" else None,
             host_managed_policy_status=policy_status,
             host_managed_policy_source=policy_source,
             observed_managed_fields={
-                field.pointer: config[key]
+                field.pointer: user_config[key]
                 for field in _MANAGED_FIELDS
-                if (key := field.pointer[1:]) in config
+                if (key := field.pointer[1:]) in user_config
             },
             observed_target_relpath=_CONFIG_PATH if target_info is not None else None,
             observed_target_dev=target_info.st_dev if target_info is not None else None,
@@ -2987,39 +3148,40 @@ class CodexAdapter(HostAdapter):
             endpoint_locked = provider is not None and bool(provider.allowed_origins)
             if not endpoint_locked:
                 _check_native_home(native_home)
-            managed_layers = _load_managed_policy_layers(native_home)
             check_defaults = loaded_config is not None and (
-                provider is None
-                or model is None
-                or native_profile is not None
-                or any(managed_layers)
+                provider is None or model is None or native_profile is not None
             )
-            if (check_defaults or endpoint_locked) and any(
-                _config_root(key) in {"profile", "profiles", "projects", "project_root_markers"}
-                for key in parsed_args.cli_config_overrides
-            ):
-                raise ConflictOrDeniedError(
-                    "caller Codex config override changes native default discovery",
-                    code="native_default_denied",
+            try:
+                system_config, config = _read_base_codex_config(native_home)
+                managed_layers = _load_managed_policy_layers(native_home, base_config=config)
+                check_defaults = check_defaults or (
+                    loaded_config is not None and (bool(system_config) or any(managed_layers))
                 )
-            if endpoint_locked or check_defaults:
-                try:
-                    config = _read_optional_toml(native_home, _CONFIG_PATH)
+                if check_defaults or endpoint_locked:
+                    if any(
+                        _config_root(key)
+                        in {"profile", "profiles", "projects", "project_root_markers"}
+                        for key in parsed_args.cli_config_overrides
+                    ):
+                        raise ConflictOrDeniedError(
+                            "caller Codex config override changes native default discovery",
+                            code="native_default_denied",
+                        )
                     for layers in _managed_policy_views(managed_layers):
                         native_config, matched = _check_native_defaults(
                             native_home, config, loaded_config, resolution, native_profile, layers
                         )
                         native_defaults.append((native_config, matched, layers))
-                except (PathError, ValueError, RecursionError, OSError):
-                    if check_defaults:
-                        raise ConflictOrDeniedError(
-                            "native Codex defaults could not be verified",
-                            code="native_default_denied",
-                        ) from None
+            except (PathError, ValueError, RecursionError, OSError):
+                if endpoint_locked and not check_defaults:
                     raise InvalidInputError(
                         "native Codex provider endpoint could not be verified",
                         code="endpoint_lock_violation",
                     ) from None
+                raise ConflictOrDeniedError(
+                    "native Codex defaults could not be verified",
+                    code="native_default_denied",
+                ) from None
         effective_routes = dict.fromkeys(explicit_providers)
         for _, routes, _ in native_defaults:
             effective_routes.update(dict.fromkeys(routes))
