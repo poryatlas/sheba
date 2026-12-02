@@ -65,6 +65,7 @@ class _HostEvidence:
 
 
 def record_host_evidence(
+    request: pytest.FixtureRequest,
     evidence: _HostEvidence,
     execution_status: ExecutionStatus,
     capability_state: CapabilityState,
@@ -80,23 +81,39 @@ def record_host_evidence(
     }
     if evidence.target is not None:
         record["target"] = evidence.target
-    print(json.dumps(record), flush=True)
+    line = json.dumps(record)
+    reporter = request.config.pluginmanager.get_plugin("terminalreporter")
+    if reporter is not None:
+        # Quiet pytest may leave a progress marker on the current line.
+        reporter.write_line("")
+        reporter.write_line(line)
+    else:
+        sys.__stdout__.write(line + "\n")
+        sys.__stdout__.flush()
 
 
 @contextmanager
-def _host_evidence(host: str, *, target: str | None = None) -> Iterator[_HostEvidence]:
+def _host_evidence(
+    request: pytest.FixtureRequest, host: str, *, target: str | None = None
+) -> Iterator[_HostEvidence]:
     evidence = _HostEvidence(host, target=target)
     try:
         yield evidence
     except _EvidenceUnavailable as exc:
         reason = str(exc)
-        record_host_evidence(evidence, ExecutionStatus.BLOCKED, CapabilityState.UNVERIFIED, reason)
+        record_host_evidence(
+            request, evidence, ExecutionStatus.BLOCKED, CapabilityState.UNVERIFIED, reason
+        )
         pytest.skip(f"BLOCKED/unverified: {reason}")
     except _CapabilityUnmet as exc:
-        record_host_evidence(evidence, ExecutionStatus.PASS, CapabilityState.UNMET, str(exc))
+        record_host_evidence(
+            request, evidence, ExecutionStatus.PASS, CapabilityState.UNMET, str(exc)
+        )
     except (Exception, pytest.fail.Exception) as exc:
         reason = str(exc).strip().partition("\n")[0] or type(exc).__name__
-        record_host_evidence(evidence, ExecutionStatus.FAIL, CapabilityState.FAILED, reason)
+        record_host_evidence(
+            request, evidence, ExecutionStatus.FAIL, CapabilityState.FAILED, reason
+        )
         raise
     else:
         reason = (
@@ -104,7 +121,9 @@ def _host_evidence(host: str, *, target: str | None = None) -> Iterator[_HostEvi
             if target is not None
             else "Verified launch and plugin toggle"
         )
-        record_host_evidence(evidence, ExecutionStatus.PASS, CapabilityState.PASSED, reason)
+        record_host_evidence(
+            request, evidence, ExecutionStatus.PASS, CapabilityState.PASSED, reason
+        )
 
 
 def _host_binary(host: str) -> Path:
@@ -402,9 +421,9 @@ def _pi_auto_extension(agent_dir: Path, name: str) -> Path:
     return path.rename(path.with_suffix(".ts"))  # Native auto-discovery uses index.ts/index.js.
 
 
-def test_pi_v01_launch(hermetic_env: HermeticEnv) -> None:
+def test_pi_v01_launch(hermetic_env: HermeticEnv, request: pytest.FixtureRequest) -> None:
     henv = hermetic_env
-    with _host_evidence("pi") as evidence:
+    with _host_evidence(request, "pi") as evidence:
         binary = _host_binary("pi")
         expected_version = os.environ.get("SHEBA_TEST_PI_EXPECTED_VERSION") or None
         expected_sha256 = os.environ.get("SHEBA_TEST_PI_SHA256")
@@ -421,7 +440,17 @@ def test_pi_v01_launch(hermetic_env: HermeticEnv) -> None:
             expected_version,
             expected_sha256=expected_sha256,
         )
-        repo = _git_repo(henv.root / "pi-repo", env)
+        repo = _git_repo(henv.root / "pi-repo", env).resolve()
+        nested = repo / "nested"
+        nested_settings = nested / ".pi" / "settings.json"
+        nested_settings.parent.mkdir(parents=True)
+        nested_name = "sheba-nested-sibling-extension"
+        nested_sibling = create_pi_fixture_extension(nested / "configured-extension", nested_name)
+        nested_settings_bytes = json.dumps({"extensions": [str(nested_sibling)]}).encode()
+        nested_settings.write_bytes(nested_settings_bytes)
+        (henv.pi_agent_dir / "trust.json").write_text(
+            json.dumps({str(nested): True}), encoding="utf-8"
+        )
         managed_name = "sheba-managed-extension"
         sibling_name = "sheba-sibling-extension"
         configured_name = "sheba-configured-extension"
@@ -487,7 +516,7 @@ enabled_by_default = true
         shim = henv.sheba_bin_dir / "sheba-pi"
         launch = [*offline, shim, "--mode", "rpc", "-e", caller]
         trace_file = henv.root / "pi.strace"
-        trace = _trace_prefix(trace_file, offline, env, repo, detached=True)
+        trace = _trace_prefix(trace_file, offline, env, nested, detached=True)
         for enabled in (True, False):
             if not enabled:
                 (repo / "sheba.toml").write_text(
@@ -495,24 +524,34 @@ enabled_by_default = true
                     encoding="utf-8",
                 )
             argv = launch if enabled else [*trace, *launch]
-            with _rpc_process(argv, env, repo) as rpc:
+            with _rpc_process(argv, env, nested) as rpc:
                 model = rpc.pi("get_state")["model"]
                 assert (model["provider"], model["id"]) == (_PUBLIC_PROVIDER, _MODEL)
                 commands = {command["name"] for command in rpc.pi("get_commands")["commands"]}
                 assert (managed_name in commands) is enabled
-                assert {sibling_name, configured_name, package_name, caller_name} <= commands
+                assert {
+                    sibling_name,
+                    nested_name,
+                    configured_name,
+                    package_name,
+                    caller_name,
+                } <= commands
 
                 child_env = _proc_env(rpc.proc.pid)
                 assert child_env.get("PI_OFFLINE") == "1"
                 assert child_env["PI_CODING_AGENT_DIR"] == str(henv.pi_agent_dir)
                 _assert_t3_env(child_env, env)
             assert settings.read_bytes() == native_settings
+            assert nested_settings.read_bytes() == nested_settings_bytes
 
         # Pi sets its process title, so /proc/cmdline no longer exposes its original arguments.
         execs = _native_exec_lines(trace_file.read_text(encoding="utf-8"), binary)
         expected_flags = (
             '"--no-extensions"',
-            *(f'"-e", {json.dumps(str(path))}' for path in (sibling, configured, packaged, caller)),
+            *(
+                f'"-e", {json.dumps(str(path))}'
+                for path in (sibling, nested_sibling, configured, packaged, caller)
+            ),
         )
         assert any(all(flag in line for flag in expected_flags) for line in execs), execs
 
@@ -571,10 +610,12 @@ def _probe_pi_settings_lock(
     return exclusive
 
 
-def test_pi_settings_write_window(hermetic_env: HermeticEnv) -> None:
+def test_pi_settings_write_window(
+    hermetic_env: HermeticEnv, request: pytest.FixtureRequest
+) -> None:
     henv = hermetic_env
     target = ".pi/settings.json"
-    with _host_evidence("pi", target=target) as evidence:
+    with _host_evidence(request, "pi", target=target) as evidence:
         binary = _host_binary("pi")
         expected_version = os.environ.get("SHEBA_TEST_PI_EXPECTED_VERSION") or None
         expected_sha256 = os.environ.get("SHEBA_TEST_PI_SHA256")
@@ -744,6 +785,7 @@ plugins_disable = ["public-fixture"]
 def _codex_native_config(provider: str) -> str:
     return f"""model = "native-default"
 model_provider = "{provider}"
+model_reasoning_effort = "medium"
 check_for_update_on_startup = false
 cli_auth_credentials_store = "file"
 web_search = "disabled"
@@ -947,15 +989,27 @@ def _assert_codex_public_discovery_blocks_private_state(
     shim = henv.sheba_bin_dir / "sheba-codex"
 
     def assert_blocked(reason: str) -> None:
-        result = _run([*trace, *offline, shim, "app-server", "--stdio"], env, cwd)
+        result = _run([*trace, "-f", *offline, shim, "app-server", "--stdio"], env, cwd)
         assert result.returncode == 4, result.stderr or result.stdout
         assert reason in result.stderr
         assert not _native_exec_lines(trace_file.read_text(encoding="utf-8"), binary)
 
-    config_path.write_bytes(
-        public_config + b'\n[profiles.native-private]\nmodel_provider = "corp"\n'
+    alias = '[model_providers.public_alias]\nname = "sheba-public-alias"\nwire_api = "responses"\n'
+    blocked_configs = (
+        ('[profiles.native-private]\nmodel_provider = "corp"', "non-public provider"),
+        (
+            f'[projects.{json.dumps(str(cwd))}]\ntrust_level = "trusted"',
+            "trusts external project layers",
+        ),
+        (alias + f'base_url = "{_CORP_URL}/alias"', "outside public scope"),
+        (
+            alias + f'base_url = "{_PUBLIC_URL}"\nenv_key = "CORP_JIRA_TOKEN"',
+            "outside public scope",
+        ),
     )
-    assert_blocked("non-public provider")
+    for extra_config, reason in blocked_configs:
+        config_path.write_bytes(public_config + f"\n{extra_config}\n".encode())
+        assert_blocked(reason)
     config_path.write_bytes(public_config)
 
     # The marketplace is discoverable without enabling or installing its private plugin.
@@ -979,9 +1033,9 @@ def _assert_codex_public_discovery_blocks_private_state(
     assert_blocked("non-public plugin")
 
 
-def test_codex_v01_launch(hermetic_env: HermeticEnv) -> None:
+def test_codex_v01_launch(hermetic_env: HermeticEnv, request: pytest.FixtureRequest) -> None:
     henv = hermetic_env
-    with _host_evidence("codex") as evidence:
+    with _host_evidence(request, "codex") as evidence:
         binary = _host_binary("codex")  # Discover the ambient executable before replacing PATH.
         expected_version = os.environ.get("SHEBA_TEST_CODEX_EXPECTED_VERSION")
         private_home = henv.root / "c"  # The managed daemon uses a pathname Unix socket here.
@@ -1009,6 +1063,11 @@ def test_codex_v01_launch(hermetic_env: HermeticEnv) -> None:
             ["git", "clone", "--quiet", "--no-hardlinks", clone_a, clone_b], env, henv.root
         )
         assert cloned.returncode == 0, cloned.stderr
+        project_efforts = {clone_a: "low", clone_b: "high"}
+        for cwd, effort in project_efforts.items():
+            project_config = cwd / ".codex" / "config.toml"
+            project_config.parent.mkdir()
+            project_config.write_text(f'model_reasoning_effort = "{effort}"\n', encoding="utf-8")
 
         public = create_codex_fixture_marketplace(henv.codex_public_home)
         corp = create_codex_fixture_marketplace(
@@ -1081,6 +1140,9 @@ wire_api = "responses"
 [projects.{json.dumps(str(clone_a))}]
 trust_level = "trusted"
 
+[projects.{json.dumps(str(clone_b))}]
+trust_level = "trusted"
+
 """
             + installed.replace(optin_table + "true", optin_table + "false"),
             encoding="utf-8",
@@ -1091,6 +1153,9 @@ trust_level = "trusted"
             config, _, _ = _observe_codex_plugin(rpc, clone_a, corp, enabled=True)
             assert config["model_provider"] == "corp"
             assert config["model_providers"]["corp"]["base_url"] == _CORP_URL
+            for cwd, effort in project_efforts.items():
+                config = rpc.codex("config/read", cwd=str(cwd))["config"]
+                assert config["model_reasoning_effort"] == effort, cwd
 
         shim = henv.sheba_bin_dir / "sheba-codex"
         with _codex_rpc([*offline, shim], env, clone_a, henv.codex_public_home) as rpc:
@@ -1117,6 +1182,7 @@ trust_level = "trusted"
             for cwd in (clone_a, clone_b):
                 config, plugins, skills = _observe_codex_plugin(rpc, cwd, public, enabled=True)
                 assert (config["model_provider"], config["model"]) == (_PUBLIC_PROVIDER, _MODEL)
+                assert config["model_reasoning_effort"] == "medium", cwd
                 assert config["model_providers"][_PUBLIC_PROVIDER]["base_url"] == _PUBLIC_URL
                 assert "corp" not in config["model_providers"]
                 observed = json.dumps([config, plugins, skills])

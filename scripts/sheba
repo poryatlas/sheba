@@ -1,9 +1,31 @@
-#!python
-import sys
+#!/bin/sh
 
-sys.dont_write_bytecode = True
+script=$0
+case $script in
+    */*) ;;
+    *) script=$(command -v "$script") || exit 1 ;;
+esac
+case $script in
+    /*) ;;
+    *) script=./$script ;;
+esac
 
-from sheba.cli import main  # noqa: E402
+while [ -L "$script" ]; do
+    link=$(command -p readlink "$script") || exit 1
+    case $link in
+        /*) script=$link ;;
+        *) script=${script%/*}/$link ;;
+    esac
+done
 
-if __name__ == "__main__":
-    raise SystemExit(main())
+directory=${script%/*}
+bindir=$(CDPATH= cd -P "${directory:-/}" && pwd -P) || exit 1
+if [ -f "$bindir/python" ] && [ -x "$bindir/python" ]; then
+    python=$bindir/python
+elif [ -f "$bindir/python3" ] && [ -x "$bindir/python3" ]; then
+    python=$bindir/python3
+else
+    python=python3
+fi
+
+exec "$python" -B -c 'import sys; sys.argv = sys.argv[1:]; from sheba.cli import main; raise SystemExit(main())' "$bindir/sheba" "$@"

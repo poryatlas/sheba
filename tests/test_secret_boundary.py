@@ -528,8 +528,9 @@ def test_installed_check_is_read_only_with_cold_python_cache(
 
     run_setup(uv, "build", "--wheel", "--offline", "--out-dir", str(wheel_dir))
     (wheel,) = wheel_dir.glob("sheba-*.whl")
-    # Use a bare stdlib venv so no third-party site hook runs before the launcher.
-    run_setup(sys.executable, "-m", "venv", "--without-pip", str(install_root))
+    run_setup(uv, "venv", "--python", sys.executable, str(install_root))
+    (site_packages,) = install_root.glob("lib/python*/site-packages")
+    assert (site_packages / "_virtualenv.pth").is_file()
     run_setup(
         uv,
         "pip",
@@ -544,8 +545,10 @@ def test_installed_check_is_read_only_with_cold_python_cache(
         str(install_root / "bin" / "python"),
         str(wheel),
     )
-    (package,) = install_root.glob("lib/python*/site-packages/sheba")
-    assert package.stat().st_mode & stat.S_IWUSR and os.access(package, os.W_OK)
+    for directory in (install_root, site_packages, site_packages / "sheba"):
+        assert directory.stat().st_mode & stat.S_IWUSR and os.access(directory, os.W_OK)
+    for cache in list(install_root.rglob("__pycache__")):
+        shutil.rmtree(cache)
     assert not list(install_root.rglob("*.pyc"))
     assert not list(henv.root.rglob("*.pyc"))
     env = henv.env.copy()
@@ -864,6 +867,26 @@ def test_launch_finds_unconfigured_host_binary_on_path(
     assert result.stdout == f"{host} handoff\n"
     capture = json.loads((henv.root / f"{host}-launch.json").read_bytes())
     assert capture["argv"][0] == str(henv.root / "tools" / host)
+
+
+def test_launch_rejects_hardlinked_transcript_without_opening_it(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, canaries: CanaryFiles, repo: Path
+) -> None:
+    henv = boundary_env
+    transcript = canaries.pi_session.with_name("secret-chat.jsonl")
+    shutil.copyfile(canaries.pi_session, transcript)
+    transcript.chmod(0o755)
+    candidate = henv.root / "tools" / "pi"
+    candidate.hardlink_to(transcript)
+    assert candidate.stat().st_nlink == 2
+
+    result = _launch_boundary_host(
+        audit_cli, henv, repo, "pi", forbidden_paths=(candidate, transcript)
+    )
+    assert result.returncode == 4, result.stderr
+    assert "multiply-linked host binary cannot be verified safely" in result.stderr
+    assert not result.stdout
+    _assert_host_not_executed(result, henv, "pi")
 
 
 @pytest.mark.parametrize("flag", ["--version", "--help"])

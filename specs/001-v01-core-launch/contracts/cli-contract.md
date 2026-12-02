@@ -20,7 +20,7 @@
 
 ## 2. Read-Only Diagnostics & Scaffolding (`check`, `doctor`, `init`)
 
-### `sheba check [--host pi|codex] [--profile <name>] [--entry <label>] [--cwd <dir>] [--evidence -] [--json]`
+### `sheba check [--host pi|codex] [--profile <name>] [--model <name>] [--entry <label>] [--cwd <dir>] [--evidence -] [--json]`
 - **`sheba doctor [...]`**: Exact read-model alias for `sheba check`.
 - **Zero-Write Guarantee**: Performs zero disk writes, creates zero lock files, and reads host versions strictly via proven zero-write metadata methods (reporting `version: null, status: "unverified"` whenever a write-free version readout is unavailable — never invoking write-capable host `--version` paths).
 

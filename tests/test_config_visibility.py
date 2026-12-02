@@ -290,10 +290,20 @@ def test_codex_project_trust_is_observed_separately_from_managed_policy(
 
 
 @pytest.mark.parametrize(
-    ("filename", "enforcement"),
+    ("filename", "enforcement", "malformed"),
     [
-        ("requirements.toml", 'allowed_sandbox_modes = ["read-only"]\n'),
-        ("managed_config.toml", 'sandbox_mode = "read-only"\n'),
+        pytest.param(
+            "requirements.toml",
+            'allowed_sandbox_modes = ["read-only"]\n',
+            "allowed_sandbox_modes = 42\n",
+            id="requirements",
+        ),
+        pytest.param(
+            "managed_config.toml",
+            'sandbox_mode = "read-only"\n',
+            'allow_login_shell = "yes"\n',
+            id="managed-config",
+        ),
     ],
 )
 def test_codex_managed_policy_requires_enforcement_settings(
@@ -303,6 +313,7 @@ def test_codex_managed_policy_requires_enforcement_settings(
     capsys: pytest.CaptureFixture[str],
     filename: str,
     enforcement: str,
+    malformed: str,
 ) -> None:
     from sheba.cli import main
     from sheba.hosts import codex
@@ -314,6 +325,7 @@ def test_codex_managed_policy_requires_enforcement_settings(
         ("", "none"),
         ('fixture_note = "unrelated"\n\n[features]\n', "none"),
         (enforcement, "enforced"),
+        (malformed, "unverified"),
     ):
         _write_private_text(policy_file, content)
         with patch.dict(os.environ, henv.env, clear=True):
@@ -326,7 +338,10 @@ def test_codex_managed_policy_requires_enforcement_settings(
         }
 
 
-def test_check_reports_no_managed_policy_for_pi_0851(hermetic_env: HermeticEnv, repo: Path) -> None:
+@pytest.mark.parametrize("registered", [False, True], ids=["native-path", "shim-directory"])
+def test_check_reports_pi_0851_readiness(
+    hermetic_env: HermeticEnv, repo: Path, registered: bool
+) -> None:
     henv = hermetic_env
     package = henv.root / "pi-package"
     capture = henv.root / "pi-invoked.json"
@@ -342,10 +357,22 @@ def test_check_reports_no_managed_policy_for_pi_0851(hermetic_env: HermeticEnv, 
         ),
     )
     (henv.root / "bin" / "pi").symlink_to(binary)
+    if registered:
+        bin_dir = henv.root / "registered-bin"
+        _assert_exit(
+            run_sheba_subprocess(["export-bin", "--bin-dir", str(bin_dir)], henv.env, cwd=repo), 0
+        )
+        (bin_dir / "pi").symlink_to(binary)
+        henv.env["PATH"] = os.pathsep.join((str(bin_dir), henv.env["PATH"]))
 
-    readiness = _report(_diagnose(henv, repo, "check", "--host", "pi"))["readiness"]
-    assert readiness["host_binary"] == {"status": "available", "version": "0.85.1"}
-    assert readiness["host_managed_policy"] == {"status": "none", "source": None}
+    report = _report(_check_config(henv, repo, "--host", "pi"))
+    readiness = report["readiness"]
+    if registered:
+        assert readiness["host_binary"] == {"status": "unverified", "version": None}
+        assert "shim_loop" in report["blockers"]
+    else:
+        assert readiness["host_binary"] == {"status": "available", "version": "0.85.1"}
+        assert readiness["host_managed_policy"] == {"status": "none", "source": None}
     assert not capture.exists()
 
 
@@ -394,6 +421,29 @@ def _evidence(cwd: Path) -> dict[str, Any]:
 
 def _check_evidence(henv: HermeticEnv, repo: Path, payload: str) -> CompletedProcess[str]:
     return _diagnose(henv, repo, "check", *_PI_ARGS, "--evidence", "-", stdin_text=payload)
+
+
+def test_complete_evidence_is_compared_with_unset_selection_after_init(
+    hermetic_env: HermeticEnv, repo: Path
+) -> None:
+    henv = hermetic_env
+    payload = json.dumps(_evidence(repo) | {"provider": "openai", "model": "gpt-5"})
+    zero_config = _report(_check_evidence(henv, repo, payload))
+    assert zero_config["declared"] is None
+    assert zero_config["runtime_observed"]["status"] == "passed"
+    assert zero_config["runtime_observed"]["evidence_received"] is True
+
+    init = run_sheba_subprocess(["init", "--json"], henv.env, cwd=repo)
+    assert _report(init)["status"] == "created"
+
+    report = _report(_check_evidence(henv, repo, payload))
+    declared = report["declared"]
+    assert isinstance(declared, dict)
+    assert (declared["provider"], declared["model"]) == (None, None)
+    runtime = report["runtime_observed"]
+    assert runtime["evidence_received"] is True
+    assert runtime["status"] == "failed"
+    assert (runtime["provider"], runtime["model"]) == ("openai", "gpt-5")
 
 
 @pytest.mark.parametrize(
@@ -468,11 +518,41 @@ def test_check_rejects_evidence_from_a_different_entry_host_or_worktree(
     assert any("mismatch" in blocker.lower() for blocker in report["blockers"])
 
 
-@pytest.mark.parametrize("field", ["session_id", "entry", "provider", "model"])
+def test_check_accepts_empty_evidence_entry(hermetic_env: HermeticEnv, repo: Path) -> None:
+    evidence = _evidence(repo) | {"entry": ""}
+    result = _diagnose(
+        hermetic_env,
+        repo,
+        "check",
+        "--host",
+        "pi",
+        "--entry",
+        "",
+        "--evidence",
+        "-",
+        stdin_text=json.dumps(evidence),
+    )
+    report = _report(result)
+    assert report["entry"] == ""
+    assert report["runtime_observed"]["evidence_received"] is True
+    assert report["runtime_observed"]["status"] == "passed"
+
+
+@pytest.mark.parametrize(
+    ("field", "secret"),
+    [
+        *(
+            pytest.param(field, "-".join(("sk", "live", "synthetic1234567890")), id=field)
+            for field in ("session_id", "entry", "provider", "model")
+        ),
+        pytest.param(
+            "session_id", "_".join(("PK", "TEST", "0123456789ABCDEF")), id="uppercase-test-token"
+        ),
+    ],
+)
 def test_check_redacts_accepted_secret_shaped_evidence(
-    hermetic_env: HermeticEnv, repo: Path, field: str
+    hermetic_env: HermeticEnv, repo: Path, field: str, secret: str
 ) -> None:
-    secret = "-".join(("sk", "live", "synthetic1234567890"))
     evidence = _evidence(repo) | {field: secret}
     args = ("check", "--host", "pi", "--entry", evidence["entry"], "--evidence", "-")
     payload = json.dumps(evidence)
@@ -488,6 +568,8 @@ def test_check_redacts_accepted_secret_shaped_evidence(
     _assert_no_echo(plain, secret)
     _assert_exit(plain, 0)
     assert "<redacted>" in plain.stdout
+    if field == "session_id":
+        assert "session '<redacted>'" in plain.stdout
 
 
 @pytest.mark.parametrize(
@@ -519,13 +601,17 @@ def test_check_redacts_accepted_secret_shaped_evidence(
         pytest.param({"schema_version": 2}, (), id="wrong-schema-version"),
         pytest.param({"schema_version": True}, (), id="boolean-schema-version"),
         pytest.param({"cwd": "rel/path"}, ("rel/path",), id="relative-cwd"),
-        pytest.param(
-            {"provider": ["raw-provider-array"]}, ("raw-provider-array",), id="wrong-type"
-        ),
+        pytest.param({"session_id": ""}, (), id="empty-session-id"),
+        pytest.param({"session_id": "   "}, (), id="blank-session-id"),
+        pytest.param({"session_id": None}, (), id="null-session-id"),
+        pytest.param({"entry": None}, (), id="null-entry"),
         *(
-            pytest.param({field: value}, (), id=f"{label}-{field}")
+            pytest.param({field: value}, ("raw-evidence-label",), id=f"{label}-{field}")
             for field in ("entry", "session_id", "provider", "model")
-            for label, value in (("empty", ""), ("blank", " \t\n "))
+            for label, value in (
+                ("wrong-type", ["raw-evidence-label"]),
+                ("nul", "raw-evidence-label\0"),
+            )
         ),
     ],
 )
@@ -541,7 +627,8 @@ def test_check_rejects_invalid_evidence_without_echoing_input(
     result = _check_evidence(hermetic_env, repo, payload)
 
     assert result.returncode == 2, result.stderr
-    assert result.stdout.strip() or result.stderr.strip()
+    assert not result.stdout
+    assert json.loads(result.stderr)["error"]["code"] == "invalid_evidence"
     _assert_no_echo(
         result, payload, _PI_ENTRY, _SESSION_ID, "readout-provider", "fast-v2", *forbidden
     )
@@ -862,6 +949,41 @@ def _assert_provenance(declared: dict[str, Any], field: str, value: str | bool, 
     assert isinstance(provenance["source_label"], str) and provenance["source_label"].strip()
 
 
+def test_check_redacts_credential_shaped_declared_ids(
+    hermetic_env: HermeticEnv, repo: Path
+) -> None:
+    henv = hermetic_env
+    provider = "-".join(("sk", "provider", "1234567890"))
+    model = "-".join(("sk", "model", "1234567890"))
+    henv.write_global_config(
+        f"""[defaults]
+model = "{model}"
+
+[providers.{provider}]
+protocol = "openai-compatible"
+auth_kind = "none"
+base_url = "https://public.example.invalid/v1"
+visibility = "public"
+
+[models.{model}]
+provider = "{provider}"
+remote_id = "native-fixture"
+visibility = "public"
+"""
+    )
+
+    result = _diagnose(henv, repo, "check", *_PI_ARGS)
+    declared = _declared(result, "<redacted>", "<redacted>")
+    _assert_provenance(declared, "provider", "<redacted>", "global")
+    _assert_provenance(declared, "model", "<redacted>", "global")
+    _assert_no_echo(result, provider, model)
+
+    plain = run_sheba_subprocess(["check", *_PI_ARGS], henv.env, cwd=repo)
+    _assert_exit(plain, 0)
+    assert "Declared provider '<redacted>', model '<redacted>'" in plain.stdout.splitlines()
+    _assert_no_echo(plain, provider, model)
+
+
 def test_us2_selection_precedence_and_redacted_provenance(
     hermetic_env: HermeticEnv, repo: Path, precedence_toml: str
 ) -> None:
@@ -962,9 +1084,10 @@ native_profile = "fixture-native"
         pytest.param("public_default", "project-fast", "passed", [], id="match"),
         pytest.param("corp", "project-fast", "failed", [], id="wrong-provider"),
         pytest.param("public_default", "public-fast", "failed", [], id="wrong-model"),
-        pytest.param(
-            None, "project-fast", "unverified", ["observed_provider"], id="partial-readout"
-        ),
+        pytest.param("", "project-fast", "failed", [], id="empty-provider"),
+        pytest.param("public_default", "", "failed", [], id="empty-model"),
+        pytest.param(None, "project-fast", "unverified", ["observed_provider"], id="null-provider"),
+        pytest.param("public_default", None, "unverified", ["observed_model"], id="null-model"),
     ],
 )
 def test_us2_matched_evidence_is_compared_with_declared_selection(
@@ -973,7 +1096,7 @@ def test_us2_matched_evidence_is_compared_with_declared_selection(
     precedence_toml: str,
     pi_settings: Path,
     provider: str | None,
-    model: str,
+    model: str | None,
     status: str,
     missing: list[str],
 ) -> None:
@@ -1318,7 +1441,7 @@ def test_us2_mcp_env_scope_controls_scrubbing(
         pytest.param("\n[mcp_env.shadow]\n", id="mcp-env"),
     ],
 )
-def test_public_cross_host_binding_does_not_scrub_required_provider_env(
+def test_required_provider_env_readiness_matches_launch_after_scrubbing(
     hermetic_env: HermeticEnv, repo: Path, shadow: str
 ) -> None:
     from sheba.config import load_config
@@ -1328,6 +1451,12 @@ def test_public_cross_host_binding_does_not_scrub_required_provider_env(
     henv = hermetic_env
     name = "CORP_API_KEY"
     henv.env[name] = "synthetic-api-key"
+    capture = henv.root / "pi-invoked.json"
+    make_fake_host_binary(henv.root / "bin", "pi", capture_file=capture)
+    _write_private_text(
+        henv.pi_agent_dir / "models.json",
+        json.dumps({"providers": {"corp": {"baseUrl": _CORP_URL}}}),
+    )
     catalog = (
         _CORP_ROUTE
         + f'auth_kind = "api-key"\nenv_var = "{name}"\nvisibility = "public"\nhosts = ["pi"]\n'
@@ -1349,12 +1478,25 @@ def test_public_cross_host_binding_does_not_scrub_required_provider_env(
 
     henv.write_host_toml(catalog + 'visibility = "public"\n')
     assert name not in resolve(strict=True).env_vars_to_scrub
+    public = _report(_check_config(henv, repo, *_CORP_SELECTION))
+    assert public["readiness"]["env_vars"] == [{"name": name, "present": True}]
+    assert f"missing_env_var:{name}" not in public["blockers"]
 
     henv.write_host_toml(catalog + 'visibility = "granted-projects"\n')
     assert resolve(strict=False).env_vars_to_scrub == {name}
     with pytest.raises(MissingBindingError) as denied:
         resolve(strict=True)
     assert denied.value.code == "missing_env_var"
+    scrubbed = _report(_check_config(henv, repo, *_CORP_SELECTION))
+    assert scrubbed["readiness"]["env_vars"] == [{"name": name, "present": False}]
+    assert f"missing_env_var:{name}" in scrubbed["blockers"]
+
+    launch = run_sheba_subprocess(
+        ["_launch", "--host", "pi", "--", *_CORP_SELECTION], henv.env, cwd=repo
+    )
+    _assert_exit(launch, 3)
+    assert "required provider environment variable is missing after sanitization" in launch.stderr
+    assert not capture.exists()
 
 
 @pytest.mark.parametrize(
@@ -1696,6 +1838,41 @@ visibility = "public"
     conflict = _report(_check_config(henv, henv.root, *args, stdin_text=payload))
     assert conflict["shim"]["status"] == "conflict"
     assert "shim_conflict" in conflict["blockers"]
+
+
+@pytest.mark.parametrize("shim_status", ["missing", "conflict"])
+def test_check_export_next_action_runs_in_explicit_cwd(
+    hermetic_env: HermeticEnv, repo: Path, shim_status: str
+) -> None:
+    henv = hermetic_env
+    subdir = repo / "owner's workspace"
+    subdir.mkdir()
+    _write_project(repo, 'default_host = "pi"\n')
+    (henv.root / "bin" / "sheba").symlink_to(Path(sys.executable).with_name("sheba"))
+    if shim_status == "conflict":
+        _assert_exit(run_sheba_subprocess(["export-bin"], henv.env, cwd=subdir), 0)
+        _append_toml(henv.sheba_bin_dir / "sheba-pi", "# local edit\n")
+
+    args = ("--cwd", str(subdir))
+    report = _report(_check_config(henv, henv.root, *args))
+    assert report["shim"]["status"] == shim_status
+    (command,) = re.findall(r"`([^`]+)`", report["next_action"])
+    assert "sheba export-bin" in command
+    assert shlex.quote(str(subdir)) in command
+    assert ("--force" in command) == (shim_status == "conflict")
+
+    # Print the working directory at the point the real CLI is invoked.
+    result = run(
+        ["/bin/sh", "-c", 'sheba() { pwd; command sheba "$@"; }\n' + command],
+        cwd=henv.root,
+        env=henv.env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    _assert_exit(result, 0)
+    assert result.stdout.splitlines()[0] == str(subdir)
+    assert _report(_check_config(henv, henv.root, *args))["shim"]["status"] == "current"
 
 
 @pytest.mark.parametrize("omitted", ["model", "provider"])

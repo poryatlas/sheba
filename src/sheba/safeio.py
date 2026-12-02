@@ -28,13 +28,13 @@ _RENAME_EXCL = 4
 _SECRET_PATTERN = re.compile(
     r"://[^/\s:@?#]+:[^/\s@?#]+@"
     r"|(?<![A-Za-z0-9_-])(?:"
-    r"(?:sk-|pk_live_|rk_live_|gh[opusr]_|github_pat_|glpat-|npm_|hf_|pypi-|xai-|"
-    r"whsec_|xox[bpar]-|AIza)[A-Za-z0-9_-]+"
+    r"(?:sk[-_]|(?:pk|rk)[-_](?:live|test)[-_]|gh[opusr][-_]|github[-_]pat[-_]|"
+    r"glpat[-_]|npm[-_]|hf[-_]|pypi[-_]|xai[-_]|whsec[-_]|xox[bpar][-_]|AIza)[A-Za-z0-9_-]+"
     r"|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*"
-    r"|(?i:Bearer|Basic)[ \t]+\S+"
+    r"|(?:Bearer|Basic)[ \t]+\S+"
     r"|(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Za-z0-9_])"
-    r"|SK_(?:LIVE|TEST)_[A-Z0-9]{16,}|GHP_[A-Z0-9]{20,}|GLPAT_[A-Z0-9]{16,}"
-    r")"
+    r")",
+    re.IGNORECASE,
 )
 _RAW_HEX_SECRET = re.compile(r"[A-Fa-f0-9]{40,}")
 _PROTECTED_SEGMENTS = {
@@ -789,6 +789,7 @@ def atomic_write_bytes(
     temp_prefix: str = ".sheba-tmp-",
     temp_name: str | None = None,
     create_parents: bool = False,
+    before_replace: Callable[[], None] | None = None,
 ) -> os.stat_result:
     """Replace a file with synchronized content staged in the same directory."""
     if temp_name is None:
@@ -806,7 +807,9 @@ def atomic_write_bytes(
         dir_fd, name = parent
         _stat_file_at(dir_fd, name)
         with _staged_file(dir_fd, temp_name, data, mode) as info:
-            _publish_staged_at(dir_fd, temp_name, name, _identity(info))
+            _publish_staged_at(
+                dir_fd, temp_name, name, _identity(info), before_replace=before_replace
+            )
             return info
 
 

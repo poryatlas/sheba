@@ -1,9 +1,10 @@
-"""Read-only inspection of exported launcher scripts and their manifest."""
+"""Read-only inspection of exported launchers, their manifest, and native binaries."""
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 import sys
 from contextlib import suppress
@@ -15,6 +16,7 @@ from sheba.safeio import (
     open_publish_dir,
     reject_path_interpolation,
     reject_protected_path,
+    resolve_configured_binary,
     resolve_state_dir,
     safe_read_bytes,
     safe_read_bytes_at,
@@ -25,10 +27,12 @@ from sheba.types import (
     HEX64_RE,
     ID_RE,
     SHIM_MARKER,
+    ConflictOrDeniedError,
     HostId,
     HostUnavailableError,
     InvalidInputError,
     LoadedConfig,
+    MachineConfig,
     PathError,
     ProfileConfig,
     ShimManifest,
@@ -38,6 +42,8 @@ from sheba.types import (
 
 _MANIFEST_PATH = "v1/shims.json"
 _MARKER_LINE = SHIM_MARKER.encode("utf-8")
+_PI_PACKAGES = ("@earendil-works/pi-coding-agent", "@mariozechner/pi-coding-agent")
+_PI_VERSION_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?")
 
 
 def _corrupt_manifest() -> StateIOError:
@@ -51,14 +57,20 @@ def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
-def _is_canonical_absolute_path(path: object) -> bool:
-    return (
-        isinstance(path, str)
-        and path.startswith("/")
-        and not path.startswith("//")
-        and "\0" not in path
-        and os.path.normpath(path) == path
-    )
+def _validate_recorded_path(path: object) -> str:
+    if (
+        not isinstance(path, str)
+        or not path.startswith("/")
+        or path.startswith("//")
+        or "\0" in path
+        or os.path.normpath(path) != path
+    ):
+        raise _corrupt_manifest()
+    try:
+        reject_protected_path(path)
+    except PathError:
+        raise _corrupt_manifest() from None
+    return path
 
 
 def _reject_protected_shim_name(name: str) -> None:
@@ -84,10 +96,10 @@ def _parse_record(name: str, data: object) -> ShimRecord:
         or (profile is not None and (not isinstance(profile, str) or not ID_RE.fullmatch(profile)))
         or not isinstance(digest, str)
         or not HEX64_RE.fullmatch(digest)
-        or not _is_canonical_absolute_path(data["sheba_bin"])
     ):
         raise _corrupt_manifest()
-    return ShimRecord(name, HostId(data["host"]), profile, digest, data["sheba_bin"])
+    sheba_bin = _validate_recorded_path(data["sheba_bin"])
+    return ShimRecord(name, HostId(data["host"]), profile, digest, sheba_bin)
 
 
 def parse_shim_manifest(raw_bytes: bytes) -> ShimManifest:
@@ -107,7 +119,8 @@ def parse_shim_manifest(raw_bytes: bytes) -> ShimManifest:
 
     directories = {}
     for directory, entries in data["directories"].items():
-        if not _is_canonical_absolute_path(directory) or not isinstance(entries, dict):
+        directory = _validate_recorded_path(directory)
+        if not isinstance(entries, dict):
             raise _corrupt_manifest()
         directories[directory] = {
             name: _parse_record(name, record) for name, record in entries.items()
@@ -154,7 +167,36 @@ def resolve_bin_dir(
     configured = cli_bin_dir
     if configured is None and machine is not None:
         configured = machine.export_bin_dir
-    return _resolve_bin_dir(env, configured), 0o700 if configured is None else None
+    default_dir = _resolve_bin_dir(env, None)
+    resolved = _resolve_bin_dir(env, configured)
+    return resolved, 0o700 if resolved == default_dir else None
+
+
+def read_pi_package_version(binary_path: str) -> str | None:
+    """Read the version for a resolved npm Pi launcher without executing it."""
+    executable = Path(binary_path)
+    for directory in executable.parents[:3]:
+        try:
+            data, _ = safe_read_bytes(directory, "package.json")
+            package = json.loads(data, object_pairs_hook=_unique_object)
+        except FileNotFoundError:
+            continue
+        except (PathError, ValueError, RecursionError):
+            return None
+        if not isinstance(package, dict) or package.get("name") not in _PI_PACKAGES:
+            return None
+        bin_map = package.get("bin")
+        entry = executable.relative_to(directory).as_posix()
+        version = package.get("version")
+        if (
+            isinstance(bin_map, dict)
+            and bin_map.get("pi") in (entry, f"./{entry}")
+            and isinstance(version, str)
+            and _PI_VERSION_RE.fullmatch(version)
+        ):
+            return version
+        return None
+    return None
 
 
 def read_codex_package_version(binary_path: str) -> str | None:
@@ -179,6 +221,171 @@ def read_codex_package_version(binary_path: str) -> str | None:
         version = package.get("version")
         return version if isinstance(version, str) else None
     return None
+
+
+def _shim_loop() -> InvalidInputError:
+    return InvalidInputError("shim recursion loop detected", code="shim_loop")
+
+
+def _shim_directories(
+    env: dict[str, str], machine: MachineConfig | None, manifest: ShimManifest, shim_dir: str | None
+) -> set[Path]:
+    active = _resolve_bin_dir(env, machine.export_bin_dir if machine is not None else None)
+    directories = {active, *(Path(path) for path in manifest.directories)}
+    if shim_dir is not None:
+        directories.add(_resolve_bin_dir(env, shim_dir))
+    return directories
+
+
+def _file_identity(info: os.stat_result) -> tuple[int, int]:
+    return info.st_dev, info.st_ino
+
+
+def _matches_shim_inode(binary_info: os.stat_result, manifest: ShimManifest) -> bool:
+    identity = _file_identity(binary_info)
+    for directory, records in manifest.directories.items():
+        for name in records:
+            try:
+                info = os.stat(os.path.join(directory, name))
+            except (FileNotFoundError, NotADirectoryError, UnicodeEncodeError):
+                continue
+            except OSError:
+                raise StateIOError("could not inspect recorded shim identity") from None
+            if _file_identity(info) == identity:
+                return True
+    return False
+
+
+def _reject_credential_alias(
+    info: os.stat_result, cwd: str, env: dict[str, str], machine: MachineConfig | None
+) -> None:
+    # Check named credential inodes without enumerating protected directories.
+    home = Path(cwd, env.get("HOME") or Path.home())
+    native_roots = {home / ".pi/agent", home / ".codex"}
+    for variable in ("PI_CODING_AGENT_DIR", "CODEX_HOME"):
+        if root := env.get(variable):
+            native_roots.add(Path(cwd, root))
+    if machine is not None:
+        for host in machine.hosts.values():
+            for root in (host.agent_dir, host.codex_home, host.public_codex_home):
+                if root is not None:
+                    native_roots.add(Path(cwd, root))
+            native_roots.update(Path(instance.root_dir) for instance in host.instances.values())
+    data_home = Path(cwd, env.get("XDG_DATA_HOME") or home / ".local/share")
+    keyrings = {home / ".local/share/keyrings", data_home / "keyrings"}
+    candidates = {
+        home / ".netrc",
+        home / "Library/Keychains/login.keychain-db",
+        *(root / name for root in native_roots for name in ("auth.json", "credentials.json")),
+        *(root / name for root in keyrings for name in ("default.keyring", "login.keyring")),
+    }
+    identity = _file_identity(info)
+    for path in candidates:
+        try:
+            other = path.stat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        if _file_identity(other) == identity:
+            raise ConflictOrDeniedError(
+                "native host binary aliases protected credential storage",
+                code="protected_host_binary",
+            )
+
+
+def _read_binary_header(binary: Path, info: os.stat_result) -> bytes:
+    fd = os.open(binary, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        opened = os.fstat(fd)
+        if (
+            not stat.S_ISREG(opened.st_mode)
+            or _file_identity(opened) != _file_identity(info)
+            or opened.st_nlink != info.st_nlink
+        ):
+            raise HostUnavailableError(
+                "native host binary changed during resolution", code="invalid_host_binary"
+            )
+        return os.read(fd, 4096)
+    finally:
+        os.close(fd)
+
+
+def resolve_trusted_host_binary(
+    host: HostId,
+    binary_name: str,
+    cwd: str,
+    env: dict[str, str],
+    machine: MachineConfig | None,
+    *,
+    shim_dir: str | None = None,
+) -> str:
+    """Resolve a native executable using read-only identity and recursion checks."""
+    manifest = load_shim_manifest_readonly(resolve_state_dir(env)) or ShimManifest()
+    directories = _shim_directories(env, machine, manifest, shim_dir)
+    host_config = machine.hosts.get(host) if machine is not None else None
+    configured = host_config.binary if host_config is not None else None
+    if configured is not None:
+        if not os.path.isabs(configured) or configured.startswith("//"):
+            raise InvalidInputError(
+                "host binary must be an absolute path", code="invalid_host_binary"
+            )
+        reject_protected_path(configured)
+        search = ""
+        missing = "configured native host binary is missing"
+    else:
+        path = env.get("PATH", "")
+        search = (
+            os.pathsep.join(os.path.join(cwd, part) for part in path.split(os.pathsep))
+            if path
+            else ""
+        )
+        missing = "native host binary not found on PATH"
+    candidate = resolve_configured_binary(configured, binary_name, search)
+    if candidate is None:
+        raise HostUnavailableError(missing, code="missing_host_binary")
+
+    reject_protected_path(candidate)
+    entry = Path(os.path.abspath(candidate))
+    try:
+        info = os.lstat(candidate)
+        # A PATH directory can also be a symlink, so check the resolved path in either case.
+        binary = Path(os.path.realpath(candidate, strict=True))
+        reject_protected_path(binary)
+        if binary != entry or stat.S_ISLNK(info.st_mode):
+            info = binary.lstat()
+        if not stat.S_ISREG(info.st_mode) or not os.access(binary, os.X_OK):
+            raise HostUnavailableError(missing, code="missing_host_binary")
+    except (OSError, ValueError):
+        raise HostUnavailableError(missing, code="missing_host_binary") from None
+
+    if any(
+        entry.is_relative_to(directory) or binary.is_relative_to(directory)
+        for directory in directories
+    ):
+        raise _shim_loop()
+    if _matches_shim_inode(info, manifest):
+        raise _shim_loop()
+    try:
+        if info.st_nlink == 1:
+            if _has_shim_marker(_read_binary_header(binary, info)):
+                raise _shim_loop()
+        else:
+            _reject_credential_alias(info, cwd, env, machine)
+            read_package_version = (
+                read_pi_package_version if host is HostId.PI else read_codex_package_version
+            )
+            root_owned = info.st_uid == 0 and os.geteuid() != 0
+            if stat.S_IMODE(info.st_mode) & 0o022 or (
+                not root_owned and read_package_version(str(binary)) is None
+            ):
+                raise ConflictOrDeniedError(
+                    "multiply-linked host binary cannot be verified safely",
+                    code="ambiguous_host_binary",
+                )
+    except OSError:
+        raise HostUnavailableError(
+            "native host binary could not be inspected", code="invalid_host_binary"
+        ) from None
+    return str(binary)
 
 
 def resolve_sheba_bin(env: dict[str, str]) -> str:

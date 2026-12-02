@@ -9,7 +9,13 @@ from dataclasses import dataclass, replace
 from pathlib import Path, PureWindowsPath
 from urllib.parse import urlsplit
 
-from sheba.safeio import reject_path_interpolation, safe_read_bytes, safe_read_text, safe_stat
+from sheba.safeio import (
+    contains_secret_pattern,
+    reject_path_interpolation,
+    safe_read_bytes,
+    safe_read_text,
+    safe_stat,
+)
 from sheba.types import (
     ENV_VAR_RE,
     HEX32_RE,
@@ -63,13 +69,6 @@ _UTC_TIMESTAMP = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|\+00:00)"
 )
 _CODEX_PLUGIN_REF = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]*@[a-zA-Z0-9][a-zA-Z0-9._-]*")
-_ENV_VAR_SECRET = re.compile(
-    r"(?:AKIA|ASIA)[A-Z0-9]{16}"
-    r"|(?:SK|PK|RK)_(?:LIVE|TEST)_[A-Z0-9]{12,}"
-    r"|(?:GHP|GHO|GHU|GHS|GHR|GLPAT|XOXB|XOXP|WHSEC)_[A-Z0-9_]{12,}"
-    r"|AIZA[A-Z0-9_]{30,}"
-    r"|[0-9A-F]{40,}"
-)
 
 _CATALOG_KEYS = {"schema_version", "defaults", "providers", "models", "plugins", "profiles"}
 _SELECTION_KEYS = {"default_model", "profile", "plugins_enable", "plugins_disable"}
@@ -180,7 +179,7 @@ def _hosts(table: TomlTable, *, nonempty: bool = False) -> tuple[HostId, ...]:
 
 
 def _env_var(value: object) -> str:
-    if isinstance(value, str) and _ENV_VAR_SECRET.fullmatch(value):
+    if isinstance(value, str) and contains_secret_pattern(value):
         raise InvalidInputError(
             "plaintext secret pattern rejected in env_var", code="plaintext_secret"
         )

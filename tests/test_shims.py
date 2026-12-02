@@ -21,6 +21,7 @@ from unittest.mock import patch
 import pytest
 
 from conftest import (
+    DualAuditResult,
     HermeticEnv,
     _assert_no_canary_opens,
     create_canary_files,
@@ -280,12 +281,21 @@ def test_export_refuses_an_unrecorded_file_unless_forced(
         assert _MARKER in foreign.read_text(encoding="utf-8").splitlines()
 
 
-@pytest.mark.parametrize("source", ["default", "cli", "machine"])
+@pytest.mark.parametrize(
+    ("source", "default_location"),
+    [
+        pytest.param("default", True, id="implicit-default"),
+        pytest.param("cli", True, id="cli-default"),
+        pytest.param("machine", True, id="machine-default"),
+        pytest.param("cli", False, id="cli-explicit"),
+        pytest.param("machine", False, id="machine-explicit"),
+    ],
+)
 def test_export_bin_dir_requires_0700_only_at_default_location(
-    isolated_cli: HermeticEnv, source: str
+    isolated_cli: HermeticEnv, source: str, default_location: bool
 ) -> None:
     henv = isolated_cli
-    bin_dir = henv.sheba_bin_dir if source == "default" else henv.root / "explicit-bin"
+    bin_dir = henv.sheba_bin_dir if default_location else henv.root / "explicit-bin"
     bin_dir.mkdir(parents=True, mode=0o755)
     bin_dir.chmod(0o755)
     if source == "machine":
@@ -293,7 +303,7 @@ def test_export_bin_dir_requires_0700_only_at_default_location(
     args = ("--bin-dir", str(bin_dir)) if source == "cli" else ()
 
     result = _export(henv, *args, "--json")
-    if source == "default":
+    if default_location:
         _assert_exit(result, 2)
         assert not list(bin_dir.iterdir())
         assert not _manifest_path(henv).exists()
@@ -546,6 +556,32 @@ def test_export_refuses_corrupt_manifest(
         _assert_exit(_export(henv), 6)
         assert not henv.sheba_bin_dir.exists()
         assert _snapshot(path.parent) == before
+
+
+@pytest.mark.parametrize("field", ["directory-key", "sheba-bin"])
+def test_check_and_export_dry_run_reject_protected_manifest_paths(
+    isolated_cli: HermeticEnv, field: str
+) -> None:
+    henv = isolated_cli
+    _assert_exit(_export(henv), 0)
+    manifest = _manifest(henv)
+    directories = manifest["directories"]
+    bin_dir = str(henv.sheba_bin_dir)
+    protected = henv.root / "sessions"
+    if field == "directory-key":
+        directories[str(protected)] = directories.pop(bin_dir)
+    else:
+        directories[bin_dir]["sheba-pi"]["sheba_bin"] = str(protected / "sheba")
+    _manifest_path(henv).write_text(json.dumps(manifest), encoding="utf-8")
+    before = _snapshot(henv.root)
+
+    sheba = henv.root / "tools" / "sheba"
+    for args in (("check", "--host", "pi"), ("export-bin", "--dry-run")):
+        result = _run(sheba, henv, *args, "--json")
+        _assert_exit(result, 6)
+        assert not result.stdout
+        assert json.loads(result.stderr)["error"]["code"] == "corrupt_shim_manifest"
+        assert _snapshot(henv.root) == before
 
 
 @dataclass(frozen=True)
@@ -938,16 +974,88 @@ def test_launch_uses_absolute_machine_binary_independently_of_worktree(
     assert not decoy.exists()
 
 
-def test_launch_accepts_multiply_linked_native_executable(
+def _assert_no_readable_binary_opens(result: DualAuditResult, *aliases: Path) -> None:
+    info = aliases[0].stat()
+    identity = (info.st_dev, info.st_ino)
+    paths = {str(path) for path in aliases}
+    assert result.audit_events
+    if result.strace_available:
+        assert result.strace_events
+    for layer, events in (
+        ("Python audit hook", result.audit_events),
+        ("strace", result.strace_events),
+    ):
+        for event in events:
+            if event.identity != identity and event.resolved_path not in paths:
+                continue
+            flags = event.flags
+            if isinstance(flags, int):
+                non_readable = bool(flags & (os.O_WRONLY | getattr(os, "O_PATH", 0)))
+            else:
+                non_readable = bool({"O_WRONLY", "O_PATH"}.intersection(flags.split("|")))
+            assert non_readable, f"{layer} recorded a readable open of {event.path!r}"
+
+
+def test_launch_accepts_verified_multiply_linked_native_executable(
     isolated_cli: HermeticEnv, clone_a: Path, pi_host: FakeHost
 ) -> None:
     henv = isolated_cli
+    package = pi_host.binary.with_name("package.json")
+    package.write_text(
+        json.dumps(
+            {
+                "name": "@earendil-works/pi-coding-agent",
+                "bin": {"pi": f"./{pi_host.binary.name}"},
+                "version": "0.64.0",
+            }
+        ),
+        encoding="utf-8",
+    )
+    pi_host.binary.chmod(0o755)
     alias = henv.root / "cached-pi"
-    os.link(pi_host.binary, alias)
-    assert alias.stat().st_nlink > 1
-    _assert_exit(_export(henv), 0)
+    alias.hardlink_to(pi_host.binary)
+    assert alias.stat().st_nlink == 2
+    assert package.stat().st_nlink == 1
 
-    _assert_handoff(henv, pi_host, _run_shim(henv, "sheba-pi", clone_a))
+    result = run_cli_with_dual_audit(
+        ["_launch", "--host", "pi", "--"], henv.env, cwd=clone_a, stop_at_binary=pi_host.binary
+    )
+    _assert_no_readable_binary_opens(result, pi_host.binary, alias)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == _NATIVE_STDOUT
+    assert _capture(pi_host)["cwd"] == str(clone_a)
+    if result.strace_available:
+        assert result.strace_handoff
+
+
+@pytest.mark.parametrize(
+    "source", ["unpackaged-binary", "sessions/chat.jsonl", "custom.keychain-db"]
+)
+def test_launch_rejects_ambiguous_hardlink_before_readable_open(
+    isolated_cli: HermeticEnv, clone_a: Path, pi_host: FakeHost, source: str
+) -> None:
+    henv = isolated_cli
+    original = pi_host.binary
+    if source != "unpackaged-binary":
+        original = henv.root / source
+        original.parent.mkdir(exist_ok=True)
+        original.write_text("synthetic private data\n", encoding="utf-8")
+    original.chmod(0o755)
+    candidate = henv.root / "native-pi"
+    candidate.hardlink_to(original)
+    if os.geteuid() == 0:
+        os.chown(candidate, 65534, -1)
+    assert candidate.stat().st_nlink == 2 and candidate.stat().st_uid != 0
+    henv.write_host_toml(f"[hosts.pi]\nbinary = {json.dumps(str(candidate))}\n")
+
+    result = run_cli_with_dual_audit(
+        ["_launch", "--host", "pi", "--"], henv.env, cwd=clone_a, stop_at_binary=candidate
+    )
+    _assert_no_readable_binary_opens(result, candidate, original)
+    assert result.returncode == 4, result.stderr
+    assert "multiply-linked host binary cannot be verified safely" in result.stderr
+    assert not result.strace_handoff
+    assert not pi_host.capture.exists()
 
 
 def test_launch_rejects_credential_hardlink_before_open(
@@ -1123,12 +1231,42 @@ enabled_by_default = true
     assert b"Pi plugin extension could not be resolved" in result.stderr
 
 
-def test_pi_plugin_disable_preserves_configured_sibling_extensions_and_packages(
+def test_pi_launch_rejects_ambiguous_extension_identifier(
     isolated_cli: HermeticEnv, clone_a: Path, pi_host: FakeHost
 ) -> None:
     henv = isolated_cli
+    (henv.pi_agent_dir / "trust.json").write_text(
+        json.dumps({str(clone_a): True}), encoding="utf-8"
+    )
+    create_pi_fixture_extension(henv.pi_agent_dir / "extensions" / "shared", "global-shared")
+    create_pi_fixture_extension(clone_a / ".pi" / "extensions" / "shared", "project-shared")
+    henv.write_host_toml(
+        """[plugins.required]
+host = "pi"
+native_ref = "ext:shared"
+visibility = "public"
+enabled_by_default = true
+"""
+    )
+    _assert_exit(_export(henv), 0)
+
+    result = _run_shim(henv, "sheba-pi", clone_a)
+    _assert_no_handoff(henv, pi_host, result, 3)
+    assert b"Pi extension identifier matches multiple entries" in result.stderr
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["worktree-root", "trusted-nested-cwd"])
+def test_pi_plugin_disable_preserves_configured_sibling_extensions_and_packages(
+    isolated_cli: HermeticEnv, clone_a: Path, pi_host: FakeHost, nested: bool
+) -> None:
+    henv = isolated_cli
     agent_dir = henv.pi_agent_dir
-    project_dir = clone_a / ".pi"
+    project_cwd = clone_a / "nested" if nested else clone_a
+    project_dir = project_cwd / ".pi"
+    if nested:
+        (agent_dir / "trust.json").write_text(
+            json.dumps({str(project_cwd): True}), encoding="utf-8"
+        )
     disabled = create_pi_fixture_extension(agent_dir / "configured" / "disabled", "disable-me")
     expected = set()
     for scope, settings_dir in (("global", agent_dir), ("project", project_dir)):
@@ -1147,7 +1285,7 @@ def test_pi_plugin_disable_preserves_configured_sibling_extensions_and_packages(
             "extensions": [str(sibling), str(disabled)],
             "packages": ["./local-package"],
         }
-        if scope == "global":
+        if scope == "global" and not nested:
             settings["defaultProjectTrust"] = "always"
         (settings_dir / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
         expected.update((str(sibling), str(packaged)))
@@ -1166,7 +1304,9 @@ plugins_disable = ["toggle"]
     )
     _assert_exit(_export(henv), 0)
 
-    capture = _assert_handoff(henv, pi_host, _run_shim(henv, "pi-filtered", clone_a))
+    args = ("--cwd", str(project_cwd)) if nested else ()
+    capture = _assert_handoff(henv, pi_host, _run_shim(henv, "pi-filtered", clone_a, *args))
+    assert capture["cwd"] == str(project_cwd)
     assert "--no-extensions" in capture["argv"]
     assert sorted(_option_values(capture["argv"], "-e")) == sorted(expected)
 
@@ -1496,17 +1636,23 @@ enabled_by_default = true
     assert native.read_text(encoding="utf-8") == original
 
 
-@pytest.mark.parametrize(
-    "source", ["native-provider", "native-model", "legacy-profile", "profile-file"]
-)
-def test_codex_standalone_rejects_unauthorized_native_defaults(
-    launch_catalog: HermeticEnv, clone_a: Path, codex_host: FakeHost, source: str
-) -> None:
+@pytest.fixture
+def native_defaults_catalog(launch_catalog: HermeticEnv) -> HermeticEnv:
     henv = launch_catalog
     global_config = henv.sheba_global_dir / "config.toml"
     henv.write_global_config(
         global_config.read_text(encoding="utf-8").replace('[defaults]\nmodel = "public-fast"\n', "")
     )
+    return henv
+
+
+@pytest.mark.parametrize(
+    "source", ["native-provider", "native-model", "legacy-profile", "profile-file"]
+)
+def test_codex_standalone_rejects_unauthorized_native_defaults(
+    native_defaults_catalog: HermeticEnv, clone_a: Path, codex_host: FakeHost, source: str
+) -> None:
+    henv = native_defaults_catalog
     private_provider = 'model_provider = "corp"\n'
     native = henv.codex_home / "config.toml"
     args = ()
@@ -1527,6 +1673,109 @@ def test_codex_standalone_rejects_unauthorized_native_defaults(
     result = _run_shim(henv, "sheba-codex", clone_a, *args)
     _assert_no_handoff(henv, codex_host, result, 4)
     assert b"native default" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("host", "project_layer", "args"),
+    [
+        pytest.param("codex", True, (), id="codex-trusted-project"),
+        pytest.param("codex", False, (), id="codex-home"),
+        pytest.param("pi", True, (), id="pi-project"),
+        pytest.param("pi", False, (), id="pi-agent"),
+        pytest.param("pi", True, ("--provider", "public_default"), id="pi-project-provider-only"),
+        pytest.param("pi", False, ("--provider", "public_default"), id="pi-agent-provider-only"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("case", "code", "message"),
+    [
+        pytest.param("allowed", 0, b"", id="authorized"),
+        pytest.param(
+            "ungranted", 4, b"native default provider requires authorization", id="no-grant"
+        ),
+        pytest.param(
+            "provider-only-grant",
+            4,
+            b"native default model requires authorization",
+            id="no-model-grant",
+        ),
+        pytest.param("wrong-origin", 2, b"allowed_origins", id="endpoint-lock"),
+        pytest.param(
+            "absent-env",
+            3,
+            b"required provider environment variable is missing after sanitization",
+            id="missing-env",
+        ),
+        pytest.param(
+            "scrubbed-env",
+            3,
+            b"required provider environment variable is missing after sanitization",
+            id="post-scrub-env",
+        ),
+    ],
+)
+def test_launch_enforces_inherited_native_selection(
+    native_defaults_catalog: HermeticEnv,
+    clone_a: Path,
+    codex_host: FakeHost,
+    pi_host: FakeHost,
+    host: str,
+    project_layer: bool,
+    args: tuple[str, ...],
+    case: str,
+    code: int,
+    message: bytes,
+) -> None:
+    henv = native_defaults_catalog
+    if case == "provider-only-grant":
+        _grant_clone(henv, clone_a, "provider:corp")
+    elif case != "ungranted":
+        _grant_clone(henv, clone_a, "provider:corp", "model:corp-fast")
+    if case == "absent-env":
+        del henv.env["CORP_API_KEY"]
+    elif case == "scrubbed-env":
+        _append_host_toml(
+            henv,
+            '\n[mcp_env.shadow]\nenv_var = "CORP_API_KEY"\nvisibility = "granted-projects"\n',
+        )
+    endpoint = "https://unapproved.example.invalid/v1" if case == "wrong-origin" else _CORP_URL
+
+    if host == "codex":
+        fake = codex_host
+        native = henv.codex_home / "config.toml"
+        if project_layer:
+            native.write_text(
+                f'[projects.{json.dumps(str(clone_a))}]\ntrust_level = "trusted"\n',
+                encoding="utf-8",
+            )
+            native = clone_a / ".codex" / "config.toml"
+            native.parent.mkdir()
+        native.write_text(
+            f'model_provider = "corp"\nmodel = "{_CORP_REMOTE}"\n'
+            f'\n[model_providers.corp]\nbase_url = "{endpoint}"\n',
+            encoding="utf-8",
+        )
+    else:
+        fake = pi_host
+        agent_dir = henv.root / "pi-public-agent"
+        settings_dir = clone_a / ".pi" if project_layer else agent_dir
+        settings_dir.mkdir(exist_ok=True)
+        (settings_dir / "settings.json").write_text(
+            json.dumps({"defaultProvider": "corp", "defaultModel": _CORP_REMOTE}),
+            encoding="utf-8",
+        )
+        (agent_dir / "models.json").write_text(
+            json.dumps({"providers": {"corp": {"baseUrl": endpoint}}}), encoding="utf-8"
+        )
+    _assert_exit(_export(henv), 0)
+
+    result = _run_shim(henv, f"sheba-{host}", clone_a, *args)
+    if code:
+        _assert_no_handoff(henv, fake, result, code)
+        assert message in result.stderr
+    else:
+        capture = _assert_handoff(henv, fake, result)
+        assert capture["env"]["CORP_API_KEY"] == henv.env["CORP_API_KEY"]
 
 
 def test_codex_foreground_app_server_remains_public_from_authorized_clone(
@@ -1573,6 +1822,80 @@ plugins_disable = ["public-tools"]
     assert {ref for ref, enabled in plugins.items() if enabled} == {_PUBLIC_PLUGIN, _TOGGLE_PLUGIN}
     assert _CLONE_PLUGIN not in plugins
     assert _CORP_PLUGIN not in plugins
+
+
+@pytest.mark.parametrize(
+    ("config", "code"),
+    [
+        pytest.param("", 0, id="omitted"),
+        pytest.param('[projects.{project}]\ntrust_level = "untrusted"\n', 0, id="untrusted"),
+        pytest.param('[projects.{project}]\ntrust_level = "trusted"\n', 4, id="trusted"),
+        pytest.param("projects = 42\n", 4, id="malformed-projects"),
+        pytest.param("[projects]\ninvalid = 42\n", 4, id="malformed-project-entry"),
+    ],
+)
+def test_codex_foreground_app_server_checks_public_project_trust(
+    launch_catalog: HermeticEnv, clone_a: Path, codex_host: FakeHost, config: str, code: int
+) -> None:
+    henv = launch_catalog
+    (henv.codex_public_home / "config.toml").write_text(
+        config.format(project=json.dumps(str(clone_a))), encoding="utf-8"
+    )
+    _assert_exit(_export(henv), 0)
+
+    result = _run_shim(henv, "sheba-codex", clone_a, "app-server", "--stdio")
+    if code:
+        _assert_no_handoff(henv, codex_host, result, code)
+        assert b"trusts external project layers" in result.stderr
+    else:
+        capture = _assert_handoff(henv, codex_host, result)
+        assert capture["env"]["CODEX_HOME"] == str(henv.codex_public_home)
+
+
+@pytest.mark.parametrize("profile", [False, True], ids=["root-config", "named-profile"])
+@pytest.mark.parametrize(
+    ("field", "value", "code"),
+    [
+        pytest.param("base_url", f'"{_PUBLIC_URL}"', 0, id="public-alias"),
+        pytest.param("base_url", f'"{_CORP_ORIGIN}/other/v1"', 4, id="alias-private-origin"),
+        pytest.param("env_key", '"CORP_API_KEY"', 4, id="alias-private-provider-env"),
+        pytest.param(
+            "env_http_headers", '{"X-Fixture" = "OPT_IN_MCP_TOKEN"}', 4, id="alias-private-mcp-env"
+        ),
+        pytest.param(
+            "openai_base_url", f'"{_CORP_ORIGIN}/other/v1"', 4, id="openai-private-origin"
+        ),
+    ],
+)
+def test_codex_foreground_app_server_checks_public_provider_endpoints_and_env(
+    launch_catalog: HermeticEnv,
+    clone_a: Path,
+    codex_host: FakeHost,
+    profile: bool,
+    field: str,
+    value: str,
+    code: int,
+) -> None:
+    henv = launch_catalog
+    if field == "openai_base_url":
+        header = "[profiles.named]\n" if profile else ""
+    else:
+        scope = "profiles.named." if profile else ""
+        header = f'[{scope}model_providers.public_alias]\nname = "Public alias"\n'
+        if field != "base_url":
+            header += f'base_url = "{_PUBLIC_URL}"\n'
+    (henv.codex_public_home / "config.toml").write_text(
+        f"{header}{field} = {value}\n", encoding="utf-8"
+    )
+    _assert_exit(_export(henv), 0)
+
+    result = _run_shim(henv, "sheba-codex", clone_a, "app-server", "--stdio")
+    if code:
+        _assert_no_handoff(henv, codex_host, result, code)
+        assert b"settings outside public scope" in result.stderr
+    else:
+        capture = _assert_handoff(henv, codex_host, result)
+        _assert_scrubbed_env(henv, capture["env"])
 
 
 @pytest.mark.parametrize("conflict", ["ambient-home", "implicit-home", "disabled-plugin"])

@@ -389,7 +389,12 @@ def _require_supported_size(data: bytes) -> None:
         )
 
 
-def save_ledger_locked(state_dir: str | Path, ledger: dict[str, LedgerTarget]) -> None:
+def save_ledger_locked(
+    state_dir: str | Path,
+    ledger: dict[str, LedgerTarget],
+    *,
+    before_replace: Callable[[], None] | None = None,
+) -> None:
     """Validate and atomically save the v1 ledger while state.lock is held."""
     serialized = json.dumps(
         {"schema_version": 1, "targets": {key: asdict(entry) for key, entry in ledger.items()}},
@@ -405,6 +410,7 @@ def save_ledger_locked(state_dir: str | Path, ledger: dict[str, LedgerTarget]) -
         data,
         mode=0o600,
         create_parents=True,
+        before_replace=before_replace,
     )
 
 
@@ -523,6 +529,25 @@ def _target_for_path(identity: WorktreeIdentity, relative_path: str) -> LedgerTa
     )
 
 
+def _fallback_target_path(
+    identity: WorktreeIdentity,
+    primary: str,
+    targets: Iterable[str],
+    ledger: dict[str, LedgerTarget] | None,
+) -> str:
+    root = Path(identity.worktree_root)
+    if os.path.lexists(root / primary):
+        return primary
+    if ledger:
+        entry = ledger.get(compute_target_key(identity.worktree_root, identity.git_dir, primary))
+        if entry is not None and (entry.fields or entry.pending is not None):
+            return primary
+    # Count unsafe entries as present so the normal safe reader can reject them.
+    return next(
+        (path for path in targets if path != primary and os.path.lexists(root / path)), primary
+    )
+
+
 def _select_target(
     cwd: str | Path,
     env: dict[str, str],
@@ -531,6 +556,7 @@ def _select_target(
     *,
     target_relpath: str | None = None,
     check_version: bool = False,
+    ledger: dict[str, LedgerTarget] | None = None,
 ) -> _TargetContext:
     from sheba.policy import resolve_effective
 
@@ -555,7 +581,7 @@ def _select_target(
         target_root = native_config_root(root, env, config, authorized_instance=instance)
 
     pinned_version = capability.pinned_version if check_version else None
-    version_matches = True
+    version_matches = not check_version
     if (target_relpath is None and len(targets) > 1) or pinned_version is not None:
         try:
             observed = adapter.observe_readonly(root, env, config)
@@ -566,6 +592,8 @@ def _select_target(
         observed_path = observed.observed_target_relpath
         if target_relpath is None and observed_path is not None and observed_path in targets:
             relative_path = observed_path
+        elif target_relpath is None and len(targets) > 1:
+            relative_path = _fallback_target_path(identity, relative_path, targets, ledger)
         if pinned_version is not None:
             version_matches = (
                 observed.host_binary_status == "available"
@@ -788,14 +816,24 @@ def _preflight_native_auth(
     _require_no_pending(_find_pending_target(ledger, worktree, candidates))
     try:
         context = _select_target(
-            cwd, env, host, worktree, target_relpath=target_relpath, check_version=check_version
+            cwd,
+            env,
+            host,
+            worktree,
+            target_relpath=target_relpath,
+            check_version=check_version,
+            ledger=ledger,
         )
     except MissingBindingError:
         # An explicitly selected worktree-local target can still be credential-checked
         # when config resolution fails. Config-dependent native roots require resolution.
         if host is not None and candidates:
             adapter, primary_path = candidates[0]
-            path = primary_path if target_relpath is None else target_relpath
+            path = target_relpath
+            if path is None:
+                path = _fallback_target_path(
+                    worktree, primary_path, (path for _, path in candidates), ledger
+                )
             if (adapter, path) in candidates and getattr(
                 adapter, "native_config_root", None
             ) is None:
@@ -815,9 +853,9 @@ def _preflight_native_auth(
 
 
 def _require_claim_admission(context: _TargetContext) -> None:
-    if not context.admission.admitted:
+    if not context.admission.admitted or not context.version_matches:
         raise ConflictOrDeniedError(
-            "native target is not admitted for claim", code="target_not_admitted"
+            "native target is not admitted for this host version", code="target_not_admitted"
         )
 
 
@@ -834,7 +872,7 @@ def claim_target(
     ledger = load_ledger_readonly(state_dir) or {}
     worktree = _require_worktree(cwd)
     context, _, _, _ = _preflight_native_auth(
-        cwd, env, ledger, worktree, host, target_relpath=target_relpath
+        cwd, env, ledger, worktree, host, target_relpath=target_relpath, check_version=True
     )
     _require_claim_admission(context)
 
@@ -842,7 +880,7 @@ def claim_target(
         ledger = load_ledger_readonly(state_dir) or {}
         worktree = _require_worktree(cwd)
         context, target, native, native_config = _preflight_native_auth(
-            cwd, env, ledger, worktree, host, target_relpath=target_relpath
+            cwd, env, ledger, worktree, host, target_relpath=target_relpath, check_version=True
         )
         _require_claim_admission(context)
         _require_authorized(context.resolution)
@@ -923,7 +961,9 @@ def release_target(
         ledger = load_ledger_readonly(state_dir) or {}
         worktree = _require_worktree(cwd)
         _require_no_pending(_find_pending_target(ledger, worktree, _candidate_write_targets(host)))
-        context = _select_target(cwd, env, host, worktree, target_relpath=target_relpath)
+        context = _select_target(
+            cwd, env, host, worktree, target_relpath=target_relpath, ledger=ledger
+        )
         target = ledger.get(context.target.target_key, context.target)
         _require_no_pending(target)
         _, desired = _managed_plan(context)
@@ -1059,17 +1099,20 @@ def _acquire_write_window(
 ) -> Iterator[None]:
     acquire = getattr(adapter, "acquire_write_window", None)
     if acquire is not None:
-        options = {}
-        if recovering:
-            from inspect import Parameter, signature
+        from inspect import Parameter, signature
 
-            parameters = signature(acquire).parameters
-            accepts_kwargs = any(p.kind is Parameter.VAR_KEYWORD for p in parameters.values())
-            options = {
-                name: value
-                for name, value in {"create_parent": False, "reclaim_stale": True}.items()
-                if accepts_kwargs or name in parameters
-            }
+        parameters = signature(acquire).parameters
+        accepts_kwargs = any(p.kind is Parameter.VAR_KEYWORD for p in parameters.values())
+        options = {
+            name: value
+            for name, value in {"create_parent": not recovering, "reclaim_stale": True}.items()
+            if accepts_kwargs
+            or (
+                name in parameters
+                and parameters[name].kind
+                in (Parameter.POSITIONAL_OR_KEYWORD, Parameter.KEYWORD_ONLY)
+            )
+        }
         with acquire(worktree_root, target_relpath, env, **options):
             yield
     else:
@@ -1117,6 +1160,7 @@ def _locked_snapshot(
                 _require_worktree(cwd),
                 target_relpath=target_relpath,
                 check_version=check_version,
+                ledger=ledger,
             )
             if current != context:
                 raise _snapshot_changed()
@@ -1290,7 +1334,7 @@ def _commit_sync(
     if check_window is not None:
         check_window()
     ledger[target.target_key] = _committed_target(target, pending)
-    save_ledger_locked(state_dir, ledger)
+    save_ledger_locked(state_dir, ledger, before_replace=check_window)
 
 
 def sync_target(
@@ -1548,5 +1592,5 @@ def recover_target(
         )
         if check_window is not None:
             check_window()
-        save_ledger_locked(state_dir, ledger)
+        save_ledger_locked(state_dir, ledger, before_replace=check_window)
     return result

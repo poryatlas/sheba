@@ -627,53 +627,47 @@ def test_unadmitted_codex_sync_checks_auth_before_redacted_preview(
     assert work.snapshot(work.env.xdg_state, work.env.codex_home) == before
 
 
-@pytest.mark.usefixtures("production_pi_cli")
+@pytest.mark.parametrize("declared", [True, False], ids=["declared-model", "init-only"])
 @pytest.mark.parametrize(
     "credential", [_PLAINTEXT_CREDENTIAL, *_CRED_REFS], ids=["plaintext", "plain-ref", "braced-ref"]
 )
 def test_unadmitted_pi_registry_checks_auth_before_redacted_preview(
-    work: _Workspace, capsys: pytest.CaptureFixture[str], credential: str
+    work: _Workspace, production_pi_cli: CLI, credential: str, declared: bool
 ) -> None:
+    if not declared:
+        work.project.unlink()
+        (work.env.sheba_global_dir / "config.toml").unlink()
+        (work.env.sheba_config_dir / "host.toml").unlink()
+        _assert_exit(production_pi_cli("init", host=None), 0)
     relative_path = ".pi/models.json"
     native_url = "https://native.sync-fixture.invalid/v1"
     (work.repo / relative_path).write_bytes(
         _json_bytes({"providers": {_PROVIDER: {"apiKey": credential, "baseUrl": native_url}}})
     )
     assert not get_adapter("pi").capability().write_targets[relative_path].admitted
-    before = work.snapshot(work.env.xdg_state)
-    with patch.dict(os.environ, work.env.env, clear=True):
-        if credential == _PLAINTEXT_CREDENTIAL:
-            with pytest.raises(ConflictOrDeniedError) as denied:
-                state.sync_target(
-                    work.repo, work.env.env, host="pi", target_relpath=relative_path, yes=True
-                )
-            assert denied.value.exit_code == 4
-            assert denied.value.code == "plaintext_native_auth"
-            _assert_no_echo(str(denied.value), credential)
-        else:
-            result = state.sync_target(
-                work.repo, work.env.env, host="pi", target_relpath=relative_path, yes=True
-            )
-            assert result.exit_code == 4
-            assert result.status == "preview"
-            assert result.diff_lines[0] == "Redacted diff"
+    before = work.snapshot(work.env.xdg_state, work.env.pi_agent_dir)
+
+    result = production_pi_cli("sync", "--host", "pi", host=None)
+
+    _assert_exit(result, 4)
+    output = _output(result)
+    _assert_no_echo(output, credential, work.env.env["CORP_API_KEY"], native_url, _PUBLIC_URL)
+    if credential == _PLAINTEXT_CREDENTIAL:
+        assert "plaintext credential" in result.stderr
+        assert not result.stdout
+        assert not _DIFF_LINE.search(output)
+    else:
+        assert "Redacted diff" in result.stdout
+        assert "native command or edit its settings manually" in result.stdout
+        if declared:
             pointer = f"/providers/{_PROVIDER}/baseUrl"
-            assert any(
-                line.startswith(f"{pointer} ") and line.endswith(": <redacted> -> <redacted>")
-                for line in result.diff_lines
-            )
-            assert result.guidance is not None
-            assert "native command or edit its settings manually" in result.guidance
-            _assert_no_echo(
-                "\n".join((*result.diff_lines, result.guidance)),
-                credential,
-                work.env.env["CORP_API_KEY"],
-                native_url,
-                _PUBLIC_URL,
-            )
-    assert capsys.readouterr() == ("", "")
+            assert re.search(rf"(?m)^{pointer} \([^)]+\): <redacted> -> <redacted>$", result.stdout)
+        else:
+            assert "No managed changes." in result.stdout
+    assert not work.target.exists()
     assert not work.lock.exists()
-    assert work.snapshot(work.env.xdg_state) == before
+    assert not get_adapter("pi").capability().write_targets[relative_path].admitted
+    assert work.snapshot(work.env.xdg_state, work.env.pi_agent_dir) == before
 
 
 @pytest.mark.parametrize("command", ["claim", "sync"])
@@ -991,11 +985,20 @@ def test_equivalent_pi_registries_keep_both_raw_byte_digests(
 ) -> None:
     work.seed_owned()
     primary, secondary = _affected_models(work)
-    alternate = json.loads(secondary.read_bytes())
-    models = alternate["providers"][_PROVIDER]["models"]
+    registry = json.loads(primary.read_bytes())
+    extra = {
+        "api": "openai-completions",
+        "apiKey": _CRED_REFS[0],
+        "baseUrl": f"{_PUBLIC_URL}/extra",
+        "models": [{"id": "extra-a"}],
+    }
+    registry["providers"]["extra"] = extra
+    primary.write_bytes(_json_bytes(registry))
+    extra["models"][0]["id"] = "extra-b"
+    models = registry["providers"][_PROVIDER]["models"]
     models[0]["name"] = "Unrelated display name"
     models.reverse()
-    secondary.write_bytes(_json_bytes(alternate))
+    secondary.write_bytes(_json_bytes(registry))
     registries = {path: path.read_bytes() for path in (primary, secondary)}
     assert registries[primary] != registries[secondary]
     config = load_config(work.repo, work.env.env)
@@ -1005,8 +1008,18 @@ def test_equivalent_pi_registries_keep_both_raw_byte_digests(
         str(path): _sha256(raw) for path, raw in registries.items()
     }
 
+    extra["baseUrl"] = f"{_PUBLIC_URL}/different"
+    secondary.write_bytes(_json_bytes(registry))
+    before = work.snapshot(primary.parent, secondary.parent, work.env.xdg_state)
+    mismatch = cli("sync", "--yes", "--json")
+    _assert_exit(mismatch, 4)
+    assert json.loads(mismatch.stderr)["error"]["code"] == "multi_instance_models_mismatch"
+    assert work.snapshot(primary.parent, secondary.parent, work.env.xdg_state) == before
+    secondary.write_bytes(registries[secondary])
+
     changed = (primary, secondary)[changed_registry]
-    concurrent_bytes = registries[changed].replace(b"\n  ", b"\n\t ", 1)
+    model_id = (b"extra-a", b"extra-b")[changed_registry]
+    concurrent_bytes = registries[changed].replace(model_id, b"extra-c", 1)
     before = work.snapshot()
     flock = fcntl.flock
 
@@ -1328,6 +1341,23 @@ def test_claim_rejects_unadmitted_codex_target(work: _Workspace, cli: CLI) -> No
     assert work.snapshot(work.env.xdg_state, work.env.codex_home) == before
 
 
+def test_claim_rejects_unverified_pi_version_before_state_lock(
+    work: _Workspace, production_pi_cli: CLI
+) -> None:
+    assert get_adapter("pi").capability().write_targets[_A].admitted
+    work.target.write_bytes(_json_bytes(_settings()))
+    work.save(work.entry({}))
+    work.env.write_host_toml(_MACHINE_CONFIG + '\n[hosts.pi]\nbinary = "/bin/true"\n')
+    before = work.snapshot(work.env.xdg_state)
+
+    result = production_pi_cli("claim", "--json")
+
+    _assert_exit(result, 4)
+    assert json.loads(result.stderr)["error"]["code"] == "target_not_admitted"
+    assert not work.lock.exists()
+    assert work.snapshot(work.env.xdg_state) == before
+
+
 @pytest.mark.parametrize(
     "fault", ["missing-ledger", "invalid-json", "bad-schema", "oversized", "protected-path"]
 )
@@ -1524,6 +1554,67 @@ def test_sync_retains_intent_if_pi_lease_is_lost_at_publication(
     assert work.read() == {old.target_key: _committed(entry) if published else old}
     assert _fingerprint(work.target) == before_recover
     assert not staged.exists()
+    assert not native_lock.exists()
+
+
+@pytest.mark.parametrize("command", ["sync", "recover"])
+def test_final_ledger_replace_requires_active_pi_lease(
+    work: _Workspace, production_pi_cli: CLI, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    initial = (
+        _interrupted_write(work, published=True) if command == "recover" else work.seed_owned()
+    )
+    now_ns = time.monotonic_ns()
+    persisted: list[bytes] = []
+    check_target = safeio._check_target_at
+
+    def expire_before_ledger_replace(dir_fd: int, name: str, **kwargs: object) -> None:
+        nonlocal now_ns
+        check_target(dir_fd, name, **kwargs)
+        if name != work.ledger.name:
+            return
+        entry = work.read()[initial.target_key]
+        if entry.pending is None:
+            return  # Sync is still persisting its initial intent.
+
+        pending = _intent(entry)
+        assert _identity(work.target.stat()) == (pending.staged_dev, pending.staged_ino)
+        assert _sha256(work.target.read_bytes()) == pending.expected_digest
+        assert not work.target.with_name(pending.temp_name).exists()
+        # This target check follows the ledger temp file's fsync and precedes before_replace.
+        (staged,) = work.ledger.parent.glob(".sheba-tmp-*")
+        assert state.parse_ledger_json(staged.read_text(encoding="utf-8")) == {
+            entry.target_key: _committed(entry)
+        }
+        persisted.append(work.ledger.read_bytes())
+        now_ns += pi_host._LEASE_BUDGET_NS
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(
+            pi_host, "time", SimpleNamespace(monotonic_ns=lambda: now_ns, time_ns=time.time_ns)
+        )
+        scoped.setattr(safeio, "_check_target_at", expire_before_ledger_replace)
+        args = ("sync", "--yes") if command == "sync" else ("recover",)
+        denied = production_pi_cli(*args, "--json")
+
+    _assert_exit(denied, 4)
+    assert json.loads(denied.stderr)["error"]["code"] == "write_window_unavailable"
+    assert persisted == [work.ledger.read_bytes()]
+    entry = work.read()[initial.target_key]
+    assert replace(entry, pending=None) == replace(initial, pending=None)
+    assert not list(work.ledger.parent.glob(".sheba-tmp-*"))
+    native_before = _fingerprint(work.target)
+    native_lock = work.target.with_name("settings.json.lock")
+    assert native_lock.is_dir()
+    stale_time = time.time_ns() - 30_000_000_000
+    os.utime(native_lock, ns=(stale_time, stale_time))
+
+    recovered = production_pi_cli("recover", "--json")
+
+    _assert_exit(recovered, 0)
+    assert json.loads(recovered.stdout)["status"] == "committed"
+    assert work.read() == {entry.target_key: _committed(entry)}
+    assert _fingerprint(work.target) == native_before
     assert not native_lock.exists()
 
 
@@ -1952,6 +2043,74 @@ def test_recover_with_production_pi_lock(
         assert _fingerprint(work.target) == before[work.target]
         assert not native_lock.exists()
         assert not _temp_path(work.target, entry, _TXID).exists()
+
+
+def test_confirmed_sync_reclaims_stale_pi_lock_after_noop_recover(
+    work: _Workspace, production_pi_cli: CLI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    work.seed_owned()
+    native_lock = work.target.with_name("settings.json.lock")
+    native_lock.mkdir(mode=0o700)
+    stale_time = time.time_ns() - 30_000_000_000
+    os.utime(native_lock, ns=(stale_time, stale_time))
+    before = work.snapshot(work.env.xdg_state)
+
+    def reject_lock(*args: object) -> None:
+        pytest.fail("recover tried to lock with no pending transaction")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(fcntl, "flock", reject_lock)
+        recovered = production_pi_cli("recover", "--json")
+
+    _assert_exit(recovered, 0)
+    assert json.loads(recovered.stdout)["status"] == "noop"
+    assert not work.lock.exists()
+    assert work.snapshot(work.env.xdg_state) == before
+
+    synced = production_pi_cli("sync", "--yes", "--json")
+
+    _assert_exit(synced, 0)
+    assert json.loads(synced.stdout)["status"] == "committed"
+    assert json.loads(work.target.read_bytes()) == _settings(_NEW)
+    _assert_committed(work, _settings(_NEW))
+    assert not native_lock.exists()
+
+    work.select(_OLD)  # The fresh lock must block a state-changing sync.
+    native_lock.mkdir(mode=0o700)
+    before = work.snapshot(work.env.xdg_state)
+
+    denied = production_pi_cli("sync", "--yes", "--json")
+
+    _assert_exit(denied, 4)
+    assert json.loads(denied.stderr)["error"]["code"] == "write_window_unavailable"
+    assert work.snapshot(work.env.xdg_state) == before
+
+
+@pytest.mark.usefixtures("production_pi_cli")
+@pytest.mark.parametrize("configured", [True, False], ids=["configured", "path"])
+def test_pi_write_window_rejects_symlink_in_registered_shim_dir(
+    work: _Workspace, configured: bool
+) -> None:
+    env = work.env.env
+    adapter = get_adapter("pi")
+    assert adapter.verify_write_window(str(work.repo), _A, env)
+    registered = work.env.root / "registered-shims"
+    _assert_exit(
+        run_sheba_subprocess(["export-bin", "--bin-dir", str(registered)], env, work.repo), 0
+    )
+    pi_link = registered / "pi"
+    pi_link.symlink_to((Path(env["PATH"]) / "pi").resolve())
+    if configured:
+        work.env.write_host_toml(
+            _MACHINE_CONFIG + f"\n[hosts.pi]\nbinary = {json.dumps(str(pi_link))}\n"
+        )
+    else:
+        env["PATH"] = os.pathsep.join((str(registered), env["PATH"]))
+
+    assert not adapter.verify_write_window(str(work.repo), _A, env)
+    denied = run_sheba_subprocess(["_launch", "--host", "pi", "--", "--version"], env, work.repo)
+    _assert_exit(denied, 2)
+    assert "shim recursion loop detected" in denied.stderr
 
 
 @pytest.mark.parametrize(

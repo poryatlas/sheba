@@ -16,6 +16,7 @@ from sheba.types import (
     JsonValueType,
     LoadedConfig,
     PathError,
+    ProviderRoute,
     TargetPurpose,
     WriteTargetAdmission,
 )
@@ -118,6 +119,7 @@ class LaunchProjection:
     env_updates: dict[str, str]
     extra_scrub_vars: frozenset[str] = frozenset()
     effective_cwd: str = ""
+    effective_provider: ProviderRoute | None = None
 
 
 class WriteWindowHandle(Protocol):

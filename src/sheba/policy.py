@@ -36,6 +36,7 @@ from sheba.types import (
     LoadedConfig,
     MachineConfig,
     MissingBindingError,
+    ModelBinding,
     PluginDeclaration,
     ProvenanceField,
     ProviderRoute,
@@ -413,6 +414,66 @@ def unauthorized_host_plugins(
     )
 
 
+def _authorize_native_provider(
+    config: LoadedConfig,
+    provider_id: str | None,
+    host: HostId,
+    policy: _VisibilityPolicy,
+) -> ProviderRoute | None:
+    route = config.providers.get(provider_id) if provider_id is not None else None
+    if route is None:
+        return None
+    if not policy.allows(f"provider:{route.id}", route.visibility):
+        raise ConflictOrDeniedError(
+            "native default provider requires authorization", code="native_default_denied"
+        )
+    return _provider_for_host(config, route.id, host)
+
+
+def authorize_native_defaults(
+    config: LoadedConfig | None,
+    resolution: EffectiveResolution,
+    *,
+    native_provider: str | None = None,
+    native_model: str | None = None,
+) -> tuple[ProviderRoute | None, ModelBinding | None]:
+    """Authorize and return catalog bindings for selectors inherited from native config."""
+    if config is None:
+        return None, None
+
+    policy = _VisibilityPolicy(resolution.grant, None, False)
+    matched_provider = (
+        _authorize_native_provider(config, native_provider, resolution.host, policy)
+        if resolution.provider is None
+        else None
+    )
+    if resolution.model is not None or native_model is None:
+        return matched_provider, None
+
+    effective_provider = (
+        resolution.provider.id if resolution.provider is not None else native_provider
+    )
+    matched_model = None
+    for model in config.models.values():
+        if (
+            (model.hosts and resolution.host not in model.hosts)
+            or (effective_provider is not None and effective_provider != model.provider)
+            or native_model not in (model.id, model.remote_id)
+        ):
+            continue
+        if not policy.allows(f"model:{model.id}", model.visibility):
+            raise ConflictOrDeniedError(
+                "native default model requires authorization", code="native_default_denied"
+            )
+        route = _authorize_native_provider(config, model.provider, resolution.host, policy)
+        # A remote ID can match multiple bindings. Authorize every match.
+        if matched_model is None:
+            matched_model = model
+            if native_provider is None:
+                matched_provider = route
+    return matched_provider, matched_model
+
+
 def check_native_default_authorized(
     config: LoadedConfig | None,
     resolution: EffectiveResolution,
@@ -421,37 +482,9 @@ def check_native_default_authorized(
     native_model: str | None = None,
 ) -> None:
     """Check standalone native defaults for selectors left unset by Sheba."""
-    if config is None:
-        return
-
-    # Catalog opt-in sources are handled by Phase 2 when selecting a binding.
-    policy = _VisibilityPolicy(resolution.grant, None, False)
-    if (
-        resolution.provider is None
-        and native_provider is not None
-        and (route := config.providers.get(native_provider)) is not None
-        and not policy.allows(f"provider:{route.id}", route.visibility)
-    ):
-        raise ConflictOrDeniedError(
-            "native default provider requires authorization", code="native_default_denied"
-        )
-
-    effective_provider = (
-        resolution.provider.id if resolution.provider is not None else native_provider
+    authorize_native_defaults(
+        config, resolution, native_provider=native_provider, native_model=native_model
     )
-    if (
-        resolution.model is None
-        and native_model is not None
-        and any(
-            (effective_provider is None or effective_provider == model.provider)
-            and native_model in (model.id, model.remote_id)
-            and not policy.allows(f"model:{model.id}", model.visibility)
-            for model in config.models.values()
-        )
-    ):
-        raise ConflictOrDeniedError(
-            "native default model requires authorization", code="native_default_denied"
-        )
 
 
 def is_approved_cred_ref(value: object) -> bool:

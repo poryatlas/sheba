@@ -164,7 +164,7 @@ def _reject_constant(_value: str) -> None:
 
 
 def _valid_evidence_label(value: object) -> bool:
-    return isinstance(value, str) and bool(value.strip()) and "\0" not in value
+    return isinstance(value, str) and "\0" not in value
 
 
 def _read_evidence(source: str | None) -> dict | None:
@@ -186,6 +186,7 @@ def _read_evidence(source: str | None) -> dict | None:
     ):
         raise InvalidInputError("invalid evidence fields", code="invalid_evidence")
 
+    session_id = evidence["session_id"]
     cwd = evidence["cwd"]
     provider = evidence["provider"]
     model = evidence["model"]
@@ -196,7 +197,9 @@ def _read_evidence(source: str | None) -> dict | None:
         type(evidence["schema_version"]) is not int
         or evidence["schema_version"] != 1
         or evidence["host"] not in (HostId.PI, HostId.CODEX)
-        or any(not _valid_evidence_label(evidence[key]) for key in ("entry", "session_id"))
+        or not _valid_evidence_label(evidence["entry"])
+        or not _valid_evidence_label(session_id)
+        or not session_id.strip()
         or not isinstance(cwd, str)
         or not cwd.startswith("/")
         or "\0" in cwd
@@ -228,6 +231,7 @@ def _runtime_readout(
     entry: str,
     host: HostId,
     cwd: str,
+    has_declared: bool,
     expected_provider: str | None,
     expected_model: str | None,
 ) -> tuple[dict[str, object], str | None]:
@@ -254,9 +258,7 @@ def _runtime_readout(
     elif provider is None or model is None:
         status = CapabilityState.UNVERIFIED
         missing = [f"observed_{key}" for key in ("provider", "model") if evidence[key] is None]
-    elif (expected_provider is not None and provider != expected_provider) or (
-        expected_model is not None and model != expected_model
-    ):
+    elif has_declared and (provider, model) != (expected_provider, expected_model):
         status = CapabilityState.FAILED
     else:
         status = CapabilityState.PASSED
@@ -279,40 +281,61 @@ def _runtime_readout(
     }, blocker
 
 
+def _redact_scoped_label(label: str) -> str:
+    from sheba.safeio import redact_secret_label
+
+    _, separator, name = label.partition(":")
+    if separator and (redacted := redact_secret_label(name)) != name:
+        return redacted
+    return redact_secret_label(label)
+
+
 def _declared_report(resolution: EffectiveResolution, config: LoadedConfig) -> dict[str, object]:
     from sheba.policy import effective_visibility
+    from sheba.safeio import redact_secret_label
 
     model, provider, grant = resolution.model, resolution.provider, resolution.grant
     visibility = effective_visibility(resolution, config)
+    provenance = {}
+    for index, (key, field) in enumerate(resolution.provenance.items(), start=1):
+        value: object = field.value
+        if isinstance(value, str):
+            value = redact_secret_label(value)
+        elif isinstance(value, (list, tuple)):
+            value = [redact_secret_label(item) if isinstance(item, str) else item for item in value]
+        label = _redact_scoped_label(key)
+        provenance[key if label == key else f"{label}:{index}"] = {
+            "value": value,
+            "source_layer": field.source_layer.value,
+            "source_label": _redact_scoped_label(field.source_label),
+        }
+
     return {
-        "provider": provider.id if provider is not None else None,
-        "model": model.id if model is not None else None,
+        "provider": redact_secret_label(provider.id) if provider is not None else None,
+        "model": redact_secret_label(model.id) if model is not None else None,
         "visibility": visibility.value if visibility is not None else None,
         "grant": (
             {
                 "clone_id": grant.clone_id,
-                "scopes": list(grant.scopes),
+                "scopes": [_redact_scoped_label(scope) for scope in grant.scopes],
                 "granted_at": grant.granted_at,
             }
             if grant is not None
             else None
         ),
-        "plugins_enabled": [plugin.id for plugin in resolution.plugins_enabled],
-        "plugins_disabled": [plugin.id for plugin in resolution.plugins_disabled],
-        "provenance": {
-            key: {
-                "value": list(field.value) if isinstance(field.value, tuple) else field.value,
-                "source_layer": field.source_layer.value,
-                "source_label": field.source_label,
-            }
-            for key, field in resolution.provenance.items()
-        },
+        "plugins_enabled": [
+            redact_secret_label(plugin.id) for plugin in resolution.plugins_enabled
+        ],
+        "plugins_disabled": [
+            redact_secret_label(plugin.id) for plugin in resolution.plugins_disabled
+        ],
+        "provenance": provenance,
     }
 
 
 def _check(args) -> dict:
     from inspect import Parameter, signature
-    from shlex import join
+    from shlex import join, quote
 
     from sheba.config import load_config
     from sheba.git_identity import resolve_worktree_details
@@ -393,6 +416,7 @@ def _check(args) -> dict:
         entry=entry,
         host=host,
         cwd=cwd,
+        has_declared=declared is not None,
         expected_provider=provider.id if provider is not None else None,
         expected_model=(resolution.remote_model_id or model.id) if model is not None else None,
     )
@@ -410,13 +434,24 @@ def _check(args) -> dict:
     if provider_url_missing:
         blockers.append("missing_provider_url")
     env_var = provider.env_var if provider is not None else None
-    if provider is not None and provider.auth_kind == "api-key":
-        if not env_var:
-            blockers.append("missing_env_var")
-        elif not env.get(env_var):
-            blockers.append(f"missing_env_var:{env_var}")
+    env_present = (
+        env_var is not None
+        and bool(env.get(env_var))
+        and env_var not in resolution.env_vars_to_scrub
+    )
+    if provider is not None and provider.auth_kind == "api-key" and not env_present:
+        blockers.append(f"missing_env_var:{env_var}" if env_var else "missing_env_var")
 
     shim = inspect_shim_status_readonly(env, loaded_config, host=host, profile=selected_profile)
+    shim_name = shim["name"]
+    shim_suffix = shim_name.removeprefix(f"{host.value}-")
+    redacted_suffix = redact_secret_label(shim_suffix)
+    redacted_shim_name = (
+        redacted_suffix if redacted_suffix != shim_suffix else redact_secret_label(shim_name)
+    )
+    if redacted_shim_name != shim_name:
+        shim["name"] = redacted_shim_name
+        shim["path"] = os.path.join(os.path.dirname(shim["path"]), redacted_shim_name)
     if shim["status"] == "conflict":
         blockers.append("shim_conflict")
 
@@ -439,13 +474,18 @@ def _check(args) -> dict:
         action.extend(("--host", args.host))
     if action[1] != "export-bin" and args.cwd is not None:
         action.extend(("--cwd", cwd))
-    next_action = f"Run `{join(action)}` to {description}."
+    command = join(action)
+    if action[1] == "export-bin" and args.cwd is not None:
+        command = f"(cd {quote(cwd)} && {command})"
+    next_action = f"Run `{command}` to {description}."
 
     return {
         "schema_version": 1,
         "host": host,
-        "profile": selected_profile.name if selected_profile is not None else None,
-        "entry": redact_secret_label(entry),
+        "profile": redact_secret_label(selected_profile.name)
+        if selected_profile is not None
+        else None,
+        "entry": redacted_shim_name if entry == shim_name else redact_secret_label(entry),
         "effective_cwd": cwd,
         "declared": declared,
         "on_disk": {
@@ -463,7 +503,7 @@ def _check(args) -> dict:
                 "version": observation.host_binary_version,
             },
             "provider_url_missing": provider_url_missing,
-            "env_vars": [{"name": env_var, "present": bool(env.get(env_var))}] if env_var else [],
+            "env_vars": [{"name": env_var, "present": env_present}] if env_var else [],
             "native_oauth": "unverified",
             "native_trust": {
                 "verdict": observation.native_trust_verdict,

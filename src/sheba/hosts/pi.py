@@ -11,6 +11,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
+from dataclasses import replace
 from fnmatch import fnmatchcase
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
@@ -27,15 +28,16 @@ from sheba.hosts.base import (
     ParsedHostArgs,
     validate_host_adapter_capability,
 )
+from sheba.policy import authorize_native_defaults
 from sheba.safeio import (
     _directory_fd,
     is_protected_segment,
     reject_protected_path,
-    resolve_configured_binary,
     safe_read_bytes,
     safe_read_text,
     sha256_bytes,
 )
+from sheba.shim_state import read_pi_package_version, resolve_trusted_host_binary
 from sheba.types import (
     VALID_PI_THINKING_LEVELS,
     CapabilityState,
@@ -44,9 +46,11 @@ from sheba.types import (
     HostAdapterCapability,
     HostId,
     HostInstance,
+    HostUnavailableError,
     InvalidInputError,
     JsonValueType,
     LoadedConfig,
+    MachineConfig,
     MissingBindingError,
     PathError,
     PiModelNativeCompat,
@@ -115,8 +119,6 @@ _MANAGED_FIELDS = (
     ManagedFieldSpec("/defaultProvider", JsonValueType.STRING),
     ManagedFieldSpec("/defaultModel", JsonValueType.STRING),
 )
-_PI_PACKAGES = ("@earendil-works/pi-coding-agent", "@mariozechner/pi-coding-agent")
-_VERSION_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?")
 _STANDALONE_KIND = "standalone_verified"
 _LAUNCH_VALUE_OPTIONS = {
     "--cwd": "--cwd",
@@ -389,6 +391,24 @@ def _endpoint_origin(value: object) -> str:
     return normalize_origin(value)
 
 
+def _saved_model_endpoint_urls(
+    provider_id: str, route: dict[str, object], models: list[dict[str, object]], model_id: str
+) -> list[object]:
+    # Pi looks up saved defaults by exact model ID, including case.
+    if exact := next((model for model in models if model["id"] == model_id), None):
+        return [exact["baseUrl"]]
+    base_url = route.get("baseUrl")
+    if not models:
+        return [base_url]
+    default_id = _DEFAULT_MODEL_PER_PROVIDER.get(provider_id)
+    fallback = next((model for model in models if model["id"] == default_id), models[0])
+    urls = [fallback["baseUrl"]]
+    if _has_builtin_catalog(provider_id, route):
+        # An unlisted bundled model can also match and inherit route.baseUrl.
+        urls.append(base_url)
+    return urls
+
+
 def _model_endpoint_urls(
     provider_id: str,
     route: dict[str, object],
@@ -397,7 +417,7 @@ def _model_endpoint_urls(
     *,
     compare_registries: bool = False,
 ) -> list[tuple[str | None, object]]:
-    """Resolve endpoint candidates, retaining model IDs when fuzzy ordering is ambiguous."""
+    """Resolve endpoint candidates for Pi's model selection."""
     base_url = route.get("baseUrl")
     listed_ids = {str(model["id"]) for model in composed}
     override_names = (
@@ -442,15 +462,15 @@ def _model_endpoint_urls(
             # on the full pattern takes precedence over stripping a thinking suffix.
             return [(None, base_url)]
 
-    fallback = next((model for model in composed if model["id"] == default_id), composed[0])
-    urls = [(str(fallback["id"]), fallback["baseUrl"])]
-    if radius or default_id is not None:
-        # Unlisted built-in catalog models match before fallback and inherit route.baseUrl.
-        urls.append((None, base_url))
-    return urls
+    return [
+        (None, url)
+        for url in _saved_model_endpoint_urls(provider_id, route, composed, selected_model)
+    ]
 
 
-def _check_pi_endpoint_lock(cwd: str, agent_dir: str, resolution: EffectiveResolution) -> None:
+def _check_pi_endpoint_lock(
+    cwd: str, agent_dir: str, resolution: EffectiveResolution, *, inherited_model: bool = False
+) -> None:
     provider = resolution.provider
     if provider is None or not provider.allowed_origins:
         return
@@ -468,9 +488,19 @@ def _check_pi_endpoint_lock(cwd: str, agent_dir: str, resolution: EffectiveResol
                 continue
             route = providers[provider.id]
             models = _compose_route_models(provider.id, route, _route_models(route))
-            urls = _model_endpoint_urls(provider.id, route, models, selected_model)
+            if inherited_model and selected_model is not None:
+                urls = _saved_model_endpoint_urls(provider.id, route, models, selected_model)
+                if resolution.model is None:
+                    urls.extend(
+                        url for _, url in _model_endpoint_urls(provider.id, route, models, None)
+                    )
+            else:
+                urls = [
+                    url
+                    for _, url in _model_endpoint_urls(provider.id, route, models, selected_model)
+                ]
             if not urls or any(
-                _endpoint_origin(url) not in provider.allowed_origins for _, url in urls
+                _endpoint_origin(url) not in provider.allowed_origins for url in urls
             ):
                 break
             if path == "models.json":
@@ -489,9 +519,7 @@ def _normalize_endpoint(value: object) -> str:
     return _endpoint_origin(value) + urlsplit(str(value)).path.rstrip("/")
 
 
-type _RegistrySignature = (
-    tuple[frozenset[tuple[str | None, str]], str] | tuple[str, str, frozenset[tuple[str, str]]]
-)
+type _RegistrySignature = tuple[frozenset[tuple[str | None, str]], tuple[str, ...]] | frozenset[str]
 
 
 def _registry_endpoints(
@@ -504,27 +532,25 @@ def _registry_endpoints(
             raise ValueError("expected a Pi endpoint URL")
         base_url = _normalize_endpoint(route.get("baseUrl"))
         models = _compose_route_models(provider_id, route, raw_models)
-        model_urls = {str(model["id"]): _normalize_endpoint(model["baseUrl"]) for model in models}
-        first_url = next(iter(model_urls.values()), base_url)
-
+        outcomes = {_normalize_endpoint(model["baseUrl"]) for model in models}
         if provider_id == selected_provider and selected_model is not None:
-            urls = _model_endpoint_urls(
+            cli_urls = _model_endpoint_urls(
                 provider_id, route, models, selected_model, compare_registries=True
             )
-            candidates = {(model_id, _normalize_endpoint(url)) for model_id, url in urls}
-            unique_urls = {url for _, url in candidates}
-            if len(unique_urls) == 1:
-                # Model-name and locale differences cannot change a shared endpoint.
-                candidates = {(None, unique_urls.pop())}
-            # Pi's saved default requires an exact model ID. A pattern that works on
-            # the CLI can therefore fall back to a different endpoint in settings.json.
-            fallback = model_urls.get(_DEFAULT_MODEL_PER_PROVIDER.get(provider_id, ""), first_url)
+            candidates = {(model_id, _normalize_endpoint(url)) for model_id, url in cli_urls}
+            if len({url for _, url in candidates}) == 1:
+                # Candidate identities only matter if fuzzy ordering can change the endpoint.
+                candidates = {(None, url) for _, url in candidates}
+            saved_urls = _saved_model_endpoint_urls(provider_id, route, models, selected_model)
             endpoints[provider_id] = (
                 frozenset(candidates),
-                model_urls.get(selected_model, fallback),
+                tuple(dict.fromkeys(_normalize_endpoint(url) for url in saved_urls)),
             )
         else:
-            endpoints[provider_id] = (base_url, first_url, frozenset(model_urls.items()))
+            # Bundled models can use the route's endpoint even when every listed model overrides it.
+            if "baseUrl" in route or not outcomes or _has_builtin_catalog(provider_id, route):
+                outcomes.add(base_url)
+            endpoints[provider_id] = frozenset(outcomes)
     return endpoints
 
 
@@ -576,35 +602,17 @@ def _sanitize_native_label(value: object) -> str | None:
     return value
 
 
-def _observe_binary(binary: str | None, path: str) -> tuple[str, str | None]:
-    executable = resolve_configured_binary(binary, "pi", path)
-    if executable is None:
-        return "missing", None
-    resolved = Path(os.path.realpath(executable))
-    if resolved.suffix != ".js" or not resolved.is_file():
-        return "unverified", None
-
-    # npm links Pi to a JavaScript entry point such as dist/bundle/cli.js.
-    for directory in resolved.parents[:3]:
-        try:
-            package, _ = _read_json_object(directory, "package.json")
-        except FileNotFoundError:
-            continue
-        except (PathError, ValueError, RecursionError):
-            break
-        version = package.get("version")
-        bin_map = package.get("bin")
-        entry = resolved.relative_to(directory).as_posix()
-        if (
-            package.get("name") in _PI_PACKAGES
-            and isinstance(bin_map, dict)
-            and bin_map.get("pi") in (entry, f"./{entry}")
-            and isinstance(version, str)
-            and _VERSION_RE.fullmatch(version)
-        ):
-            return "available", version
-        break
-    return "unverified", None
+def _observe_binary(
+    cwd: str, env: dict[str, str], machine: MachineConfig | None
+) -> tuple[str, str | None, tuple[str, ...]]:
+    try:
+        executable = resolve_trusted_host_binary(HostId.PI, "pi", cwd, env, machine)
+    except HostUnavailableError:
+        return "missing", None, ()
+    except (InvalidInputError, ConflictOrDeniedError) as exc:
+        return "unverified", None, (exc.code,)
+    version = read_pi_package_version(executable)
+    return ("available" if version is not None else "unverified"), version, ()
 
 
 def _observe_trust(
@@ -1217,8 +1225,7 @@ def _project_extensions(
         flag in _NO_EXTENSIONS for flag, _, _ in groups
     )
     agent_extensions = Path(agent_dir) / "extensions"
-    project_root = _worktree_root(cwd)
-    project_settings_dir = os.path.join(project_root, _PROJECT_DIR)
+    project_settings_dir = os.path.join(cwd, _PROJECT_DIR)
     project_extensions = Path(project_settings_dir) / "extensions"
     authorized_roots = [agent_extensions]
     sources: dict[Path, tuple[Path, bool]] = {}
@@ -1236,17 +1243,14 @@ def _project_extensions(
         # Passing a project path as -e bypasses Pi's trust check. Only replay approved paths.
         project_trusted = trust_override is True or (
             trust_override is None
-            and all(
-                _observe_trust(root, agent_dir, use_configured_default=True)[0] == "trusted"
-                for root in {cwd, project_root}
-            )
+            and _observe_trust(cwd, agent_dir, use_configured_default=True)[0] == "trusted"
         )
         agent_entries = _extension_entries(agent_extensions)
         project_entries = _extension_entries(project_extensions, read_manifest=project_trusted)
         scopes = [(agent_dir, agent_dir, agent_entries)]
         if project_trusted:
             authorized_roots.append(project_extensions)
-            scopes.insert(0, (project_settings_dir, project_root, project_entries))
+            scopes.insert(0, (project_settings_dir, cwd, project_entries))
         sources = _settings_extension_sources(scopes, home)
         auto_entries = agent_entries | project_entries
         available = sources.copy()
@@ -1372,7 +1376,10 @@ def _project_extensions(
                         if _is_verified_extension(path):
                             matches[path] = [path]
             if len(matches) > 1:
-                raise ConflictOrDeniedError("Pi extension identifier matches multiple entries")
+                raise MissingBindingError(
+                    "Pi extension identifier matches multiple entries",
+                    code="ambiguous_plugin_binding",
+                )
             paths = next(iter(matches.values()), [])
         else:
             path = _local_extension_path(ref, cwd, home)
@@ -1490,10 +1497,13 @@ class PiAdapter(HostAdapter):
         else:
             agent_dir = env.get("PI_CODING_AGENT_DIR") or os.path.join(home, ".pi", "agent")
         agent_dir = _local_path(agent_dir, cwd, home)
-        binary = host.binary if host is not None else None
+        binary_status, version, binary_blockers = _observe_binary(cwd, env, machine)
         if authorized_instance is None and _uses_private_instance_root(instances, agent_dir):
-            binary_status, version = _observe_binary(binary, env.get("PATH", ""))
-            return NativeObservation(host_binary_status=binary_status, host_binary_version=version)
+            return NativeObservation(
+                host_binary_status=binary_status,
+                host_binary_version=version,
+                blockers=binary_blockers,
+            )
         instance_dirs = [agent_dir]
         instance_dirs.extend(
             instance.root_dir
@@ -1536,7 +1546,6 @@ class PiAdapter(HostAdapter):
                     for field in _MANAGED_FIELDS
                     if field.pointer[1:] in data
                 }
-        binary_status, version = _observe_binary(binary, env.get("PATH", ""))
         trust_verdict, trust_source = _observe_trust(cwd, agent_dir)
         return NativeObservation(
             provider=_sanitize_native_label(settings.get("defaultProvider")),
@@ -1556,7 +1565,7 @@ class PiAdapter(HostAdapter):
             observed_target_relpath=_PROJECT_SETTINGS if target_info is not None else None,
             observed_target_dev=target_info.st_dev if target_info is not None else None,
             observed_target_ino=target_info.st_ino if target_info is not None else None,
-            blockers=tuple(dict.fromkeys(blockers)),
+            blockers=tuple(dict.fromkeys((*blockers, *binary_blockers))),
         )
 
     def parse_args(self, host_args: list[str], default_cwd: str) -> ParsedHostArgs:
@@ -1631,13 +1640,64 @@ class PiAdapter(HostAdapter):
                     "ambient native root belongs to an unauthorized private instance",
                     code="private_instance_denied",
                 )
-        _check_pi_endpoint_lock(cwd, effective_agent_dir, resolution)
         route = resolution.provider
+        model = resolution.model
+        model_id = _selected_model_id(resolution)
+        effective_provider = route
+        endpoint_resolution = resolution
+        if loaded_config is not None and (route is None or model is None):
+            settings: dict[str, object] = {}
+            for root, path in ((effective_agent_dir, "settings.json"), (cwd, _PROJECT_SETTINGS)):
+                try:
+                    data, _ = _read_json_object(root, path)
+                except FileNotFoundError:
+                    continue
+                except (PathError, ValueError, RecursionError):
+                    raise ConflictOrDeniedError(
+                        "native Pi defaults could not be verified", code="native_default_denied"
+                    ) from None
+                settings.update(data)
+            default_provider = settings.get("defaultProvider")
+            default_model = settings.get("defaultModel")
+            native_provider = (
+                default_provider if isinstance(default_provider, str) and default_provider else None
+            )
+            native_model = (
+                default_model if isinstance(default_model, str) and default_model else None
+            )
+            # Pi 0.85.1 ignores --provider when --model is omitted and falls back to saved defaults.
+            native_resolution = replace(resolution, provider=None) if model is None else resolution
+            matched_provider, matched_model = authorize_native_defaults(
+                loaded_config,
+                native_resolution,
+                native_provider=native_provider,
+                native_model=native_model,
+            )
+            effective_provider = (
+                (matched_provider if model is None else None) or route or matched_provider
+            )
+            if (
+                route is not None
+                and matched_provider is not None
+                and matched_provider is not route
+                and route.allowed_origins
+            ):
+                _check_pi_endpoint_lock(
+                    cwd, effective_agent_dir, resolution, inherited_model=model_id is None
+                )
+            if effective_provider is not None and effective_provider.allowed_origins:
+                endpoint_resolution = replace(
+                    resolution,
+                    provider=effective_provider,
+                    model=model or matched_model,
+                    remote_model_id=model_id or native_model,
+                )
+        _check_pi_endpoint_lock(
+            cwd, effective_agent_dir, endpoint_resolution, inherited_model=model_id is None
+        )
 
         argv = [real_binary]
-        model = resolution.model
         provider = route.id if route is not None else None
-        model_id = _selected_model_id(resolution)
         if loaded_config is None and model_id is None and provider is None:
             provider, model_id = parsed_args.cli_provider, parsed_args.cli_model
         if provider is not None:
@@ -1662,7 +1722,12 @@ class PiAdapter(HostAdapter):
                 argv.extend(raw)
         else:
             argv.extend(passthrough)
-        return LaunchProjection(argv=tuple(argv), env_updates=env_updates, effective_cwd=cwd)
+        return LaunchProjection(
+            argv=tuple(argv),
+            env_updates=env_updates,
+            effective_cwd=cwd,
+            effective_provider=effective_provider,
+        )
 
     def check_multi_instance_models(
         self, cwd: str, env: dict[str, str], loaded_config: LoadedConfig | None
@@ -1747,18 +1812,17 @@ class PiAdapter(HostAdapter):
             return False
         try:
             machine, _ = load_machine_config(env)
-            host = machine.hosts.get(self.host_id) if machine is not None else None
-            binary = host.binary if host is not None else None
-            if _observe_binary(binary, env.get("PATH", "")) == ("available", _PINNED_VERSION):
-                try:
-                    with _directory_fd(cwd, (_PROJECT_DIR,)) as parent_fd:
-                        lock = os.stat(_SETTINGS_LOCK, dir_fd=parent_fd, follow_symlinks=False)
-                        return reclaim_stale and _is_stale_owned_lock(lock)
-                except FileNotFoundError:
-                    return True
+            executable = resolve_trusted_host_binary(HostId.PI, "pi", cwd, env, machine)
+            if read_pi_package_version(executable) != _PINNED_VERSION:
+                return False
+            try:
+                with _directory_fd(cwd, (_PROJECT_DIR,)) as parent_fd:
+                    lock = os.stat(_SETTINGS_LOCK, dir_fd=parent_fd, follow_symlinks=False)
+                    return reclaim_stale and _is_stale_owned_lock(lock)
+            except FileNotFoundError:
+                return True
         except (OSError, ValueError, ShebaError):
-            pass
-        return False
+            return False
 
     @contextmanager
     def acquire_write_window(
