@@ -302,6 +302,9 @@ def test_codex_project_trust_is_observed_separately_from_managed_policy(
                 ('enforce_residency = "eu"', "unverified"),
                 ("enforce_residency = true", "unverified"),
                 ("allowed_login_methods = []", "enforced"),
+                ("[features]\nshell_tool = false\n", "enforced"),
+                ('[features]\nshell_tool = "no"\n', "unverified"),
+                ('sandbox_mode = "read-only"\n', "none"),
             ),
             id="requirements",
         ),
@@ -452,6 +455,76 @@ def _evidence(cwd: Path) -> dict[str, Any]:
 
 def _check_evidence(henv: HermeticEnv, repo: Path, payload: str) -> CompletedProcess[str]:
     return _diagnose(henv, repo, "check", *_PI_ARGS, "--evidence", "-", stdin_text=payload)
+
+
+@pytest.mark.parametrize("next_command", ["init", "export-bin", "check"])
+@pytest.mark.parametrize("with_evidence", [False, True], ids=["no-evidence", "matching-evidence"])
+def test_check_redacts_credential_shaped_paths(
+    hermetic_env: HermeticEnv, repo: Path, next_command: str, with_evidence: bool
+) -> None:
+    henv = hermetic_env
+    parent = henv.root / "-".join(("repo", "sk", "live", "syntheticpath00001"))
+    parent.mkdir()
+    sensitive_repo = repo.rename(parent / "_".join(("pk", "test", "syntheticpath00002")))
+    display_cwd = henv.root.resolve() / "<redacted>" / "<redacted>"
+    henv.env.update(
+        PI_CODING_AGENT_DIR=str(sensitive_repo / "pi-agent"),
+        XDG_DATA_HOME=str(sensitive_repo / "data"),
+    )
+    _write_private_text(sensitive_repo / "pi-agent" / "settings.json", "{}")
+    evidence = _evidence(sensitive_repo.resolve())
+    if next_command != "init":
+        henv.write_global_config(
+            _CONFIG_V1
+            + f"""
+[defaults]
+model = "fixture-fast"
+
+[providers.readout-provider]
+protocol = "openai-compatible"
+auth_kind = "none"
+base_url = "https://fixture.example.invalid/v1"
+visibility = "public"
+
+[models.fixture-fast]
+provider = "{evidence["provider"]}"
+remote_id = "{evidence["model"]}"
+visibility = "public"
+"""
+        )
+    if next_command == "check":
+        (henv.root / "bin" / "sheba").symlink_to(Path(sys.executable).with_name("sheba"))
+        _assert_exit(run_sheba_subprocess(["export-bin"], henv.env, cwd=sensitive_repo), 0)
+
+    args = ["check", *_PI_ARGS, "--cwd", str(sensitive_repo)]
+    if with_evidence:
+        args.extend(("--evidence", "-"))
+    payload = json.dumps(evidence) if with_evidence else None
+    before = _snapshot(henv.root)
+    structured = run_sheba_subprocess([*args, "--json"], henv.env, henv.root, stdin_text=payload)
+    plain = run_sheba_subprocess(args, henv.env, henv.root, stdin_text=payload)
+    for result in (structured, plain):
+        _assert_no_echo(result, parent.name, sensitive_repo.name)
+        _assert_exit(result, 0)
+    assert _snapshot(henv.root) == before
+
+    report = _report(structured)
+    runtime = report["runtime_observed"]
+    status = "passed" if with_evidence else "unverified"
+    assert report["effective_cwd"] == str(display_cwd)
+    assert runtime["cwd"] == (str(display_cwd) if with_evidence else None)
+    assert runtime["status"] == status
+    assert runtime["evidence_received"] is with_evidence
+    assert report["on_disk"]["affected_instances"] == [str(display_cwd / "pi-agent")]
+    assert report["shim"]["path"] == str(display_cwd / "data" / "sheba" / "bin" / "sheba-pi")
+    assert report["shim"]["status"] == ("current" if next_command == "check" else "missing")
+    expected_command = ["sheba", next_command]
+    if next_command == "check":
+        expected_command.extend(("--json", "--host", "pi"))
+    assert _next_action_argv(report) == expected_command
+    assert str(display_cwd) in plain.stdout
+    assert f"Runtime observed {status}" in plain.stdout
+    assert report["next_action"] in plain.stdout.splitlines()
 
 
 def test_complete_evidence_is_compared_with_unset_selection_after_init(
@@ -1617,6 +1690,76 @@ hosts = ["{host}"]
     assert runtime["provider"] is None and runtime["model"] is None
 
 
+@pytest.mark.parametrize("host", ["pi", "codex"])
+@pytest.mark.parametrize("scrubbed", [False, True], ids=["absent-env", "post-scrub-env"])
+def test_diagnostics_report_additional_provider_readiness_with_explicit_model(
+    hermetic_env: HermeticEnv,
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    host: str,
+    scrubbed: bool,
+) -> None:
+    from sheba.cli import main
+    from sheba.hosts import codex
+
+    henv = hermetic_env
+    henv.env["PUB_A_KEY"] = "synthetic-public-a"
+    origin = "https://fixture.example.invalid/v1"
+    config = _CONFIG_V1 + '\n[defaults]\nmodel = "public-a"\n'
+    for suffix in ("a", "b"):
+        config += f"""
+[providers.pub_{suffix}]
+protocol = "openai-compatible"
+auth_kind = "api-key"
+env_var = "PUB_{suffix.upper()}_KEY"
+base_url = "{origin}"
+visibility = "public"
+hosts = ["{host}"]
+"""
+    config += '\n[models.public-a]\nprovider = "pub_a"\nremote_id = "a"\nvisibility = "public"\n'
+    if scrubbed:
+        henv.env["PUB_B_KEY"] = "synthetic-public-b"
+        config += '\n[mcp_env.shadow]\nenv_var = "PUB_B_KEY"\nvisibility = "granted-projects"\n'
+    henv.write_host_toml(config)
+
+    system_policy_dir = henv.root / "system-codex"
+    monkeypatch.setattr(codex, "_SYSTEM_POLICY_DIR", str(system_policy_dir))
+    if host == "pi":
+        _write_private_text(
+            henv.pi_agent_dir / "models.json",
+            json.dumps({"providers": {"pub_b": {"baseUrl": origin, "models": [{"id": "b"}]}}}),
+        )
+        _write_private_text(henv.pi_agent_dir / "settings.json", '{"enabledModels":["pub_b/b"]}')
+    else:
+        _write_private_text(
+            system_policy_dir / "requirements.toml", 'model_provider = "pub_b"\nmodel = "b"\n'
+        )
+    make_fake_host_binary(henv.root / "bin", host)
+
+    monkeypatch.chdir(repo)
+    before = _snapshot(henv.root)
+    with patch.dict(os.environ, henv.env, clear=True), patch("sheba.shims._exec_host") as handoff:
+        for command in ("check", "doctor"):
+            assert main([command, "--host", host, "--json"]) == 0
+            report = json.loads(capsys.readouterr().out)
+            assert report["declared"]["provider"] == "pub_a"
+            assert report["declared"]["model"] == "public-a"
+            assert {item["name"]: item["present"] for item in report["readiness"]["env_vars"]} == {
+                "PUB_A_KEY": True,
+                "PUB_B_KEY": False,
+            }
+            assert "missing_env_var:PUB_B_KEY" in report["blockers"]
+            assert "missing_env_var:PUB_A_KEY" not in report["blockers"]
+            assert _snapshot(henv.root) == before
+
+        assert main(["_launch", "--host", host, "--"]) == 3
+        assert "required provider environment variable is missing after sanitization" in (
+            capsys.readouterr().err
+        )
+        handoff.assert_not_called()
+
+
 @pytest.mark.parametrize(
     "binding",
     [
@@ -2285,44 +2428,78 @@ def test_grant_scope_denial_hint_keeps_existing_and_missing_scopes(
     _declared(_check_config(henv, repo, *_CORP_SELECTION), "corp", "corp-fast")
 
 
+@pytest.mark.parametrize("command", ["check", "doctor"])
 def test_grant_redacts_credential_shaped_scopes(
-    hermetic_env: HermeticEnv, repo: Path, public_catalog: None
+    hermetic_env: HermeticEnv, repo: Path, public_catalog: None, command: str
 ) -> None:
     henv = hermetic_env
     model = "_".join(("pk", "test", "syntheticmodel001"))
     mcp = "_".join(("rk", "test", "syntheticscope002"))
-    henv.write_host_toml(
+    catalog = (
         _CONFIG_V1
         + _CORP_PROVIDER
+        + _CORP_MODEL
         + f'\n[models.{model}]\nremote_id = "fixture-model"\nprovider = "corp"\n'
         + f'\n[mcp_env.{mcp}]\nenv_var = "FIXTURE_MCP_TOKEN"\n'
     )
-    selection = ("--host", "pi", "--model", model)
-
-    ungranted = _check_config(henv, repo, *selection)
-    _assert_no_echo(ungranted, model, mcp)
-    _assert_exit(ungranted, 4)
-    assert json.loads(ungranted.stderr)["error"]["code"] == "grant_required:model:<redacted>"
-
+    host_toml = henv.write_host_toml(catalog)
+    state_lock = henv.sheba_state_dir / "state.lock"
     scope = f"mcp_env:{mcp}"
-    granted = _grant(henv, repo, scope)
-    _assert_no_echo(granted, model, mcp)
-    assert _report(granted)["scopes"] == ["mcp_env:<redacted>"]
-    plain_grant = run_sheba_subprocess(["grant", "--scope", scope], henv.env, cwd=repo)
-    _assert_no_echo(plain_grant, model, mcp)
-    _assert_exit(plain_grant, 0)
+    before = _snapshot(henv.root)
+    assert state_lock not in before and _clone_id_file(repo) not in before
+    for flags in (["--json"], []):
+        result = run_sheba_subprocess(["grant", "--scope", scope, *flags], henv.env, cwd=repo)
+        _assert_no_echo(result, model, mcp)
+        _assert_exit(result, 2)
+        if flags:
+            assert json.loads(result.stderr)["error"]["code"] == "invalid_scope"
+        assert _snapshot(henv.root) == before
 
-    denied = _check_config(henv, repo, *selection)
-    _assert_no_echo(denied, model, mcp)
-    _assert_exit(denied, 4)
+    def diagnose(expected: int) -> tuple[CompletedProcess[str], CompletedProcess[str]]:
+        args = [command, "--host", "pi", "--model", model]
+        snapshot = _snapshot(henv.root)
+        structured = run_sheba_subprocess([*args, "--json"], henv.env, cwd=repo)
+        plain = run_sheba_subprocess(args, henv.env, cwd=repo)
+        for result in (structured, plain):
+            _assert_no_echo(result, model, mcp)
+            _assert_exit(result, expected)
+        assert _snapshot(henv.root) == snapshot
+        return structured, plain
+
+    ungranted, plain_ungranted = diagnose(4)
+    assert json.loads(ungranted.stderr)["error"]["code"] == "grant_required:model:<redacted>"
+    assert "the selected private item requires a clone grant" in plain_ungranted.stderr
+
+    # Seed a legacy clone binding and grant directly from disk fixtures.
+    clone_id = _ORPHAN_CLONE_ID
+    _write_private_text(_clone_id_file(repo), clone_id + "\n")
+    binding = "".join(
+        f"{key} = {json.dumps(value)}\n" for key, value in _clone_binding(repo).items()
+    )
+    legacy = (
+        catalog
+        + f'\n[clone_identities."{clone_id}"]\n{binding}'
+        + f'\n[grants."{clone_id}"]\n{binding}granted_at = "2000-01-01T00:00:00Z"\n'
+    )
+    _write_private_text(host_toml, legacy + f"scopes = {json.dumps([scope])}\n")
+    denied, plain_denied = diagnose(4)
     error = json.loads(denied.stderr)["error"]
     assert error["code"] == "grant_scope_missing:model:<redacted>"
     hint = "`sheba grant --scope mcp_env:<redacted> model:<redacted> provider:corp`"
     assert hint in error["message"]
-    plain_denied = run_sheba_subprocess(["check", *selection], henv.env, cwd=repo)
-    _assert_no_echo(plain_denied, model, mcp)
-    _assert_exit(plain_denied, 4)
     assert hint in plain_denied.stderr
+
+    legacy_scopes = ["provider:corp", f"model:{model}", scope]
+    _write_private_text(host_toml, legacy + f"scopes = {json.dumps(legacy_scopes)}\n")
+    admitted, plain_admitted = diagnose(0)
+    declared = _declared(admitted, "corp", "<redacted>")
+    assert declared["grant"]["scopes"] == ["provider:corp", "<redacted>", "<redacted>"]
+    assert "Declared provider 'corp', model '<redacted>'" in plain_admitted.stdout.splitlines()
+
+    replacement = _grant(henv, repo, *_CORP_SCOPES)
+    _assert_no_echo(replacement, model, mcp)
+    assert _granted_clone(replacement, repo, status="updated", scopes=_CORP_SCOPES) == clone_id
+    assert _load_host_toml(host_toml)["grants"][clone_id]["scopes"] == list(_CORP_SCOPES)
 
 
 def test_us2_initial_grant_retry_reuses_existing_unbound_clone_id(

@@ -840,6 +840,52 @@ def test_launch_keeps_canaries_closed_through_handoff(
     assert result.stdout == f"{host} handoff\n"
 
 
+@pytest.mark.parametrize("public", [True, False], ids=["allowed", "denied"])
+def test_pi_fallback_preflight_keeps_auth_json_closed(
+    audit_cli: AuditCLI,
+    boundary_env: HermeticEnv,
+    canaries: CanaryFiles,
+    repo: Path,
+    public: bool,
+) -> None:
+    henv = boundary_env
+    visibility = "public" if public else "granted-projects"
+    henv.write_host_toml(
+        _CONFIG_V1
+        + f"""
+[providers.openai]
+protocol = "openai-compatible"
+auth_kind = "none"
+visibility = "{visibility}"
+"""
+    )
+    agent_dir = Path(henv.env["PI_CODING_AGENT_DIR"])
+    assert canaries.pi_auth == agent_dir / "auth.json"
+    assert canaries.pi_auth.is_file()
+    (agent_dir / "settings.json").write_text("{}", encoding="utf-8")
+    registry = agent_dir / "models.json"
+    registry.write_text('{"providers": {}}', encoding="utf-8")
+    capture = henv.root / "pi-launch.json"
+    binary = make_fake_host_binary(
+        henv.root / "tools", "pi", capture, version_text="pi 0.85.1", extra_stdout="pi handoff\n"
+    )
+
+    result = _launch_boundary_host(audit_cli, henv, repo, "pi")
+
+    assert any(event.resolved_path == str(registry) for event in result.audit_events)
+    if public:
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == "pi handoff\n"
+        assert json.loads(capture.read_bytes())["argv"] == [str(binary)]
+    else:
+        assert result.returncode == 4, result.stderr
+        assert "native default provider requires authorization" in result.stderr
+        _assert_host_not_executed(result, henv, "pi")
+    if not result.strace_available:
+        pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
+    assert str(registry) in result.strace_opens
+
+
 @pytest.mark.parametrize("flag", ["--session", "--resume", "--fork"])
 def test_pi_session_switching_keeps_session_files_closed(
     audit_cli: AuditCLI,

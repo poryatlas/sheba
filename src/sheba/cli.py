@@ -235,7 +235,7 @@ def _runtime_readout(
     expected_provider: str | None,
     expected_model: str | None,
 ) -> tuple[dict[str, object], str | None]:
-    from sheba.safeio import redact_secret_label
+    from sheba.safeio import redact_secret_label, redact_secret_path
 
     blocker = None
     if evidence is not None and (evidence["entry"], evidence["host"], evidence["cwd"]) != (
@@ -264,11 +264,12 @@ def _runtime_readout(
         status = CapabilityState.PASSED
 
     session_id = readout.get("session_id")
+    observed_cwd = readout.get("cwd")
     return {
         "status": status,
         "evidence_received": evidence is not None,
         "session_id": redact_secret_label(session_id) if session_id is not None else None,
-        "cwd": readout.get("cwd"),
+        "cwd": redact_secret_path(observed_cwd) if observed_cwd is not None else None,
         "provider": redact_secret_label(provider) if provider is not None else None,
         "model": redact_secret_label(model) if model is not None else None,
         "evidence_source": "stdin" if evidence is not None else None,
@@ -283,16 +284,20 @@ def _runtime_readout(
 
 def _redact_scoped_label(label: str) -> str:
     from sheba.safeio import redact_secret_label
+    from sheba.shim_state import redact_shim_name
 
-    _, separator, name = label.partition(":")
-    if separator and (redacted := redact_secret_label(name)) != name:
-        return redacted
+    kind, separator, name = label.partition(":")
+    if separator:
+        redacted = redact_shim_name(name) if kind == "profile" else redact_secret_label(name)
+        if redacted != name:
+            return redacted
     return redact_secret_label(label)
 
 
 def _declared_report(resolution: EffectiveResolution, config: LoadedConfig) -> dict[str, object]:
     from sheba.policy import effective_visibility
     from sheba.safeio import redact_secret_label
+    from sheba.shim_state import redact_shim_name
 
     model, provider, grant = resolution.model, resolution.provider, resolution.grant
     visibility = effective_visibility(resolution, config)
@@ -300,7 +305,7 @@ def _declared_report(resolution: EffectiveResolution, config: LoadedConfig) -> d
     for index, (key, field) in enumerate(resolution.provenance.items(), start=1):
         value: object = field.value
         if isinstance(value, str):
-            value = redact_secret_label(value)
+            value = redact_shim_name(value) if key == "profile" else redact_secret_label(value)
         elif isinstance(value, (list, tuple)):
             value = [redact_secret_label(item) if isinstance(item, str) else item for item in value]
         label = _redact_scoped_label(key)
@@ -341,8 +346,8 @@ def _check(args) -> dict:
     from sheba.git_identity import resolve_worktree_details
     from sheba.hosts import get_adapter
     from sheba.policy import resolve_effective
-    from sheba.safeio import redact_secret_label, resolve_state_dir
-    from sheba.shim_state import inspect_shim_status_readonly
+    from sheba.safeio import redact_secret_path, resolve_state_dir
+    from sheba.shim_state import inspect_shim_status_readonly, redact_shim_name
     from sheba.state import BaselineEvaluation, evaluate_baseline_readonly, load_ledger_readonly
 
     cwd = _resolve_cwd(args.cwd)
@@ -430,9 +435,7 @@ def _check(args) -> dict:
     effective_providers = {}
     if provider is not None:
         effective_providers[provider.id] = provider
-    elif (
-        effective_fn := getattr(adapter, "effective_native_providers_readonly", None)
-    ) is not None:
+    if (effective_fn := getattr(adapter, "effective_native_providers_readonly", None)) is not None:
         for route in effective_fn(cwd, env, loaded_config, resolution):
             effective_providers.setdefault(route.id, route)
     provider_url_missing = any(
@@ -452,15 +455,7 @@ def _check(args) -> dict:
             blockers.append(f"missing_env_var:{env_var}" if env_var else "missing_env_var")
 
     shim = inspect_shim_status_readonly(env, loaded_config, host=host, profile=selected_profile)
-    shim_name = shim["name"]
-    shim_suffix = shim_name.removeprefix(f"{host.value}-")
-    redacted_suffix = redact_secret_label(shim_suffix)
-    redacted_shim_name = (
-        redacted_suffix if redacted_suffix != shim_suffix else redact_secret_label(shim_name)
-    )
-    if redacted_shim_name != shim_name:
-        shim["name"] = redacted_shim_name
-        shim["path"] = os.path.join(os.path.dirname(shim["path"]), redacted_shim_name)
+    shim["path"] = redact_secret_path(shim["path"])
     if shim["status"] == "conflict":
         blockers.append("shim_conflict")
 
@@ -481,30 +476,38 @@ def _check(args) -> dict:
         description = "re-verify host configuration state"
     if action[1] in ("check", "recover") and args.host is not None:
         action.extend(("--host", args.host))
-    if action[1] != "export-bin" and args.cwd is not None:
-        action.extend(("--cwd", cwd))
-    command = join(action)
-    if action[1] == "export-bin" and args.cwd is not None:
-        command = f"(cd {quote(cwd)} && {command})"
-    next_action = f"Run `{command}` to {description}."
+    display_cwd = redact_secret_path(cwd)
+    if display_cwd != cwd:
+        next_action = f"Run `{join(action)}` from the target working directory to {description}."
+    else:
+        if action[1] != "export-bin" and args.cwd is not None:
+            action.extend(("--cwd", cwd))
+        command = join(action)
+        if action[1] == "export-bin" and args.cwd is not None:
+            command = f"(cd {quote(cwd)} && {command})"
+        next_action = f"Run `{command}` to {description}."
 
     return {
         "schema_version": 1,
         "host": host,
-        "profile": redact_secret_label(selected_profile.name)
+        "profile": redact_shim_name(selected_profile.name)
         if selected_profile is not None
         else None,
-        "entry": redacted_shim_name if entry == shim_entry else redact_secret_label(entry),
-        "effective_cwd": cwd,
+        "entry": shim["name"] if entry == shim_entry else redact_shim_name(entry),
+        "effective_cwd": display_cwd,
         "declared": declared,
         "on_disk": {
             "provider": observation.provider,
             "model": observation.model,
-            "source": observation.source,
+            "source": redact_secret_path(observation.source)
+            if observation.source is not None
+            else None,
             "config_observe_status": observation.config_observe_status,
             "baseline_status": baseline.baseline_status,
             "drifted": baseline.drifted,
-            "affected_instances": list(observation.affected_instances),
+            "affected_instances": [
+                redact_secret_path(path) for path in observation.affected_instances
+            ],
         },
         "readiness": {
             "host_binary": {
@@ -567,18 +570,23 @@ def _print_check(report: dict) -> None:
 
 def _init(cwd: str | None) -> dict[str, object]:
     from sheba.git_identity import resolve_worktree_identity
-    from sheba.safeio import exclusive_create_bytes
+    from sheba.safeio import exclusive_create_bytes, redact_secret_path
 
     cwd_real = _resolve_cwd(cwd)
     identity = resolve_worktree_identity(cwd_real)
     root = cwd_real if identity is None else identity.worktree_root
     created = exclusive_create_bytes(root, _PROJECT_CONFIG, b"schema_version = 1\n", mode=0o644)
     status = "preserved" if created is None else "created"
-    return {"schema_version": 1, "status": status, "path": os.path.join(root, _PROJECT_CONFIG)}
+    return {
+        "schema_version": 1,
+        "status": status,
+        "path": redact_secret_path(os.path.join(root, _PROJECT_CONFIG)),
+    }
 
 
 def _grant(args) -> dict[str, object]:
     from sheba.policy import _redact_scope, grant_clone, revoke_clone
+    from sheba.safeio import redact_secret_path
 
     cwd = _resolve_cwd(args.cwd)
     env = _environment()
@@ -587,7 +595,7 @@ def _grant(args) -> dict[str, object]:
         "schema_version": 1,
         "status": result.status,
         "clone_id": result.clone_id,
-        "common_dir_realpath": result.common_dir_realpath,
+        "common_dir_realpath": redact_secret_path(result.common_dir_realpath),
         "scopes": [_redact_scope(scope) for scope in result.scopes],
         "granted_at": result.granted_at,
     }
@@ -663,6 +671,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "export-bin":
             from dataclasses import asdict
 
+            from sheba.safeio import redact_secret_path
+            from sheba.shim_state import redact_shim_name
             from sheba.shims import export_shims
 
             report = asdict(
@@ -675,6 +685,11 @@ def main(argv: list[str] | None = None) -> int:
                     force=args.force,
                 )
             )
+            report["bin_dir"] = redact_secret_path(report["bin_dir"])
+            for entry in report["entries"]:
+                entry["path"] = redact_secret_path(entry["path"])
+            if "pruned" in report:
+                report["pruned"] = [redact_shim_name(name) for name in report["pruned"]]
         elif args.command == "init":
             report = _init(args.cwd)
         elif args.command == "grant":

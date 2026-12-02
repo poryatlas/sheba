@@ -1119,8 +1119,16 @@ visibility = "public"
     _assert_committed(work, _settings("alpha"))
 
 
+@pytest.mark.parametrize(
+    ("winner", "primary_loser", "secondary_loser"),
+    [
+        pytest.param("chat-zz", "chat-aa", "chat-ab", id="different-aliases"),
+        pytest.param("chat-ZZ", "chat-z", "chat-z", id="locale-order"),
+        pytest.param("chat-A", "chat-a", "chat-a", id="case-order"),
+    ],
+)
 def test_multi_instance_fuzzy_matches_with_equivalent_winners_allow_sync(
-    work: _Workspace, cli: CLI
+    work: _Workspace, cli: CLI, winner: str, primary_loser: str, secondary_loser: str
 ) -> None:
     work.env.write_global_config(
         _PUBLIC_CONFIG
@@ -1136,13 +1144,20 @@ visibility = "public"
     primary, secondary = _affected_models(work)
     registry = json.loads(primary.read_bytes())
     route = registry["providers"][_PROVIDER]
-    # Pi's CLI picks chat-zz, while the saved default falls back to the first entry.
-    for path, first_model in ((primary, "chat-aa"), (secondary, "chat-ab")):
+    # Keep the saved-default fallback equivalent while varying the fuzzy candidates.
+    for path, loser, loser_url in (
+        (primary, primary_loser, "https://loser.example/v1"),
+        (secondary, secondary_loser, "https://other-loser.example/v1"),
+    ):
         route["models"] = [
-            {"id": first_model, "baseUrl": _PUBLIC_URL},
-            {"id": "chat-zz", "baseUrl": "https://other.sync-fixture.invalid/v1"},
+            {"id": "fallback", "baseUrl": _PUBLIC_URL},
+            {"id": loser, "baseUrl": loser_url},
+            {"id": winner, "baseUrl": "https://winner.example/v1"},
         ]
         path.write_bytes(_json_bytes(registry))
+    config = load_config(work.repo, work.env.env)
+    checked = work.adapter.check_multi_instance_models(str(work.repo), work.env.env, config)
+    assert checked.ok, checked.reason
     models_before = (_fingerprint(primary), _fingerprint(secondary))
 
     result = cli("sync", "--yes", "--json")
@@ -1153,18 +1168,23 @@ visibility = "public"
     _assert_committed(work, _settings("chat"))
     assert (_fingerprint(primary), _fingerprint(secondary)) == models_before
 
+    route["models"][-1]["baseUrl"] = "https://conflict.example/v1"
+    secondary.write_bytes(_json_bytes(registry))
+    checked = work.adapter.check_multi_instance_models(str(work.repo), work.env.env, config)
+    assert not checked.ok
+
 
 @pytest.mark.parametrize("secondary_registry", [False, True], ids=["absent", "omits-openai"])
-def test_multi_instance_bundled_fallback_blocks_sync(
+def test_multi_instance_bundled_fallback_compares_native_url(
     work: _Workspace, cli: CLI, secondary_registry: bool
 ) -> None:
     work.env.write_global_config(
         _PUBLIC_CONFIG
-        + f"""
+        + """
 [providers.openai]
 protocol = "openai-compatible"
 auth_kind = "none"
-base_url = "{_PUBLIC_URL}"
+base_url = "https://api.openai.com/v1"
 visibility = "public"
 
 [models.bundled]
@@ -1177,10 +1197,22 @@ visibility = "public"
     work.seed_owned()
     primary, secondary = _affected_models(work)
     registry = json.loads(primary.read_bytes())
-    registry["providers"]["openai"] = {"baseUrl": _PUBLIC_URL, "apiKey": _CRED_REFS[0]}
+    openai = {"baseUrl": "https://api.openai.com/v1/", "apiKey": _CRED_REFS[0]}
+    registry["providers"]["openai"] = openai
     primary.write_bytes(_json_bytes(registry))
     if not secondary_registry:
         secondary.unlink()
+    config = load_config(work.repo, work.env.env)
+    registries = (primary, secondary) if secondary_registry else (primary,)
+    expected_digests = {str(path): _sha256(path.read_bytes()) for path in registries}
+    checked = work.adapter.check_multi_instance_models(str(work.repo), work.env.env, config)
+    assert checked.ok, checked.reason
+    assert checked.models_json_digests == expected_digests
+
+    openai["baseUrl"] = "https://proxy.example/v1"
+    primary.write_bytes(_json_bytes(registry))
+    checked = work.adapter.check_multi_instance_models(str(work.repo), work.env.env, config)
+    assert not checked.ok
     roots = (primary.parent, secondary.parent, work.env.xdg_state)
     before = work.snapshot(*roots)
 

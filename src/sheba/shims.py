@@ -20,7 +20,6 @@ from sheba.safeio import (
     acquire_state_lock,
     atomic_write_at,
     atomic_write_bytes,
-    contains_secret_pattern,
     ensure_private_dir,
     open_publish_dir,
     reject_protected_path,
@@ -35,6 +34,7 @@ from sheba.shim_state import (
     _read_existing_shim,
     _reject_protected_shim_name,
     _shim_loop,
+    is_credential_shaped_shim_name,
     load_shim_manifest_readonly,
     read_codex_package_version,
     render_shim_script,
@@ -152,10 +152,11 @@ def export_shims(
     if config is not None:
         for profile in sorted(config.profiles.values(), key=lambda item: item.name):
             name = profile.shim_name
-            if contains_secret_pattern(profile.name) or contains_secret_pattern(name):
+            if is_credential_shaped_shim_name(name, profile.host) or is_credential_shaped_shim_name(
+                profile.name, profile.host
+            ):
                 raise InvalidInputError(
-                    "profile or shim identifier contains a credential pattern",
-                    code="invalid_shim_name",
+                    "shim name cannot resemble a credential", code="invalid_shim_name"
                 )
             _reject_protected_shim_name(name)
             if not ID_RE.fullmatch(name):

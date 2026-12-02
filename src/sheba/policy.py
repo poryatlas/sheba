@@ -20,6 +20,7 @@ from sheba.git_identity import (
 )
 from sheba.safeio import (
     acquire_state_lock,
+    contains_secret_pattern,
     ensure_private_dir,
     redact_secret_label,
     reject_path_interpolation,
@@ -63,6 +64,13 @@ def normalize_scopes(raw_scopes: list[str] | tuple[str, ...] | None) -> tuple[st
     """Validate and canonicalize scopes before any grant mutation."""
     if not raw_scopes:
         return ("*",)
+    if any(
+        isinstance(scope, str) and contains_secret_pattern(scope.partition(":")[2])
+        for scope in raw_scopes
+    ):
+        raise InvalidInputError(
+            "grant scope identifier cannot resemble a credential", code="invalid_scope"
+        )
     try:
         return tuple(sorted({validate_scope(scope) for scope in raw_scopes}))
     except InvalidInputError:
@@ -425,20 +433,28 @@ def unauthorized_host_plugins(
     )
 
 
-def _authorize_native_provider(
+def _authorize_native_bindings(
     config: LoadedConfig,
     provider_id: str | None,
     host: HostId,
     policy: _VisibilityPolicy,
+    *,
+    model: ModelBinding | None = None,
 ) -> ProviderRoute | None:
-    route = config.providers.get(provider_id) if provider_id is not None else None
-    if route is None:
-        return None
-    if not policy.allows(f"provider:{route.id}", route.visibility):
+    route = (
+        _provider_for_host(config, provider_id, host)
+        if provider_id is not None and provider_id in config.providers
+        else None
+    )
+    if model is not None and not policy.allows(f"model:{model.id}", model.visibility):
+        raise ConflictOrDeniedError(
+            "native default model requires authorization", code="native_default_denied"
+        )
+    if route is not None and not policy.allows(f"provider:{route.id}", route.visibility):
         raise ConflictOrDeniedError(
             "native default provider requires authorization", code="native_default_denied"
         )
-    return _provider_for_host(config, route.id, host)
+    return route
 
 
 def authorize_native_defaults(
@@ -454,7 +470,7 @@ def authorize_native_defaults(
 
     policy = _VisibilityPolicy(resolution.grant, None, False)
     matched_provider = (
-        _authorize_native_provider(config, native_provider, resolution.host, policy)
+        _authorize_native_bindings(config, native_provider, resolution.host, policy)
         if resolution.provider is None
         else None
     )
@@ -472,11 +488,9 @@ def authorize_native_defaults(
             or native_model not in (model.id, model.remote_id)
         ):
             continue
-        if not policy.allows(f"model:{model.id}", model.visibility):
-            raise ConflictOrDeniedError(
-                "native default model requires authorization", code="native_default_denied"
-            )
-        route = _authorize_native_provider(config, model.provider, resolution.host, policy)
+        route = _authorize_native_bindings(
+            config, model.provider, resolution.host, policy, model=model
+        )
         # A remote ID can match multiple bindings. Authorize every match.
         if matched_model is None:
             matched_model = model
@@ -638,7 +652,8 @@ def grant_clone(
         if (
             existing_grant is not None
             and identity_record_matches
-            and scopes == normalize_scopes(existing_grant.scopes)
+            # Stored scopes were validated on load and may predate credential rejection.
+            and set(scopes) == set(existing_grant.scopes)
         ):
             return GrantResult(
                 status="unchanged",

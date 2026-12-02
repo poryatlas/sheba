@@ -31,7 +31,7 @@ from conftest import (
     run_sheba_subprocess,
 )
 from sheba.hosts import get_adapter
-from sheba.types import CapabilityState, ExecutionStatus
+from sheba.types import CapabilityState, ExecutionStatus, HostAdapterCapability
 
 _TIMEOUT = 20
 _CODEX_VERSION = "0.172.0"
@@ -275,6 +275,16 @@ def _verify_pin(
         )
 
 
+def _verified_adapter_capability(evidence: _HostEvidence) -> HostAdapterCapability:
+    capability = get_adapter(evidence.host).capability()
+    if evidence.version != capability.pinned_version:
+        raise _EvidenceUnavailable(
+            f"observed {evidence.host} version {evidence.version} "
+            f"does not match adapter pin {capability.pinned_version}"
+        )
+    return capability
+
+
 def _git_repo(cwd: Path, env: dict[str, str]) -> Path:
     with patch.dict(os.environ, env, clear=True):
         return init_git_repo(cwd)
@@ -445,6 +455,7 @@ def test_pi_v01_launch(hermetic_env: HermeticEnv, request: pytest.FixtureRequest
             expected_version,
             expected_sha256=expected_sha256,
         )
+        _verified_adapter_capability(evidence)
         repo = _git_repo(henv.root / "pi-repo", env).resolve()
         nested = repo / "nested"
         nested_settings = nested / ".pi" / "settings.json"
@@ -519,6 +530,12 @@ enabled_by_default = true
         _export_shims(henv, repo, env)
 
         shim = henv.sheba_bin_dir / "sheba-pi"
+        with _rpc_process([*offline, shim, "--mode=rpc", f"-e={caller}"], env, nested) as rpc:
+            model = rpc.pi("get_state")["model"]
+            assert (model["provider"], model["id"]) == (_PUBLIC_PROVIDER, _MODEL)
+            commands = {command["name"] for command in rpc.pi("get_commands")["commands"]}
+            assert caller_name in commands
+
         launch = [*offline, shim, "--mode", "rpc", "-e", caller]
         trace_file = henv.root / "pi.strace"
         trace = _trace_prefix(trace_file, offline, env, nested, detached=True)
@@ -640,7 +657,7 @@ def test_pi_settings_write_window(
             expected_sha256=expected_sha256,
         )
 
-        capability = get_adapter("pi").capability()
+        capability = _verified_adapter_capability(evidence)
         admitted = {path for path, entry in capability.write_targets.items() if entry.admitted}
         assert admitted <= {target}
 
@@ -686,8 +703,7 @@ def test_pi_settings_write_window(
         ):
             reason = f"Pi's native writer did not respect the exclusive lock for {target}"
         if reason is not None:
-            if capability.pinned_version in (None, evidence.version):
-                assert target not in admitted, reason
+            assert target not in admitted, reason
             raise _CapabilityUnmet(reason)
 
         henv.write_global_config(_public_catalog("pi"))
@@ -725,7 +741,7 @@ agent_dir = {json.dumps(str(henv.pi_agent_dir))}
             assert (model["provider"], model["id"]) == desired
             assert settings.read_bytes() == expected
         assert settings.read_bytes() == expected
-        assert admitted == {target} and capability.pinned_version == evidence.version
+        assert admitted == {target}
 
 
 def _codex_catalog(public_ref: str, corp_ref: str, optin_ref: str) -> str:
@@ -747,6 +763,22 @@ visibility = "granted-projects"
 template = "fast_v2"
 provider = "corp"
 visibility = "granted-projects"
+
+[models.native-public-fast]
+template = "fast_v2"
+provider = "{_PUBLIC_PROVIDER}"
+visibility = "public"
+
+[models.native-public-fast.native.codex]
+native_profile = "public-native"
+
+[models.native-private-fast]
+template = "fast_v2"
+provider = "{_PUBLIC_PROVIDER}"
+visibility = "public"
+
+[models.native-private-fast.native.codex]
+native_profile = "private-native"
 
 [mcp_env.corp-jira]
 env_var = "CORP_JIRA_TOKEN"
@@ -1040,6 +1072,38 @@ def _assert_codex_public_discovery_blocks_private_state(
     assert_blocked("non-public plugin")
 
 
+def _assert_codex_native_profile_forwarding(
+    binary: Path, offline: list[str], env: dict[str, str], cwd: Path, henv: HermeticEnv
+) -> None:
+    codex_home = Path(env["CODEX_HOME"])
+    (codex_home / "public-native.config.toml").write_text(
+        '[tui]\nalternate_screen = "never"\n', encoding="utf-8"
+    )
+    (codex_home / "private-native.config.toml").write_text(
+        'model_provider = "corp"\n', encoding="utf-8"
+    )
+    trace_file = henv.root / "codex-native-profile.strace"
+    trace = _trace_prefix(trace_file, offline, env, cwd)
+    shim = henv.sheba_bin_dir / "sheba-codex"
+    launch = [*trace, "-f", *offline, shim, "--model"]
+
+    # Compare startup terminal behavior with the same model and no native profile.
+    enter_alternate_screen = b"\x1b[?1049h"
+    assert enter_alternate_screen in _trace_tui([*launch, "public-fast"], env, cwd)
+    output = _trace_tui([*launch, "native-public-fast"], env, cwd)
+    assert os.fsencode(_MODEL) in output
+    assert enter_alternate_screen not in output
+    execs = _native_exec_lines(trace_file.read_text(encoding="utf-8"), binary)
+    assert any(
+        '"--no-daemon"' in line and '"--profile", "public-native"' in line for line in execs
+    ), execs
+
+    denied = _run([*launch, "native-private-fast"], env, cwd)
+    assert denied.returncode == 4, denied.stderr or denied.stdout
+    assert "native default provider requires authorization" in denied.stderr
+    assert not _native_exec_lines(trace_file.read_text(encoding="utf-8"), binary)
+
+
 def test_codex_v01_launch(hermetic_env: HermeticEnv, request: pytest.FixtureRequest) -> None:
     henv = hermetic_env
     with _host_evidence(request, "codex") as evidence:
@@ -1059,8 +1123,7 @@ def test_codex_v01_launch(hermetic_env: HermeticEnv, request: pytest.FixtureRequ
             _CODEX_VERSION if expected_version is None else expected_version,
             expected_sha256=os.environ.get("SHEBA_TEST_CODEX_EXPECTED_SHA256"),
         )
-        capability = get_adapter("codex").capability()
-        assert capability.pinned_version == evidence.version == _CODEX_VERSION
+        capability = _verified_adapter_capability(evidence)
         assert capability.launch_projection_state is CapabilityState.PASSED
         assert capability.plugin_toggle_state is CapabilityState.PASSED
 
@@ -1209,3 +1272,4 @@ trust_level = "trusted"
         _assert_codex_public_discovery_blocks_private_state(
             binary, offline, env, clone_a, henv, corp
         )
+        _assert_codex_native_profile_forwarding(binary, offline, env, clone_b, henv)

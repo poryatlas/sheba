@@ -11,7 +11,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Literal
@@ -111,6 +111,10 @@ _DEFAULT_MODEL_PER_PROVIDER = {
     "xiaomi-token-plan-sgp": "mimo-v2.5-pro",
 }
 _DATED_MODEL_ID = re.compile(r"-[0-9]{8}\Z")
+# Node 24's default collation puts ASCII punctuation before digits and letters.
+_COLLATION_PUNCTUATION = str.maketrans(
+    {char: chr(index) for index, char in enumerate(" _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$")}
+)
 _PROJECT_DIR = ".pi"
 _PROJECT_SETTINGS = f"{_PROJECT_DIR}/settings.json"
 _PROJECT_MODELS = f"{_PROJECT_DIR}/models.json"
@@ -160,6 +164,8 @@ _NATIVE_VALUE_OPTIONS = frozenset(
         "--theme",
     }
 )
+_CONDITIONAL_VALUE_OPTIONS = ("--list-models", "--tui-mode", "--use-theme")
+_NONINTERACTIVE_MODES = ("rpc", "json")
 _NO_EXTENSIONS = ("--no-extensions", "-ne")
 _PROJECT_TRUST_FLAGS = {"--approve": True, "-a": True, "--no-approve": False, "-na": False}
 _SESSION_WORKSPACE_FLAGS = {
@@ -249,12 +255,19 @@ def _selected_model_id(resolution: EffectiveResolution) -> str | None:
 
 
 def _registry_providers(registry: dict[str, object]) -> dict[str, dict[str, object]]:
-    providers = registry.get("providers", {})
+    providers = registry.get("providers")
     if not isinstance(providers, dict) or any(
         not isinstance(route, dict) for route in providers.values()
     ):
         raise ValueError("expected a Pi providers object")
     return providers
+
+
+def _read_model_registry(root: str, path: str) -> dict[str, dict[str, object]]:
+    try:
+        return _registry_providers(_read_json_object(root, path)[0])
+    except FileNotFoundError:
+        return {}
 
 
 def _route_models(route: dict[str, object]) -> list[dict[str, object]]:
@@ -268,73 +281,88 @@ def _route_models(route: dict[str, object]) -> list[dict[str, object]]:
 
 
 def _model_name_overrides(route: dict[str, object]) -> dict[str, str]:
-    overrides = route.get("modelOverrides")
+    overrides = route.get("modelOverrides", {})
+    if not isinstance(overrides, dict) or any(
+        not isinstance(override, dict) for override in overrides.values()
+    ):
+        raise ValueError("expected a Pi modelOverrides object")
     names = {}
-    if isinstance(overrides, dict):
-        for model_id, override in overrides.items():
-            if isinstance(override, dict) and "name" in override:
-                name = override["name"]
-                if not isinstance(name, str):
-                    raise ValueError("expected a Pi model override name")
-                names[str(model_id)] = name
+    for model_id, override in overrides.items():
+        if "name" in override:
+            name = override["name"]
+            if not isinstance(name, str) or not name:
+                raise ValueError("expected a Pi model override name")
+            names[model_id] = name
     return names
 
 
-def _has_builtin_catalog(provider_id: str, route: dict[str, object]) -> bool:
-    return provider_id in _DEFAULT_MODEL_PER_PROVIDER or route.get("oauth") == "radius"
+@dataclass(frozen=True)
+class _CatalogModel:
+    provider: str
+    id: str
+    name: str
+    base_url: str | None = None
+    api: str | None = None
+
+
+def _bundled_models(provider_id: str) -> list[_CatalogModel]:
+    from sheba.hosts._pi_catalog import bundled_model_details
+
+    return [
+        _CatalogModel(provider_id, model_id, name, url or None, api)
+        for model_id, name, url, api in bundled_model_details(provider_id)
+    ]
+
+
+def _registry_text(entry: dict[str, object], key: str) -> str | None:
+    if key not in entry:
+        return None
+    value = entry[key]
+    if not isinstance(value, str) or not value:
+        raise ValueError("expected a non-empty Pi registry string")
+    return value
 
 
 def _compose_route_models(
-    provider_id: str, route: dict[str, object], raw_models: list[dict[str, object]]
-) -> list[dict[str, object]]:
-    composed: list[dict[str, object]] = []
+    provider_id: str,
+    route: dict[str, object],
+    base_models: Sequence[_CatalogModel] | None = None,
+) -> list[_CatalogModel]:
+    base_url = _registry_text(route, "baseUrl")
+    api = _registry_text(route, "api")
     names = _model_name_overrides(route)
-    builtin_catalog = _has_builtin_catalog(provider_id, route)
-    for definition in raw_models:
-        model_id = definition["id"]
-        existing_index = next(
-            (i for i, model in enumerate(composed) if model["id"] == model_id), -1
-        )
-        candidate_api = definition.get("api")
-        if not isinstance(candidate_api, str):
-            candidate_api = route.get("api")
-
-        defaults = composed[existing_index] if existing_index >= 0 else None
-        if defaults is None and isinstance(candidate_api, str):
-            defaults = next((model for model in composed if model["api"] == candidate_api), None)
+    if base_models is None:
+        base_models = _bundled_models(provider_id)
+    models = {
+        model.id: replace(model, base_url=base_url)
+        if base_url is not None and route.get("oauth") != "radius"
+        else model
+        for model in base_models
+    }
+    for definition in _route_models(route):
+        model_id = str(definition["id"])
+        candidate_api = _registry_text(definition, "api") or api
+        defaults = models.get(model_id)
+        if defaults is None and candidate_api is not None:
+            defaults = next(
+                (model for model in models.values() if model.api == candidate_api), None
+            )
         if defaults is None:
             defaults = next(
-                (model for model in composed if model["api"] == "openai-completions"),
-                composed[0] if composed else {},
+                (model for model in models.values() if model.api == "openai-completions"),
+                next(iter(models.values()), None),
             )
-
-        name = definition.get("name", model_id)
-        if not isinstance(name, str):
-            raise ValueError("expected a Pi model name")
-        # Built-in providers seed models from Pi's bundled catalog before models.json entries,
-        # so an initial entry omitting both model and route baseUrl inherits Pi's bundled URL,
-        # whereas a repeated ID inherits the earlier models.json entry's URL.
-        inherited_url = (
-            composed[existing_index]["baseUrl"]
-            if existing_index >= 0
-            else (None if builtin_catalog else defaults.get("baseUrl"))
+        models[model_id] = _CatalogModel(
+            provider_id,
+            model_id,
+            _registry_text(definition, "name") or model_id,
+            _registry_text(definition, "baseUrl") or base_url or (defaults and defaults.base_url),
+            candidate_api or (defaults and defaults.api),
         )
-        entry = {
-            "id": model_id,
-            "name": names.get(str(model_id), name),
-            "api": definition.get("api", route.get("api", defaults.get("api"))),
-            "baseUrl": definition.get("baseUrl", route.get("baseUrl", inherited_url)),
-        }
-        if existing_index >= 0:
-            composed[existing_index] = entry
-        else:
-            composed.append(entry)
-    return composed
-
-
-def _model_name(model: dict[str, object]) -> str:
-    name = model.get("name")
-    return name.lower() if isinstance(name, str) else ""
+    return [
+        replace(model, name=names[model.id]) if model.id in names else model
+        for model in models.values()
+    ]
 
 
 def _model_patterns(provider_id: str, pattern: str) -> Iterator[str]:
@@ -349,55 +377,42 @@ def _model_patterns(provider_id: str, pattern: str) -> Iterator[str]:
         pattern = prefix
 
 
-def _partial_models(models: list[dict[str, object]], pattern: str) -> list[dict[str, object]]:
-    lower_pattern = pattern.lower()
-    return [
-        model
-        for model in models
-        if lower_pattern in str(model["id"]).lower() or lower_pattern in _model_name(model)
+def _locale_compare_key(text: str) -> tuple[str, tuple[int, ...]]:
+    primary = text.casefold().translate(_COLLATION_PUNCTUATION)
+    return primary, tuple(1 if char.isupper() else 0 for char in text)
+
+
+def _fuzzy_models(models: Sequence[_CatalogModel], pattern: str) -> list[_CatalogModel]:
+    pattern = pattern.lower()
+    matches = [
+        model for model in models if pattern in model.id.lower() or pattern in model.name.lower()
     ]
+    aliases = [model for model in matches if not _DATED_MODEL_ID.search(model.id)]
+    return aliases or matches
 
 
-def _exact_model(
-    provider_id: str,
-    models: list[dict[str, object]],
-    selected_model: str | None,
-    *,
-    override_names: Iterable[str] = (),
-) -> dict[str, object] | None:
-    if selected_model is None:
-        return None
+def _exact_models(models: Sequence[_CatalogModel], pattern: str) -> list[_CatalogModel]:
+    reference = pattern.strip().lower()
+    if not reference:
+        return []
+    exact = [model for model in models if f"{model.provider}/{model.id}".lower() == reference]
+    if exact:
+        return exact
+    provider, slash, model_id = reference.partition("/")
+    if slash and provider.strip() and model_id.strip():
+        exact = [
+            model
+            for model in models
+            if model.provider.lower() == provider.strip() and model.id.lower() == model_id.strip()
+        ]
+        if exact:
+            return exact
+    return [model for model in models if model.id.lower() == reference]
 
-    provider_id = provider_id.lower()
-    qualifier = f"{provider_id}/"
-    ids = [str(model["id"]).lower() for model in models]
-    lower_overrides = tuple(name.lower() for name in override_names)
-    for pattern in _model_patterns(provider_id, selected_model):
-        candidate = pattern.strip().lower()
-        provider, _, bare_id = candidate.partition("/")
-        candidates = []
-        if candidate.startswith(qualifier):
-            candidates.append(candidate.removeprefix(qualifier))
-        if provider.strip() == provider_id and bare_id.strip():
-            candidates.append(bare_id.strip())
-        candidates.append(candidate)
-        for candidate_id in candidates:
-            exact = [
-                model
-                for model, model_id in zip(models, ids, strict=True)
-                if model_id == candidate_id
-            ]
-            if exact:
-                return exact[0] if len(exact) == 1 else None
 
-        # Pi tries partial ID and name matches (including modelOverrides on unlisted bundled models)
-        # on the full pattern before stripping a thinking suffix.
-        lower_pattern = pattern.lower()
-        if _partial_models(models, pattern) or any(
-            lower_pattern in name for name in lower_overrides
-        ):
-            break
-    return None
+def _exact_model(models: Sequence[_CatalogModel], pattern: str) -> _CatalogModel | None:
+    exact = _exact_models(models, pattern)
+    return exact[0] if len(exact) == 1 else None
 
 
 def _endpoint_origin(value: object) -> str:
@@ -407,19 +422,20 @@ def _endpoint_origin(value: object) -> str:
 
 
 def _saved_model_endpoint_urls(
-    provider_id: str, route: dict[str, object], models: list[dict[str, object]], model_id: str
+    provider_id: str, route: dict[str, object], models: Sequence[_CatalogModel], model_id: str
 ) -> list[object]:
     # Pi looks up saved defaults by exact model ID, including case.
-    if exact := next((model for model in models if model["id"] == model_id), None):
-        return [exact["baseUrl"]]
+    if exact := next((model for model in models if model.id == model_id), None):
+        return [exact.base_url]
     base_url = route.get("baseUrl")
     if not models:
         return [base_url]
     default_id = _DEFAULT_MODEL_PER_PROVIDER.get(provider_id)
-    fallback = next((model for model in models if model["id"] == default_id), models[0])
-    urls = [fallback["baseUrl"]]
-    if _has_builtin_catalog(provider_id, route):
-        # An unlisted bundled model can also match and inherit route.baseUrl.
+    fallback = next((model for model in models if model.id == default_id), models[0])
+    urls = [fallback.base_url]
+    if base_url is not None and (
+        provider_id in _DEFAULT_MODEL_PER_PROVIDER or route.get("oauth") == "radius"
+    ):
         urls.append(base_url)
     return urls
 
@@ -427,7 +443,7 @@ def _saved_model_endpoint_urls(
 def _model_endpoint_urls(
     provider_id: str,
     route: dict[str, object],
-    composed: list[dict[str, object]],
+    models: list[_CatalogModel],
     selected_model: str | None,
     *,
     compare_registries: bool = False,
@@ -435,53 +451,32 @@ def _model_endpoint_urls(
     """Resolve endpoint candidates for Pi's model selection."""
     base_url = route.get("baseUrl")
     if selected_model is None:
-        urls = [model["baseUrl"] for model in composed]
-        return [*urls, base_url] if "baseUrl" in route else urls
+        urls = [model.base_url for model in models]
+        return [*urls, base_url] if "baseUrl" in route or not urls else urls
 
-    listed_ids = {str(model["id"]) for model in composed}
-    bundled = {
-        model_id: name
-        for model_id, name in _model_name_overrides(route).items()
-        if model_id not in listed_ids
-    }
-    default_id = _DEFAULT_MODEL_PER_PROVIDER.get(provider_id)
-    if compare_registries:
-        if default_id is not None and default_id not in listed_ids:
-            bundled.setdefault(default_id, default_id)
-        composed = [
-            *composed,
+    candidates = models
+    if compare_registries and provider_id not in _DEFAULT_MODEL_PER_PROVIDER:
+        # Preserve comparison of overrides for custom models registered by extensions.
+        listed_ids = {model.id for model in models}
+        candidates = [
+            *models,
             *(
-                {"id": model_id, "name": name, "baseUrl": base_url}
-                for model_id, name in bundled.items()
+                _CatalogModel(provider_id, model_id, name, _registry_text(route, "baseUrl"))
+                for model_id, name in _model_name_overrides(route).items()
+                if model_id not in listed_ids
             ),
         ]
-    override_names = bundled.values() if _has_builtin_catalog(provider_id, route) else ()
-    if not composed:
-        return [base_url]
-
-    exact = _exact_model(provider_id, composed, selected_model, override_names=override_names)
-    if exact is not None:
-        return [exact["baseUrl"]]
 
     for pattern in _model_patterns(provider_id, selected_model):
-        if matches := _partial_models(composed, pattern):
-            aliases = [
-                model
-                for model in matches
-                if str(model["id"]).endswith("-latest")
-                or not _DATED_MODEL_ID.search(str(model["id"]))
-            ]
-            candidates = aliases or matches
+        if exact := _exact_model(candidates, pattern):
+            return [exact.base_url]
+        if matches := _fuzzy_models(candidates, pattern):
             if compare_registries:
-                winner = max(candidates, key=lambda model: str(model["id"]))
-                return [winner["baseUrl"]]
-            urls = [model["baseUrl"] for model in candidates]
-            if _has_builtin_catalog(provider_id, route):
-                # Unlisted built-in models can also match the pattern.
-                urls.append(base_url)
-            return urls
+                winner = max(matches, key=lambda model: _locale_compare_key(model.id))
+                return [winner.base_url]
+            return [model.base_url for model in matches]
 
-    urls = _saved_model_endpoint_urls(provider_id, route, composed, selected_model)
+    urls = _saved_model_endpoint_urls(provider_id, route, models, selected_model)
     return urls[:1] if compare_registries else urls
 
 
@@ -496,38 +491,44 @@ def _check_pi_endpoint_lock(
     provider = resolution.provider
     if provider is None or not provider.allowed_origins:
         return
+    from sheba.hosts._pi_catalog import bundled_provider_ids
+
     selected_model = _selected_model_id(resolution)
 
-    # Pi 0.85.1 uses the agent registry even when the project declares a provider.
+    # A project route cannot mask an unverified agent or bundled endpoint.
     try:
-        for root, path in ((cwd, _PROJECT_MODELS), (agent_dir, "models.json")):
-            try:
-                config, _ = _read_json_object(root, path)
-            except FileNotFoundError:
-                continue
-            providers = _registry_providers(config)
-            if provider.id not in providers:
-                continue
-            route = providers[provider.id]
-            models = _compose_route_models(provider.id, route, _route_models(route))
-            if scoped_models and None not in scoped_models:
-                urls = [
-                    url
-                    for model_id in scoped_models
-                    if model_id is not None
-                    for url in _saved_model_endpoint_urls(provider.id, route, models, model_id)
-                ]
-            elif inherited_model and selected_model is not None:
-                urls = _saved_model_endpoint_urls(provider.id, route, models, selected_model)
-                if resolution.model is None:
-                    urls.extend(_model_endpoint_urls(provider.id, route, models, None))
+        agent_route = _read_model_registry(agent_dir, "models.json").get(provider.id)
+        if agent_route is not None or provider.id in bundled_provider_ids():
+            agent_route = agent_route or {}
+            agent_models = _compose_route_models(provider.id, agent_route)
+            candidates = [(agent_route, agent_models)]
+            project_route = _read_model_registry(cwd, _PROJECT_MODELS).get(provider.id)
+            if project_route is not None:
+                candidates.append(
+                    (
+                        agent_route | project_route,
+                        _compose_route_models(provider.id, project_route, agent_models),
+                    )
+                )
+            for route, models in candidates:
+                if scoped_models and None not in scoped_models:
+                    urls = [
+                        url
+                        for model_id in scoped_models
+                        if model_id is not None
+                        for url in _saved_model_endpoint_urls(provider.id, route, models, model_id)
+                    ]
+                elif inherited_model and selected_model is not None:
+                    urls = _saved_model_endpoint_urls(provider.id, route, models, selected_model)
+                    if resolution.model is None:
+                        urls.extend(_model_endpoint_urls(provider.id, route, models, None))
+                else:
+                    urls = _model_endpoint_urls(provider.id, route, models, selected_model)
+                if not urls or any(
+                    _endpoint_origin(url) not in provider.allowed_origins for url in urls
+                ):
+                    break
             else:
-                urls = _model_endpoint_urls(provider.id, route, models, selected_model)
-            if not urls or any(
-                _endpoint_origin(url) not in provider.allowed_origins for url in urls
-            ):
-                break
-            if path == "models.json":
                 return
     except (PathError, ValueError, RecursionError, InvalidInputError):
         pass
@@ -537,40 +538,39 @@ def _check_pi_endpoint_lock(
     )
 
 
-def _normalize_endpoint(value: object) -> str:
+def _normalize_endpoint_url(value: object) -> str:
     if value is None:
         return "<native-default>"
+    if value == "https://{location}-aiplatform.googleapis.com":
+        # The pinned Vertex catalog has a region-dependent hostname.
+        return str(value)
     return _endpoint_origin(value) + urlsplit(str(value)).path.rstrip("/")
 
 
 type _RegistryOutcome = frozenset[str] | tuple[frozenset[str], tuple[str, ...]]
 
 
+def _registry_outcome(
+    provider_id: str, route: dict[str, object], selected_model: str | None
+) -> _RegistryOutcome:
+    models = _compose_route_models(provider_id, route)
+    urls = _model_endpoint_urls(provider_id, route, models, selected_model, compare_registries=True)
+    endpoints = frozenset(map(_normalize_endpoint_url, urls))
+    if selected_model is None:
+        return endpoints
+    saved_urls = _saved_model_endpoint_urls(provider_id, route, models, selected_model)
+    return endpoints, tuple(dict.fromkeys(map(_normalize_endpoint_url, saved_urls)))
+
+
 def _registry_endpoints(
     registry: dict[str, object], selected_provider: str | None, selected_model: str | None
 ) -> dict[str, _RegistryOutcome]:
-    endpoints: dict[str, _RegistryOutcome] = {}
-    for provider_id, route in _registry_providers(registry).items():
-        raw_models = _route_models(route)
-        if any("baseUrl" in entry and entry["baseUrl"] is None for entry in (route, *raw_models)):
-            raise ValueError("expected a Pi endpoint URL")
-        models = _compose_route_models(provider_id, route, raw_models)
-        if provider_id == selected_provider and selected_model is not None:
-            cli_urls = _model_endpoint_urls(
-                provider_id, route, models, selected_model, compare_registries=True
-            )
-            saved_urls = _saved_model_endpoint_urls(provider_id, route, models, selected_model)
-            endpoints[provider_id] = (
-                frozenset(map(_normalize_endpoint, cli_urls)),
-                tuple(dict.fromkeys(map(_normalize_endpoint, saved_urls))),
-            )
-        else:
-            # Bundled models can use the route's endpoint even when every listed model overrides it.
-            urls = [model["baseUrl"] for model in models]
-            if "baseUrl" in route or not urls or _has_builtin_catalog(provider_id, route):
-                urls.append(route.get("baseUrl"))
-            endpoints[provider_id] = frozenset(map(_normalize_endpoint, urls))
-    return endpoints
+    return {
+        provider_id: _registry_outcome(
+            provider_id, route, selected_model if provider_id == selected_provider else None
+        )
+        for provider_id, route in _registry_providers(registry).items()
+    }
 
 
 def _write_window_unavailable() -> ConflictOrDeniedError:
@@ -673,27 +673,87 @@ def _arg_groups(args: Sequence[str]) -> Iterator[tuple[str, str | None, Sequence
             yield arg, None, args[start:]
             return
 
-        flag, equals, value = arg.partition("=")
-        option = _LAUNCH_VALUE_OPTIONS.get(flag)
-        if option is not None or (not equals and flag in _NATIVE_VALUE_OPTIONS):
-            if not equals and index < len(args):
-                if args[index] == "--":
-                    raise InvalidInputError("Pi option requires a value before --")
-                value = args[index]
+        flag, equals, inline = arg.partition("=")
+        if (
+            flag not in _LAUNCH_VALUE_OPTIONS
+            and flag not in _NATIVE_VALUE_OPTIONS
+            and flag not in _CONDITIONAL_VALUE_OPTIONS
+        ):
+            yield arg, None, args[start:index]
+            continue
+        option = _LAUNCH_VALUE_OPTIONS.get(flag, flag)
+        value = inline if equals else None
+        if not equals and index < len(args):
+            next_arg = args[index]
+            if flag in _CONDITIONAL_VALUE_OPTIONS:
+                prefixes = ("-", "@") if flag == "--list-models" else ("-",)
+                if not next_arg.startswith(prefixes):
+                    value = next_arg
+            elif next_arg == "--":
+                raise InvalidInputError("Pi option requires a value before --")
+            else:
+                value = next_arg
+            if value is not None:
                 index += 1
-            if option is not None and not value:
-                raise InvalidInputError(f"{option} requires a value")
-        yield option or arg, value if option is not None else None, args[start:index]
+        if flag in _LAUNCH_VALUE_OPTIONS and not value:
+            raise InvalidInputError(f"{option} requires a value")
+        yield option, value, args[start:index]
+
+
+def _project_trust_override(
+    groups: Sequence[tuple[str, str | None, Sequence[str]]],
+) -> Literal["trusted", "untrusted"] | None:
+    for flag, _, _ in reversed(groups):
+        if flag in _PROJECT_TRUST_FLAGS:
+            return "trusted" if _PROJECT_TRUST_FLAGS[flag] else "untrusted"
+    return None
+
+
+def _has_pre_trust_extensions(agent_dir: str) -> bool:
+    try:
+        settings, _ = _read_json_object(agent_dir, "settings.json")
+    except FileNotFoundError:
+        settings = {}
+    except (PathError, ValueError, RecursionError):
+        return True
+    if any(settings.get(key, []) != [] for key in ("extensions", "packages")):
+        return True
+    try:
+        return bool(_extension_entries(Path(agent_dir) / "extensions", require_verified=True))
+    except (ConflictOrDeniedError, RecursionError):
+        return True
 
 
 def _effective_project_trust(
-    cwd: str, agent_dir: str, passthrough_args: tuple[str, ...]
+    cwd: str,
+    agent_dir: str,
+    passthrough_args: tuple[str, ...],
+    *,
+    has_injected_extensions: bool = False,
 ) -> Literal["trusted", "untrusted", "unresolved"]:
-    for flag, _, _ in reversed(tuple(_arg_groups(passthrough_args))):
-        if flag in _PROJECT_TRUST_FLAGS:
-            return "trusted" if _PROJECT_TRUST_FLAGS[flag] else "untrusted"
+    groups = tuple(_arg_groups(passthrough_args))
+    if override := _project_trust_override(groups):
+        return override
+    flags = {flag for flag, _, _ in groups}
+    if (
+        has_injected_extensions
+        or any(flag == "--extension" and value is not None for flag, value, _ in groups)
+        or (flags.isdisjoint(_NO_EXTENSIONS) and _has_pre_trust_extensions(agent_dir))
+    ):
+        # A pre-trust extension can override the recorded choice even in non-interactive modes.
+        return "unresolved"
     verdict, _ = _observe_trust(cwd, agent_dir, use_configured_default=True)
-    return verdict if verdict in ("trusted", "untrusted") else "unresolved"
+    if verdict in ("trusted", "untrusted"):
+        return verdict
+    if verdict == "unverified":
+        return "unresolved"
+    last_mode = next((value for flag, value, _ in reversed(groups) if flag == "--mode"), None)
+    if (
+        not flags.isdisjoint(("--print", "-p", "--help", "-h", "--list-models"))
+        or last_mode in _NONINTERACTIVE_MODES
+    ):
+        return "untrusted"
+    return "unresolved"
 
 
 def _native_settings_candidates(cwd: str, agent_dir: str, trust: str) -> list[dict[str, object]]:
@@ -743,104 +803,186 @@ def _split_cli_models(value: str) -> tuple[str, ...]:
 
 
 def _scoped_patterns(
-    candidates: list[dict[str, object]], passthrough_args: tuple[str, ...] = ()
+    settings: dict[str, object], passthrough_args: tuple[str, ...]
 ) -> tuple[str, ...]:
-    enabled: dict[str, None] = {}
-    for settings in candidates:
-        models = settings.get("enabledModels", [])
-        if not isinstance(models, list) or any(not isinstance(model, str) for model in models):
-            raise ConflictOrDeniedError(
-                "native Pi enabledModels must be an array of strings", code="native_default_denied"
-            )
-        enabled.update(dict.fromkeys(models))
-    for flag, _, raw in reversed(tuple(_arg_groups(passthrough_args))):
-        if flag == "--models" and len(raw) == 2:
+    for flag, value, _ in reversed(tuple(_arg_groups(passthrough_args))):
+        if flag == "--models" and value is not None:
             # Pi treats an entirely blank pattern as a fuzzy match against all models.
-            return _split_cli_models(raw[1]) or ("",)
-    return tuple(enabled)
+            return _split_cli_models(value) or ("",)
+    models = settings.get("enabledModels", [])
+    if not isinstance(models, list) or any(not isinstance(model, str) for model in models):
+        raise ConflictOrDeniedError(
+            "native Pi enabledModels must be an array of strings", code="native_default_denied"
+        )
+    return tuple(dict.fromkeys(models))
 
 
-def _scope_matches(pattern: str, provider_id: str, *model_ids: str) -> bool:
-    prefix, slash, model_pattern = pattern.partition("/")
-    patterns = (
-        (pattern, model_pattern.strip())
-        if slash and fnmatchcase(provider_id.lower(), prefix.strip())
-        else (pattern,)
-    )
-    return any(
-        fnmatchcase(model_id.lower(), candidate) or candidate in model_id.lower()
-        for candidate in patterns
-        for model_id in model_ids
-    )
+type _ModelCatalog = dict[str, list[_CatalogModel]]
+type _NativeDefault = tuple[str | None, str | None]
+type _ScopedSelection = tuple[str, str | None, str | None]
+
+
+def _native_model_catalogs(
+    cwd: str, agent_dir: str, relevant_providers: set[str | None] | None
+) -> tuple[_ModelCatalog, ...]:
+    from sheba.hosts._pi_catalog import bundled_provider_ids
+
+    try:
+        agent = _read_model_registry(agent_dir, "models.json")
+        project = _read_model_registry(cwd, _PROJECT_MODELS)
+        agent_catalog = {
+            provider_id: _compose_route_models(provider_id, agent.get(provider_id, {}))
+            for provider_id in dict.fromkeys((*sorted(bundled_provider_ids()), *agent))
+            if relevant_providers is None or provider_id in relevant_providers
+        }
+        project_models = {
+            provider_id: _compose_route_models(
+                provider_id, route, agent_catalog.get(provider_id, ())
+            )
+            for provider_id, route in project.items()
+            if relevant_providers is None or provider_id in relevant_providers
+        }
+    except (PathError, ValueError, RecursionError):
+        raise ConflictOrDeniedError(
+            "native Pi models.json could not be verified", code="native_default_denied"
+        ) from None
+
+    # Pi loads the agent registry. A project override cannot mask what the agent can select.
+    return (agent_catalog, agent_catalog | project_models) if project_models else (agent_catalog,)
+
+
+def _scoped_pattern_models(
+    pattern: str, models: Sequence[_CatalogModel], *, glob: bool
+) -> list[_CatalogModel]:
+    if glob:
+        prefix, colon, suffix = pattern.rpartition(":")
+        if colon and suffix in VALID_PI_THINKING_LEVELS:
+            pattern = prefix
+        if exact := _exact_models(models, pattern):
+            return exact
+        pattern = pattern.lower()
+        return [
+            model
+            for model in models
+            if fnmatchcase(f"{model.provider}/{model.id}".lower(), pattern)
+            or fnmatchcase(model.id.lower(), pattern)
+        ]
+
+    while True:
+        if exact := _exact_models(models, pattern):
+            return exact
+        if matches := _fuzzy_models(models, pattern):
+            return [max(matches, key=lambda model: _locale_compare_key(model.id))]
+        pattern, colon, _ = pattern.rpartition(":")
+        if not colon:
+            return []
 
 
 def _scoped_model_selectors(
-    cwd: str, agent_dir: str, config: LoadedConfig, patterns: tuple[str, ...]
-) -> tuple[tuple[str, str | None, str | None], ...]:
-    """Return provider ID, catalog selector, and endpoint model ID for scoped matches."""
+    config: LoadedConfig, catalog: _ModelCatalog, patterns: tuple[str, ...]
+) -> tuple[tuple[_ScopedSelection, ...], bool]:
+    """Return policy selectors and whether the native catalog can supply a scoped model."""
     if not patterns:
-        return ()
-    normalized: dict[str, None] = {}
-    for raw in patterns:
-        pattern = raw.strip()
-        normalized[pattern.lower()] = None
-        prefix, colon, suffix = pattern.rpartition(":")
-        if colon and suffix in VALID_PI_THINKING_LEVELS:
-            normalized[prefix.lower()] = None
+        return (), False
+    from sheba.hosts._pi_catalog import bundled_provider_ids
 
-    routes = dict.fromkeys(
-        provider.id
-        for provider in config.providers.values()
-        if not provider.hosts or HostId.PI in provider.hosts
-    )
-    if not routes:
-        return ()
-    selections: dict[tuple[str, str | None, str | None], None] = {}
-    for model in config.models.values():
+    available = [
+        model
+        for provider_id, models in catalog.items()
+        if provider_id in config.providers
+        for model in models
+    ]
+    native_ids = {(model.provider, model.id) for model in available}
+    bindings = {}
+    for binding in config.models.values():
+        if binding.provider in bundled_provider_ids() or (
+            binding.hosts and HostId.PI not in binding.hosts
+        ):
+            continue
+        endpoint_model = binding.remote_id or binding.id
+        for model_id in (binding.id, endpoint_model):
+            key = (binding.provider, model_id)
+            if key not in native_ids:
+                bindings.setdefault(key, endpoint_model)
+    declared_models = [
+        _CatalogModel(provider_id, model_id, model_id) for provider_id, model_id in bindings
+    ]
+
+    route_ids = {provider_id.lower(): provider_id for provider_id in config.providers}
+    selections: dict[_ScopedSelection, None] = {}
+    has_native_match = False
+    for pattern in patterns:
+        glob = any(char in pattern for char in "*?[")
+        matches = _scoped_pattern_models(pattern, available, glob=glob)
+        has_native_match |= bool(matches)
+        # Sheba bindings can describe custom models absent from the static registry. Keep
+        # their aliases available for policy checks without displacing Pi's native winner.
+        if glob or not matches:
+            matches.extend(_scoped_pattern_models(pattern, declared_models, glob=glob))
+        for model in matches:
+            if model.provider in config.providers:
+                endpoint_model = bindings.get((model.provider, model.id), model.id)
+                selections[model.provider, model.id, endpoint_model] = None
+        prefix, slash, _ = pattern.partition("/")
         if (
-            model.provider in routes
-            and (not model.hosts or HostId.PI in model.hosts)
-            and any(
-                _scope_matches(pattern, model.provider, model.id, model.remote_id or model.id)
-                for pattern in normalized
-            )
+            slash
+            and (provider_id := route_ids.get(prefix.strip().lower())) is not None
+            and not any(model.provider == provider_id for model in matches)
         ):
-            selections[model.provider, model.id, model.remote_id or model.id] = None
-
-    for root, path in ((agent_dir, "models.json"), (cwd, _PROJECT_MODELS)):
-        with suppress(FileNotFoundError, PathError, ValueError, RecursionError):
-            registry = _read_json_object(root, path)[0]
-            for provider_id, route in _registry_providers(registry).items():
-                if provider_id not in routes:
-                    continue
-                names = _model_name_overrides(route)
-                for model in _route_models(route):
-                    model_id = str(model["id"])
-                    name = names.pop(model_id, model.get("name"))
-                    labels = (model_id, name) if isinstance(name, str) else (model_id,)
-                    if any(_scope_matches(pattern, provider_id, *labels) for pattern in normalized):
-                        selections[provider_id, model_id, model_id] = None
-                if _has_builtin_catalog(provider_id, route):
-                    for model_id, name in names.items():
-                        if any(
-                            _scope_matches(pattern, provider_id, model_id, name)
-                            for pattern in normalized
-                        ):
-                            selections[provider_id, model_id, model_id] = None
-
-    matched_routes = {provider for provider, _, _ in selections}
-    for provider_id in routes:
-        default_id = _DEFAULT_MODEL_PER_PROVIDER.get(provider_id)
-        if default_id is not None and any(
-            _scope_matches(pattern, provider_id, default_id) for pattern in normalized
-        ):
-            selections[provider_id, default_id, default_id] = None
-        elif provider_id not in matched_routes and any(
-            "/" in pattern and fnmatchcase(provider_id.lower(), pattern.split("/", 1)[0].strip())
-            for pattern in normalized
-        ):
-            # A provider-qualified pattern can reach unlisted models, including bundled models.
             selections[provider_id, None, None] = None
+    return tuple(selections), has_native_match
+
+
+def _usable_saved_default(
+    catalog: _ModelCatalog, provider_id: str | None, model_id: str | None
+) -> bool:
+    if provider_id is None or model_id is None:
+        return False
+    return any(model.id == model_id for model in catalog.get(provider_id, ()))
+
+
+def _native_model_selections(
+    cwd: str,
+    agent_dir: str,
+    config: LoadedConfig,
+    candidates: Sequence[dict[str, object]],
+    defaults: tuple[_NativeDefault, ...],
+    *,
+    passthrough_args: tuple[str, ...] = (),
+    can_restore_session: bool = False,
+) -> tuple[_ScopedSelection, ...]:
+    scopes = [_scoped_patterns(settings, passthrough_args) for settings in candidates]
+    has_scopes = any(scopes)
+    if not has_scopes and (not defaults or not config.providers):
+        return ()
+
+    relevant_providers = {
+        *config.providers,
+        *(provider_id for provider_id, _ in defaults if provider_id),
+    }
+    catalogs = _native_model_catalogs(cwd, agent_dir, relevant_providers)
+    selections: dict[_ScopedSelection, None] = {}
+    for index, patterns in enumerate(scopes):
+        for catalog in catalogs:
+            scoped, has_native_match = _scoped_model_selectors(config, catalog, patterns)
+            selections.update(dict.fromkeys(scoped))
+            if not defaults or (has_native_match and not can_restore_session):
+                continue
+            if _usable_saved_default(catalog, *defaults[index]):
+                continue
+            # Authentication is unavailable to Sheba. Any declared catalog route can win Step 4.
+            for provider_id in config.providers:
+                if provider_id not in catalog:
+                    continue
+                models = catalog[provider_id]
+                fallback_id = _DEFAULT_MODEL_PER_PROVIDER.get(provider_id)
+                model_id = None
+                if models:
+                    fallback = next(
+                        (model for model in models if model.id == fallback_id), models[0]
+                    )
+                    model_id = fallback.id
+                selections[provider_id, model_id, model_id] = None
     return tuple(selections)
 
 
@@ -883,12 +1025,14 @@ def _authorize_native_selection(
     public_only: bool,
 ) -> dict[ProviderRoute, ModelBinding | None]:
     models = tuple(_matching_native_models(config, provider_id, model_id))
-    if public_only:
-        _require_public_session_bindings(
-            config.providers.get(provider_id) if provider_id is not None else None,
-            *models,
-            *(config.providers[model.provider] for model in models),
+    route = config.providers.get(provider_id) if provider_id is not None else None
+    routes = (route, *(config.providers[model.provider] for model in models))
+    if any(item is not None and item.hosts and HostId.PI not in item.hosts for item in routes):
+        raise MissingBindingError(
+            "provider does not support target host", code="host_provider_mismatch"
         )
+    if public_only:
+        _require_public_session_bindings(*routes, *models)
     provider, model = authorize_native_defaults(
         config, resolution, native_provider=provider_id, native_model=model_id
     )
@@ -900,7 +1044,11 @@ def _authorize_native_selection(
 
 
 def _extension_entries(
-    directory: Path, *, index_only: bool = False, read_manifest: bool = True
+    directory: Path,
+    *,
+    index_only: bool = False,
+    read_manifest: bool = True,
+    require_verified: bool = False,
 ) -> dict[Path, Path]:
     """Map auto-discovered extension paths to their file or package roots."""
     files = []
@@ -917,13 +1065,26 @@ def _extension_entries(
                 try:
                     info = entry.stat(follow_symlinks=False)
                 except FileNotFoundError:
+                    if require_verified:
+                        raise ConflictOrDeniedError(
+                            "Pi extension directory changed during scan"
+                        ) from None
                     continue
+                if require_verified and (
+                    stat.S_ISLNK(info.st_mode)
+                    or (entry.name.endswith(_EXTENSION_SUFFIXES) and info.st_nlink != 1)
+                ):
+                    raise ConflictOrDeniedError("Pi extension directory cannot be verified")
                 if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
                     if entry.name.endswith(_EXTENSION_SUFFIXES):
                         files.append(entry.name)
                 elif stat.S_ISDIR(info.st_mode) and not index_only:
                     subdirectories.append(entry.name)
-    except (FileNotFoundError, NotADirectoryError):
+    except FileNotFoundError:
+        return {}
+    except NotADirectoryError:
+        if require_verified:
+            raise ConflictOrDeniedError("Pi extension directory cannot be verified") from None
         return {}
     except (OSError, PathError, ValueError):
         raise ConflictOrDeniedError("Pi extension directory cannot be scanned safely") from None
@@ -939,6 +1100,8 @@ def _extension_entries(
             if declared:
                 return declared
         except (OSError, PathError, ValueError, RecursionError):
+            if require_verified:
+                raise ConflictOrDeniedError("Pi extension manifest cannot be verified") from None
             return {}
 
     for entrypoint in _EXTENSION_INDEXES:
@@ -949,7 +1112,12 @@ def _extension_entries(
     paths = {directory / name: directory / name for name in sorted(files)}
     for name in sorted(subdirectories):
         paths.update(
-            _extension_entries(directory / name, index_only=True, read_manifest=read_manifest)
+            _extension_entries(
+                directory / name,
+                index_only=True,
+                read_manifest=read_manifest,
+                require_verified=require_verified,
+            )
         )
     return paths
 
@@ -1476,9 +1644,10 @@ def _project_extensions(
     auto_entries: dict[Path, Path] = {}
     if keep_discovered or any(ref.startswith("ext:") for ref in (*enabled_refs, *blocked_refs)):
         # Passing a project path as -e bypasses Pi's trust check. Only replay approved paths.
-        project_trusted = (
-            _effective_project_trust(cwd, agent_dir, parsed.passthrough_args) == "trusted"
-        )
+        approval = _project_trust_override(groups)
+        if approval is None:
+            approval, _ = _observe_trust(cwd, agent_dir, use_configured_default=True)
+        project_trusted = approval == "trusted"
         agent_entries = _extension_entries(agent_extensions)
         project_entries = _extension_entries(project_extensions, read_manifest=project_trusted)
         scopes = [(agent_dir, agent_dir, agent_entries)]
@@ -1808,7 +1977,7 @@ class PiAdapter(HostAdapter):
         loaded_config: LoadedConfig | None,
         resolution: EffectiveResolution,
     ) -> tuple[ProviderRoute, ...]:
-        if loaded_config is None or resolution.provider is not None:
+        if loaded_config is None:
             return ()
         instance = resolution.instance if resolution.authorization_verdict == "allowed" else None
         home = env.get("HOME") or os.path.expanduser("~")
@@ -1823,31 +1992,33 @@ class PiAdapter(HostAdapter):
         ):
             return ()
         try:
-            trust = _effective_project_trust(cwd, agent_dir, ())
+            trust = _effective_project_trust(
+                cwd,
+                agent_dir,
+                (),
+                has_injected_extensions=any(
+                    plugin.host is HostId.PI for plugin in resolution.plugins_enabled
+                ),
+            )
             candidates = _native_settings_candidates(cwd, agent_dir, trust)
-            patterns = _scoped_patterns(candidates)
         except ConflictOrDeniedError:
             return ()
 
+        defaults = (
+            tuple(map(_native_default_selectors, candidates)) if resolution.model is None else ()
+        )
         providers: dict[str, None] = {}
-        for settings in candidates:
-            provider_id, model_id = _native_default_selectors(settings)
+        for provider_id, model_id in defaults:
             if provider_id in loaded_config.providers:
                 providers[provider_id] = None
             for model in _matching_native_models(loaded_config, provider_id, model_id):
                 providers[model.provider] = None
-        providers.update(
-            (provider_id, None)
-            for provider_id, _, _ in _scoped_model_selectors(
-                cwd, agent_dir, loaded_config, patterns
+        with suppress(ConflictOrDeniedError):
+            selections = _native_model_selections(
+                cwd, agent_dir, loaded_config, candidates, defaults
             )
-        )
-        return tuple(
-            route
-            for provider_id in providers
-            if not (route := loaded_config.providers[provider_id]).hosts
-            or self.host_id in route.hosts
-        )
+            providers.update((provider_id, None) for provider_id, _, _ in selections)
+        return tuple(loaded_config.providers[provider_id] for provider_id in providers)
 
     def parse_args(self, host_args: list[str], default_cwd: str) -> ParsedHostArgs:
         selections: dict[str, str] = {}
@@ -1859,17 +2030,17 @@ class PiAdapter(HostAdapter):
             if value is not None and option in {"--cwd", "--model", "--provider", "--profile"}:
                 selections[option] = value
                 continue
-            if option == "--mode":
+            if option == "--mode" and value in _NONINTERACTIVE_MODES:
                 mode_rpc = value == "rpc"
             if option == "--extension" and value is not None:
                 extensions.append(value)
             if option in _SESSION_WORKSPACE_FLAGS:
                 session_workspace_unverified = True
-            if option == "--models" and len(raw) == 2:
-                patterns = _split_cli_models(raw[1])
-                if patterns and len(patterns) != len(raw[1].split(",")):
-                    # Keep Pi's actual patterns aligned with the non-empty selectors we check.
-                    raw = (option, ",".join(patterns))
+            if option == "--models" and value is not None:
+                # Keep Pi's actual patterns aligned with the non-empty selectors we check.
+                raw = (option, ",".join(_split_cli_models(value)))
+            elif value is not None and len(raw) == 1:
+                raw = (raw[0].partition("=")[0], value)
             passthrough.extend(raw)
 
         cwd = default_cwd
@@ -1938,41 +2109,50 @@ class PiAdapter(HostAdapter):
         route = resolution.provider
         model = resolution.model
         model_id = _selected_model_id(resolution)
+        extension_args, passthrough = _project_extensions(
+            parsed_args, resolution, loaded_config, effective_agent_dir, home
+        )
         inherited_providers: dict[ProviderRoute, None] = {}
         scoped_providers: dict[ProviderRoute, set[str | None]] = {}
         if loaded_config is not None:
-            trust = _effective_project_trust(cwd, effective_agent_dir, parsed_args.passthrough_args)
+            effective_args = (*extension_args, *passthrough)
+            trust = _effective_project_trust(cwd, effective_agent_dir, effective_args)
             candidates = _native_settings_candidates(cwd, effective_agent_dir, trust)
-            patterns = _scoped_patterns(candidates, parsed_args.passthrough_args)
-            native_resolution = replace(resolution, provider=None, model=None)
+            defaults = tuple(map(_native_default_selectors, candidates)) if model is None else ()
+            selections = _native_model_selections(
+                cwd,
+                effective_agent_dir,
+                loaded_config,
+                candidates,
+                defaults,
+                passthrough_args=effective_args,
+                can_restore_session=parsed_args.has_unverifiable_session_workspace,
+            )
+            native_resolution = replace(resolution, provider=None, model=None, remote_model_id=None)
             # Pi 0.85.1 ignores --provider when --model is omitted and falls back to saved defaults.
-            if model is None:
-                for settings in candidates:
-                    native_provider, native_model = _native_default_selectors(settings)
-                    matches = _authorize_native_selection(
-                        loaded_config,
-                        native_resolution,
-                        native_provider,
-                        native_model,
-                        public_only=public_only,
+            for native_provider, native_model in defaults:
+                matches = _authorize_native_selection(
+                    loaded_config,
+                    native_resolution,
+                    native_provider,
+                    native_model,
+                    public_only=public_only,
+                )
+                for provider, binding in matches.items():
+                    _check_pi_endpoint_lock(
+                        cwd,
+                        effective_agent_dir,
+                        replace(
+                            native_resolution,
+                            provider=provider,
+                            model=binding,
+                            remote_model_id=native_model,
+                        ),
+                        inherited_model=True,
                     )
-                    for provider, binding in matches.items():
-                        _check_pi_endpoint_lock(
-                            cwd,
-                            effective_agent_dir,
-                            replace(
-                                native_resolution,
-                                provider=provider,
-                                model=binding,
-                                remote_model_id=native_model,
-                            ),
-                            inherited_model=True,
-                        )
-                        inherited_providers[provider] = None
+                    inherited_providers[provider] = None
 
-            for provider_id, selector, endpoint_model in _scoped_model_selectors(
-                cwd, effective_agent_dir, loaded_config, patterns
-            ):
+            for provider_id, selector, endpoint_model in selections:
                 matches = _authorize_native_selection(
                     loaded_config,
                     native_resolution,
@@ -1986,7 +2166,7 @@ class PiAdapter(HostAdapter):
                 _check_pi_endpoint_lock(
                     cwd,
                     effective_agent_dir,
-                    replace(native_resolution, provider=provider, remote_model_id=None),
+                    replace(native_resolution, provider=provider),
                     scoped_models=tuple(model_ids),
                 )
         if model_id is not None or route not in inherited_providers:
@@ -2003,9 +2183,6 @@ class PiAdapter(HostAdapter):
         if model_id is not None:
             argv.extend(("--model", model_id))
 
-        extension_args, passthrough = _project_extensions(
-            parsed_args, resolution, loaded_config, effective_agent_dir, home
-        )
         argv.extend(extension_args)
         compat = model.native.get(self.host_id) if model is not None else None
         if isinstance(compat, PiModelNativeCompat):
@@ -2093,18 +2270,21 @@ class PiAdapter(HostAdapter):
         if unreadable:
             reason = "affected Pi models.json cannot be read safely"
         else:
+            from sheba.hosts._pi_catalog import bundled_provider_ids
+
             reason = None
             for provider_id, endpoints in providers.items():
                 outcomes = set(endpoints)
                 if len(endpoints) < affected_instances and (
-                    provider_id == selected_provider or provider_id in _DEFAULT_MODEL_PER_PROVIDER
+                    provider_id == selected_provider or provider_id in bundled_provider_ids()
                 ):
-                    default_outcome: _RegistryOutcome = (
-                        (frozenset({"<native-default>"}), ("<native-default>",))
-                        if provider_id == selected_provider and selected_model is not None
-                        else frozenset({"<native-default>"})
+                    outcomes.add(
+                        _registry_outcome(
+                            provider_id,
+                            {},
+                            selected_model if provider_id == selected_provider else None,
+                        )
                     )
-                    outcomes.add(default_outcome)
                 if len(outcomes) > 1:
                     reason = (
                         "multi-instance models.json defines conflicting endpoints "

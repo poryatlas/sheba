@@ -25,18 +25,22 @@ _NOFOLLOW_FLAGS = os.O_NOFOLLOW | os.O_CLOEXEC
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW_FLAGS
 _RENAME_NOREPLACE = 1
 _RENAME_EXCL = 4
-_SECRET_PATTERN = re.compile(
-    r"://[^/\s:@?#]+:[^/\s@?#]+@"
-    r"|(?<![A-Za-z0-9_-])(?:"
+_SECRET_TOKEN_PATTERN = (
     r"(?:sk[-_]|(?:pk|rk)[-_](?:live|test)[-_]|gh[opusr][-_]|github[-_]pat[-_]|"
     r"glpat[-_]|npm[-_]|hf[-_]|pypi[-_]|xai[-_]|whsec[-_]|xox[bpar][-_]|AIza)[A-Za-z0-9_-]+"
     r"|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*"
     r"|(?:Bearer|Basic)[ \t]+\S+"
     r"|(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Za-z0-9_])"
-    r")",
+)
+_SECRET_PATTERN = re.compile(
+    r"://[^/\s:@?#]+:[^/\s@?#]+@" rf"|(?<![A-Za-z0-9_-])(?:{_SECRET_TOKEN_PATTERN})",
     re.IGNORECASE,
 )
 _RAW_HEX_SECRET = re.compile(r"[A-Fa-f0-9]{40,}")
+_SECRET_SUFFIX_PATTERN = re.compile(
+    rf"(?<=[-_])(?:{_SECRET_TOKEN_PATTERN}|{_RAW_HEX_SECRET.pattern}\Z)", re.IGNORECASE
+)
+_PATH_COMPONENT = re.compile(rf"[^{re.escape(os.sep + '/')}]+")
 _PROTECTED_SEGMENTS = {
     "auth.json",
     "sessions",
@@ -95,6 +99,18 @@ def resolve_configured_binary(
 def contains_secret_pattern(value: str) -> bool:
     """Identify credential-shaped labels without treating env var names as credentials."""
     return bool(_SECRET_PATTERN.search(value) or _RAW_HEX_SECRET.fullmatch(value))
+
+
+def contains_secret_component(value: str) -> bool:
+    """Identify credentials in a component, including after hyphen or underscore prefixes."""
+    return contains_secret_pattern(value) or bool(_SECRET_SUFFIX_PATTERN.search(value))
+
+
+def redact_secret_path(path: str) -> str:
+    """Redact credential-shaped components while preserving path separators."""
+    return _PATH_COMPONENT.sub(
+        lambda match: "<redacted>" if contains_secret_component(match[0]) else match[0], path
+    )
 
 
 def redact_secret_label(value: str) -> str:

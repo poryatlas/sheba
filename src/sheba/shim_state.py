@@ -11,7 +11,7 @@ from contextlib import suppress
 from pathlib import Path
 
 from sheba.safeio import (
-    contains_secret_pattern,
+    contains_secret_component,
     find_executable_in_path,
     is_protected_segment,
     open_publish_dir,
@@ -77,6 +77,17 @@ def _validate_recorded_path(path: object) -> str:
 def _reject_protected_shim_name(name: str) -> None:
     if is_protected_segment(name):
         raise InvalidInputError("shim name targets protected storage", code="invalid_shim_name")
+
+
+def is_credential_shaped_shim_name(name: str, host: HostId | None = None) -> bool:
+    """Check a shim label and its suffixes after any host prefix."""
+    # Check all delimited suffixes even when the caller supplies a host.
+    return contains_secret_component(name)
+
+
+def redact_shim_name(name: str) -> str:
+    """Replace a credential-shaped shim label with a fixed placeholder."""
+    return "<redacted>" if is_credential_shaped_shim_name(name) else name
 
 
 def _parse_record(name: str, data: object) -> ShimRecord:
@@ -456,8 +467,8 @@ def inspect_shim_status_readonly(
     """Report an exported shim's ownership and freshness without mutating state."""
     name = profile.shim_name if profile is not None else f"sheba-{host.value}"
     directory, required_mode = resolve_bin_dir(env, loaded_config)
-    if profile is not None and (
-        contains_secret_pattern(profile.name) or contains_secret_pattern(name)
+    if is_credential_shaped_shim_name(name, host) or (
+        profile is not None and is_credential_shaped_shim_name(profile.name, host)
     ):
         return {"name": "<redacted>", "path": str(directory / "<redacted>"), "status": "conflict"}
     _reject_protected_shim_name(name)
