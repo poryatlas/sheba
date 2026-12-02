@@ -35,6 +35,8 @@ from conftest import (
     run_cli_with_dual_audit,
     run_sheba_subprocess,
 )
+from sheba import shims
+from sheba.cli import main
 from sheba.config import load_config
 from sheba.hosts._pi_catalog import PI_BUILTIN_MODEL_DATA_GENERATED_AT
 from sheba.policy import resolve_effective
@@ -563,6 +565,55 @@ def test_export_checks_marker_and_digest_before_refresh_or_prune(
             content = target.read_bytes()
             assert _MARKER.encode() in content
             assert records[old_name]["sha256"] == hashlib.sha256(content).hexdigest()
+
+
+@pytest.mark.parametrize("prune", [False, True], ids=["refresh", "prune"])
+def test_export_preserves_same_inode_edits_after_preflight(
+    isolated_cli: HermeticEnv,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    prune: bool,
+) -> None:
+    henv = isolated_cli
+    henv.write_host_toml(_CONFIG_V1 + _shim_profile("fixture", "pi-fixture"))
+    _assert_exit(_export(henv), 0)
+
+    target = henv.sheba_bin_dir / "pi-fixture"
+    if prune:
+        henv.write_host_toml(_CONFIG_V1)
+    else:
+        target.chmod(0o600)  # Trigger mode repair while the recorded digest still matches.
+    initial = target.stat()
+    comment = b"# user custom edit\n"
+    expected = target.read_bytes() + comment
+    manifest_before = _manifest_path(henv).read_bytes()
+
+    operation = "unlink_at" if prune else "atomic_write_at"
+    mutate = getattr(shims, operation)
+
+    def append_then_mutate(dir_fd: int, name: str, *args: Any, **kwargs: Any) -> Any:
+        assert name == target.name
+        with target.open("ab") as shim:
+            shim.write(comment)
+        return mutate(dir_fd, name, *args, **kwargs)
+
+    monkeypatch.setattr(shims, operation, append_then_mutate)
+    monkeypatch.chdir(henv.root)
+    with patch.dict(os.environ, henv.env, clear=True):
+        status = main(["export-bin", "--json", *(["--prune"] if prune else [])])
+    captured = capsys.readouterr()
+
+    assert status == 4, captured
+    assert json.loads(captured.err)["error"]["code"] == "shim_conflict"
+    assert not captured.out
+    assert target.read_bytes() == expected
+    final = target.stat()
+    assert (final.st_dev, final.st_ino, final.st_mode) == (
+        initial.st_dev,
+        initial.st_ino,
+        initial.st_mode,
+    )
+    assert _manifest_path(henv).read_bytes() == manifest_before
 
 
 def test_export_merges_directories_and_refresh_prunes_only_its_own_directory(
@@ -2551,6 +2602,11 @@ visibility = "{winner}"
         pytest.param(("-p", "demo", "--profile=demo"), id="profile-short-first"),
         pytest.param(("--profile", "demo", "-p", "demo"), id="profile-long-first"),
         pytest.param(("--no-daemon=true",), id="boolean-value"),
+        pytest.param(("-C", ".", "--cd", ".", "exec"), id="root-directory"),
+        pytest.param(("exec", "-C", ".", "--cd", "."), id="exec-directory"),
+        pytest.param(("-m", "a", "--model", "b", "exec"), id="root-model"),
+        pytest.param(("exec", "-m", "a", "--model", "b"), id="exec-model"),
+        pytest.param(("-p", "a", "--profile=b", "exec"), id="root-profile"),
     ],
 )
 def test_codex_rejects_invalid_option_counts_and_arity_before_projection(
@@ -2565,6 +2621,28 @@ def test_codex_rejects_invalid_option_counts_and_arity_before_projection(
         error = _launch_error(henv, "codex", clone_a, args)
     project.assert_not_called()
     assert error.code == "invalid_arguments"
+    assert error.message.encode() in result.stderr
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        pytest.param(("-C", ".", "exec", "--cd", "."), id="directory"),
+        pytest.param(("-m", "a", "exec", "--model", "b"), id="model"),
+        pytest.param(("-p", "a", "exec", "--profile", "b"), id="profile"),
+    ],
+)
+def test_codex_exec_accepts_singleton_options_in_both_scopes(
+    isolated_cli: HermeticEnv, clone_a: Path, codex_host: FakeHost, args: tuple[str, ...]
+) -> None:
+    henv = isolated_cli
+    _assert_exit(_export(henv), 0)
+
+    result = _run_shim(henv, "sheba-codex", clone_a, *args)
+
+    _assert_no_handoff(henv, codex_host, result, 4)
+    error = _launch_error(henv, "codex", clone_a, args)
+    assert error.code == "unsupported_codex_backend"
     assert error.message.encode() in result.stderr
 
 
@@ -5947,6 +6025,47 @@ visibility = "public"
         assert capture["cwd"] == str(clone_a)
         assert _option_values(capture["argv"], "--models") == ["anthropic/claude-opus-4-8"]
         assert capture["argv"][-len(session_args) :] == list(session_args)
+
+
+def test_pi_launch_skips_missing_binding_for_later_native_fallback(
+    isolated_cli: HermeticEnv, clone_a: Path
+) -> None:
+    henv = isolated_cli
+    pi = _fake_host(henv, "pi", "pi 0.85.1")
+    henv.env.update(ALPHA_NATIVE_KEY="synthetic-alpha-key", BETA_NATIVE_KEY="synthetic-beta-key")
+    henv.write_host_toml(
+        _CONFIG_V1
+        + """
+[providers.beta]
+protocol = "openai-compatible"
+auth_kind = "api-key"
+env_var = "UNUSED_KEY"
+visibility = "public"
+"""
+    )
+    providers = {
+        provider: {
+            "api": "openai-completions",
+            "baseUrl": _PUBLIC_URL,
+            "apiKey": f"${provider.upper()}_NATIVE_KEY",
+            "models": [{"id": "fixture"}],
+        }
+        for provider in ("alpha", "beta")
+    }
+    (henv.pi_agent_dir / "settings.json").write_text("{}", encoding="utf-8")
+    (henv.pi_agent_dir / "models.json").write_text(
+        json.dumps({"providers": providers}), encoding="utf-8"
+    )
+
+    result = _launch(henv, "pi", "--mode", "rpc", "--no-session", cwd=clone_a)
+
+    _assert_exit(result, 0)
+    assert result.stdout == _NATIVE_STDOUT
+    assert not result.stderr
+    capture = _capture(pi)
+    assert "UNUSED_KEY" not in capture["env"]
+    assert capture["env"]["ALPHA_NATIVE_KEY"] == henv.env["ALPHA_NATIVE_KEY"]
+    assert not _option_values(capture["argv"], "--model", "--provider")
 
 
 def test_pi_command_key_makes_scoped_model_take_precedence_over_saved_default(

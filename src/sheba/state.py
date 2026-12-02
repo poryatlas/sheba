@@ -55,6 +55,7 @@ from sheba.types import (
     JsonValueType,
     LedgerTarget,
     LoadedConfig,
+    MachineConfig,
     MissingBindingError,
     PathError,
     PendingIntent,
@@ -798,8 +799,18 @@ def _managed_plan(
     }
 
 
+def _declared_mcp_env_vars(config: LoadedConfig | MachineConfig | None) -> frozenset[str]:
+    if config is None or not config.mcp_env:
+        return frozenset()
+    return frozenset(binding.env_var for binding in config.mcp_env.values() if binding.env_var)
+
+
 def _guarded_native_document(
-    adapter: HostAdapter, relative_path: str, raw: bytes | None
+    adapter: HostAdapter,
+    relative_path: str,
+    raw: bytes | None,
+    *,
+    declared_mcp_env_vars: frozenset[str] = frozenset(),
 ) -> dict[str, object] | None:
     from sheba.jsonedit import parse_json_object
     from sheba.policy import check_native_auth_credential_refs
@@ -818,12 +829,13 @@ def _guarded_native_document(
 
     native_auth_fields = adapter.native_auth_fields
     parameters = signature(native_auth_fields).parameters
-    if "native_config" in parameters or any(
-        p.kind is Parameter.VAR_KEYWORD for p in parameters.values()
-    ):
-        specs = native_auth_fields(relative_path, native_config=native_config)
-    else:
-        specs = native_auth_fields(relative_path)
+    accepts_kwargs = any(p.kind is Parameter.VAR_KEYWORD for p in parameters.values())
+    kwargs: dict[str, object] = {}
+    if accepts_kwargs or "native_config" in parameters:
+        kwargs["native_config"] = native_config
+    if accepts_kwargs or "declared_mcp_env_vars" in parameters:
+        kwargs["declared_mcp_env_vars"] = declared_mcp_env_vars
+    specs = native_auth_fields(relative_path, **kwargs)
     check_native_auth_credential_refs(native_config, specs)
     return native_config
 
@@ -941,7 +953,12 @@ def _preflight_native_auth(
                 )
                 try:
                     native = _read_native(_target_for_path(worktree, path))
-                    _guarded_native_document(adapter, path, native.raw)
+                    _guarded_native_document(
+                        adapter,
+                        path,
+                        native.raw,
+                        declared_mcp_env_vars=_declared_mcp_env_vars(machine),
+                    )
                 except ShebaError as exc:
                     if exc.code == "plaintext_native_auth":
                         raise
@@ -950,7 +967,12 @@ def _preflight_native_auth(
     target = ledger.get(context.target.target_key, context.target)
     _require_no_pending(target)
     native = _read_native(target, root=context.target_root)
-    native_config = _guarded_native_document(context.adapter, target.relative_path, native.raw)
+    native_config = _guarded_native_document(
+        context.adapter,
+        target.relative_path,
+        native.raw,
+        declared_mcp_env_vars=_declared_mcp_env_vars(context.config),
+    )
     return context, target, native, native_config
 
 
@@ -1550,7 +1572,12 @@ def sync_target(
     if updates:
         edited = apply_pointer_updates(native.raw, updates)
         _require_supported_size(edited)
-        _guarded_native_document(context.adapter, target.relative_path, edited)
+        _guarded_native_document(
+            context.adapter,
+            target.relative_path,
+            edited,
+            declared_mcp_env_vars=_declared_mcp_env_vars(context.config),
+        )
         if not yes:
             _confirm_sync(_redacted_diff(decisions, current, desired, managed_pointers))
 

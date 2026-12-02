@@ -8,6 +8,7 @@ import stat
 from collections.abc import Collection, Sequence
 from contextlib import ExitStack, suppress
 from dataclasses import asdict, dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import NoReturn, TypedDict
 
@@ -267,10 +268,25 @@ def export_shims(
         if not dry_run:
             assert dir_fd is not None
             ensure_private_dir(state_dir / "v1")
+
+            def _revalidate_existing(
+                target_name: str, record: ShimRecord | None, expected: tuple[int, int]
+            ) -> None:
+                _, current_info = _check_existing_shim(dir_fd, target_name, record, force=False)
+                if current_info is None or _file_identity(current_info) != expected:
+                    raise ConflictOrDeniedError(
+                        "existing shim changed during export", code="shim_conflict"
+                    )
+
             for entry in entries:
                 if entry["action"] != "unchanged":
                     name = entry["name"]
                     identity = preflight_identities[name]
+                    before_replace = (
+                        None
+                        if force or identity is None
+                        else partial(_revalidate_existing, name, existing.get(name), identity)
+                    )
                     atomic_write_at(
                         dir_fd,
                         name,
@@ -278,9 +294,15 @@ def export_shims(
                         mode=0o700,
                         allow_existing=force or identity is not None,
                         expected_identity=None if force else identity,
+                        before_replace=before_replace,
                     )
             for name, identity in pruned.items():
-                if not unlink_at(dir_fd, name, expected_identity=identity):
+                before_unlink = (
+                    None if force else partial(_revalidate_existing, name, existing[name], identity)
+                )
+                if not unlink_at(
+                    dir_fd, name, expected_identity=identity, before_unlink=before_unlink
+                ):
                     raise ConflictOrDeniedError(
                         "retired shim changed during export", code="shim_conflict"
                     )

@@ -43,6 +43,7 @@ _SECRET_SUFFIX_PATTERN = re.compile(
     rf"(?<=[-_])(?:{_SECRET_TOKEN_PATTERN}|{_RAW_HEX_SECRET.pattern}\Z)", re.IGNORECASE
 )
 _PATH_COMPONENT = re.compile(rf"[^{re.escape(os.sep + '/')}]+")
+_URL_OR_PATH_TOKEN = re.compile(rf"[^{re.escape(os.sep + '/?#&=;')}]+")
 _SAFE_ENV_VAR_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
 JS_TRIM_CHARS = (
     "\t\n\x0b\x0c\r \xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006"
@@ -142,8 +143,10 @@ def contains_secret_component(value: str) -> bool:
     """Identify credentials in a component, including path/URL segments or after -/_ prefixes."""
     if _contains_secret_segment(value):
         return True
-    if "/" in value or os.sep in value:
-        return any(_contains_secret_segment(match[0]) for match in _PATH_COMPONENT.finditer(value))
+    if any(sep in value for sep in (os.sep, "/", "?", "#", "&", "=", ";")):
+        return any(
+            _contains_secret_segment(match[0]) for match in _URL_OR_PATH_TOKEN.finditer(value)
+        )
     return False
 
 
@@ -171,7 +174,7 @@ def is_host_env_value_usable(host: HostId | None, value: str | None) -> bool:
 def redact_secret_path(path: str) -> str:
     """Redact credential-shaped components while preserving path separators."""
     return _PATH_COMPONENT.sub(
-        lambda match: "<redacted>" if _contains_secret_segment(match[0]) else match[0], path
+        lambda match: "<redacted>" if contains_secret_component(match[0]) else match[0], path
     )
 
 
@@ -790,10 +793,18 @@ def inspect_interrupted_staged_link(
         return False
 
 
-def _unlink_regular_at(dir_fd: int, name: str, expected: tuple[int, int] | None) -> bool:
+def _unlink_regular_at(
+    dir_fd: int,
+    name: str,
+    expected: tuple[int, int] | None,
+    *,
+    before_unlink: Callable[[], None] | None = None,
+) -> bool:
     info = _stat_file_at(dir_fd, name)
     if info is None or (expected is not None and _identity(info) != expected):
         return False
+    if before_unlink is not None:
+        before_unlink()
     try:
         os.unlink(name, dir_fd=dir_fd)
     except FileNotFoundError:
@@ -1012,6 +1023,7 @@ def atomic_write_at(
     mode: int = _PRIVATE_FILE_MODE,
     allow_existing: bool = True,
     expected_identity: tuple[int, int] | None = None,
+    before_replace: Callable[[], None] | None = None,
 ) -> os.stat_result:
     """Publish synchronized file contents within an already authorized directory."""
     from secrets import token_hex
@@ -1032,6 +1044,7 @@ def atomic_write_at(
                 _identity(info),
                 allow_existing=allow_existing,
                 expected_identity=expected_identity,
+                before_replace=before_replace,
             )
             return info
 
@@ -1181,11 +1194,17 @@ def replace_staged_file(
         ) from None
 
 
-def unlink_at(dir_fd: int, name: str, *, expected_identity: tuple[int, int] | None = None) -> bool:
+def unlink_at(
+    dir_fd: int,
+    name: str,
+    *,
+    expected_identity: tuple[int, int] | None = None,
+    before_unlink: Callable[[], None] | None = None,
+) -> bool:
     """Unlink and synchronize a verified file within an already authorized directory."""
     _check_filename(name)
     with _redact_os_errors():
-        if not _unlink_regular_at(dir_fd, name, expected_identity):
+        if not _unlink_regular_at(dir_fd, name, expected_identity, before_unlink=before_unlink):
             return False
         _fsync_directory(dir_fd)
         return True

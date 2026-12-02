@@ -235,7 +235,11 @@ class HostAdapter(Protocol):
     def managed_fields(self, target_relpath: str) -> tuple[ManagedFieldSpec, ...]: ...
 
     def native_auth_fields(
-        self, target_relpath: str, *, native_config: dict[str, object] | None = None
+        self,
+        target_relpath: str,
+        *,
+        native_config: dict[str, object] | None = None,
+        declared_mcp_env_vars: frozenset[str] = frozenset(),
     ) -> tuple[NativeAuthFieldSpec, ...]: ...
 
     def observe_readonly(

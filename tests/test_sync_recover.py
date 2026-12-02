@@ -782,6 +782,55 @@ def test_unadmitted_codex_sync_checks_auth_before_redacted_preview(
 
 
 @pytest.mark.parametrize(
+    ("table", "credential", "preview"),
+    [
+        pytest.param("mcp_servers.demo.env", "", False, id="empty"),
+        pytest.param("mcp_servers.demo.env", "synthetic-plaintext", False, id="plaintext"),
+        pytest.param("mcp_servers.demo.env", "$DEMO_API_KEY", True, id="plain-ref"),
+        pytest.param("mcp_servers.demo.env", "${DEMO_API_KEY}", True, id="braced-ref"),
+        pytest.param("profiles.demo.mcp_servers.demo.env", "", False, id="profile-empty"),
+    ],
+)
+def test_codex_sync_guards_declared_mcp_env_before_preview(
+    work: _Workspace,
+    cli: CLI,
+    pinned_codex_target: Path,
+    table: str,
+    credential: str,
+    preview: bool,
+) -> None:
+    work.env.write_host_toml(_MACHINE_CONFIG + '\n[mcp_env.demo]\nenv_var = "DEMO_API_KEY"\n')
+    pinned_codex_target.write_text(
+        'model_provider = "native-provider"\nmodel = "native-model"\n'
+        f"\n[{table}]\nDEMO_API_KEY = {json.dumps(credential)}\n",
+        encoding="utf-8",
+    )
+    before = work.snapshot(work.env.xdg_state, work.env.codex_home)
+
+    result = cli("sync", "--json", host="codex")
+
+    _assert_exit(result, 4)
+    output = _output(result)
+    _assert_no_echo(output, "native-provider", "native-model")
+    if credential:
+        _assert_no_echo(output, credential)
+    if preview:
+        assert not result.stderr
+        report = json.loads(result.stdout)
+        assert report["status"] == "preview"
+        assert report["diff_lines"][0] == "Redacted diff"
+    else:
+        assert not result.stdout
+        report = json.loads(result.stderr)
+        assert report["error"]["code"] == "plaintext_native_auth"
+        assert not report.get("diff_lines")
+        assert "Redacted diff" not in output
+        assert not _DIFF_LINE.search(output)
+    assert not work.lock.exists()
+    assert work.snapshot(work.env.xdg_state, work.env.codex_home) == before
+
+
+@pytest.mark.parametrize(
     ("headers", "plaintext"),
     [
         pytest.param('{\n  Authorization = "$FIXTURE_KEY",\n}', False, id="approved-reference"),

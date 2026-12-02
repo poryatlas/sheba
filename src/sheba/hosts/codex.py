@@ -6,6 +6,7 @@ import json
 import math
 import os
 import re
+import stat
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
@@ -28,6 +29,7 @@ from sheba.hosts.base import (
     ParsedHostArgs,
     validate_host_adapter_capability,
 )
+from sheba.jsonedit import parse_json_object
 from sheba.policy import authorize_native_defaults, unauthorized_host_plugins
 from sheba.safeio import (
     RUST_TRIM_CHARS,
@@ -37,6 +39,7 @@ from sheba.safeio import (
     redact_secret_label,
     redact_secret_path,
     reject_path_interpolation,
+    reject_protected_path,
     safe_read_bytes_at,
     safe_read_text,
 )
@@ -183,6 +186,36 @@ _UNIT_OPTIONS = {
 _SINGLETON_OPTIONS = _UNIT_OPTIONS | (
     _VALUE_OPTIONS - {"--add-dir", "--config", "--disable", "--enable", "--image"}
 )
+# The interactive CLI and exec each declare these options. Other commands only
+# establish a new scope for their own options.
+_EXEC_NESTED_SINGLETON_OPTIONS = {
+    "--dangerously-bypass-approvals-and-sandbox",
+    "--dangerously-bypass-hook-trust",
+    "--model",
+    "--remote",
+    "--remote-auth-token-env",
+    "--worktree",
+}
+_EXEC_SINGLETON_OPTIONS = _EXEC_NESTED_SINGLETON_OPTIONS | {
+    "--approve-for-me",
+    "--cd",
+    "--local-provider",
+    "--oss",
+    "--profile",
+    "--sandbox",
+}
+_INTERACTIVE_SINGLETON_OPTIONS = _EXEC_SINGLETON_OPTIONS | {
+    "--ask-for-approval",
+    "--no-alt-screen",
+    "--no-daemon",
+    "--search",
+}
+_EXEC_SUBCOMMANDS = {"resume", "fork", "review"}
+_SCOPED_SINGLETON_OPTIONS = {
+    "exec": _EXEC_SINGLETON_OPTIONS,
+    **dict.fromkeys(("resume", "fork"), _INTERACTIVE_SINGLETON_OPTIONS),
+    **dict.fromkeys((f"exec {name}" for name in _EXEC_SUBCOMMANDS), _EXEC_NESTED_SINGLETON_OPTIONS),
+}
 
 
 def _read_toml(root: str, relpath: str) -> tuple[dict[str, object], os.stat_result]:
@@ -273,13 +306,15 @@ def _project_trust_level(project: object) -> str:
     return trust_level if trust_level in ("trusted", "untrusted") else "unknown"
 
 
+_APPROVAL_POLICIES = {"untrusted", "on-request", "never"}
+
+
 def _valid_approval_policy(value: object, *, ordinary_config: bool = False) -> bool:
-    policies = {"untrusted", "on-request", "never"}
     if ordinary_config:
-        if _matches_native_config_value(value, policies | {"on-failure"}):
+        if _matches_native_config_value(value, _APPROVAL_POLICIES | {"on-failure"}):
             return True
     elif isinstance(value, str):
-        return value in policies
+        return value in _APPROVAL_POLICIES
     required = {"mcp_elicitations", "rules", "sandbox_approval"}
     fields = required | {"request_permissions", "skill_approval"}
     return (
@@ -1972,6 +2007,7 @@ _NATIVE_PROFILE_STARTUP_TYPES = {
             "approvals_reviewer",
             "model",
             "model_catalog_json",
+            "model_instructions_file",
             "model_provider",
             "model_reasoning_summary",
             "model_verbosity",
@@ -2018,30 +2054,44 @@ def _matches_policy_shape(value: object, shape: _PolicyShape) -> bool:
     return shape(value)
 
 
-def _matches_native_config_value(value: object, shape: _PolicyShape) -> bool:
+_TOML_UNIT_FIELDS = ({}, [])
+_JSON_UNIT_FIELDS = ({}, None)
+
+
+def _matches_native_config_value(
+    value: object, shape: _PolicyShape, *, empty_fields: tuple[object, ...] = _TOML_UNIT_FIELDS
+) -> bool:
     if isinstance(shape, set):
-        value = _normalize_native_enums(value, shape)
+        value = _normalize_native_enums(value, shape, empty_fields=empty_fields)
     return _matches_policy_shape(value, shape)
 
 
-def _normalize_native_enums(value: object, shape: _PolicyShape | None) -> object:
+def _normalize_native_enums(
+    value: object,
+    shape: _PolicyShape | None,
+    *,
+    empty_fields: tuple[object, ...] = _TOML_UNIT_FIELDS,
+) -> object:
     if not isinstance(value, dict):
         return value
     if isinstance(shape, set) and len(value) == 1:
-        # Serde accepts a unit enum variant encoded as a single empty table.
         variant, fields = next(iter(value.items()))
-        if variant in shape and fields == {}:
+        if variant in shape and fields in empty_fields:
             return variant
     if isinstance(shape, dict):
         return {
-            key: _normalize_native_enums(item, shape.get(key, shape.get("*")))
+            key: _normalize_native_enums(
+                item, shape.get(key, shape.get("*")), empty_fields=empty_fields
+            )
             for key, item in value.items()
         }
     return value
 
 
-def _native_enum(variants: set[str]) -> Callable[[object], bool]:
-    return partial(_matches_native_config_value, shape=variants)
+def _native_enum(
+    variants: set[str], *, empty_fields: tuple[object, ...] = _TOML_UNIT_FIELDS
+) -> Callable[[object], bool]:
+    return partial(_matches_native_config_value, shape=variants, empty_fields=empty_fields)
 
 
 def _native_struct_array(
@@ -2141,9 +2191,18 @@ def _valid_native_tui_presets(value: object) -> bool:
     )
 
 
+# These notification settings use JSON-style unit variant payloads.
+_TUI_JSON_ENUMS = {"notification_condition", "notification_method"}
 _ORDINARY_TUI = (
     {
-        key: _native_enum(shape) if isinstance(shape, set) else shape
+        key: (
+            _native_enum(
+                shape,
+                empty_fields=_JSON_UNIT_FIELDS if key in _TUI_JSON_ENUMS else _TOML_UNIT_FIELDS,
+            )
+            if isinstance(shape, set)
+            else shape
+        )
         for key, shape in _TUI_POLICY.items()
         if key != "status_line_provider"
     }
@@ -2179,6 +2238,7 @@ _NATIVE_STARTUP_TYPES = (
             "disable_paste_burst",
             "features",
             "file_opener",
+            "forced_login_method",
             "hide_agent_reasoning",
             "instructions",
             "log_dir",
@@ -2268,11 +2328,11 @@ _NATIVE_STARTUP_TYPES = (
 _NATIVE_STARTUP_ENUMS = {
     key: shape for key, shape in _NATIVE_STARTUP_TYPES.items() if isinstance(shape, set)
 } | {
+    "approval_policy": _APPROVAL_POLICIES | {"on-failure"},
     "history": {"persistence": _MANAGED_POLICY_TYPES["history"]["persistence"]},
     "memories": {"version": _MANAGED_POLICY_TYPES["memories"]["version"]},
     "model_providers": {"*": {"capabilities": _MODEL_PROVIDER_CAPABILITIES}},
     "shell_environment_policy": _SHELL_ENVIRONMENT_POLICY,
-    "tui": _TUI_POLICY,
 }
 
 
@@ -2282,6 +2342,15 @@ def _normalize_native_startup_layer(config: dict[str, object]) -> dict[str, obje
         key: _normalize_native_enums(value, _NATIVE_STARTUP_ENUMS.get(key))
         for key, value in config.items()
     }
+    if isinstance(tui := config.get("tui"), dict):
+        config["tui"] = {
+            key: _normalize_native_enums(
+                value,
+                _TUI_POLICY.get(key),
+                empty_fields=_JSON_UNIT_FIELDS if key in _TUI_JSON_ENUMS else _TOML_UNIT_FIELDS,
+            )
+            for key, value in tui.items()
+        }
     agents = config.get("agents")
     if isinstance(agents, dict) and "max_threads" in agents:
         # Each native layer canonicalizes the alias before the layers are merged.
@@ -2336,7 +2405,7 @@ def _valid_native_startup_settings(layers: Sequence[dict[str, object]]) -> bool:
     config = _merge_codex_config({}, *layers)
     if (
         "profile" in config
-        or config.get("approval_policy") in ("untrusted", {"untrusted": {}})
+        or config.get("approval_policy") == "untrusted"
         or not all(
             _matches_native_config_value(config[key], shape)
             for key, shape in _NATIVE_STARTUP_TYPES.items()
@@ -2356,6 +2425,157 @@ def _valid_native_startup_settings(layers: Sequence[dict[str, object]]) -> bool:
         )
         for profile in profiles.values()
     )
+
+
+def _catalog_struct(fields: dict[str, _PolicyShape]) -> _PolicyShape:
+    # The catalog's nested JSON structs accept named fields or a positional sequence.
+    return (
+        _required_policy_fields(fields | _IGNORE_UNKNOWN_FIELDS, *fields),
+        _native_struct_array(*fields.values(), minimum_fields=len(fields)),
+    )
+
+
+_catalog_enum = partial(_native_enum, empty_fields=_JSON_UNIT_FIELDS)
+_CATALOG_REASONING_EFFORT = _NATIVE_PROFILE_STARTUP_TYPES["model_reasoning_effort"]
+_CATALOG_REQUIRED_MODEL_FIELDS = {
+    "slug": str,
+    "display_name": str,
+    "supported_reasoning_levels": [
+        _catalog_struct({"effort": _CATALOG_REASONING_EFFORT, "description": str})
+    ],
+    "shell_type": _catalog_enum({"default", "local", "shell_command", "unified_exec", "disabled"}),
+    "visibility": _catalog_enum({"list", "hide", "none"}),
+    "supported_in_api": bool,
+    "priority": _policy_int_range(-(2**31), 2**31 - 1),
+    "support_verbosity": bool,
+    "truncation_policy": _catalog_struct(
+        {"mode": _catalog_enum({"bytes", "tokens"}), "limit": _I64}
+    ),
+    "experimental_supported_tools": _TEXT_LIST,
+}
+_CATALOG_MODEL = _required_policy_fields(
+    _CATALOG_REQUIRED_MODEL_FIELDS
+    | _IGNORE_UNKNOWN_FIELDS
+    | dict.fromkeys(
+        (
+            "include_skills_usage_instructions",
+            "include_plugin_usage_instructions",
+            "include_apps_usage_instructions",
+            "supports_image_detail_original",
+            "supports_search_tool",
+            "supports_experimental_context",
+            "use_responses_lite",
+            "supports_reasoning_effort_updates",
+            "node_repl_auto_review_required",
+            "node_repl_disabled",
+        ),
+        bool,
+    )
+    | dict.fromkeys(
+        (
+            "base_instructions",
+            "description",
+            "comp_hash",
+            "default_service_tier",
+            "model_specialty",
+            "multi_agent_version",
+            "tool_mode",
+        ),
+        (str, type(None)),
+    )
+    | {
+        "additional_speed_tiers": _TEXT_LIST,
+        "apply_patch_tool_type": (_catalog_enum({"freeform"}), type(None)),
+        "availability_nux": (_catalog_struct({"message": str}), type(None)),
+        "context_window": (_I64, type(None)),
+        "default_reasoning_level": (_CATALOG_REASONING_EFFORT, type(None)),
+        "default_reasoning_summary": _catalog_enum({"auto", "concise", "detailed", "none"}),
+        "default_verbosity": (_catalog_enum({"low", "medium", "high"}), type(None)),
+        "effective_context_window_percent": _I64,
+        "input_modalities": [_catalog_enum({"text", "image", "audio"})],
+        "max_context_window": (_I64, type(None)),
+        "model_messages": (
+            {"instructions_template": (str, type(None))} | _IGNORE_UNKNOWN_FIELDS,
+            type(None),
+        ),
+        "multi_agent_reasoning_effort": (_CATALOG_REASONING_EFFORT, type(None)),
+        "service_tiers": [_catalog_struct({"id": str, "name": str, "description": str})],
+        "upgrade": (_catalog_struct({"model": str, "migration_markdown": str}), type(None)),
+        "web_search_tool_type": _catalog_enum({"text", "text_and_image"}),
+    },
+    *_CATALOG_REQUIRED_MODEL_FIELDS,
+)
+
+
+def _valid_model_catalog(data: bytes) -> bool:
+    models = parse_json_object(data).value.get("models")
+    return (
+        isinstance(models, list)
+        and bool(models)
+        and all(
+            _CATALOG_MODEL(model)
+            and (
+                isinstance(model.get("base_instructions"), str)
+                or (
+                    isinstance(messages := model.get("model_messages"), dict)
+                    and isinstance(messages.get("instructions_template"), str)
+                )
+            )
+            for model in models
+        )
+    )
+
+
+_NATIVE_STARTUP_FILES = {
+    "model_catalog_json": _valid_model_catalog,
+    "model_instructions_file": lambda data: bool(data.decode("utf-8").strip(RUST_TRIM_CHARS)),
+}
+
+
+def _valid_native_startup_files(
+    layers: Sequence[tuple[Mapping[str, object], Path]],
+    env: Mapping[str, str],
+    denied_roots: Sequence[str],
+) -> bool:
+    # Only the effective references are read. Relative paths retain their layer's directory.
+    references = {
+        key: (layer[key], directory)
+        for layer, directory in layers
+        for key in _NATIVE_STARTUP_FILES.keys() & layer.keys()
+    }
+    try:
+        for key, (value, directory) in references.items():
+            if not isinstance(value, str) or not value:
+                return False
+            reject_path_interpolation(value)
+            if value == "~" or value.startswith("~/"):
+                directory = Path(env.get("HOME") or os.path.expanduser("~"))
+                value = value[1:].lstrip("/")
+            path = directory / value
+            if not path.is_absolute() or not path.name:
+                return False
+            reject_protected_path(path)
+            if path_uses_denied_instance_root((path,), denied_roots):
+                return False
+            with _directory_fd(path.parent) as dir_fd:
+                mode = stat.S_IMODE(
+                    os.stat(path.name, dir_fd=dir_fd, follow_symlinks=False).st_mode
+                )
+                if mode & 0o022 or not mode & 0o444:
+                    return False
+                data, _ = safe_read_bytes_at(dir_fd, path.name, required_mode=mode)
+            if not _NATIVE_STARTUP_FILES[key](data):
+                return False
+    except (
+        ConflictOrDeniedError,
+        InvalidInputError,
+        OSError,
+        PathError,
+        RecursionError,
+        ValueError,
+    ):
+        return False
+    return True
 
 
 def _evaluate_policy_file(
@@ -2556,6 +2776,8 @@ def _subcommand_path(positionals: list[str]) -> str | None:
     if not positionals:
         return None
     command, *nested = positionals
+    if command in {"exec", "e"}:
+        return f"exec {nested[0]}" if nested and nested[0] in _EXEC_SUBCOMMANDS else "exec"
     if command == "app-server" and nested:
         depth = 2 if nested[0] == "daemon" else 1
         return " ".join((command, *nested[:depth]))
@@ -3249,7 +3471,7 @@ def _trusted_project_codex_configs(
     *,
     denied_roots: Sequence[str] = (),
     read_configs: bool = True,
-) -> list[tuple[dict[str, object], str]]:
+) -> list[tuple[dict[str, object], Path, str]]:
     """Check project directories for denied roots and optionally read trusted layers."""
     projects = native_config.get("projects")
     has_trusted_project = isinstance(projects, dict) and any(
@@ -3288,7 +3510,9 @@ def _trusted_project_codex_configs(
             relpath = (path.relative_to(project_root) / _PROJECT_CONFIG_PATH).as_posix()
             config = _read_optional_toml(str(project_root), relpath)
             if config:
-                configs.append((config, redact_secret_path(relpath)))
+                configs.append(
+                    (config, (project_root / relpath).parent, redact_secret_path(relpath))
+                )
     return configs
 
 
@@ -3333,6 +3557,7 @@ def _active_native_defaults(
     *,
     overrides: dict[str, object] | None = None,
     denied_roots: Sequence[str] = (),
+    readiness_env: Mapping[str, str] | None = None,
 ) -> tuple[tuple[dict[str, object], ...], bool]:
     """Return native default views and whether the primary config is unverifiable."""
     base_layers = tuple(map(_normalize_native_startup_layer, base_layers))
@@ -3353,15 +3578,15 @@ def _active_native_defaults(
         )
 
     user_config = _merge_codex_config(config, profile_config)
-    layers = [
-        _normalize_native_startup_layer(layer)
-        for layer, _ in _trusted_project_codex_configs(
+    project_layers = [
+        (_normalize_native_startup_layer(layer), directory)
+        for layer, directory, _ in _trusted_project_codex_configs(
             cwd, _merge_codex_config(user_config, managed), denied_roots=denied_roots
         )
     ]
-    merged = _merge_codex_config(user_config, *layers)
+    merged = _merge_codex_config(user_config, *(layer for layer, _ in project_layers))
     candidates = (merged,)
-    if any(_IGNORED_PROJECT_DEFAULTS & layer.keys() for layer in layers):
+    if any(_IGNORED_PROJECT_DEFAULTS & layer.keys() for layer, _ in project_layers):
         # Prefer the route from the view Codex loads and retain the trusted project
         # declarations for authorization.
         native = user_config | {
@@ -3382,18 +3607,30 @@ def _active_native_defaults(
     provider_id = _effective_native_provider_id(active[0])
     providers = active[0].get("model_providers")
     # Codex type-checks merged config and resolves the provider after applying requirements.
+    system_dir, home_dir = Path(_SYSTEM_POLICY_DIR), Path(codex_home)
     startup_layers = (
-        *base_layers,
-        profile_config,
+        (base_layers[0], system_dir),
+        (base_layers[1], home_dir),
+        (profile_config, home_dir),
         *(
-            {key: value for key, value in layer.items() if key not in _IGNORED_PROJECT_DEFAULTS}
-            for layer in layers
+            (
+                {
+                    key: value
+                    for key, value in layer.items()
+                    if key not in _IGNORED_PROJECT_DEFAULTS
+                },
+                directory,
+            )
+            for layer, directory in project_layers
         ),
-        overrides,
-        *map(_normalize_native_startup_layer, managed_layers[:-2]),
+        (overrides, Path(cwd)),
+        *(
+            (_normalize_native_startup_layer(layer), directory)
+            for layer, directory in zip(managed_layers[:-2], (system_dir, home_dir), strict=False)
+        ),
     )
     config_unverified = (
-        not _valid_native_startup_settings(startup_layers)
+        not _valid_native_startup_settings(tuple(layer for layer, _ in startup_layers))
         or (
             "model_providers" in active[0]
             and not _valid_model_providers_policy(
@@ -3404,6 +3641,10 @@ def _active_native_defaults(
         or (
             provider_id not in _BUILTIN_CODEX_PROVIDERS
             and not (isinstance(providers, dict) and isinstance(providers.get(provider_id), dict))
+        )
+        or (
+            readiness_env is not None
+            and not _valid_native_startup_files(startup_layers, readiness_env, denied_roots)
         )
     )
     return tuple(active), config_unverified
@@ -3533,7 +3774,13 @@ def _check_native_defaults(
     return candidates, _matching_native_providers(loaded_config, *provider_ids)
 
 
-def _native_auth_pointers(config: dict[str, object]) -> set[str]:
+def _pointer_part(key: str) -> str:
+    return key.replace("~", "~0").replace("/", "~1")
+
+
+def _native_auth_pointers(
+    config: dict[str, object], *, declared_mcp_env_vars: frozenset[str] = frozenset()
+) -> set[str]:
     pointers = {f"/{key}" for key in _AUTH_KEYS} | {"/http_headers/Authorization"}
     pending = [("", config)]
     while pending:
@@ -3542,7 +3789,9 @@ def _native_auth_pointers(config: dict[str, object]) -> set[str]:
         headers = table.get("http_headers")
         if isinstance(headers, dict):
             pointers.update(
-                f"{parent}/http_headers/{key}" for key in headers if key.lower() in _AUTH_HEADERS
+                f"{parent}/http_headers/{_pointer_part(key)}"
+                for key in headers
+                if key.lower() in _AUTH_HEADERS
             )
         oauth = table.get("oauth")
         if isinstance(oauth, dict) and "client_secret" in oauth:
@@ -3550,11 +3799,17 @@ def _native_auth_pointers(config: dict[str, object]) -> set[str]:
         for section in ("model_providers", "mcp_servers", "profiles"):
             entries = table.get(section)
             if isinstance(entries, dict):
-                pending.extend(
-                    (f"{parent}/{section}/" + name.replace("~", "~0").replace("/", "~1"), entry)
-                    for name, entry in entries.items()
-                    if isinstance(entry, dict)
-                )
+                for name, entry in entries.items():
+                    if not isinstance(entry, dict):
+                        continue
+                    pointer = f"{parent}/{section}/{_pointer_part(name)}"
+                    pending.append((pointer, entry))
+                    if section == "mcp_servers" and isinstance(env := entry.get("env"), dict):
+                        pointers.update(
+                            f"{pointer}/env/{_pointer_part(key)}"
+                            for key in env
+                            if key in declared_mcp_env_vars or key.lower() in _AUTH_KEYS
+                        )
     return pointers
 
 
@@ -3595,14 +3850,22 @@ class CodexAdapter(HostAdapter):
         return _MANAGED_FIELDS if target_relpath == _CONFIG_PATH else ()
 
     def native_auth_fields(
-        self, target_relpath: str, *, native_config: dict[str, object] | None = None
+        self,
+        target_relpath: str,
+        *,
+        native_config: dict[str, object] | None = None,
+        declared_mcp_env_vars: frozenset[str] = frozenset(),
     ) -> tuple[NativeAuthFieldSpec, ...]:
         """Declare credential leaves, expanding provider and server IDs from parsed TOML."""
         if target_relpath != _CONFIG_PATH:
             return ()
         return tuple(
             NativeAuthFieldSpec(target_relpath, pointer)
-            for pointer in sorted(_native_auth_pointers(native_config or {}))
+            for pointer in sorted(
+                _native_auth_pointers(
+                    native_config or {}, declared_mcp_env_vars=declared_mcp_env_vars
+                )
+            )
         )
 
     def native_config_root(
@@ -3703,6 +3966,7 @@ class CodexAdapter(HostAdapter):
                     layers,
                     overrides=overrides,
                     denied_roots=denied_roots,
+                    readiness_env=env if layers is policy_views[-1] else None,
                 )
                 views.append((candidates, layers))
         except ConflictOrDeniedError as exc:
@@ -3882,7 +4146,7 @@ class CodexAdapter(HostAdapter):
                 # Codex accepts a project model and strips the project's provider selection.
                 selection_layers.extend(
                     ({"model": layer["model"]}, label)
-                    for layer, label in project_configs
+                    for layer, _, label in project_configs
                     if "model" in layer
                 )
         provider = model = source = None
@@ -3938,7 +4202,7 @@ class CodexAdapter(HostAdapter):
         passthrough: list[str] = []
         positionals: list[str] = []
         seen_options: set[str] = set()
-        seen_singletons: set[tuple[str | None, str]] = set()
+        singleton_scopes: dict[str, set[str | None]] = {}
 
         index = 0
         while index < len(host_args):
@@ -3961,14 +4225,18 @@ class CodexAdapter(HostAdapter):
             if attached is not None and option in _UNIT_OPTIONS | {"--help", "--version"}:
                 raise InvalidInputError(f"{option} does not take a value", code="invalid_arguments")
             if option in _SINGLETON_OPTIONS:
-                # Codex defines --strict-config separately for the CLI and subcommands.
-                scope = _subcommand_path(positionals) if option == "--strict-config" else None
-                singleton = (scope, option)
-                if singleton in seen_singletons:
+                scope = _subcommand_path(positionals)
+                if option != "--strict-config" and option not in _SCOPED_SINGLETON_OPTIONS.get(
+                    scope, ()
+                ):
+                    scope = None
+                scopes = singleton_scopes.setdefault(option, set())
+                # A repeated option still conflicts if the subcommand has no declaration.
+                if scope in scopes or (scope is None and scopes):
                     raise InvalidInputError(
                         f"{option} cannot be used multiple times", code="invalid_arguments"
                     )
-                seen_singletons.add(singleton)
+                scopes.add(scope)
             seen_options.add(option)
             if option not in _VALUE_OPTIONS:
                 passthrough.append(arg)

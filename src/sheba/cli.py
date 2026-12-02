@@ -517,6 +517,17 @@ def _check(args) -> dict:
         description = "re-verify host configuration state"
     if action[1] in ("check", "recover") and args.host is not None:
         action.extend(("--host", args.host))
+    if action[1] == "check":
+        if args.profile is not None and redact_shim_name(args.profile) == args.profile:
+            action.extend(("--profile", args.profile))
+        if args.model is not None and redact_secret_component(args.model) == args.model:
+            action.extend(("--model", args.model))
+        if (
+            args.entry is not None
+            and redact_shim_name(args.entry) == args.entry
+            and redact_secret_component(args.entry) == args.entry
+        ):
+            action.extend(("--entry", args.entry))
     display_cwd = redact_secret_path(cwd)
     if display_cwd != cwd:
         next_action = f"Run `{join(action)}` from the target working directory to {description}."

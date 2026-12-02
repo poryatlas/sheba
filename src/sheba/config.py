@@ -1041,11 +1041,25 @@ def load_machine_probe_settings(
                 )
         if binary is not None or instances:
             host_configs[host_id] = HostHostConfig(binary=binary, instances=instances)
+    mcp_env: dict[str, McpEnvBinding] = {}
+    raw_mcp_env = data.get("mcp_env")
+    if isinstance(raw_mcp_env, dict):
+        for name, raw_binding in raw_mcp_env.items():
+            if not isinstance(name, str) or not name or not isinstance(raw_binding, dict):
+                continue
+            env_var = raw_binding.get("env_var")
+            if isinstance(env_var, str) and ENV_VAR_RE.fullmatch(env_var):
+                mcp_env[name] = McpEnvBinding(
+                    id=name,
+                    env_var=env_var,
+                    visibility=Visibility.GRANTED_PROJECTS,
+                )
     export = data.get("export")
     return MachineConfig(
         schema_version=schema_version,
         hosts=host_configs,
         export_bin_dir=_optional_path(export, "bin_dir") if isinstance(export, dict) else None,
+        mcp_env=mcp_env,
     ), path
 
 

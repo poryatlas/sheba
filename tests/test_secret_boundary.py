@@ -571,6 +571,76 @@ def test_diagnostics_redact_codex_native_env_key_without_opening_credentials(
     assert str(native) in result.strace_opens
 
 
+@pytest.mark.parametrize("command", ["check", "doctor"])
+@pytest.mark.parametrize("layer", ["root", "v2-profile"])
+@pytest.mark.parametrize("setting", ["model_catalog_json", "model_instructions_file"])
+@pytest.mark.parametrize("target_kind", ["protected", "denied-instance"])
+def test_codex_diagnostics_keep_private_startup_references_closed(
+    audit_cli: AuditCLI,
+    boundary_env: HermeticEnv,
+    canaries: CanaryFiles,
+    configured_repo: Path,
+    command: str,
+    layer: str,
+    setting: str,
+    target_kind: str,
+) -> None:
+    henv = boundary_env
+    target = canaries.codex_auth
+    forbidden_paths = (target,)
+    if target_kind == "denied-instance":
+        private = henv.root / "private-codex"
+        private.mkdir(mode=0o700)
+        target = private / "startup-data"
+        target.write_text("Synthetic private startup data.\n", encoding="utf-8")
+        target.chmod(0o600)
+        with (henv.sheba_config_dir / "host.toml").open("a", encoding="utf-8") as stream:
+            stream.write(
+                "\n[hosts.codex.instances.private]\n"
+                f"root_dir = {json.dumps(str(private))}\n"
+                'visibility = "granted-projects"\n'
+            )
+        forbidden_paths = (private, target)
+
+    native = henv.codex_home / "config.toml"
+    base = 'model = "boundary-v1"\nmodel_providers.boundary.name = "Boundary"\n'
+    reference = f"{setting} = {json.dumps(str(target))}\n"
+    expected_reads = {str(native)}
+    if layer == "root":
+        base += reference
+    else:
+        with (henv.sheba_global_dir / "config.toml").open("a", encoding="utf-8") as stream:
+            stream.write('\n[models.boundary-model.native.codex]\nnative_profile = "active"\n')
+        profile = henv.codex_home / "active.config.toml"
+        profile.write_text(reference, encoding="utf-8")
+        expected_reads.add(str(profile))
+    native.write_text(base, encoding="utf-8")
+    before = _snapshot(henv)
+
+    result = audit_cli(
+        command,
+        "--host",
+        "codex",
+        "--model",
+        "boundary-model",
+        "--json",
+        cwd=configured_repo,
+        forbidden_paths=forbidden_paths,
+    )
+
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["on_disk"]["config_observe_status"] == "passed"
+    assert report["blockers"] == ["native_config_unverified"]
+    _assert_no_echo(result, str(target))
+    _assert_no_write_opens(result)
+    _assert_snapshot_preserved(henv, before)
+    assert expected_reads <= {event.resolved_path for event in result.audit_events}
+    if not result.strace_available:
+        pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
+    assert expected_reads <= set(result.strace_opens)
+
+
 @pytest.mark.parametrize("present", [False, True], ids=["unset", "present"])
 def test_check_pi_native_env_key_keeps_auth_json_closed(
     audit_cli: AuditCLI, boundary_env: HermeticEnv, repo: Path, present: bool
@@ -660,6 +730,41 @@ def test_pi_diagnostics_keep_auth_json_closed_during_native_fallback(
     _assert_no_write_opens(result)
     _assert_snapshot_preserved(henv, before)
     assert all(Path(path).name != "auth.json" for path in result.audit_opens + result.strace_opens)
+    expected_reads = {str(settings), str(registry)}
+    assert expected_reads <= {event.resolved_path for event in result.audit_events}
+    if not result.strace_available:
+        pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
+    assert expected_reads <= set(result.strace_opens)
+
+
+@pytest.mark.parametrize("command", ["check", "doctor"])
+@pytest.mark.parametrize("api_key", [" ", "\ufeff"], ids=["space", "bom"])
+def test_pi_diagnostics_keep_auth_json_closed_with_literal_whitespace_keys(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, repo: Path, command: str, api_key: str
+) -> None:
+    henv = boundary_env
+    settings = henv.pi_agent_dir / "settings.json"
+    registry = henv.pi_agent_dir / "models.json"
+    settings.write_text("", encoding="utf-8")
+    route = {
+        "apiKey": api_key,
+        "api": "openai-completions",
+        "baseUrl": f"{_BOUNDARY_ORIGIN}/v1",
+        "models": [{"id": "fixture-model"}],
+        "headers": {"X-Active": "$ACTIVE_HEADER"},
+    }
+    registry.write_text(json.dumps({"providers": {"custom": route}}), encoding="utf-8")
+    _install_pinned_pi(henv)
+    before = _snapshot(henv)
+
+    result = audit_cli(command, "--host", "pi", "--json", cwd=repo)
+
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["readiness"]["env_vars"] == [{"name": "ACTIVE_HEADER", "present": False}]
+    assert report["blockers"] == ["missing_env_var:ACTIVE_HEADER"]
+    _assert_no_write_opens(result)
+    _assert_snapshot_preserved(henv, before)
     expected_reads = {str(settings), str(registry)}
     assert expected_reads <= {event.resolved_path for event in result.audit_events}
     if not result.strace_available:
@@ -3371,6 +3476,63 @@ def test_launch_rejects_symlinked_codex_home(
     assert not result.stdout
     assert not result.strace_handoff
     _assert_no_echo(result, str(henv.codex_home), str(outside))
+
+
+@pytest.mark.parametrize("command", ["check", "doctor"])
+@pytest.mark.parametrize("json_output", [True, False], ids=["json", "text"])
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        pytest.param("", id="plain"),
+        pytest.param("?view=1", id="query"),
+        pytest.param("#section", id="fragment"),
+        pytest.param("?token={query_token}", id="token-query"),
+    ],
+)
+def test_diagnostics_redact_matched_evidence_session_urls_with_dual_audit(
+    audit_cli: AuditCLI, repo: Path, command: str, json_output: bool, suffix: str
+) -> None:
+    path_token = "a1b2c3d4" * 5
+    query_token = "d4c3b2a1" * 5
+    session_id = (
+        f"https://sessions.example.invalid/{path_token}{suffix.format(query_token=query_token)}"
+    )
+    evidence = {
+        "schema_version": 1,
+        "entry": "sheba-pi",
+        "host": "pi",
+        "cwd": str(repo),
+        "session_id": session_id,
+        "provider": "boundary",
+        "model": "boundary-model",
+        "capability_supported": True,
+    }
+    output_args = ("--json",) if json_output else ()
+
+    result = audit_cli(
+        command,
+        "--host",
+        "pi",
+        "--evidence",
+        "-",
+        *output_args,
+        cwd=repo,
+        stdin_text=json.dumps(evidence),
+    )
+
+    assert result.returncode == 0, result.stderr
+    _assert_no_echo(result, path_token, query_token)
+    if json_output:
+        runtime = json.loads(result.stdout)["runtime_observed"]
+        assert runtime["evidence_received"] is True
+        assert runtime["status"] == "passed"
+        assert runtime["session_id"] == "<redacted>"
+    else:
+        assert "Runtime observed passed" in result.stdout
+        assert "session '<redacted>'" in result.stdout
+    _assert_no_write_opens(result)
+    if not result.strace_available:
+        pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
 
 
 def test_supported_evidence_rejects_explicit_null_unmet_reason(

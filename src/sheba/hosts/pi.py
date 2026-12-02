@@ -662,9 +662,10 @@ def _guaranteed_pi_auth_providers(
             # A configured key takes precedence over inherited provider auth. Headers
             # are only applied once Pi has an auth result.
             key = route["apiKey"]
-            if not isinstance(key, str) or not _js_trim(key):
+            if not isinstance(key, str) or not key:
                 return False
-            # Pi's startup auth context requires nonblank values for key templates.
+            # Pi accepts nonempty literals and command references. Its startup
+            # auth context requires nonblank environment values for templates.
             return all(map(has_env, _pi_config_value_env_names(key)))
         auth_id = "radius" if _uses_radius_catalog(provider_id, route) else provider_id
         return any(
@@ -721,6 +722,7 @@ class _NativeModelCatalog:
     routes: _ModelRegistry
     models: _ModelCatalog
     unknown_radius_providers: frozenset[str]
+    auth_store_may_override: bool
 
 
 def _bundled_models(provider_id: str) -> list[_CatalogModel]:
@@ -1659,6 +1661,19 @@ type _NativeDefault = tuple[str | None, str | None]
 type _ScopedSelection = tuple[str, str | None, str | None]
 
 
+def _auth_store_may_override(agent_dir: str) -> bool:
+    try:
+        with _directory_fd(agent_dir) as dir_fd:
+            info = os.stat("auth.json", dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    except (PathError, OSError):
+        return True
+    # Stored credentials can displace configured keys. A regular file smaller
+    # than the shortest credential object cannot contain one.
+    return not stat.S_ISREG(info.st_mode) or info.st_size >= len('{"type":"oauth"}')
+
+
 def _native_model_catalogs(cwd: str, agent_dir: str) -> tuple[_NativeModelCatalog, ...]:
     try:
         agent = _read_model_registry(agent_dir, "models.json")
@@ -1704,7 +1719,12 @@ def _native_model_catalogs(cwd: str, agent_dir: str) -> tuple[_NativeModelCatalo
         ) from None
 
     # Pi loads the agent registry. A project override cannot mask what the agent can select.
-    catalogs = (_NativeModelCatalog(agent, agent_catalog, radius_providers - stored_providers),)
+    auth_store_may_override = _auth_store_may_override(agent_dir)
+    catalogs = (
+        _NativeModelCatalog(
+            agent, agent_catalog, radius_providers - stored_providers, auth_store_may_override
+        ),
+    )
     if project_models:
         merged = agent | {
             provider_id: agent.get(provider_id, {}) | route
@@ -1715,6 +1735,7 @@ def _native_model_catalogs(cwd: str, agent_dir: str) -> tuple[_NativeModelCatalo
                 merged,
                 agent_catalog | project_models,
                 _radius_catalog_providers(merged) - stored_providers,
+                auth_store_may_override,
             ),
         )
     return catalogs
@@ -2628,23 +2649,22 @@ def _native_readiness_selections(
 
     if not fallback_reachable:
         return
+    can_cut_off_fallback = not (has_active_extensions or catalog.auth_store_may_override)
     # Readiness only reports fallback models with auth evidenced by non-secret inputs.
     # Pi tries predefined defaults before the first available model in catalog order.
     for provider_id, model_id in _DEFAULT_MODEL_PER_PROVIDER.items():
         if not _usable_saved_default(catalog.models, configured_auth, provider_id, model_id):
             continue
         yield provider_id, model_id
-        # Stored OAuth can filter Copilot's advertised models.
-        if provider_id not in _CREDENTIAL_FILTERED_PROVIDERS:
+        if can_cut_off_fallback and provider_id in available_auth:
             return
     for provider_id, entries in catalog.models.items():
         if provider_id not in configured_auth or not entries:
             continue
-        if provider_id in _CREDENTIAL_FILTERED_PROVIDERS:
-            yield from ((model.provider, model.id) for model in entries)
-            continue
-        yield provider_id, entries[0].id
-        return
+        fallback = entries if provider_id in _CREDENTIAL_FILTERED_PROVIDERS else entries[:1]
+        yield from ((model.provider, model.id) for model in fallback)
+        if can_cut_off_fallback and provider_id in available_auth:
+            return
 
 
 def _restorable_session_selectors(
@@ -2744,6 +2764,7 @@ def _native_model_selections(
             guaranteed_saved = guaranteed_provider_auth - unknown_radius_providers
             if _usable_saved_default(catalog, guaranteed_saved, *saved):
                 continue
+            can_cut_off_fallback = not (has_active_extensions or layer.auth_store_may_override)
             # Pi tries its known default models in order before any other model.
             providers_with_defaults = set()
             for provider_id, model_id in _DEFAULT_MODEL_PER_PROVIDER.items():
@@ -2759,26 +2780,29 @@ def _native_model_selections(
                     providers_with_defaults.add(provider_id)
                 if provider_id in config.providers:
                     selections[provider_id, model_id, model_id] = None
-                if provider_id in guaranteed_available:
+                if can_cut_off_fallback and provider_id in guaranteed_available:
                     break
             else:
-                # The order of non-default models is unverified across native sources.
+                # Pi's catalog order comes from the agent registry.
+                ordered_catalog = layer is catalogs[0] and can_cut_off_fallback
                 for provider_id, models in catalog.items():
-                    if (
-                        provider_id not in config.providers
-                        or provider_id in providers_with_defaults
-                    ):
+                    if provider_id in providers_with_defaults:
                         continue
-                    if provider_id in unknown_radius_providers:
-                        selections.update(
-                            dict.fromkeys(_unknown_radius_selectors(config, provider_id))
-                        )
-                    else:
-                        fallback = (
-                            models if provider_id in _CREDENTIAL_FILTERED_PROVIDERS else models[:1]
-                        )
-                        for model in fallback:
-                            selections[provider_id, model.id, model.id] = None
+                    if provider_id in config.providers:
+                        if provider_id in unknown_radius_providers:
+                            selections.update(
+                                dict.fromkeys(_unknown_radius_selectors(config, provider_id))
+                            )
+                        else:
+                            fallback = (
+                                models
+                                if provider_id in _CREDENTIAL_FILTERED_PROVIDERS
+                                else models[:1]
+                            )
+                            for model in fallback:
+                                selections[provider_id, model.id, model.id] = None
+                    if ordered_catalog and models and provider_id in guaranteed_available:
+                        break
     return tuple(defaults), tuple(selections)
 
 
