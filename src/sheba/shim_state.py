@@ -434,14 +434,16 @@ def resolve_trusted_host_binary(
     if candidate is None:
         raise HostUnavailableError(missing, code="missing_host_binary")
 
-    _reject_denied_host_paths((candidate,), denied_roots, kind="binary")
     reject_protected_path(candidate)
+    manifest = load_shim_manifest_readonly(resolve_state_dir(env)) or ShimManifest()
+    directories = _shim_directories(env, machine, manifest, shim_dir)
     entry = Path(os.path.abspath(candidate))
+    if any(entry.is_relative_to(directory) for directory in directories):
+        raise _shim_loop()
     try:
         info = os.lstat(candidate)
         # A PATH directory can also be a symlink, so check the resolved path in either case.
         binary = Path(os.path.realpath(candidate, strict=True))
-        _reject_denied_host_paths((entry, binary), denied_roots, kind="binary")
         reject_protected_path(binary)
         if binary != entry or stat.S_ISLNK(info.st_mode):
             info = binary.lstat()
@@ -450,15 +452,11 @@ def resolve_trusted_host_binary(
     except (OSError, ValueError):
         raise HostUnavailableError(missing, code="missing_host_binary") from None
 
-    manifest = load_shim_manifest_readonly(resolve_state_dir(env)) or ShimManifest()
-    directories = _shim_directories(env, machine, manifest, shim_dir)
-    if any(
-        entry.is_relative_to(directory) or binary.is_relative_to(directory)
-        for directory in directories
-    ):
+    if any(binary.is_relative_to(directory) for directory in directories):
         raise _shim_loop()
     if _matches_shim_inode(info, manifest):
         raise _shim_loop()
+    _reject_denied_host_paths((candidate, entry, binary), denied_roots, kind="binary")
     try:
         if info.st_nlink == 1:
             if _has_shim_marker(_read_binary_header(binary, info)):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
 import tomllib
@@ -210,7 +211,16 @@ def normalize_origin(url: str, *, origin_only: bool = False) -> str:
     ):
         raise InvalidInputError("invalid provider URL or origin")
     reject_path_interpolation(parsed.path)
-    host = f"[{hostname.lower()}]" if parsed.netloc.startswith("[") else hostname.lower()
+    if parsed.netloc.startswith("["):
+        try:
+            host = f"[{ipaddress.IPv6Address(hostname).compressed}]"
+        except ValueError:
+            raise InvalidInputError("invalid provider URL or origin") from None
+    else:
+        try:
+            host = str(ipaddress.IPv4Address(hostname))
+        except ValueError:
+            host = hostname.lower()
     default_port = 443 if parsed.scheme == "https" else 80
     authority = host if port in (None, default_port) else f"{host}:{port}"
     return f"{parsed.scheme}://{authority}"
@@ -762,7 +772,7 @@ def load_machine_probe_settings(
                 ):
                     continue
                 try:
-                    root_dir = _path(raw_instance.get("root_dir"), "root_dir")
+                    root_dir = _path(raw_instance.get("root_dir"), "root_dir", canonical=True)
                 except InvalidInputError:
                     continue
                 instances[inst_id] = HostInstance(

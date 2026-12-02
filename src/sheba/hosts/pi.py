@@ -19,7 +19,7 @@ from fnmatch import fnmatchcase
 from functools import cache, lru_cache
 from pathlib import Path
 from typing import Literal
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 from sheba.config import load_machine_config, normalize_origin
 from sheba.git_identity import resolve_worktree_details
@@ -1036,7 +1036,8 @@ def _canonicalize_whatwg_path(path: str) -> str:
                 segments.pop()
             continue
         segments.append(segment)
-    return "/" + "/".join(segments)
+    # WHATWG path serialization leaves existing percent escapes intact.
+    return "/" + "/".join(quote(segment, safe="!$%&'()*+,:;=@[]|") for segment in segments)
 
 
 def _normalize_azure_base_url(value: str) -> str:
@@ -1171,7 +1172,8 @@ def _check_pi_endpoint_lock(
     provider = resolution.provider
     if provider is None or not provider.allowed_origins:
         return
-    if extension_endpoint_unverifiable:
+    # Pi applies extension registrations after models.json, including for built-in models.
+    if extension_endpoint_unverifiable or has_active_extensions:
         raise _pi_endpoint_lock_violation()
     selected_model = _selected_model_id(resolution)
 
@@ -1180,16 +1182,6 @@ def _check_pi_endpoint_lock(
         for catalog in catalogs:
             models = catalog.models.get(provider.id)
             if models is None or provider.id in catalog.unknown_radius_providers:
-                break
-            if (
-                has_active_extensions
-                and not inherited_model
-                and selected_model is not None
-                and not any(
-                    _exact_model(models, pattern) is not None
-                    for pattern in _model_patterns(provider.id, selected_model)
-                )
-            ):
                 break
             route = catalog.routes.get(provider.id, {})
             if scoped_models and None not in scoped_models:
@@ -2369,6 +2361,22 @@ def _unknown_radius_selectors(
             yield provider_id, binding.id, None
 
 
+def _extension_reachable_selectors(
+    config: LoadedConfig, *, glob_pattern: str | None = None
+) -> Iterator[_ScopedSelection]:
+    for binding in _pi_model_bindings(config):
+        if glob_pattern is None or any(
+            _minimatch(model_ref, glob_pattern)
+            for model_id in (binding.id, binding.remote_id or binding.id)
+            for model_ref in (model_id, f"{binding.provider}/{model_id}")
+        ):
+            yield binding.provider, binding.id, None
+    # Extensions can register an arbitrary model ID on any Pi-eligible provider.
+    for provider_id, route in config.providers.items():
+        if not route.hosts or HostId.PI in route.hosts:
+            yield provider_id, None, None
+
+
 def _scoped_model_selectors(
     config: LoadedConfig,
     layer: _NativeModelCatalog,
@@ -2376,6 +2384,7 @@ def _scoped_model_selectors(
     guaranteed_providers: frozenset[str],
     *,
     verified_english: bool,
+    has_active_extensions: bool = False,
 ) -> tuple[tuple[_ScopedSelection, ...], bool]:
     """Return policy selectors and whether a native scoped match is guaranteed."""
     if not patterns:
@@ -2404,9 +2413,10 @@ def _scoped_model_selectors(
         for provider_id in config.providers
         if provider_id in layer.unknown_radius_providers
     ]
-    unknown_radius_prefixes = tuple(
-        f"{_node_lower(provider_id)}/" for provider_id in layer.unknown_radius_providers
-    )
+    unknown_radius_lower = {
+        _node_lower(provider_id) for provider_id in layer.unknown_radius_providers
+    }
+    unknown_radius_prefixes = tuple(f"{provider_id}/" for provider_id in unknown_radius_lower)
     selections: dict[_ScopedSelection, None] = {}
     guaranteed_match = False
     for pattern in patterns:
@@ -2440,17 +2450,35 @@ def _scoped_model_selectors(
             and not any(model.provider == provider_id for model in matches)
         ):
             selections[provider_id, None, None] = None
+        body = _scoped_glob_body(pattern) if glob else pattern
+        if has_active_extensions:
+            selections.update(
+                dict.fromkeys(
+                    _extension_reachable_selectors(config, glob_pattern=body if glob else None)
+                )
+            )
         if not unknown_radius_providers:
             continue
         # A legacy Radius catalog can match via a slash-containing ID or a
-        # display name unless a guaranteed canonical exact match takes precedence.
-        body = _scoped_glob_body(pattern) if glob else pattern
-        reference = _node_lower(_js_trim(body))
+        # display name unless a guaranteed qualified exact match takes precedence.
+        trimmed_body = _js_trim(body)
+        reference = _node_lower(trimmed_body)
+        tier2_provider, tier2_slash, tier2_model = trimmed_body.partition("/")
+        tier2_provider = _node_lower(_js_trim(tier2_provider))
+        tier2_model = _node_lower(_js_trim(tier2_model))
         if (
             (exact := _exact_model(available, body)) is not None
             and exact.provider in guaranteed_providers
-            and reference == _node_lower(f"{exact.provider}/{exact.id}")
             and not reference.startswith(unknown_radius_prefixes)
+            and (
+                reference == _node_lower(f"{exact.provider}/{exact.id}")
+                or (
+                    tier2_slash
+                    and tier2_provider == _node_lower(exact.provider)
+                    and tier2_model == _node_lower(exact.id)
+                    and tier2_provider not in unknown_radius_lower
+                )
+            )
         ):
             continue
         for provider_id in unknown_radius_providers:
@@ -2461,7 +2489,7 @@ def _scoped_model_selectors(
                     )
                 )
             )
-    return tuple(selections), guaranteed_match
+    return tuple(selections), guaranteed_match and not has_active_extensions
 
 
 def _usable_saved_default(
@@ -2528,14 +2556,18 @@ def _native_model_selections(
     verified_english = _is_verified_english_locale(env)
     defaults: dict[_NativeDefault, None] = {}
     selections: dict[_ScopedSelection, None] = {}
-    if config is not None and inherit_defaults and can_restore_session:
-        selections.update(
-            dict.fromkeys(
-                _restorable_session_selectors(
-                    config, catalogs, has_active_extensions=has_active_extensions
+    if config is not None and inherit_defaults:
+        if can_restore_session:
+            selections.update(
+                dict.fromkeys(
+                    _restorable_session_selectors(
+                        config, catalogs, has_active_extensions=has_active_extensions
+                    )
                 )
             )
-        )
+        elif has_active_extensions:
+            # An extension can make fallback reachable even with a usable static saved default.
+            selections.update(dict.fromkeys(_extension_reachable_selectors(config)))
     for settings in candidates:
         patterns = _scoped_patterns(settings, groups)
         for pattern in patterns:
@@ -2548,7 +2580,12 @@ def _native_model_selections(
             unknown_radius_providers = layer.unknown_radius_providers
             guaranteed_available = guaranteed_available_auth - unknown_radius_providers
             scoped, guaranteed_match = _scoped_model_selectors(
-                config, layer, patterns, guaranteed_available, verified_english=verified_english
+                config,
+                layer,
+                patterns,
+                guaranteed_available,
+                verified_english=verified_english,
+                has_active_extensions=has_active_extensions,
             )
             selections.update(dict.fromkeys(scoped))
             if not inherit_defaults or (guaranteed_match and not can_restore_session):
@@ -3698,11 +3735,15 @@ class PiAdapter(HostAdapter):
                     continue
 
         settings: dict[str, object] = {}
-        source = None
+        selection_source = None
+        fallback_source = None
         target_info = None
         fields: dict[str, object] = {}
         blockers: list[str] = []
-        for root, path in ((agent_dir, "settings.json"), (_worktree_root(cwd), _PROJECT_SETTINGS)):
+        for root, path, label in (
+            (agent_dir, "settings.json", "pi-agent/settings.json"),
+            (_worktree_root(cwd), _PROJECT_SETTINGS, _PROJECT_SETTINGS),
+        ):
             try:
                 data, info = _read_json_object(root, path)
             except FileNotFoundError:
@@ -3715,9 +3756,13 @@ class PiAdapter(HostAdapter):
                 continue
 
             settings.update(data)
-            source = "pi-agent/settings.json"
+            fallback_source = label
+            if (
+                _sanitize_native_label(data.get("defaultProvider")) is not None
+                or _sanitize_native_label(data.get("defaultModel")) is not None
+            ):
+                selection_source = label
             if path == _PROJECT_SETTINGS:
-                source = path
                 target_info = info
                 # The ledger describes only the project file, regardless of inherited defaults.
                 fields = {
@@ -3729,7 +3774,7 @@ class PiAdapter(HostAdapter):
         return NativeObservation(
             provider=_sanitize_native_label(settings.get("defaultProvider")),
             model=_sanitize_native_label(settings.get("defaultModel")),
-            source=source,
+            source=selection_source or fallback_source,
             config_observe_status=(
                 CapabilityState.FAILED if blockers else self.capability().config_observe_state
             ),
@@ -3839,6 +3884,7 @@ class PiAdapter(HostAdapter):
                     post_scrub_env,
                     groups=groups,
                     inherit_defaults=model_id is None,
+                    has_active_extensions=has_active_extensions,
                 )
                 for effective, model_ids in _native_route_bindings(
                     loaded_config, resolution, defaults, selections, blockers=blockers
@@ -3978,7 +4024,8 @@ class PiAdapter(HostAdapter):
             groups,
             trust,
             (agent_settings, *candidates),
-            unknown_workspace=parsed_args.has_unverifiable_session_workspace,
+            # An in-memory session starts in the launch cwd even with a session ID.
+            unknown_workspace=parsed_args.can_restore_session_model,
         )
         extension_endpoint_unverifiable = (
             parsed_args.can_restore_session_model and has_active_extensions
@@ -4011,6 +4058,7 @@ class PiAdapter(HostAdapter):
                 post_scrub_env,
                 inherited_model=model_ids is None,
                 scoped_models=model_ids or (),
+                has_active_extensions=has_active_extensions,
                 extension_endpoint_unverifiable=extension_endpoint_unverifiable,
             )
             if effective.provider is not None:

@@ -1379,6 +1379,68 @@ visibility = "granted-projects"
             pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
 
 
+@pytest.mark.parametrize("host", ["pi", "codex"])
+def test_standalone_probe_keeps_valid_private_root_closed_after_skipping_relative_root(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, host: str
+) -> None:
+    henv = boundary_env
+    unrelated = "codex" if host == "pi" else "pi"
+    capture = henv.root / f"{host}-launch.json"
+    version = _HOST_VERSIONS[host]
+    private_root = henv.root / "private-instance"
+    private_binary = make_fake_host_binary(
+        private_root / "bin", host, capture, version_text=version
+    )
+    public_binary = make_fake_host_binary(henv.root / "tools", host, capture, version_text=version)
+    (private_root / "binary-alias").hardlink_to(private_binary)
+    package = private_root / "package.json"
+    package.write_text(
+        json.dumps(
+            {
+                "name": "@openai/codex" if host == "codex" else "@earendil-works/pi-coding-agent",
+                "version": version.split()[-1],
+                "bin": {host: f"bin/{host}"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    config = f"""\
+[hosts.{host}]
+binary = {json.dumps(str(private_binary))}
+
+[hosts.{unrelated}.instances.relative]
+root_dir = "tools"
+visibility = "granted-projects"
+
+[hosts.{unrelated}.instances.private]
+root_dir = {json.dumps(str(private_root))}
+visibility = "granted-projects"
+"""
+    henv.write_host_toml(config)
+
+    args = ("_launch", "--host", host, "--", "--version")
+    denied = audit_cli(*args, stop_at_binary=private_binary)
+    assert denied.returncode == 4, denied.stderr
+    assert (
+        denied.stderr == "sheba: native host binary lies inside an unauthorized private instance\n"
+    )
+    assert not denied.strace_handoff
+    assert not capture.exists()
+
+    henv.write_host_toml(
+        config.replace(json.dumps(str(private_binary)), json.dumps(str(public_binary)))
+    )
+    allowed = audit_cli(*args, stop_at_binary=public_binary)
+    assert allowed.returncode == 0, allowed.stderr
+    assert allowed.stdout == version + "\n"
+    assert json.loads(capture.read_bytes())["argv"] == [str(public_binary), "--version"]
+
+    for result in (denied, allowed):
+        _assert_no_readable_opens_under(result, private_root)
+        if not result.strace_available:
+            pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
+
+
 @pytest.mark.parametrize(
     "bin_metadata",
     [
@@ -2074,6 +2136,54 @@ instance_id = "private"
     assert json.loads(capture.read_bytes())["env"][native_root_var] == str(private_root)
 
     for result in (*audited, allowed):
+        if not result.strace_available:
+            pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
+
+
+@pytest.mark.parametrize("host", ["pi", "codex"])
+def test_launch_checks_shim_inode_without_reading_denied_private_root(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, repo: Path, host: str
+) -> None:
+    henv = boundary_env
+    exported = audit_cli("export-bin", "--json", cwd=repo)
+    assert exported.returncode == 0, exported.stderr
+    private_root = henv.root / "private-instance"
+    private_root.mkdir(mode=0o700)
+    alias = private_root / host
+    alias.hardlink_to(henv.sheba_bin_dir / f"sheba-{host}")
+    project = repo / "sheba.toml"
+    project.write_text(_CONFIG_V1 + 'default_model = "unresolved-model"\n', encoding="utf-8")
+    config = f"""\
+[hosts.{host}]
+binary = {json.dumps(str(alias))}
+
+[hosts.{host}.instances.private]
+root_dir = {json.dumps(str(private_root))}
+visibility = "granted-projects"
+"""
+    henv.write_host_toml(config)
+    args = ("_launch", "--host", host, "--")
+
+    loop = audit_cli(*args, cwd=repo, stop_at_binary=alias, forbidden_paths=(alias,))
+    assert loop.returncode == 2, loop.stderr
+    assert loop.stderr == "sheba: shim recursion loop detected\n"
+    assert not loop.strace_handoff
+
+    project.unlink()
+    alias.unlink()
+    capture = henv.root / f"{host}-launch.json"
+    binary = make_fake_host_binary(private_root, host, capture, version_text=_HOST_VERSIONS[host])
+    assert binary == alias
+    denied = audit_cli(*args, cwd=repo, stop_at_binary=binary)
+    assert denied.returncode == 4, denied.stderr
+    assert (
+        denied.stderr == "sheba: native host binary lies inside an unauthorized private instance\n"
+    )
+    assert not denied.strace_handoff
+    assert not capture.exists()
+
+    for result in (loop, denied):
+        _assert_no_readable_opens_under(result, private_root)
         if not result.strace_available:
             pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
 

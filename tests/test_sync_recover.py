@@ -1449,6 +1449,79 @@ visibility = "public"
         pytest.param(
             _AZURE_ROOT, _AZURE_V1, "openai-completions", _PI_ENDPOINT_CONFLICT, id="non-azure-api"
         ),
+        # Node 24.14.0 percent-encodes path characters and preserves existing escapes.
+        pytest.param(
+            f"{_AZURE_ROOT}/v/../café",
+            f"{_AZURE_ROOT}/caf%C3%A9",
+            _AZURE_API,
+            None,
+            id="utf8-after-parent-segment",
+        ),
+        pytest.param(
+            f"{_AZURE_ROOT}/a b/c", f"{_AZURE_ROOT}/a%20b/c", _AZURE_API, None, id="path-space"
+        ),
+        pytest.param(
+            f"{_AZURE_ROOT}/a^b", f"{_AZURE_ROOT}/a%5Eb", _AZURE_API, None, id="path-caret"
+        ),
+        pytest.param(
+            f"{_AZURE_ROOT}/proxy/東京",
+            f"{_AZURE_ROOT}/proxy/%E6%9D%B1%E4%BA%AC",
+            _AZURE_API,
+            None,
+            id="utf8-cjk",
+        ),
+        pytest.param(
+            f'{_AZURE_ROOT}/a"b', f"{_AZURE_ROOT}/a%22b", _AZURE_API, None, id="path-quote"
+        ),
+        pytest.param(
+            f"{_AZURE_ROOT}/a<b",
+            f"{_AZURE_ROOT}/a%3Cb",
+            _AZURE_API,
+            None,
+            id="path-left-angle-bracket",
+        ),
+        pytest.param(
+            f"{_AZURE_ROOT}/a>b`{{c}}",
+            f"{_AZURE_ROOT}/a%3Eb%60%7Bc%7D",
+            _AZURE_API,
+            None,
+            id="path-right-angle-bracket-backtick-braces",
+        ),
+        pytest.param(
+            f"{_AZURE_ROOT}/a%2fb/東京",
+            f"{_AZURE_ROOT}/a%2fb/%E6%9D%B1%E4%BA%AC",
+            _AZURE_API,
+            None,
+            id="utf8-preserves-lowercase-escape",
+        ),
+        pytest.param(
+            f"{_AZURE_ROOT}/caf%C3%A9",
+            f"{_AZURE_ROOT}/cafe",
+            _AZURE_API,
+            _PI_ENDPOINT_CONFLICT,
+            id="utf8-and-ascii-conflict",
+        ),
+        pytest.param(
+            f"{_AZURE_ROOT}/caf%C3%A9",
+            f"{_AZURE_ROOT}/caf%c3%a9",
+            _AZURE_API,
+            _PI_ENDPOINT_CONFLICT,
+            id="escape-case-conflict",
+        ),
+        pytest.param(
+            f"{_AZURE_ROOT}/a%2Fb",
+            f"{_AZURE_ROOT}/a/b",
+            _AZURE_API,
+            _PI_ENDPOINT_CONFLICT,
+            id="encoded-slash-conflict",
+        ),
+        pytest.param(
+            f"{_AZURE_ROOT}/a%5Eb",
+            f"{_AZURE_ROOT}/a/b",
+            _AZURE_API,
+            _PI_ENDPOINT_CONFLICT,
+            id="encoded-caret-conflict",
+        ),
     ],
 )
 def test_multi_instance_azure_responses_normalizes_paths(
