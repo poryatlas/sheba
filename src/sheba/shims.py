@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import NoReturn, TypedDict
 
-from sheba.config import load_config, load_machine_config
+from sheba.config import load_config, load_machine_host_settings
 from sheba.git_identity import resolve_worktree_details
 from sheba.hosts import get_adapter
 from sheba.policy import resolve_effective
@@ -21,6 +21,7 @@ from sheba.safeio import (
     atomic_write_at,
     atomic_write_bytes,
     ensure_private_dir,
+    has_secret_path_component,
     open_publish_dir,
     reject_protected_path,
     reject_secret_persisted_paths,
@@ -89,13 +90,26 @@ def serialize_shim_manifest(manifest: ShimManifest) -> bytes:
     return (json.dumps(asdict(manifest), sort_keys=True, indent=2) + "\n").encode("utf-8")
 
 
+def _validate_manifest_persisted_paths(manifest: ShimManifest) -> None:
+    for directory, records in manifest.directories.items():
+        if has_secret_path_component(directory) or any(
+            has_secret_path_component(path)
+            for name, record in records.items()
+            for path in (name, record.name, record.sheba_bin)
+        ):
+            raise InvalidInputError(
+                "persisted shim manifest cannot contain credential-shaped path components",
+                code="invalid_persisted_path",
+            )
+
+
 def _export_manifest_payload(
     manifest: ShimManifest, dir_key: str, records: dict[str, ShimRecord], *, prune: bool
 ) -> bytes:
     updated = records if prune else manifest.directories.get(dir_key, {}) | records
-    payload = serialize_shim_manifest(
-        replace(manifest, directories=manifest.directories | {dir_key: updated})
-    )
+    merged = replace(manifest, directories=manifest.directories | {dir_key: updated})
+    _validate_manifest_persisted_paths(merged)
+    payload = serialize_shim_manifest(merged)
     if len(payload) > MAX_DATA_FILE_BYTES:
         raise ConflictOrDeniedError(
             "serialized file exceeds maximum supported size", code="file_too_large"
@@ -172,13 +186,10 @@ def export_shims(
     if configured_bin_dir is None:
         configured_bin_dir = env.get("XDG_DATA_HOME") or env["HOME"]
     state_dir = resolve_state_dir(env)
-    reject_secret_persisted_paths(configured_bin_dir, state_dir.absolute())
+    reject_secret_persisted_paths(state_dir.absolute())
 
     directory, required_mode = resolve_bin_dir(env, config, bin_dir)
-    reject_secret_persisted_paths(directory)
     sheba_bin = resolve_sheba_bin(env)
-    reject_secret_persisted_paths(sheba_bin)
-    reject_protected_path(sheba_bin)
     dir_key = str(directory)
     scripts = {
         name: render_shim_script(sheba_bin, *selection, shim_dir=dir_key)
@@ -192,6 +203,9 @@ def export_shims(
     _check_state_overlap(directory, records, state_dir)
     # Validate persisted state before creating the state lock.
     manifest = load_shim_manifest_readonly(state_dir) or ShimManifest()
+    payload = _export_manifest_payload(manifest, dir_key, records, prune=prune)
+    reject_secret_persisted_paths(configured_bin_dir)
+    reject_protected_path(sheba_bin)
     entries: list[ExportEntry] = []
     preflight_identities: dict[str, tuple[int, int] | None] = {}
     pruned: dict[str, tuple[int, int]] = {}
@@ -202,13 +216,10 @@ def export_shims(
             dir_fd = stack.enter_context(
                 open_publish_dir(directory, require_exact_mode=required_mode)
             )
-        payload = _export_manifest_payload(manifest, dir_key, records, prune=prune)
         if not dry_run:
             stack.enter_context(acquire_state_lock(state_dir))
-            locked_manifest = load_shim_manifest_readonly(state_dir) or ShimManifest()
-            if locked_manifest != manifest:
-                manifest = locked_manifest
-                payload = _export_manifest_payload(manifest, dir_key, records, prune=prune)
+            manifest = load_shim_manifest_readonly(state_dir) or ShimManifest()
+            payload = _export_manifest_payload(manifest, dir_key, records, prune=prune)
         existing = manifest.directories.get(dir_key, {})
         retired = sorted(existing.keys() - records.keys()) if prune else []
         _check_state_overlap(directory, retired, state_dir)
@@ -372,7 +383,7 @@ def launch_host(
     except (OSError, ValueError):
         raise InvalidInputError("cwd must be an existing directory", code="invalid_cwd") from None
     adapter = get_adapter(host)
-    machine, _ = load_machine_config(env)
+    machine, _ = load_machine_host_settings(env)
     real_binary = _resolve_native_binary(
         adapter.host_id, adapter.binary_name, initial_cwd, env, machine, shim_dir=shim_dir
     )

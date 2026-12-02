@@ -14,17 +14,17 @@ from pathlib import Path, PureWindowsPath
 from sheba.config import load_config
 from sheba.git_identity import read_clone_id, resolve_worktree_details
 from sheba.hosts import get_adapter, list_adapters
-from sheba.hosts.base import HostAdapter, ManagedFieldSpec, MultiInstanceModelsCheck
+from sheba.hosts.base import HostAdapter, ManagedFieldSpec
 from sheba.safeio import (
     MAX_DATA_FILE_BYTES,
     _directory_fd,
     acquire_state_lock,
     atomic_write_bytes,
+    has_secret_path_component,
     inspect_interrupted_staged_link,
     is_protected_segment,
     normalize_json_sha256,
     redact_secret_component,
-    reject_secret_persisted_paths,
     replace_staged_file,
     resolve_state_dir,
     safe_read_bytes,
@@ -42,6 +42,7 @@ from sheba.types import (
     FieldBaseline,
     FieldDecisionState,
     HostId,
+    InvalidInputError,
     JsonValueType,
     LedgerTarget,
     LoadedConfig,
@@ -391,6 +392,18 @@ def _require_supported_size(data: bytes) -> None:
         )
 
 
+def _validate_ledger_persisted_paths(ledger: dict[str, LedgerTarget]) -> None:
+    for target in ledger.values():
+        paths = (target.worktree_root, target.git_dir, target.relative_path)
+        if target.pending is not None:
+            paths += (target.pending.temp_name,)
+        if any(map(has_secret_path_component, paths)):
+            raise InvalidInputError(
+                "persisted ledger cannot contain credential-shaped path components",
+                code="invalid_persisted_path",
+            )
+
+
 def save_ledger_locked(
     state_dir: str | Path,
     ledger: dict[str, LedgerTarget],
@@ -398,6 +411,7 @@ def save_ledger_locked(
     before_replace: Callable[[], None] | None = None,
 ) -> None:
     """Validate and atomically save the v1 ledger while state.lock is held."""
+    _validate_ledger_persisted_paths(ledger)
     serialized = json.dumps(
         {"schema_version": 1, "targets": {key: asdict(entry) for key, entry in ledger.items()}},
         sort_keys=True,
@@ -861,22 +875,6 @@ def _require_claim_admission(context: _TargetContext) -> None:
         )
 
 
-def _require_ledger_paths(state_dir: Path, target: LedgerTarget) -> None:
-    reject_secret_persisted_paths(
-        state_dir.absolute(), target.worktree_root, target.git_dir, target.relative_path
-    )
-
-
-def _check_multi_instance_models(
-    context: _TargetContext, env: dict[str, str]
-) -> MultiInstanceModelsCheck:
-    models = context.adapter.check_multi_instance_models(
-        context.target.worktree_root, env, context.config
-    )
-    reject_secret_persisted_paths(*models.models_json_digests)
-    return models
-
-
 def claim_target(
     cwd: str | Path,
     env: dict[str, str],
@@ -892,9 +890,8 @@ def claim_target(
     context, target, _, _ = _preflight_native_auth(
         cwd, env, ledger, worktree, host, target_relpath=target_relpath, check_version=True
     )
-    _require_ledger_paths(state_dir, target)
+    _validate_ledger_persisted_paths(ledger | {target.target_key: target})
     _require_claim_admission(context)
-    _check_multi_instance_models(context, env)
 
     with acquire_state_lock(state_dir):
         ledger = load_ledger_readonly(state_dir) or {}
@@ -902,7 +899,6 @@ def claim_target(
         context, target, native, native_config = _preflight_native_auth(
             cwd, env, ledger, worktree, host, target_relpath=target_relpath, check_version=True
         )
-        _require_ledger_paths(state_dir, target)
         _require_claim_admission(context)
         _require_authorized(context.resolution)
         info = native.info
@@ -965,6 +961,31 @@ def claim_target(
     return TargetOperationResult("claimed")
 
 
+def _release_orphaned_fields(
+    cwd: str | Path,
+    env: dict[str, str],
+    host: HostId | str | None,
+    ledger: dict[str, LedgerTarget],
+    *,
+    target_relpath: str | None,
+) -> None:
+    worktree = _require_worktree(cwd)
+    _require_no_pending(_find_pending_target(ledger, worktree, _candidate_write_targets(host)))
+    context = _select_target(cwd, env, host, worktree, target_relpath=target_relpath, ledger=ledger)
+    target = ledger.get(context.target.target_key, context.target)
+    _require_no_pending(target)
+    _, desired = _managed_plan(context)
+    retained = {pointer: field for pointer, field in target.fields.items() if pointer in desired}
+    if len(retained) == len(target.fields):
+        raise ConflictOrDeniedError(
+            "no orphaned managed fields to release", code="no_orphaned_fields"
+        )
+    if retained:
+        ledger[target.target_key] = replace(target, fields=retained)
+    else:
+        del ledger[target.target_key]
+
+
 def release_target(
     cwd: str | Path,
     env: dict[str, str],
@@ -975,33 +996,12 @@ def release_target(
     """Drop orphaned ownership using the ledger and declarations alone."""
     state_dir = resolve_state_dir(env)
     ledger = load_ledger_readonly(state_dir) or {}
-    worktree = _require_worktree(cwd)
-    _require_no_pending(_find_pending_target(ledger, worktree, _candidate_write_targets(host)))
-    context = _select_target(cwd, env, host, worktree, target_relpath=target_relpath, ledger=ledger)
-    _require_ledger_paths(state_dir, context.target)
+    _release_orphaned_fields(cwd, env, host, ledger, target_relpath=target_relpath)
+    _validate_ledger_persisted_paths(ledger)
 
     with acquire_state_lock(state_dir):
         ledger = load_ledger_readonly(state_dir) or {}
-        worktree = _require_worktree(cwd)
-        _require_no_pending(_find_pending_target(ledger, worktree, _candidate_write_targets(host)))
-        context = _select_target(
-            cwd, env, host, worktree, target_relpath=target_relpath, ledger=ledger
-        )
-        target = ledger.get(context.target.target_key, context.target)
-        _require_no_pending(target)
-        _require_ledger_paths(state_dir, target)
-        _, desired = _managed_plan(context)
-        retained = {
-            pointer: field for pointer, field in target.fields.items() if pointer in desired
-        }
-        if len(retained) == len(target.fields):
-            raise ConflictOrDeniedError(
-                "no orphaned managed fields to release", code="no_orphaned_fields"
-            )
-        if retained:
-            ledger[target.target_key] = replace(target, fields=retained)
-        else:
-            del ledger[target.target_key]
+        _release_orphaned_fields(cwd, env, host, ledger, target_relpath=target_relpath)
         save_ledger_locked(state_dir, ledger)
     return TargetOperationResult("released")
 
@@ -1075,7 +1075,9 @@ def _snapshot(
             "grant": asdict(grant) if grant is not None else None,
         }
     )
-    models = _check_multi_instance_models(context, env)
+    models = context.adapter.check_multi_instance_models(
+        context.target.worktree_root, env, context.config
+    )
     if not models.ok:
         raise ConflictOrDeniedError(
             "affected native model registries disagree or cannot be verified",
@@ -1409,14 +1411,13 @@ def sync_target(
     if set(decisions.values()) <= {FieldDecisionState.IGNORE, FieldDecisionState.UNMANAGED}:
         return TargetOperationResult("noop")
     _require_writable_decisions(decisions)
-    _require_ledger_paths(state_dir, target)
-    reject_secret_persisted_paths(context.target_root)
     updates = {
         pointer: desired[pointer]
         for pointer, decision in decisions.items()
         if decision in _WRITABLE
     }
     if updates:
+        _validate_ledger_persisted_paths(ledger | {target.target_key: target})
         check_private_write_fence(context.admission.purpose, context.resolution)
     preflight = _snapshot(context, env, target, _digest(raw_ledger), native_read=native)
     edited = None
@@ -1589,8 +1590,7 @@ def recover_target(
             "native settings recovery requires an admitted host version and target",
             code="write_window_unavailable",
         )
-    _require_ledger_paths(state_dir, target)
-    reject_secret_persisted_paths(context.target_root)
+    _validate_ledger_persisted_paths(ledger)
     # A missing or replaced parent is a recovery conflict before a host lock is attempted.
     assert target.pending is not None
     with _verified_recovery_parent(

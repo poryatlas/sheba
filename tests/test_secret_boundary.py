@@ -920,6 +920,77 @@ visibility = "{visibility}"
     assert expected_reads <= set(result.strace_opens)
 
 
+@pytest.mark.parametrize(
+    ("provider", "model", "cloudflare_ids"),
+    [
+        pytest.param(
+            "cloudflare-workers-ai",
+            "@cf/moonshotai/kimi-k2.6",
+            ("CLOUDFLARE_ACCOUNT_ID",),
+            id="cloudflare-workers-ai",
+        ),
+        pytest.param(
+            "cloudflare-ai-gateway",
+            "workers-ai/@cf/moonshotai/kimi-k2.6",
+            ("CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_GATEWAY_ID"),
+            id="cloudflare-ai-gateway",
+        ),
+        pytest.param("amazon-bedrock", "us.anthropic.claude-opus-4-6-v1", (), id="bedrock"),
+    ],
+)
+def test_pi_native_env_auth_and_fallback_keep_auth_json_closed(
+    audit_cli: AuditCLI,
+    boundary_env: HermeticEnv,
+    repo: Path,
+    provider: str,
+    model: str,
+    cloudflare_ids: tuple[str, ...],
+) -> None:
+    henv = boundary_env
+    (henv.pi_agent_dir / "settings.json").write_text(
+        json.dumps({"defaultProvider": provider, "defaultModel": model}), encoding="utf-8"
+    )
+    make_fake_host_binary(
+        henv.root / "tools",
+        "pi",
+        henv.root / "pi-launch.json",
+        version_text="pi 0.85.1",
+        extra_stdout="pi handoff\n",
+    )
+    config = (
+        _CONFIG_V1
+        + """
+[providers.anthropic]
+protocol = "anthropic-messages"
+auth_kind = "none"
+visibility = "granted-projects"
+"""
+    )
+    if cloudflare_ids:
+        henv.env["CLOUDFLARE_API_KEY"] = "synthetic-cloudflare-key"
+        henv.env.update(dict.fromkeys(cloudflare_ids, "fixture-cloudflare-id"))
+        henv.write_host_toml(
+            config + f'\n[mcp_env.shadow]\nenv_var = "{cloudflare_ids[-1]}"\n'
+            'visibility = "granted-projects"\n'
+        )
+        denied = _launch_boundary_host(audit_cli, henv, repo, "pi")
+        assert denied.returncode == 4, denied.stderr
+        assert "native default provider requires authorization" in denied.stderr
+        _assert_host_not_executed(denied, henv, "pi")
+        if not denied.strace_available:
+            pytest.skip(f"BLOCKED/unverified: {denied.strace_blocked_reason}")
+    else:
+        henv.env["AWS_PROFILE"] = "dev"
+    henv.write_host_toml(config)
+
+    result = _launch_boundary_host(audit_cli, henv, repo, "pi")
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "pi handoff\n"
+    if not result.strace_available:
+        pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
+
+
 @pytest.mark.parametrize("flag", ["--session", "--resume", "--fork"])
 def test_pi_session_switching_keeps_session_files_closed(
     audit_cli: AuditCLI,
@@ -1021,6 +1092,29 @@ def test_launch_passes_through_standalone_metadata_probe(
     assert capture["env"] == {key: henv.env[key] for key in ("HOME", "PATH", "TMPDIR")} | {
         "LC_ALL": "C"
     }
+
+
+@pytest.mark.parametrize("host", ["pi", "codex"])
+def test_standalone_metadata_probes_with_invalid_grant_keep_auth_json_closed(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, configured_repo: Path, host: str
+) -> None:
+    henv = boundary_env
+    grant = audit_cli("grant", "--cwd", str(configured_repo), "--json")
+    assert grant.returncode == 0, grant.stderr
+    host_toml = (henv.sheba_config_dir / "host.toml").read_text(encoding="utf-8")
+    assert 'scopes = ["*"]' in host_toml
+    henv.write_host_toml(host_toml.replace('scopes = ["*"]', 'scopes = ["unknown:item"]'))
+
+    for flag, expected in (
+        ("--help", f"Usage: {host} [OPTIONS]"),
+        ("--version", _HOST_VERSIONS[host]),
+    ):
+        result = _launch_boundary_host(audit_cli, henv, henv.root, host, flag)
+
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == expected + "\n"
+        if not result.strace_available:
+            pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
 
 
 @pytest.mark.parametrize(

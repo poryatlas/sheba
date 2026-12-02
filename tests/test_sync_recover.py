@@ -494,6 +494,63 @@ def test_credential_shaped_repo_rejected_before_state_lock(
 
 
 @pytest.mark.parametrize("command", ["claim", "sync"])
+@pytest.mark.parametrize("path_field", ["worktree_root", "git_dir"])
+def test_retained_credential_shaped_ledger_path_blocks_write(
+    work: _Workspace, cli: CLI, command: str, path_field: str
+) -> None:
+    credential = _PLAINTEXT_CREDENTIAL
+    sibling_root = work.repo.with_name("sibling")
+    git_dir = sibling_root / ".git"
+    if path_field == "worktree_root":
+        sibling_root = sibling_root.with_name(credential)
+    else:
+        git_dir = git_dir / "worktrees" / credential
+    sibling = LedgerTarget(
+        state.compute_target_key(str(sibling_root), str(git_dir), _A),
+        str(sibling_root),
+        str(git_dir),
+        _A,
+        None,
+        None,
+        _baselines(_settings()),
+    )
+    work.save(sibling)
+    fields = {"theme": "dark"} if command == "sync" else _settings()
+    work.target.write_bytes(_json_bytes(fields))
+    before = work.snapshot(work.env.xdg_state)
+    options = ("--yes",) if command == "sync" else ()
+
+    with patch.object(state, "acquire_state_lock", wraps=state.acquire_state_lock) as acquire_lock:
+        denied = cli(command, "--json", *options)
+
+    _assert_no_echo(_output(denied), credential)
+    _assert_exit(denied, 2)
+    assert json.loads(denied.stderr)["error"]["code"] == "invalid_persisted_path"
+    assert not denied.stdout
+    acquire_lock.assert_not_called()
+    assert not work.lock.exists()
+    assert work.snapshot(work.env.xdg_state) == before
+
+
+def test_claim_allows_transient_credential_shaped_registry_path(work: _Workspace, cli: CLI) -> None:
+    credential = _PLAINTEXT_CREDENTIAL
+    agent_dir = work.env.pi_agent_dir / credential
+    _models_file(agent_dir, _PUBLIC_URL)
+    work.env.env["PI_CODING_AGENT_DIR"] = str(agent_dir)
+    fields = _settings()
+    work.target.write_bytes(_json_bytes(fields))
+    work.save()
+
+    result = cli("claim", "--json")
+
+    _assert_no_echo(_output(result), credential)
+    _assert_exit(result, 0)
+    assert json.loads(result.stdout)["status"] == "claimed"
+    _assert_no_echo(work.ledger.read_text(encoding="utf-8"), credential)
+    _assert_committed(work, fields)
+
+
+@pytest.mark.parametrize("command", ["claim", "sync"])
 def test_native_auth_refusal_precedes_missing_model_binding(
     work: _Workspace, cli: CLI, command: str
 ) -> None:
@@ -994,7 +1051,7 @@ def _affected_models(
     return _models_file(work.env.pi_agent_dir, _PUBLIC_URL), _models_file(secondary, secondary_url)
 
 
-def _models_store_file(agent_dir: Path, last_modified: int, endpoint: str) -> Path:
+def _models_store_file(agent_dir: Path, last_modified: int | str, endpoint: str) -> Path:
     path = agent_dir / "models-store.json"
     model = {
         "id": "gpt-4",
@@ -1009,15 +1066,24 @@ def _models_store_file(agent_dir: Path, last_modified: int, endpoint: str) -> Pa
 
 
 @pytest.mark.parametrize(
-    ("timestamp_offset", "expected_ok"),
+    ("last_modified", "expected_reason"),
     [
-        pytest.param(1, False, id="fresh"),
-        pytest.param(0, True, id="at-cutoff"),
-        pytest.param(-1, True, id="older"),
+        pytest.param(
+            PI_BUILTIN_MODEL_DATA_GENERATED_AT + 1,
+            "affected Pi model registries define conflicting provider endpoints",
+            id="fresh",
+        ),
+        pytest.param(PI_BUILTIN_MODEL_DATA_GENERATED_AT, None, id="at-cutoff"),
+        pytest.param(PI_BUILTIN_MODEL_DATA_GENERATED_AT - 1, None, id="older"),
+        pytest.param(
+            str(PI_BUILTIN_MODEL_DATA_GENERATED_AT + 1),
+            "affected Pi model registries cannot be read safely",
+            id="numeric-string",
+        ),
     ],
 )
 def test_multi_instance_models_store_freshness(
-    work: _Workspace, timestamp_offset: int, expected_ok: bool
+    work: _Workspace, last_modified: int | str, expected_reason: str | None
 ) -> None:
     work.env.write_global_config(
         _PUBLIC_CONFIG
@@ -1036,21 +1102,15 @@ visibility = "public"
     )
     work.select("bundled")
     primary, _ = _affected_models(work)
-    store = _models_store_file(
-        primary.parent,
-        PI_BUILTIN_MODEL_DATA_GENERATED_AT + timestamp_offset,
-        "https://proxy.example/v1",
-    )
+    store = _models_store_file(primary.parent, last_modified, "https://proxy.example/v1")
     config = load_config(work.repo, work.env.env)
 
     checked = work.adapter.check_multi_instance_models(str(work.repo), work.env.env, config)
 
-    assert checked.ok is expected_ok, checked.reason
-    if not expected_ok:
-        assert (
-            checked.reason == "affected Pi model registries define conflicting provider endpoints"
-        )
-    assert checked.models_json_digests[str(store)] == _sha256(store.read_bytes())
+    assert checked.ok is (expected_reason is None), checked.reason
+    assert checked.reason == expected_reason
+    if isinstance(last_modified, int):
+        assert checked.models_json_digests[str(store)] == _sha256(store.read_bytes())
 
 
 def test_sync_revalidates_models_store_digest_under_lock(
@@ -1256,6 +1316,52 @@ visibility = "public"
 """
     )
     work.select("chat")
+
+
+@pytest.mark.parametrize(
+    ("primary_urls", "secondary_urls", "expected_ok"),
+    [
+        pytest.param(
+            ("https://acute.example/v1", "https://grave-a.example/v1"),
+            ("https://acute.example/v1", "https://grave-b.example/v1"),
+            False,
+            id="grave-endpoints-differ",
+        ),
+        pytest.param(
+            ("https://acute-a.example/v1", "https://grave-same.example/v1"),
+            ("https://acute-b.example/v1", "https://grave-same.example/v1"),
+            True,
+            id="acute-endpoints-differ",
+        ),
+    ],
+)
+def test_multi_instance_fuzzy_matches_use_secondary_collation(
+    work: _Workspace,
+    primary_urls: tuple[str, str],
+    secondary_urls: tuple[str, str],
+    expected_ok: bool,
+) -> None:
+    _select_fuzzy_chat(work)
+    primary, secondary = _affected_models(work)
+    registry = json.loads(primary.read_bytes())
+    route = registry["providers"][_PROVIDER]
+    for path, (acute_url, grave_url) in ((primary, primary_urls), (secondary, secondary_urls)):
+        # Keep the saved-default fallback equivalent. Node 24 sorts chat-è after chat-é.
+        route["models"] = [
+            {"id": "fallback", "baseUrl": _PUBLIC_URL},
+            {"id": "chat-é", "baseUrl": acute_url},
+            {"id": "chat-è", "baseUrl": grave_url},
+        ]
+        path.write_bytes(_json_bytes(registry))
+    config = load_config(work.repo, work.env.env)
+
+    checked = work.adapter.check_multi_instance_models(str(work.repo), work.env.env, config)
+
+    assert checked.ok is expected_ok, checked.reason
+    if not expected_ok:
+        assert (
+            checked.reason == "affected Pi model registries define conflicting provider endpoints"
+        )
 
 
 @pytest.mark.parametrize(

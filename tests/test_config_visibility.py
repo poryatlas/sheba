@@ -315,6 +315,9 @@ def test_codex_project_trust_is_observed_separately_from_managed_policy(
                 ('allow_login_shell = "yes"', "unverified"),
                 ("features = { foo = true }", "enforced"),
                 ('features = { foo = "bad" }', "unverified"),
+                ('model_reasoning_effort = "high"', "enforced"),
+                ("model_reasoning_effort = false", "unverified"),
+                ('model_reasoning_effort = "invalid"', "unverified"),
             ),
             id="managed-config",
         ),
@@ -1796,6 +1799,43 @@ visibility = "public"
     assert f"missing_env_var:{env_var}" in report["blockers"]
 
 
+@pytest.mark.parametrize("command", ["check", "doctor"])
+def test_diagnostics_constrain_codex_native_model_to_effective_provider(
+    hermetic_env: HermeticEnv, repo: Path, command: str
+) -> None:
+    henv = hermetic_env
+    henv.env["OPENAI_API_KEY"] = "synthetic-openai-route-key"
+    henv.write_host_toml(
+        _CONFIG_V1
+        + """
+[providers.openai]
+protocol = "openai-compatible"
+auth_kind = "api-key"
+env_var = "OPENAI_API_KEY"
+base_url = "https://api.openai.com/v1"
+visibility = "public"
+
+[providers.other]
+protocol = "openai-compatible"
+auth_kind = "api-key"
+env_var = "OTHER_API_KEY"
+base_url = "https://other.example.invalid/v1"
+visibility = "public"
+
+[models.other-model]
+provider = "other"
+remote_id = "gpt-5.4"
+visibility = "public"
+"""
+    )
+    native = henv.codex_home / "config.toml"
+    for provider in ("", 'model_provider = "openai"\n'):
+        _write_private_text(native, 'model = "gpt-5.4"\n' + provider)
+        report = _report(_diagnose(henv, repo, command, "--host", "codex"))
+        assert report["readiness"]["env_vars"] == [{"name": "OPENAI_API_KEY", "present": True}]
+        assert not any(blocker.startswith("missing_env_var") for blocker in report["blockers"])
+
+
 @pytest.mark.parametrize(
     ("host", "policy_file"),
     [
@@ -1913,6 +1953,112 @@ def test_diagnostics_report_redacted_native_verification_blockers(
     assert blocker in _report(result)["blockers"]
 
 
+@pytest.mark.parametrize("command", ["check", "doctor"])
+def test_diagnostics_verify_active_codex_profile_with_an_explicit_model(
+    hermetic_env: HermeticEnv, repo: Path, public_catalog: None, command: str
+) -> None:
+    henv = hermetic_env
+    _append_toml(
+        henv.sheba_global_dir / "config.toml",
+        '\n[models.public-fast.native.codex]\nnative_profile = "active"\n',
+    )
+    _write_private_text(henv.codex_home / "active.config.toml", "model = [\n")
+
+    result = _diagnose(henv, repo, command, "--host", "codex", "--model", "public-fast")
+
+    report = _report(result)
+    assert report["declared"]["provider"] == "public_default"
+    assert "native_config_unverified" in report["blockers"]
+
+
+@pytest.mark.parametrize("command", ["check", "doctor"])
+@pytest.mark.parametrize(
+    ("provider", "native_config"),
+    [
+        pytest.param(
+            "openai", 'openai_base_url = "https://unapproved.example.invalid/v1"\n', id="openai"
+        ),
+        pytest.param(
+            "corp",
+            'model_provider = "corp"\n[model_providers.corp]\n'
+            'base_url = "https://unapproved.example.invalid/v1"\n',
+            id="custom-provider",
+        ),
+    ],
+)
+def test_diagnostics_verify_codex_native_endpoint_locks(
+    hermetic_env: HermeticEnv, repo: Path, command: str, provider: str, native_config: str
+) -> None:
+    henv = hermetic_env
+    henv.write_host_toml(
+        _CONFIG_V1
+        + _CORP_PROVIDER.replace("[providers.corp]", f"[providers.{provider}]")
+        + 'visibility = "public"\n'
+    )
+    _write_private_text(henv.codex_home / "config.toml", native_config)
+
+    report = _report(_diagnose(henv, repo, command, "--host", "codex"))
+
+    assert "endpoint_lock_violation" in report["blockers"]
+
+
+@pytest.mark.parametrize("command", ["check", "doctor"])
+@pytest.mark.parametrize(
+    ("route_host", "native_url", "blocker"),
+    [
+        pytest.param("codex", _CORP_URL, "host_provider_mismatch", id="host-mismatch"),
+        pytest.param(
+            "pi", "https://unapproved.example.invalid/v1", "endpoint_lock_violation", id="endpoint"
+        ),
+    ],
+)
+def test_diagnostics_verify_pi_native_routes(
+    hermetic_env: HermeticEnv,
+    repo: Path,
+    command: str,
+    route_host: str,
+    native_url: str,
+    blocker: str,
+) -> None:
+    henv = hermetic_env
+    henv.write_host_toml(
+        _CONFIG_V1 + _CORP_PROVIDER + f'visibility = "public"\nhosts = ["{route_host}"]\n'
+    )
+    _write_private_text(
+        henv.pi_agent_dir / "settings.json", '{"defaultProvider":"corp","defaultModel":"fixture"}'
+    )
+    _write_private_text(
+        henv.pi_agent_dir / "models.json",
+        json.dumps(
+            {
+                "providers": {
+                    "corp": {
+                        "baseUrl": native_url,
+                        "api": "openai-completions",
+                        "models": [{"id": "fixture"}],
+                    }
+                }
+            }
+        ),
+    )
+
+    report = _report(_diagnose(henv, repo, command, "--host", "pi"))
+
+    assert blocker in report["blockers"]
+
+
+@pytest.mark.parametrize("command", ["check", "doctor"])
+def test_diagnostics_verify_pi_models_store_without_sheba_config(
+    hermetic_env: HermeticEnv, repo: Path, command: str
+) -> None:
+    _write_private_text(hermetic_env.pi_agent_dir / "models-store.json", '{"openai":')
+
+    report = _report(_diagnose(hermetic_env, repo, command, "--host", "pi"))
+
+    assert report["declared"] is None
+    assert "native_models_unverified" in report["blockers"]
+
+
 @pytest.mark.parametrize(
     "binding",
     [
@@ -1931,6 +2077,17 @@ def test_us2_rejects_reserved_env_bindings(
     _assert_exit(result, 2)
 
 
+_HEX_SUFFIX_ENV_NAME = "APP_TOKEN_" + ("a1b2c3d4" * 5)
+
+
+@pytest.mark.parametrize("command", ["check", "doctor"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        pytest.param("_".join(("SK", "LIVE", "SYNTHETIC1234567890")), id="token-prefix"),
+        pytest.param(_HEX_SUFFIX_ENV_NAME, id="hex-suffix"),
+    ],
+)
 @pytest.mark.parametrize(
     "binding",
     [
@@ -1939,16 +2096,52 @@ def test_us2_rejects_reserved_env_bindings(
     ],
 )
 def test_machine_env_binding_rejects_secret_shaped_variable_name(
-    hermetic_env: HermeticEnv, repo: Path, binding: str
+    hermetic_env: HermeticEnv, repo: Path, binding: str, name: str, command: str
 ) -> None:
-    # This shape also satisfies the ordinary environment variable name grammar.
-    secret = "_".join(("SK", "LIVE", "SYNTHETIC1234567890"))
-    hermetic_env.write_host_toml(binding + f'env_var = "{secret}"\n')
+    hermetic_env.write_host_toml(binding + f'env_var = "{name}"\n')
 
-    result = _check_config(hermetic_env, repo)
-    _assert_no_echo(result, secret)
+    result = _diagnose(hermetic_env, repo, command, "--host", "pi")
+    _assert_no_echo(result, name)
     _assert_exit(result, 2)
     assert json.loads(result.stderr)["error"]["code"] == "plaintext_secret"
+
+
+@pytest.mark.parametrize("command", ["check", "doctor"])
+def test_diagnostics_redact_secret_shaped_env_names_from_native_routes(
+    hermetic_env: HermeticEnv, repo: Path, capsys: pytest.CaptureFixture[str], command: str
+) -> None:
+    from sheba.cli import main
+    from sheba.hosts.base import NativeReadiness
+    from sheba.hosts.pi import PiAdapter
+    from sheba.types import ProviderRoute
+
+    route = ProviderRoute(
+        id="fixture",
+        protocol="openai-compatible",
+        auth_kind="api-key",
+        env_var=_HEX_SUFFIX_ENV_NAME,
+        base_url=_CORP_URL,
+    )
+    args = [command, "--host", "pi", "--cwd", str(repo)]
+    # Inject a route after config validation to exercise output redaction directly.
+    with (
+        patch.dict(os.environ, hermetic_env.env, clear=True),
+        patch.object(
+            PiAdapter, "effective_native_readiness_readonly", return_value=NativeReadiness((route,))
+        ),
+    ):
+        assert main([*args, "--json"]) == 0
+        output = capsys.readouterr()
+        assert _HEX_SUFFIX_ENV_NAME not in output.out + output.err
+        report = json.loads(output.out)
+        assert report["readiness"]["env_vars"] == [{"name": "<redacted>", "present": False}]
+        assert "missing_env_var:<redacted>" in report["blockers"]
+
+        assert main(args) == 0
+        output = capsys.readouterr()
+        assert _HEX_SUFFIX_ENV_NAME not in output.out + output.err
+        assert "Environment variable <redacted> is missing." in output.out
+        assert "Blocker missing_env_var:<redacted>" in output.out
 
 
 @pytest.mark.parametrize("reserved", [False, True], ids=["dedicated-public-root", "reserved-id"])

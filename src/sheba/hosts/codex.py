@@ -156,6 +156,11 @@ def _read_optional_toml(root: str, relpath: str) -> dict[str, object]:
     return config
 
 
+def _effective_native_provider_id(config: dict[str, object]) -> str:
+    provider = config.get("model_provider")
+    return provider if isinstance(provider, str) and provider else _DEFAULT_NATIVE_PROVIDER
+
+
 def _check_native_home(codex_home: str) -> None:
     try:
         with _directory_fd(codex_home):
@@ -226,6 +231,10 @@ def _valid_approval_policy(value: object) -> bool:
 
 def _valid_policy_port(value: object) -> bool:
     return type(value) is int and 0 <= value <= 65535
+
+
+def _valid_policy_unsigned_int(value: object) -> bool:
+    return type(value) is int and value >= 0
 
 
 # Shapes for the policy-bearing keys in the pinned Codex 0.172.0 schemas.
@@ -635,14 +644,220 @@ _REQUIREMENTS_POLICY_TYPES = _SHARED_POLICY_TYPES | {
         "require_mxc": bool,
     },
 }
+
+# Codex also accepts model-defined effort labels. Sheba verifies the built-in values.
+_MANAGED_REASONING_EFFORTS = {
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
+}
+_MANAGED_FREE_TEXT_KEYS = {
+    "compact_prompt",
+    "developer_instructions",
+    "instructions",
+    "service_tier",
+}
+_SHELL_ENVIRONMENT_POLICY = {
+    "inherit": {"core", "all", "none"},
+    "ignore_default_excludes": bool,
+    "exclude": _TEXT_LIST,
+    "set": _TEXT_MAP,
+    "include_only": _TEXT_LIST,
+    "filters": {"*": {"include", "exclude"}},
+    "experimental_use_profile": bool,
+}
+
+
+def _valid_shell_environment_policy(value: object) -> bool:
+    return (
+        isinstance(value, dict)
+        and not ("filters" in value and {"exclude", "include_only"} & value.keys())
+        and _matches_policy_shape(value, _SHELL_ENVIRONMENT_POLICY)
+    )
+
+
+_TUI_KEYMAP = {
+    context: {action: (str, _TEXT_LIST) for action in actions.split()}
+    for context, actions in {
+        "agents": (
+            "archive delete fork hide new_task new_worktree next_group previous_group rename "
+            "resume search stop toggle_grouping toggle_pin"
+        ),
+        "approval": (
+            "approve approve_for_prefix approve_for_session cancel decline deny open_fullscreen "
+            "open_thread"
+        ),
+        "chat": (
+            "decrease_reasoning_effort edit_queued_message increase_reasoning_effort "
+            "interrupt_turn next_permission_mode open_presets previous_permission_mode "
+            "prompt_stack_back skip_question toggle_voice toggle_voice_mute"
+        ),
+        "composer": (
+            "history_search_next history_search_previous queue redo submit toggle_shortcuts undo"
+        ),
+        "editor": (
+            "delete_backward delete_backward_word delete_forward delete_forward_word "
+            "insert_newline kill_line_end kill_line_start kill_whole_line move_down move_left "
+            "move_line_end move_line_start move_right move_up move_word_left move_word_right yank"
+        ),
+        "global": (
+            "change_host choose_cloud_environment clear_terminal close_sidebar_tab copy "
+            "equalize_pane_widths find_transcript focus_activity focus_main_composer "
+            "focus_pane_left focus_pane_right focus_sidebar_content focus_sidebar_tabs hide_pane "
+            "leader maximize_pane_width minimize_pane_width move_divider_left move_divider_right "
+            "open_agents open_external_editor open_transcript queue resize_panes "
+            "select_transcript sidebar_down sidebar_up submit toggle_fast_mode toggle_pane_zoom "
+            "toggle_raw_output toggle_shortcuts toggle_side_conversation toggle_vim_mode"
+        ),
+        "list": (
+            "accept cancel jump_bottom jump_top move_down move_left move_right move_up "
+            "page_down page_up"
+        ),
+        "pager": (
+            "close close_transcript find half_page_down half_page_up jump_bottom jump_top "
+            "mark_markdown page_down page_up scroll_down scroll_up"
+        ),
+        "vim_normal": (
+            "append_after_cursor append_line_end cancel_operator change_to_line_end delete_char "
+            "delete_to_line_end enter_insert enter_replace_mode find_backward find_forward "
+            "insert_line_start jump_bottom jump_top move_down move_left move_line_end "
+            "move_line_start move_right move_up move_word_backward move_word_end "
+            "move_word_forward open_line_above open_line_below paste_after redo "
+            "repeat_last_change replace_char start_change_operator start_delete_operator "
+            "start_yank_operator substitute_char till_backward till_forward undo yank_line"
+        ),
+        "vim_operator": (
+            "cancel delete_line motion_down motion_find_backward motion_find_forward "
+            "motion_jump_bottom motion_jump_top motion_left motion_line_end motion_line_start "
+            "motion_right motion_till_backward motion_till_forward motion_up "
+            "motion_word_backward motion_word_end motion_word_forward select_around_text_object "
+            "select_inner_text_object yank_line"
+        ),
+        "vim_search": "backward forward next previous",
+        "vim_text_object": (
+            "backtick big_word braces brackets cancel double_quote parentheses single_quote word"
+        ),
+    }.items()
+}
+_TUI_POLICY = {
+    "agents_overview_grouping": {"project", "status", "model"},
+    "alternate_screen": {"auto", "always", "never"},
+    "animations": bool,
+    "auto_recap": bool,
+    "collapse_turn_details": bool,
+    "copy_on_select": {"auto", "always", "never"},
+    "copy_on_select_clear_selection": bool,
+    "default_hosts": {"*": _TEXT_MAP},
+    "disable_paste_burst": bool,
+    "effects": {
+        "effort": bool,
+        "progress": bool,
+        "shimmer": bool,
+        "starfield": bool,
+        "title": bool,
+        "welcome": bool,
+    },
+    "fullscreen_transcript": bool,
+    "keymap": _TUI_KEYMAP,
+    "model_availability_nux": {"*": lambda value: type(value) is int and 0 <= value < 2**32},
+    "mouse_scroll_speed": lambda value: type(value) in (int, float) and 0 < value < float("inf"),
+    "notification_condition": {"unfocused", "always"},
+    "notification_method": {"auto", "osc9", "osc777", "bel"},
+    "notifications": (bool, _TEXT_LIST),
+    "pet": str,
+    "pet_anchor": {"composer", "screen-bottom"},
+    "presets": {"*": _required_policy_fields({"input": str, "label": str}, "input")},
+    "question_esc_back": bool,
+    "raw_output_mode": bool,
+    "rendering": {"lists": bool, "math": bool, "mermaid": bool, "tables": bool},
+    "resume_cwd": {"current", "session"},
+    "right_click_paste": {"auto", "on", "off"},
+    "screen_reader_detection_done": bool,
+    "session_picker_view": {"comfortable", "dense"},
+    "show_server_version_notice": bool,
+    "show_tooltips": bool,
+    "sidebar_width_percent": lambda value: type(value) is int and 0 <= value <= 255,
+    "status_line": _TEXT_LIST,
+    "status_line_provider": (
+        {"default"},
+        _required_policy_fields({"server": str, "tool": str}, "server", "tool"),
+    ),
+    "status_line_use_colors": bool,
+    "terminal_resize_reflow_max_rows": _valid_policy_unsigned_int,
+    "terminal_title": _TEXT_LIST,
+    "theme": str,
+    "vim_mode_default": bool,
+}
 _MANAGED_POLICY_TYPES = _SHARED_POLICY_TYPES | {
+    "allow_symlinked_codex_home": bool,
+    "analytics": {"enabled": bool},
     "approval_policy": _valid_approval_policy,
     "approvals_reviewer": _APPROVALS_REVIEWERS,
+    "compact_prompt": str,
+    "developer_instructions": str,
+    "disable_paste_burst": bool,
+    "file_opener": {"vscode", "vscode-insiders", "windsurf", "cursor", "none"},
     "forced_chatgpt_workspace_id": str,
     "forced_login_method": _LOGIN_METHODS,
+    "ghost_snapshot": {
+        "disable_warnings": bool,
+        "ignore_large_untracked_dirs": int,
+        "ignore_large_untracked_files": int,
+    },
+    "hide_agent_reasoning": bool,
+    "history": {
+        "max_bytes": _valid_policy_unsigned_int,
+        "persistence": {"save-all", "none"},
+    },
+    "instructions": str,
     "model": str,
+    "model_auto_compact_token_limit": int,
+    "model_context_window": int,
+    "model_instructions_file": str,
+    "model_reasoning_effort": _MANAGED_REASONING_EFFORTS,
+    "model_reasoning_summary": {"auto", "concise", "detailed", "none"},
+    "model_verbosity": {"low", "medium", "high"},
+    "notify": _TEXT_LIST,
     "openai_base_url": str,
+    "oss_provider": str,
+    "personality": {"none", "friendly", "pragmatic"},
+    "plan_mode_reasoning_effort": _MANAGED_REASONING_EFFORTS,
+    "profile": str,
+    "project_doc_fallback_filenames": _TEXT_LIST,
+    "project_doc_max_bytes": _valid_policy_unsigned_int,
+    "project_root_markers": _TEXT_LIST,
     "sandbox_mode": _SANDBOX_MODES,
+    "sandbox_workspace_write": {
+        "exclude_slash_tmp": bool,
+        "exclude_tmpdir_env_var": bool,
+        "network_access": bool,
+        "writable_roots": _TEXT_LIST,
+    },
+    "service_tier": str,
+    "shell_environment_policy": _valid_shell_environment_policy,
+    "show_raw_agent_reasoning": bool,
+    "suppress_unstable_features_warning": bool,
+    "tool_output_token_limit": _valid_policy_unsigned_int,
+    "tools": {
+        "client_search_provider": {"standalone", "search_mcp"},
+        "experimental_request_user_input": {"enabled": bool},
+        "update_plan": {"enabled": bool},
+        "web_search": (
+            bool,
+            {
+                "allowed_domains": _TEXT_LIST,
+                "context_size": {"low", "medium", "high"},
+                "location": {"city": str, "country": str, "region": str, "timezone": str},
+            },
+        ),
+    },
+    "tui": _TUI_POLICY,
     "web_search": _WEB_SEARCH_MODES,
     "marketplaces": {
         "*": {
@@ -701,12 +916,13 @@ def _evaluate_policy_file(
         shape = source_types.get(key)
         if shape is None:
             continue
+        allow_blank = relpath == "managed_config.toml" and key in _MANAGED_FREE_TEXT_KEYS
         if not _matches_policy_shape(value, shape) or (
-            isinstance(value, str) and not value.strip()
+            isinstance(value, str) and not value.strip() and not allow_blank
         ):
             return "unverified"
-        # The recognized root arrays are allowlists, including empty deny-all lists.
-        if isinstance(value, (bool, list)) or value:
+        # Scalars and explicit empty arrays override earlier layers.
+        if not isinstance(value, dict) or value:
             enforced = True
     return "enforced" if enforced else "none"
 
@@ -950,7 +1166,7 @@ def _validate_public_codex_home(
     loaded_config: LoadedConfig,
     env: dict[str, str],
     resolution: EffectiveResolution,
-) -> tuple[tuple[dict[str, object], tuple[dict[str, object], ...]], ...]:
+) -> tuple[tuple[dict[str, object], tuple[ProviderRoute, ...], tuple[dict[str, object], ...]], ...]:
     machine = loaded_config.machine_config
     host = machine.hosts.get(HostId.CODEX) if machine is not None else None
     private_roots = {
@@ -999,37 +1215,64 @@ def _validate_public_codex_home(
             "public Codex managed policy could not be verified",
             code="reused_daemon_requires_public",
         ) from None
-    if resolution.provider is None and any(
-        effective.get("model_provider") is None for effective, _ in views
+    projected_provider = resolution.provider.id if resolution.provider is not None else None
+    base_provider = _effective_native_provider_id({"model_provider": projected_provider} | config)
+    _check_public_config(
+        config, loaded_config, resolution, private_plugins, effective_provider=base_provider
+    )
+    private_env_vars = _non_public_env_vars(loaded_config)
+    if private_env_vars and any(
+        _references_env(layer, private_env_vars) for layer in managed_layers
     ):
-        _check_public_defaults(_DEFAULT_NATIVE_PROVIDER, None, loaded_config)
-    _check_public_config(config, loaded_config, resolution, private_plugins)
-    if any(managed_layers):
-        private_env_vars = _non_public_env_vars(loaded_config)
-        for layer in managed_layers:
-            if private_env_vars and _references_env(layer, private_env_vars):
-                raise ConflictOrDeniedError(
-                    "public Codex managed policy references a non-public environment variable",
-                    code="reused_daemon_requires_public",
-                )
-        for effective, layers in views:
-            inherited_provider = effective.get("model_provider")
-            if resolution.provider is not None and not any(
+        raise ConflictOrDeniedError(
+            "public Codex managed policy references a non-public environment variable",
+            code="reused_daemon_requires_public",
+        )
+
+    native_defaults = []
+    for effective, layers in views:
+        has_managed_policy = any(layers)
+        effective_provider = (
+            _effective_native_provider_id({"model_provider": projected_provider} | effective)
+            if has_managed_policy
+            else base_provider
+        )
+        selectors = [effective_provider] if projected_provider is None else []
+        if has_managed_policy:
+            inherited_provider = effective_provider
+            if projected_provider is not None and not any(
                 "model_provider" in layer for layer in layers
             ):
-                inherited_provider = resolution.provider.id
-            for layer in (*layers, effective):
+                inherited_provider = projected_provider
+            for layer in layers:
+                layer_provider = (
+                    _effective_native_provider_id(layer)
+                    if "model_provider" in layer
+                    else inherited_provider
+                )
                 _check_public_config(
                     layer,
                     loaded_config,
                     resolution,
                     private_plugins,
-                    inherited_provider=inherited_provider,
+                    effective_provider=layer_provider,
                     scope_error_code="reused_daemon_requires_public",
                 )
-    for effective, _ in views:
+                if "model_provider" in layer:
+                    selectors.append(layer_provider)
+            _check_public_config(
+                effective,
+                loaded_config,
+                resolution,
+                private_plugins,
+                effective_provider=effective_provider,
+                scope_error_code="reused_daemon_requires_public",
+            )
         _check_public_plugin_dirs(codex_home, effective, private_plugins)
-    return views
+        native_defaults.append(
+            (effective, _matching_native_providers(loaded_config, *selectors), layers)
+        )
+    return tuple(native_defaults)
 
 
 def _check_codex_provider_host(route: ProviderRoute) -> None:
@@ -1039,8 +1282,10 @@ def _check_codex_provider_host(route: ProviderRoute) -> None:
         )
 
 
-def _check_public_defaults(provider: object, model_id: object, loaded_config: LoadedConfig) -> None:
-    route = loaded_config.providers.get(provider) if isinstance(provider, str) else None
+def _check_public_defaults(
+    provider_id: str, model_id: str | None, loaded_config: LoadedConfig
+) -> None:
+    route = loaded_config.providers.get(provider_id)
     if route is not None and route.visibility is not Visibility.PUBLIC:
         raise ConflictOrDeniedError(
             "public Codex config defaults to a non-public provider",
@@ -1048,9 +1293,9 @@ def _check_public_defaults(provider: object, model_id: object, loaded_config: Lo
         )
     if route is not None:
         _check_codex_provider_host(route)
-    if isinstance(model_id, str) and any(
+    if model_id is not None and any(
         model.visibility is not Visibility.PUBLIC
-        and (not isinstance(provider, str) or model.provider == provider)
+        and model.provider == provider_id
         and model_id in (model.id, model.remote_id)
         for model in loaded_config.models.values()
     ):
@@ -1061,28 +1306,13 @@ def _check_public_defaults(provider: object, model_id: object, loaded_config: Lo
 
 
 def _matching_native_providers(
-    loaded_config: LoadedConfig, *configs: dict[str, object], implicit_default: bool = False
+    loaded_config: LoadedConfig, *effective_provider_ids: str
 ) -> tuple[ProviderRoute, ...]:
-    matched: dict[str, ProviderRoute] = {}
-    for config in configs:
-        provider = config.get("model_provider")
-        provider_id = (
-            _DEFAULT_NATIVE_PROVIDER if implicit_default and provider is None else provider
-        )
-        if isinstance(provider_id, str):
-            route = loaded_config.providers.get(provider_id)
-            if route is not None:
-                matched[route.id] = route
-        if provider is None:
-            model_ids = {value for value in _native_models(config) if isinstance(value, str)}
-            matched.update(
-                (route.id, route)
-                for model in loaded_config.models.values()
-                if (not model.hosts or HostId.CODEX in model.hosts)
-                and (model.id in model_ids or model.remote_id in model_ids)
-                and (route := loaded_config.providers.get(model.provider)) is not None
-            )
-    return tuple(matched.values())
+    return tuple(
+        loaded_config.providers[provider_id]
+        for provider_id in dict.fromkeys(effective_provider_ids)
+        if provider_id in loaded_config.providers
+    )
 
 
 def _native_models(config: dict[str, object]) -> tuple[str | None, ...]:
@@ -1133,7 +1363,7 @@ def _check_public_config(
     resolution: EffectiveResolution,
     private_plugins: set[str],
     *,
-    inherited_provider: object = None,
+    effective_provider: str,
     scope_error_code: str = "codex_public_config_not_public",
 ) -> None:
     profiles = config.get("profiles", {})
@@ -1173,11 +1403,13 @@ def _check_public_config(
         if url is not None
     }
     private_env_vars = _non_public_env_vars(loaded_config)
-    native_provider = config.get("model_provider", inherited_provider)
     projected_provider = resolution.provider.id if resolution.provider is not None else None
-    default_provider = native_provider if isinstance(native_provider, str) else projected_provider
     for table in (config, *profiles.values()):
-        table_provider = table.get("model_provider", default_provider)
+        table_provider = (
+            _effective_native_provider_id(table)
+            if table is not config and "model_provider" in table
+            else effective_provider
+        )
         for model in _native_models({"model": config.get("model")} | table):
             _check_public_defaults(table_provider, model, loaded_config)
         if resolution.model is not None and table_provider != projected_provider:
@@ -1398,10 +1630,15 @@ def _active_native_defaults(
     overrides: dict[str, object] | None = None,
 ) -> tuple[dict[str, object], ...]:
     managed = _merge_codex_config({}, *managed_layers)
-    configured = managed.get("profile", config.get("profile"))
-    profile = native_profile or (configured if isinstance(configured, str) and configured else None)
+    profile = (
+        native_profile
+        if native_profile is not None
+        else managed.get("profile", config.get("profile"))
+    )
     user_config = config
-    if profile and re.fullmatch(r"[A-Za-z0-9_.-]+", profile):
+    if profile is not None:
+        if not isinstance(profile, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", profile):
+            raise ValueError("invalid native Codex profile name")
         user_config = _merge_codex_config(
             config, _read_optional_toml(codex_home, f"{profile}.config.toml")
         )
@@ -1440,6 +1677,15 @@ def _forwarded_profile_overlay(
     return overlay
 
 
+def _native_default_overrides(resolution: EffectiveResolution) -> dict[str, object]:
+    overrides: dict[str, object] = {}
+    if resolution.provider is not None:
+        overrides["model_provider"] = resolution.provider.id
+    if resolution.model is not None:
+        overrides["model"] = resolution.remote_model_id or resolution.model.id
+    return overrides
+
+
 def _check_native_defaults(
     codex_home: str,
     config: dict[str, object],
@@ -1449,11 +1695,7 @@ def _check_native_defaults(
     managed_layers: tuple[dict[str, object], ...],
 ) -> tuple[dict[str, object], tuple[ProviderRoute, ...]]:
     provider, model = resolution.provider, resolution.model
-    overrides: dict[str, object] = {}
-    if provider is not None:
-        overrides["model_provider"] = provider.id
-    if model is not None:
-        overrides["model"] = resolution.remote_model_id or model.id
+    overrides = _native_default_overrides(resolution)
     candidates = _active_native_defaults(
         codex_home,
         resolution.effective_cwd,
@@ -1467,27 +1709,22 @@ def _check_native_defaults(
 
     if native_profile is not None:
         overlay = _forwarded_profile_overlay(codex_home, config, native_profile)
-        for route in _matching_native_providers(loaded_config, overlay):
-            _check_codex_provider_host(route)
-        overlay_provider = overlay.get("model_provider")
         overlay_model = overlay.get("model")
-        authorize_native_defaults(
-            loaded_config,
-            replace(resolution, provider=None, model=None),
-            native_provider=overlay_provider if isinstance(overlay_provider, str) else None,
-            native_model=overlay_model if isinstance(overlay_model, str) else None,
-        )
-    for effective in reversed(candidates):
-        native_provider = effective.get("model_provider")
-        same_provider = provider is not None and native_provider == provider.id
-        for route in _matching_native_providers(
-            loaded_config, effective, implicit_default=provider is None
-        ):
-            _check_codex_provider_host(route)
-        if provider is None and native_provider is None:
+        selects_provider = "model_provider" in overlay
+        if selects_provider or isinstance(overlay_model, str):
+            effective_provider = _effective_native_provider_id(config | overrides | overlay)
             authorize_native_defaults(
-                loaded_config, resolution, native_provider=_DEFAULT_NATIVE_PROVIDER
+                loaded_config,
+                replace(resolution, provider=None if selects_provider else provider, model=None),
+                native_provider=effective_provider,
+                native_model=overlay_model if isinstance(overlay_model, str) else None,
             )
+    provider_ids = tuple(map(_effective_native_provider_id, candidates))
+    views = tuple(zip(candidates, provider_ids, strict=True))
+    for effective, effective_provider in reversed(views):
+        same_provider = provider is not None and effective_provider == provider.id
+        if (route := loaded_config.providers.get(effective_provider)) is not None:
+            _check_codex_provider_host(route)
         for native_model in _native_models(effective):
             authorize_native_defaults(
                 loaded_config,
@@ -1498,19 +1735,14 @@ def _check_native_defaults(
                     if same_provider and native_model == overrides.get("model")
                     else None,
                 ),
-                native_provider=native_provider if isinstance(native_provider, str) else None,
+                native_provider=effective_provider,
                 native_model=native_model,
             )
-    providers = _matching_native_providers(
-        loaded_config, *candidates, implicit_default=provider is None
-    )
-    for effective in candidates[1:]:
-        for route in _matching_native_providers(
-            loaded_config, effective, implicit_default=provider is None
-        ):
-            if route.allowed_origins:
-                _locked_endpoint_override(effective, route, managed_layers=managed_layers)
-    return candidates[0], providers
+    for effective, effective_provider in views[1:]:
+        route = loaded_config.providers.get(effective_provider)
+        if route is not None and route.allowed_origins:
+            _locked_endpoint_override(effective, route, managed_layers=managed_layers)
+    return candidates[0], _matching_native_providers(loaded_config, *provider_ids)
 
 
 def _native_auth_pointers(config: dict[str, object]) -> set[str]:
@@ -1625,51 +1857,70 @@ class CodexAdapter(HostAdapter):
         loaded_config: LoadedConfig | None,
         resolution: EffectiveResolution,
     ) -> NativeReadiness:
-        """Find catalog routes inherited from the active native config layers."""
+        """Verify active native config layers and their effective catalog routes."""
         try:
             codex_home = self.native_config_root(
                 cwd, env, loaded_config, authorized_instance=resolution.instance
             )
-        except ConflictOrDeniedError:
+        except (ConflictOrDeniedError, PathError, ValueError, RecursionError, OSError):
             return NativeReadiness(blockers=("native_config_unverified",))
         try:
-            managed_layers = _load_managed_policy_layers(codex_home)
-            views = _managed_policy_views(managed_layers)
-            if resolution.provider is not None:
-                candidates = tuple(_merge_managed_policy({}, layers) for layers in views)
+            policy_views = _managed_policy_views(_load_managed_policy_layers(codex_home))
         except (ConflictOrDeniedError, RecursionError):
             return NativeReadiness(blockers=("native_policy_unverified",))
+
+        model = resolution.model
+        compat = model.native.get(self.host_id) if model is not None else None
+        native_profile = (
+            compat.native_profile if isinstance(compat, CodexModelNativeCompat) else None
+        )
+        overrides = _native_default_overrides(resolution)
+        try:
+            config = _read_optional_toml(codex_home, _CONFIG_PATH)
+            views = tuple(
+                (
+                    _active_native_defaults(
+                        codex_home, cwd, config, native_profile, layers, overrides=overrides
+                    ),
+                    layers,
+                )
+                for layers in policy_views
+            )
+        except (PathError, ValueError, RecursionError, OSError):
+            return NativeReadiness(blockers=("native_config_unverified",))
         if loaded_config is None:
             return NativeReadiness()
 
-        if resolution.provider is None:
-            model = resolution.model
-            compat = model.native.get(self.host_id) if model is not None else None
-            native_profile = (
-                compat.native_profile if isinstance(compat, CodexModelNativeCompat) else None
+        explicit_providers = (resolution.provider,) if resolution.provider is not None else ()
+        blockers: set[str] = set()
+        matched: dict[str, ProviderRoute] = {}
+        for candidates, layers in views:
+            provider_ids = tuple(map(_effective_native_provider_id, candidates))
+            routes = _matching_native_providers(loaded_config, *provider_ids)
+            primary_routes = tuple(dict.fromkeys((*explicit_providers, *routes)))
+            matched.update((route.id, route) for route in primary_routes)
+            # Launch locks every selected route against its primary view and verifies alternate
+            # project views against the route each selects.
+            endpoint_views = ((candidates[0], primary_routes),) + tuple(
+                (alternate, _matching_native_providers(loaded_config, provider_id))
+                for alternate, provider_id in zip(candidates[1:], provider_ids[1:], strict=True)
             )
-            try:
-                config = _read_optional_toml(codex_home, _CONFIG_PATH)
-                candidates = tuple(
-                    candidate
-                    for layers in views
-                    for candidate in _active_native_defaults(
-                        codex_home, cwd, config, native_profile, layers
-                    )
-                )
-            except (PathError, ValueError, RecursionError, OSError):
-                return NativeReadiness(blockers=("native_config_unverified",))
-
-        matched = _matching_native_providers(
-            loaded_config, *candidates, implicit_default=resolution.provider is None
-        )
+            for native_config, view_routes in endpoint_views:
+                for route in view_routes:
+                    if not route.allowed_origins:
+                        continue
+                    try:
+                        _locked_endpoint_override(native_config, route, managed_layers=layers)
+                    except InvalidInputError:
+                        blockers.add("endpoint_lock_violation")
+                    except (PathError, ValueError, RecursionError, OSError):
+                        blockers.add("native_config_unverified")
         providers = tuple(
-            route for route in matched if not route.hosts or self.host_id in route.hosts
+            route for route in matched.values() if not route.hosts or self.host_id in route.hosts
         )
-        return NativeReadiness(
-            providers=providers,
-            blockers=("host_provider_mismatch",) if len(providers) != len(matched) else (),
-        )
+        if len(providers) != len(matched):
+            blockers.add("host_provider_mismatch")
+        return NativeReadiness(providers=providers, blockers=tuple(sorted(blockers)))
 
     def observe_readonly(
         self,
@@ -1913,24 +2164,11 @@ class CodexAdapter(HostAdapter):
                     code="missing_public_codex_home",
                 )
             codex_home = public_instance.root_dir
-            views = _validate_public_codex_home(
-                codex_home, parsed_args.effective_cwd, loaded_config, env, resolution
-            )
-            for native_config, layers in views:
-                managed_selectors = tuple(layer for layer in layers if "model_provider" in layer)
-                inherited_selectors = (native_config,) if provider is None else ()
-                matched = _matching_native_providers(
-                    loaded_config,
-                    *inherited_selectors,
-                    *managed_selectors,
-                    implicit_default=provider is None,
+            native_defaults.extend(
+                _validate_public_codex_home(
+                    codex_home, parsed_args.effective_cwd, loaded_config, env, resolution
                 )
-                if any(route.visibility is not Visibility.PUBLIC for route in matched):
-                    raise ConflictOrDeniedError(
-                        "public Codex config defaults to a non-public provider",
-                        code="reused_daemon_requires_public",
-                    )
-                native_defaults.append((native_config, matched, layers))
+            )
             extra_scrub_vars = _non_public_env_vars(loaded_config)
         else:
             codex_home = _codex_home_override(env, loaded_config, instance)

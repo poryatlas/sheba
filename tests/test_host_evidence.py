@@ -15,7 +15,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -967,6 +967,51 @@ def _trace_tui(argv: Sequence[str | Path], env: dict[str, str], cwd: Path) -> by
         os.close(master)
 
 
+def _uses_fixture_codex_home(process: Path, home: bytes) -> bool:
+    try:
+        if process.stat().st_uid != os.getuid():
+            return False
+        for arg in (process / "cmdline").read_bytes().split(b"\0"):
+            path = arg.split(b"=", 1)[-1] if arg.startswith(b"-") else arg
+            if path == home or path.startswith(home + b"/"):
+                return True
+        environ = (process / "environ").read_bytes().split(b"\0")
+        return b"CODEX_HOME=" + home in environ
+    except (FileNotFoundError, PermissionError, ProcessLookupError):
+        return False
+
+
+def _find_fixture_codex_pids(codex_home: Path) -> list[int]:
+    home = os.fsencode(codex_home)
+    return [
+        int(process.name)
+        for process in Path("/proc").iterdir()
+        if process.name.isdecimal() and _uses_fixture_codex_home(process, home)
+    ]
+
+
+def _terminate_fixture_codex_processes(codex_home: Path) -> None:
+    # The daemon's PID-update helper can outlive `daemon stop` and be reparented.
+    home = os.fsencode(codex_home)
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        pids = _find_fixture_codex_pids(codex_home)
+        if not pids:
+            return
+        with ExitStack() as pidfds, selectors.DefaultSelector() as exited:
+            for pid in pids:
+                with suppress(ProcessLookupError):
+                    fd = os.pidfd_open(pid)
+                    pidfds.callback(os.close, fd)
+                    # Recheck after opening a pidfd so PID reuse cannot misdirect a signal.
+                    if _uses_fixture_codex_home(Path("/proc") / str(pid), home):
+                        signal.pidfd_send_signal(fd, sig)
+                        exited.register(fd, selectors.EVENT_READ)
+            deadline = time.monotonic() + 2
+            while exited.get_map() and (remaining := deadline - time.monotonic()) > 0:
+                for key, _ in exited.select(remaining):
+                    exited.unregister(key.fd)
+
+
 def _assert_codex_daemon_isolation(
     binary: Path,
     offline: list[str],
@@ -977,7 +1022,8 @@ def _assert_codex_daemon_isolation(
     trace_file = henv.root / "codex.strace"
     trace = _trace_prefix(trace_file, offline, env, clone_a)
 
-    socket_path = Path(env["CODEX_HOME"]) / "app-server-control" / "app-server-control.sock"
+    codex_home = Path(env["CODEX_HOME"])
+    socket_path = codex_home / "app-server-control" / "app-server-control.sock"
     if len(os.fsencode(socket_path)) >= 108:
         raise _EvidenceUnavailable("isolated Codex daemon socket path exceeds the Linux limit")
 
@@ -1036,8 +1082,14 @@ def _assert_codex_daemon_isolation(
             assert result.returncode == 4, (shim.name, args, result.stderr, result.stdout)
             assert not _native_exec_lines(trace_file.read_text(encoding="utf-8"), binary), args
     finally:
-        stop = _run([*daemon, "stop"], env, clone_a)
-        assert stop.returncode == 0, stop.stderr
+        try:
+            stop = _run([*daemon, "stop"], env, clone_a)
+            assert stop.returncode == 0, stop.stderr
+        finally:
+            _terminate_fixture_codex_processes(codex_home)
+            assert _find_fixture_codex_pids(codex_home) == [], (
+                "fixture Codex processes survived teardown"
+            )
 
 
 def _assert_codex_public_discovery_blocks_private_state(

@@ -460,7 +460,11 @@ def _check(args) -> dict:
                 bool(env.get(env_var)) and env_var not in resolution.env_vars_to_scrub
             )
         if route.auth_kind == "api-key" and (not env_var or not env_vars[env_var]):
-            blockers.append(f"missing_env_var:{env_var}" if env_var else "missing_env_var")
+            blockers.append(
+                f"missing_env_var:{redact_secret_component(env_var)}"
+                if env_var
+                else "missing_env_var"
+            )
 
     shim = inspect_shim_status_readonly(env, loaded_config, host=host, profile=selected_profile)
     shim["path"] = redact_secret_path(shim["path"])
@@ -531,7 +535,10 @@ def _check(args) -> dict:
                 "version": observation.host_binary_version,
             },
             "provider_url_missing": provider_url_missing,
-            "env_vars": [{"name": name, "present": present} for name, present in env_vars.items()],
+            "env_vars": [
+                {"name": redact_secret_component(name), "present": present}
+                for name, present in env_vars.items()
+            ],
             "native_oauth": "unverified",
             "native_trust": {
                 "verdict": observation.native_trust_verdict,

@@ -5,12 +5,13 @@ from __future__ import annotations
 import os
 import re
 import tomllib
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path, PureWindowsPath
 from urllib.parse import urlsplit
 
 from sheba.safeio import (
-    contains_secret_pattern,
+    contains_secret_component,
     reject_path_interpolation,
     safe_read_bytes,
     safe_read_text,
@@ -179,7 +180,7 @@ def _hosts(table: TomlTable, *, nonempty: bool = False) -> tuple[HostId, ...]:
 
 
 def _env_var(value: object) -> str:
-    if isinstance(value, str) and contains_secret_pattern(value):
+    if isinstance(value, str) and contains_secret_component(value):
         raise InvalidInputError(
             "plaintext secret pattern rejected in env_var", code="plaintext_secret"
         )
@@ -582,19 +583,26 @@ def _clone_overrides(data: TomlTable) -> dict[str, CloneOverride]:
     return overrides
 
 
+def _parse_machine_host_settings(data: TomlTable) -> MachineConfig:
+    schema_version = _schema_version(data)
+    export = _table(data.get("export", {}), "export", {"bin_dir"})
+    return MachineConfig(
+        schema_version=schema_version,
+        export_bin_dir=_optional_path(export, "bin_dir"),
+        hosts=_machine_hosts(data),
+    )
+
+
 def _parse_machine(data: TomlTable) -> MachineConfig:
     keys = {"global", "export", "hosts", "mcp_env", "clone_identities", "grants", "clone_overrides"}
     _table(data, "host.toml", _CATALOG_KEYS | keys)
     global_settings = _table(data.get("global", {}), "global", {"dir"})
-    export = _table(data.get("export", {}), "export", {"bin_dir"})
     host, model = _defaults(data)
-    return MachineConfig(
-        schema_version=_schema_version(data),
+    return replace(
+        _parse_machine_host_settings(data),
         default_host=host,
         default_model=model,
         global_dir=_optional_path(global_settings, "dir"),
-        export_bin_dir=_optional_path(export, "bin_dir"),
-        hosts=_machine_hosts(data),
         providers=_providers(data, SourceLayer.MACHINE),
         mcp_env={
             name: McpEnvBinding(
@@ -643,7 +651,7 @@ def _parse_toml(contents: str, layer: SourceLayer) -> TomlTable:
         raise InvalidInputError(f"invalid TOML in {label}") from None
 
 
-def resolve_config_dir(env: dict[str, str]) -> Path:
+def resolve_config_dir(env: Mapping[str, str]) -> Path:
     """Return the Sheba configuration directory for the supplied environment."""
     if config_home := env.get("XDG_CONFIG_HOME"):
         return Path(_path(config_home, "XDG_CONFIG_HOME")) / "sheba"
@@ -703,16 +711,26 @@ def _read_config(path: Path, layer: SourceLayer, *, required: bool = False) -> T
     return _parse_toml(contents, layer)
 
 
-def load_machine_config(env: dict[str, str]) -> tuple[MachineConfig | None, Path]:
-    """Read only the machine layer, returning its target path even when absent."""
+def _read_machine_config(env: Mapping[str, str]) -> tuple[TomlTable | None, Path]:
     explicit = "SHEBA_HOST_CONFIG" in env
     path = (
         Path(_path(env["SHEBA_HOST_CONFIG"], "SHEBA_HOST_CONFIG"))
         if explicit
         else resolve_config_dir(env) / "host.toml"
     ).absolute()
-    data = _read_config(path, SourceLayer.MACHINE, required=explicit)
+    return _read_config(path, SourceLayer.MACHINE, required=explicit), path
+
+
+def load_machine_config(env: Mapping[str, str]) -> tuple[MachineConfig | None, Path]:
+    """Read only the machine layer, returning its target path even when absent."""
+    data, path = _read_machine_config(env)
     return (_parse_machine(data) if data is not None else None), path
+
+
+def load_machine_host_settings(env: Mapping[str, str]) -> tuple[MachineConfig | None, Path]:
+    """Read machine settings needed to resolve a trusted native executable."""
+    data, path = _read_machine_config(env)
+    return (_parse_machine_host_settings(data) if data is not None else None), path
 
 
 def _require_binding[K, V](key: K | None, bindings: dict[K, V], kind: str) -> None:

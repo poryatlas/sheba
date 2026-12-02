@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import math
 import os
 import re
 import stat
@@ -16,7 +17,6 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from fnmatch import fnmatchcase
 from functools import cache, lru_cache
-from glob import escape as glob_escape
 from pathlib import Path
 from typing import Literal
 from urllib.parse import unquote, urlsplit
@@ -25,7 +25,7 @@ from sheba.config import load_machine_config, normalize_origin
 from sheba.git_identity import resolve_worktree_details
 from sheba.hosts._pi_catalog import (
     PI_BUILTIN_MODEL_DATA_GENERATED_AT,
-    PI_PROVIDER_ENV_API_KEYS,
+    PI_PROVIDER_ENV_AUTH_GROUPS,
     bundled_model_details,
     bundled_provider_ids,
 )
@@ -126,6 +126,85 @@ _DATED_MODEL_ID = re.compile(r"-[0-9]{8}\Z")
 _COLLATION_PUNCTUATION = str.maketrans(
     {char: chr(index) for index, char in enumerate(" _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$")}
 )
+# Node 24 en-US collation for U+0300..U+036F. Diacritics in each group share
+# a secondary weight. U+034F (rank zero) is ignorable.
+_COLLATION_MARK_RANKS = {
+    chr(int(codepoint, 16)): rank
+    for rank, group in enumerate(
+        (
+            "034f",
+            "0332",
+            "0313 0343",
+            "0314",
+            "0301 0341",
+            "0300 0340",
+            "0306",
+            "0302",
+            "030c",
+            "030a",
+            "0342",
+            "0308",
+            "0344",
+            "030b",
+            "0303",
+            "0307",
+            "0338",
+            "0327",
+            "0328",
+            "0304",
+            (
+                "030d 030e 0312 0315 031a 033d 033e 033f 0346 034a 034b 034c 0350 0351 "
+                "0352 0357 035b 035d 035e"
+            ),
+            (
+                "0316 0317 0318 0319 031c 031d 031e 031f 0320 0329 032a 032b 032c 032f "
+                "0333 033a 033b 033c 0347 0348 0349 034d 034e 0353 0354 0355 0356 0359 "
+                "035a 035c 035f 0362"
+            ),
+            "0336 0337",
+            "0335",
+            "0305",
+            "0309",
+            "030f",
+            "0310",
+            "0311",
+            "031b",
+            "0321",
+            "0322",
+            "0323",
+            "0324",
+            "0325",
+            "0326",
+            "032d",
+            "032e",
+            "0330",
+            "0331",
+            "0334",
+            "0339",
+            "0345",
+            "0358",
+            "0360",
+            "0361",
+            "0363",
+            "0368",
+            "0369",
+            "0364",
+            "036a",
+            "0365",
+            "036b",
+            "0366",
+            "036c",
+            "036d",
+            "0367",
+            "036e",
+            "036f",
+        )
+    )
+    for codepoint in group.split()
+}
+# Combining Latin letters have a primary letter weight and a tertiary weight
+# between lowercase and uppercase. They can affect order inside an ID.
+_COLLATION_LETTER_MARKS = dict(zip(map(chr, range(0x363, 0x370)), "aeioucdhmrtvx", strict=True))
 _PROJECT_DIR = ".pi"
 _PROJECT_SETTINGS = f"{_PROJECT_DIR}/settings.json"
 _PROJECT_MODELS = f"{_PROJECT_DIR}/models.json"
@@ -308,11 +387,13 @@ def _guaranteed_pi_auth_providers(
                 if name is not None and not has_env(name):
                     return False
             return True
-        return any(map(has_env, PI_PROVIDER_ENV_API_KEYS.get(provider_id, ())))
+        return any(
+            all(map(has_env, group)) for group in PI_PROVIDER_ENV_AUTH_GROUPS.get(provider_id, ())
+        )
 
     return frozenset(
         provider_id
-        for provider_id in PI_PROVIDER_ENV_API_KEYS.keys() | agent_models_registry.keys()
+        for provider_id in PI_PROVIDER_ENV_AUTH_GROUPS.keys() | agent_models_registry.keys()
         if has_auth(provider_id)
     )
 
@@ -385,30 +466,33 @@ def _read_models_store(root: str) -> tuple[_ModelCatalog, str | None]:
 
     overlay = {}
     for provider_id, entry in _parse_json_object(raw.decode("utf-8")).items():
-        if provider_id == "radius":
-            continue  # Pi does not wrap Radius with withRemoteCatalog().
         if not isinstance(entry, dict):
             raise ValueError("expected a Pi models-store entry")
         modified = entry.get("lastModified")
-        if type(modified) not in (int, float) or modified <= PI_BUILTIN_MODEL_DATA_GENERATED_AT:
+        if modified is None:
             continue
-        models = entry.get("models")
-        if not isinstance(models, list) or any(not isinstance(model, dict) for model in models):
+        try:
+            finite = type(modified) in (int, float) and math.isfinite(modified)
+        except OverflowError:
+            finite = False
+        if not finite:
+            raise ValueError("unsupported models-store.json lastModified representation")
+        if modified <= PI_BUILTIN_MODEL_DATA_GENERATED_AT:
+            continue
+        if "models" not in entry:
             raise ValueError("expected a Pi models-store models array")
-        if provider_id not in bundled_provider_ids():
-            continue  # The offline store only refreshes registered built-in providers.
-        dynamic = [
-            _CatalogModel(
-                provider_id,
-                model["id"],
-                _registry_text(model, "name") or model["id"],
-                _registry_text(model, "baseUrl"),
-                _registry_text(model, "api"),
-            )
-            for model in models
-            if model.get("provider") == provider_id and isinstance(model.get("id"), str)
-        ]
-        if dynamic:
+        dynamic = []
+        for model in _route_models(entry):
+            model_provider = _registry_text(model, "provider")
+            if model_provider is None:
+                raise ValueError("expected a Pi models-store model provider")
+            name = _registry_text(model, "name") or model["id"]
+            base_url = _registry_text(model, "baseUrl")
+            api = _registry_text(model, "api")
+            if model_provider == provider_id:
+                dynamic.append(_CatalogModel(provider_id, model["id"], name, base_url, api))
+        # Pi refreshes registered built-ins other than Radius from this store.
+        if dynamic and provider_id in bundled_provider_ids() and provider_id != "radius":
             overlay[provider_id] = dynamic
     return overlay, sha256_bytes(raw)
 
@@ -476,24 +560,39 @@ def _model_patterns(provider_id: str, pattern: str) -> Iterator[str]:
         pattern = prefix
 
 
-def _locale_compare_key(text: str) -> tuple[str, tuple[str, ...], tuple[int, ...]]:
+def _locale_compare_key(text: str) -> tuple[str, tuple[tuple[int, ...], ...], tuple[int, ...]]:
     bases = []
-    diacritics: list[list[str]] = [[]]
+    diacritics: list[list[int]] = [[]]
+    variants = []
     for char in unicodedata.normalize("NFD", text):
-        if unicodedata.category(char) == "Mn":
-            diacritics[-1].append(char)
+        if letter := _COLLATION_LETTER_MARKS.get(char):
+            bases.append(letter)
+            diacritics.append([])
+            variants.append(1)
+        elif unicodedata.category(char) == "Mn":
+            rank = _COLLATION_MARK_RANKS.get(char, ord(char))
+            if rank:
+                diacritics[-1].append(rank)
         else:
             bases.append(char)
             diacritics.append([])
+            variants.append(2 if char.isupper() else 0)
     primary = "".join(bases).casefold().translate(_COLLATION_PUNCTUATION)
-    return primary, tuple(map("".join, diacritics)), tuple(int(char.isupper()) for char in bases)
+    return primary, tuple(map(tuple, diacritics)), tuple(variants)
 
 
 def _has_ambiguous_collation(text: str) -> bool:
-    return any(
-        not char.isascii() and unicodedata.category(char) != "Mn"
-        for char in unicodedata.normalize("NFD", text)
-    )
+    has_mark = False
+    for char in unicodedata.normalize("NFD", text):
+        if unicodedata.category(char) == "Mn":
+            if has_mark or char not in _COLLATION_MARK_RANKS:
+                return True
+            has_mark = True
+        else:
+            if not " " <= char <= "~":
+                return True
+            has_mark = False
+    return False
 
 
 def _fuzzy_models(models: Sequence[_CatalogModel], pattern: str) -> list[_CatalogModel]:
@@ -526,7 +625,7 @@ def _fuzzy_floor_matches(
     )
     if floor is None:
         return list(models)
-    # A non-Latin ID cannot establish a floor in Python's approximation of ICU.
+    # Only IDs with verified collation can establish a floor.
     return [
         model
         for model in models
@@ -675,7 +774,14 @@ def _check_pi_endpoint_lock(
                 break
         else:
             return
-    except (PathError, ValueError, RecursionError, OSError, InvalidInputError):
+    except (
+        ConflictOrDeniedError,
+        PathError,
+        ValueError,
+        RecursionError,
+        OSError,
+        InvalidInputError,
+    ):
         pass
     raise InvalidInputError(
         "native Pi provider endpoint could not be verified against allowed_origins",
@@ -1033,25 +1139,98 @@ def _native_model_catalogs(cwd: str, agent_dir: str) -> tuple[_NativeModelCatalo
     return catalogs
 
 
-def _expand_model_braces(pattern: str) -> Iterator[str]:
-    groups: list[list[int]] = []
-    alternatives = None
+_MODEL_GLOB_EXPANSION_LIMIT = 2048
+_MODEL_BRACE_RANGE = re.compile(r"(-?[0-9]+)\.\.(-?[0-9]+)(?:\.\.(-?[0-9]+))?")
+_MODEL_BRACE_ALPHA_RANGE = re.compile(r"([a-zA-Z])\.\.([a-zA-Z])(?:\.\.(-?[0-9]+))?")
+
+
+def _unsupported_model_glob() -> ConflictOrDeniedError:
+    return ConflictOrDeniedError(
+        "unsupported Pi scoped-model glob pattern", code="unsupported_scope_pattern"
+    )
+
+
+def _model_glob_expansion_limit() -> ConflictOrDeniedError:
+    return ConflictOrDeniedError(
+        "scoped Pi model pattern exceeds safe expansion limit", code="unsupported_scope_pattern"
+    )
+
+
+def _model_brace_sequence(match: re.Match[str], *, alpha: bool) -> Iterator[str]:
+    first, last, stride = match.groups()
+    start, stop = (ord(first), ord(last)) if alpha else (int(first), int(last))
+    step = max(1, abs(int(stride or "1")))
+    count = abs(stop - start) // step + 1
+    if count > _MODEL_GLOB_EXPANSION_LIMIT:
+        raise _model_glob_expansion_limit()
+    if max(abs(start), abs(stop), step) >= 2**53:
+        raise _unsupported_model_glob()  # JavaScript Number would lose integer precision.
+    if start > stop:
+        step = -step
+    padded = any(re.match(r"-?0[0-9]", part) for part in (first, last, stride or ""))
+    width = max(len(first), len(last)) if padded else 0
+    for index in range(count):
+        value = start + index * step
+        yield chr(value).replace("\\", "") if alpha else str(value).zfill(width)
+
+
+def _expand_model_braces(pattern: str, *, top: bool = True) -> Iterator[str]:
+    depth = 0
+    commas = []
+    has_comma = False
     for token in re.finditer(r"\\.|[{},]", pattern, re.DOTALL):
         char, index = token[0], token.start()
         if char == "{":
-            groups.append([index])
-        elif char == "," and groups:
-            groups[-1].append(index)
-        elif char == "}" and groups:
-            starts = groups.pop()
-            if len(starts) > 1 and (alternatives is None or starts[0] < alternatives[0]):
-                alternatives = [*starts, index]
-    if alternatives is None:
+            if depth == 0:
+                opening = index
+            depth += 1
+        elif char == "," and depth:
+            has_comma = True
+            if depth == 1:
+                commas.append(index)
+        elif char == "}" and depth:
+            depth -= 1
+            if depth == 0:
+                break
+    else:
+        if depth:
+            raise _unsupported_model_glob()
         yield pattern
         return
-    prefix, suffix = pattern[: alternatives[0]], pattern[alternatives[-1] + 1 :]
-    for start, end in zip(alternatives, alternatives[1:], strict=False):
-        yield from _expand_model_braces(prefix + pattern[start + 1 : end] + suffix)
+
+    prefix, body, tail = pattern[:opening], pattern[opening + 1 : index], pattern[index + 1 :]
+    if prefix.endswith("$") or (opening == 0 and not body and top):
+        # The pinned brace expander preserves dollar-prefixed braces and leading {}.
+        for suffix in _expand_model_braces(tail, top=False):
+            yield pattern[: index + 1] + suffix
+        return
+    sequence = _MODEL_BRACE_RANGE.fullmatch(body)
+    alpha_sequence = _MODEL_BRACE_ALPHA_RANGE.fullmatch(body)
+    if sequence or alpha_sequence:
+        choices = _model_brace_sequence(sequence or alpha_sequence, alpha=sequence is None)
+    elif commas:
+        limits = [opening, *commas, index]
+        choices = (
+            expanded
+            for start, end in zip(limits, limits[1:], strict=False)
+            for expanded in _expand_model_braces(pattern[start + 1 : end], top=False)
+        )
+    elif has_comma:
+        choices = ("{" + item + "}" for item in _expand_model_braces(body, top=False))
+    elif re.search(r",(?!,).*\}", tail):
+        choices = iter((pattern[opening : index + 1],))
+    else:
+        yield pattern
+        return
+    expanded_count = 0
+    for choice in choices:
+        for suffix in _expand_model_braces(tail, top=False):
+            expanded_count += 1
+            if expanded_count > _MODEL_GLOB_EXPANSION_LIMIT:
+                raise _model_glob_expansion_limit()
+            expanded = prefix + choice + suffix
+            if expanded or not top or sequence or alpha_sequence:
+                yield expanded
 
 
 def _model_glob_case(text: str) -> str:
@@ -1066,38 +1245,310 @@ def _model_glob_case(text: str) -> str:
     return "".join(chars)
 
 
-def _model_glob_token(token: re.Match[str]) -> str:
-    escaped, negation, members = token.groups()
-    if escaped is not None:
-        return glob_escape(escaped)
-    if not members:
-        return token[0]
-    # fnmatch spells negation with ! and a literal closing bracket first.
-    closing = ""
-    if r"\]" in members:
-        closing = "]"
-        members = members.replace(r"\]", "")
-    return f"[{'!' if negation else ''}{closing}{members}]"
+def _model_glob_units(text: str) -> str:
+    # Without the /u flag, JS glob wildcards match UTF-16 code units.
+    if text.isascii():
+        return text
+    return "".join(
+        char
+        if ord(char) < 0x10000
+        else chr(0xD800 + ((ord(char) - 0x10000) >> 10)) + chr(0xDC00 + (ord(char) & 0x3FF))
+        for char in text
+    )
+
+
+@dataclass(frozen=True)
+class _ModelGlobClass:
+    members: frozenset[str]
+    negated: bool
+
+
+@dataclass(frozen=True)
+class _ModelExtglob:
+    operator: str
+    alternatives: tuple[_ModelGlobSequence, ...] = ()
+    source: str = ""
+    requires_char: bool = False
+
+
+type _ModelGlobSequence = tuple[str | _ModelGlobClass | _ModelExtglob, ...]
+type _ModelGlobSegment = str | _ModelGlobSequence
+_MODEL_GLOB_STAR = _ModelExtglob("*")
+_MODEL_GLOB_NONEMPTY_STAR = _ModelExtglob("*", requires_char=True)
+_MODEL_GLOB_ANY = _ModelGlobClass(frozenset(), True)
+_MODEL_GLOB_CLASS = re.compile(r"\[([!^]?+)((?:\]|\\.|[^\]\\])(?:\\.|[^\]\\])*)\]", re.DOTALL)
+# The pinned parser flattens single-extglob alternatives before applying dot and
+# empty-match rules. Some parent operators also inherit the child's empty match.
+_MODEL_EXTGLOB_ADOPT = {"!": "@", "?": "?@", "@": "@", "*": "*+?@", "+": "+@"}
+_MODEL_EXTGLOB_ADOPT_EMPTY = {"!": "?", "@": "?", "+": "?*"}
+_MODEL_EXTGLOB_REPLACE = {"!": {"!": "@"}, "?": {"*": "*", "+": "*"}}
+
+
+def _model_glob_class(match: re.Match[str]) -> _ModelGlobClass | str:
+    negated, body = match.groups()
+    if re.search(r"\[[:.=]", body):
+        raise _unsupported_model_glob()
+    tokens = re.findall(r"\\.|.", body, re.DOTALL)
+    members = set()
+    index = 0
+    while index < len(tokens):
+        start = tokens[index][-1]
+        if index + 2 < len(tokens) and tokens[index + 1] == "-":
+            stop = tokens[index + 2][-1]
+            if ord(stop) - ord(start) >= _MODEL_GLOB_EXPANSION_LIMIT:
+                raise _unsupported_model_glob()
+            members.update(map(chr, range(ord(start), ord(stop) + 1)))
+            index += 3
+        else:
+            members.add(start)
+            index += 1
+    folded = frozenset(_model_glob_case("".join(members)))
+    if not negated and len(members) == 1:
+        return next(iter(folded))
+    return _ModelGlobClass(folded, bool(negated) and bool(members))
+
+
+def _negative_model_glob_branch(
+    chunks: tuple[_ModelGlobSequence, ...], at_start: bool
+) -> _ModelGlobSequence:
+    # A bare star copied into a start-to-end assertion consumes at least one unit.
+    if at_start and not any(
+        isinstance(atom, _ModelExtglob) and atom.source for chunk in chunks for atom in chunk
+    ):
+        chunks = tuple(
+            (_MODEL_GLOB_NONEMPTY_STAR,) if chunk == (_MODEL_GLOB_STAR,) else chunk
+            for chunk in chunks
+        )
+    return tuple(atom for chunk in chunks for atom in chunk)
+
+
+def _model_extglob(
+    operator: str, alternatives: list[_ModelGlobSequence], source: str
+) -> _ModelExtglob:
+    flattened = []
+    for choice in alternatives:
+        if len(choice) == 1 and isinstance(child := choice[0], _ModelExtglob) and child.source:
+            if child.operator in _MODEL_EXTGLOB_ADOPT[operator]:
+                flattened.extend(child.alternatives)
+                continue
+            if child.operator in _MODEL_EXTGLOB_ADOPT_EMPTY.get(operator, ""):
+                flattened.extend((*child.alternatives, ()))
+                continue
+            if len(alternatives) == 1:
+                if operator == "@":
+                    return child
+                if replacement := _MODEL_EXTGLOB_REPLACE.get(operator, {}).get(child.operator):
+                    return _ModelExtglob(replacement, child.alternatives, source)
+        flattened.append(choice)
+    last = alternatives[-1]
+    # In minimatch an empty final alternative (including a nested extglob with no
+    # following literal text) renders !() as a non-empty wildcard.
+    requires_char = operator == "!" and (
+        not last or isinstance(last[-1], _ModelExtglob) and bool(last[-1].source)
+    )
+    return _ModelExtglob(operator, tuple(flattened), source, requires_char)
+
+
+@lru_cache(maxsize=2048)
+def _model_glob_segment(segment: str) -> _ModelGlobSegment:
+    segment = _model_glob_units(segment)
+
+    def parse(
+        index: int, parent: str | None = None, depth: int = 0
+    ) -> tuple[_ModelGlobSequence, int]:
+        parts = []
+        while index < len(segment):
+            char = segment[index]
+            if parent is not None and char in "|)":
+                break
+            if char == "\\" and index + 1 < len(segment):
+                index += 1
+                parts.append(_model_glob_case(segment[index]))
+            elif char == "[" and (match := _MODEL_GLOB_CLASS.match(segment, index)):
+                parts.append(_model_glob_class(match))
+                index = match.end() - 1
+            elif char in "?*+@!" and segment[index + 1 : index + 2] == "(":
+                adopted = parent is not None and (
+                    char in _MODEL_EXTGLOB_ADOPT[parent]
+                    or char in _MODEL_EXTGLOB_ADOPT_EMPTY.get(parent, "")
+                )
+                if depth > 2 and not adopted:
+                    raise _unsupported_model_glob()
+                start = index
+                index += 2
+                alternatives = []
+                while True:
+                    choice, index = parse(index, char, depth + (not adopted))
+                    alternatives.append(choice)
+                    if index == len(segment):
+                        raise _unsupported_model_glob()
+                    if segment[index] == ")":
+                        break
+                    index += 1
+                parts.append(_model_extglob(char, alternatives, segment[start : index + 1]))
+            elif char == "*":
+                if not parts or parts[-1] is not _MODEL_GLOB_STAR:
+                    parts.append(_MODEL_GLOB_STAR)
+            elif char == "?":
+                parts.append(_MODEL_GLOB_ANY)
+            else:
+                parts.append(_model_glob_case(char))
+            index += 1
+        return tuple(parts), index
+
+    atoms, _ = parse(0)
+    return "".join(atoms) if all(isinstance(atom, str) for atom in atoms) else atoms
+
+
+def _match_model_glob_segment(text: str, glob: _ModelGlobSegment) -> bool:
+    if isinstance(glob, str):
+        return text == glob
+    if len(text) > 1024:
+        raise _unsupported_model_glob()
+    end = len(text)
+    budget = 100_000
+
+    @cache
+    def offsets(
+        pattern: _ModelGlobSequence,
+        start: int,
+        at_start: bool,
+        at_end: bool,
+        following: tuple[_ModelGlobSequence, ...],
+        allow_dot: bool = False,
+        head: bool = True,
+    ) -> frozenset[int]:
+        nonlocal budget
+        if not pattern:
+            return frozenset((start,))
+        atom, *rest = pattern
+        tail = tuple(rest)
+        whole = head and at_start and at_end and not tail
+        char = text[start : start + 1]
+        dot_blocked = at_start and not allow_dot and char == "."
+        next_at_start = False
+        if isinstance(atom, str):
+            if char != atom:
+                return frozenset()
+            if head and at_start and start == 0 and text in (".", "..") and atom == ".":
+                after_dots = next((part for part in tail if part != "."), None)
+                if isinstance(after_dots, _ModelGlobClass) or after_dots in (
+                    _MODEL_GLOB_STAR,
+                    _MODEL_GLOB_NONEMPTY_STAR,
+                ):
+                    return frozenset()
+            hits = (start + 1,)
+        elif isinstance(atom, _ModelGlobClass):
+            if not char or (head and dot_blocked) or (char in atom.members) == atom.negated:
+                return frozenset()
+            hits = (start + 1,)
+        elif not atom.source:
+            if head and dot_blocked:
+                return frozenset()
+            hits = range(start + bool(whole or atom.requires_char), end + 1)
+        elif atom.operator == "!":
+            if dot_blocked or (
+                not atom.requires_char
+                and any(
+                    end
+                    in offsets(
+                        _negative_model_glob_branch((choice, tail, *following), at_start),
+                        start,
+                        at_start,
+                        True,
+                        (),
+                        allow_dot,
+                    )
+                    for choice in atom.alternatives
+                )
+            ):
+                return frozenset()
+            hits = range(start + atom.requires_char, end + 1)
+            next_at_start = at_start
+        else:
+            choices = tuple(choice for choice in atom.alternatives if choice or not whole)
+            if not choices:
+                literal = _model_glob_case(atom.source)
+                if not text.startswith(literal, start):
+                    return frozenset()
+                hits = (start + len(literal),)
+            else:
+                hits = {
+                    hit
+                    for choice in choices
+                    for hit in offsets(
+                        choice, start, at_start, at_end and not tail, (tail, *following), allow_dot
+                    )
+                }
+                if atom.operator in ("*", "+"):
+                    # Repeated alternatives may match a dot after the first iteration.
+                    pending = list(hits)
+                    while pending:
+                        pos = pending.pop()
+                        for choice in choices:
+                            new = (
+                                offsets(
+                                    choice,
+                                    pos,
+                                    at_start,
+                                    at_end and not tail,
+                                    (tail, *following),
+                                    True,
+                                )
+                                - hits
+                            )
+                            hits.update(new)
+                            pending.extend(new)
+                if atom.operator in ("*", "?"):
+                    hits.add(start)
+        budget -= 1 + len(hits)
+        if budget < 0:
+            raise _unsupported_model_glob()
+        if not tail:
+            return frozenset(hits)
+        return frozenset(
+            hit
+            for pos in hits
+            for hit in offsets(tail, pos, next_at_start, at_end, following, allow_dot, False)
+        )
+
+    return end in offsets(glob, 0, True, True, ())
 
 
 @lru_cache(maxsize=16)
-def _model_glob_patterns(pattern: str) -> tuple[tuple[str, ...], ...]:
-    variants = []
+def _model_glob_patterns(
+    pattern: str,
+) -> tuple[bool, tuple[tuple[_ModelGlobSegment | None, ...], ...]]:
+    if len(pattern) > 512:
+        raise _unsupported_model_glob()
+    unnegated = pattern.lstrip("!")
+    negated = (len(pattern) - len(unnegated)) % 2 == 1
+    variants = {}
     size = 0
-    for expanded in _expand_model_braces(_model_glob_case(pattern)):
-        size += len(expanded)
-        # The pinned brace expander caps both the count and total size of expansions.
-        if len(variants) >= 100_000 or size > 4_000_000:
-            raise ConflictOrDeniedError(
-                "native Pi model glob could not be verified", code="native_default_denied"
-            )
-        variants.append(
-            tuple(
-                re.sub(r"\\(.)|\[([!^]?)(\]?(?:\\.|[^\[\]\\])*)\]", _model_glob_token, segment)
-                for segment in re.split(r"/+", expanded)
-            )
-        )
-    return tuple(variants)
+    try:
+        for count, expanded in enumerate(_expand_model_braces(unnegated), 1):
+            size += len(expanded)
+            if count > _MODEL_GLOB_EXPANSION_LIMIT or size > 262_144:
+                raise _model_glob_expansion_limit()
+            if expanded in variants:
+                continue
+            segments = []
+            for segment in re.split(r"/+", expanded):
+                compiled = None if segment == "**" else _model_glob_segment(segment)
+                if segment == "**" and segments and segments[-1][0] == "**":
+                    continue
+                if segment == ".." and segments and segments[-1][0] not in ("", ".", "..", "**"):
+                    segments.pop()
+                else:
+                    segments.append((segment, compiled))
+            variants[expanded] = tuple(compiled for _, compiled in segments) or ("",)
+        if unnegated != pattern and unnegated.startswith("("):
+            # A leading ! is pattern negation even before a parenthesis. Still
+            # reject malformed extglob syntax at this position.
+            _model_glob_segment("!" + unnegated.split("/", 1)[0])
+    except (RecursionError, ValueError):
+        raise _unsupported_model_glob() from None
+    return negated, tuple(variants.values())
 
 
 def _minimatch(text: str, pattern: str) -> bool:
@@ -1105,41 +1556,69 @@ def _minimatch(text: str, pattern: str) -> bool:
         return False
     if not pattern:
         return not text
-    parts = tuple(re.split(r"/+", _model_glob_case(text)))
-    unnegated = pattern.lstrip("!")
-    negated = (len(pattern) - len(unnegated)) % 2 == 1
+    parts = tuple(re.split(r"/+", _model_glob_case(_model_glob_units(text))))
+    negated, variants = _model_glob_patterns(pattern)
 
-    def matches(glob: tuple[str, ...]) -> bool:
+    def match_parts(path: tuple[str, ...], glob: tuple[_ModelGlobSegment | None, ...]) -> bool:
+        return (
+            len(path) >= len(glob)
+            and path[len(glob) :] in ((), ("",))
+            and all(
+                _match_model_glob_segment(part, segment)
+                for part, segment in zip(path, glob, strict=False)
+            )
+        )
+
+    def matches(glob: tuple[_ModelGlobSegment | None, ...]) -> bool:
+        if None not in glob:
+            return match_parts(parts, glob)
+
+        first = glob.index(None)
+        last = len(glob) - 1 - glob[::-1].index(None)
+        if not match_parts(parts[:first], glob[:first]):
+            return False
+        # Minimatch anchors the tail after the last globstar. It tries removing a
+        # trailing slash only if the literal tail has no match at the end.
+        tail = glob[last + 1 :]
+        tail_start = len(parts) - len(tail)
+        if tail_start < first:
+            return False
+        if tail and not match_parts(parts[tail_start:], tail):
+            tail_start -= 1
+            if tail_start < first or parts[-1] != "" or not match_parts(parts[tail_start:], tail):
+                return False
+        if first == last:
+            return (first < len(parts)) and all(
+                not part.startswith(".") for part in parts[first:tail_start]
+            )
+
         @cache
         def match_at(index: int, pos: int) -> bool:
-            if pos == len(glob):
-                return parts[index:] in ((), ("",))
-            if index == len(parts):
-                return False
-            part, segment = parts[index], glob[pos]
-            if segment == "**":
-                if pos + 1 == len(glob):
-                    return all(not tail.startswith(".") for tail in parts[index:])
-                return match_at(index, pos + 1) or (
-                    not part.startswith(".") and match_at(index + 1, pos)
+            if pos == last:
+                # The pinned matcher checks through the anchored tail after it
+                # has matched the sections between globstars.
+                return index < len(parts) and all(
+                    not part.startswith(".") for part in parts[index:]
                 )
-            if part.startswith("."):
-                if not segment.startswith((".", "[.]")):
-                    return False
-                if part in (".", "..") and segment.replace("[.]", ".") != part:
-                    return False
-            if not part and segment:
-                return False
-            return fnmatchcase(part, segment) and match_at(index + 1, pos + 1)
+            segment = glob[pos]
+            if segment is None:
+                return match_at(index, pos + 1) or (
+                    index < tail_start
+                    and not parts[index].startswith(".")
+                    and match_at(index + 1, pos)
+                )
+            return (
+                index < tail_start
+                and _match_model_glob_segment(parts[index], segment)
+                and match_at(index + 1, pos + 1)
+            )
 
-        return match_at(0, 0)
+        return match_at(first, first)
 
     try:
-        return any(map(matches, _model_glob_patterns(unnegated))) != negated
+        return any(map(matches, variants)) != negated
     except RecursionError:
-        raise ConflictOrDeniedError(
-            "native Pi model glob could not be verified", code="native_default_denied"
-        ) from None
+        raise _unsupported_model_glob() from None
 
 
 def _scoped_fuzzy_models(
@@ -1179,17 +1658,24 @@ def _scoped_pattern_models(
 
 def _reachable_exact_models(
     models: Sequence[_CatalogModel], pattern: str, guaranteed_providers: frozenset[str]
-) -> list[_CatalogModel]:
+) -> tuple[list[_CatalogModel], bool]:
     exact = []
+    may_be_ambiguous = False
     while matches := _exact_models(models, pattern):
+        guaranteed = [model for model in matches if model.provider in guaranteed_providers]
+        if guaranteed:
+            if len(guaranteed) == 1:
+                exact.extend(guaranteed)
+            return exact, len(matches) == 1 and not may_be_ambiguous
         exact.extend(matches)
-        if "/" not in pattern or any(model.provider in guaranteed_providers for model in matches):
+        if "/" not in pattern:
             break
         # If all providers at this tier lack auth, Pi can interpret the whole
         # reference as a bare ID containing slashes.
+        may_be_ambiguous |= len(matches) > 1
         unavailable = {model.provider for model in matches}
         models = [model for model in models if model.provider not in unavailable]
-    return exact
+    return exact, False
 
 
 def _scoped_pattern_matches(
@@ -1200,11 +1686,9 @@ def _scoped_pattern_matches(
     glob: bool,
 ) -> tuple[list[_CatalogModel], bool]:
     if glob:
-        prefix, colon, suffix = pattern.rpartition(":")
-        if colon and suffix in VALID_PI_THINKING_LEVELS:
-            pattern = prefix
-        exact = _reachable_exact_models(full_models, pattern, guaranteed_providers)
-        if len(exact) == 1 and exact[0].provider in guaranteed_providers:
+        pattern = _scoped_glob_body(pattern)
+        exact, always_exact = _reachable_exact_models(full_models, pattern, guaranteed_providers)
+        if always_exact:
             return exact, True
         matches = [
             model
@@ -1216,21 +1700,23 @@ def _scoped_pattern_matches(
         )
 
     reachable: dict[_CatalogModel, None] = {}
-    guaranteed_match = False
     while True:
-        exact = _reachable_exact_models(full_models, pattern, guaranteed_providers)
+        exact, always_exact = _reachable_exact_models(full_models, pattern, guaranteed_providers)
         reachable.update(dict.fromkeys(exact))
-        if len(exact) == 1 and exact[0].provider in guaranteed_providers:
+        if always_exact:
             return list(reachable), True
         fuzzy, guaranteed_fuzzy = _scoped_fuzzy_models(full_models, pattern, guaranteed_providers)
         reachable.update(dict.fromkeys(fuzzy))
-        guaranteed_match |= guaranteed_fuzzy
-        if len(exact) != 1 and guaranteed_fuzzy:
-            break
+        if guaranteed_fuzzy:
+            return list(reachable), True
         pattern, colon, _ = pattern.rpartition(":")
         if not colon:
-            break
-    return list(reachable), guaranteed_match
+            return list(reachable), False
+
+
+def _scoped_glob_body(pattern: str) -> str:
+    prefix, colon, suffix = pattern.rpartition(":")
+    return prefix if colon and suffix in VALID_PI_THINKING_LEVELS else pattern
 
 
 def _scoped_model_selectors(
@@ -1299,44 +1785,58 @@ def _usable_saved_default(
 
 
 def _native_model_selections(
-    config: LoadedConfig,
+    config: LoadedConfig | None,
     candidates: Sequence[dict[str, object]],
-    defaults: tuple[_NativeDefault, ...],
     catalogs: tuple[_NativeModelCatalog, ...],
     env: dict[str, str],
     scrub_vars: frozenset[str],
     *,
     groups: tuple[_ArgGroup, ...],
+    inherit_defaults: bool,
     can_restore_session: bool = False,
-) -> tuple[_ScopedSelection, ...]:
+) -> tuple[tuple[_NativeDefault, ...], tuple[_ScopedSelection, ...]]:
     guaranteed_providers = _guaranteed_pi_auth_providers(catalogs[0].routes, env, scrub_vars)
+    defaults: dict[_NativeDefault, None] = {}
     selections: dict[_ScopedSelection, None] = {}
-    for index, settings in enumerate(candidates):
+    for settings in candidates:
         patterns = _scoped_patterns(settings, groups)
+        for pattern in patterns:
+            if any(char in pattern for char in "*?[") and not pattern.startswith("#"):
+                _model_glob_patterns(_scoped_glob_body(pattern))
+        if config is None:
+            continue
         for layer in catalogs:
             catalog = layer.models
             scoped, guaranteed_match = _scoped_model_selectors(
                 config, catalog, patterns, guaranteed_providers
             )
             selections.update(dict.fromkeys(scoped))
-            if not defaults or (guaranteed_match and not can_restore_session):
+            if not inherit_defaults or (guaranteed_match and not can_restore_session):
                 continue
-            if _usable_saved_default(catalog, guaranteed_providers, *defaults[index]):
+            saved = _native_default_selectors(settings)
+            defaults[saved] = None
+            if _usable_saved_default(catalog, guaranteed_providers, *saved):
                 continue
-            # Unverified credentials may make any declared catalog route win Step 4.
-            for provider_id in config.providers:
-                if provider_id not in catalog:
+            # Pi tries its known default models in order before any other model.
+            providers_with_defaults = set()
+            for provider_id, model_id in _DEFAULT_MODEL_PER_PROVIDER.items():
+                if not any(model.id == model_id for model in catalog.get(provider_id, ())):
                     continue
-                models = catalog[provider_id]
-                fallback_id = _DEFAULT_MODEL_PER_PROVIDER.get(provider_id)
-                model_id = None
-                if models:
-                    fallback = next(
-                        (model for model in models if model.id == fallback_id), models[0]
-                    )
-                    model_id = fallback.id
-                selections[provider_id, model_id, model_id] = None
-    return tuple(selections)
+                providers_with_defaults.add(provider_id)
+                if provider_id in config.providers:
+                    selections[provider_id, model_id, model_id] = None
+                if provider_id in guaranteed_providers:
+                    break
+            else:
+                # The order of non-default models is unverified across native sources.
+                for provider_id, models in catalog.items():
+                    if (
+                        models
+                        and provider_id in config.providers
+                        and provider_id not in providers_with_defaults
+                    ):
+                        selections[provider_id, models[0].id, models[0].id] = None
+    return tuple(defaults), tuple(selections)
 
 
 def _pointer_part(value: str) -> str:
@@ -1369,6 +1869,24 @@ def _session_workspace_denied() -> ConflictOrDeniedError:
     )
 
 
+def _native_selection_bindings(
+    config: LoadedConfig, provider_id: str | None, model_id: str | None
+) -> dict[ProviderRoute, ModelBinding | None]:
+    routes = {}
+    for binding in _matching_native_models(config, provider_id, model_id):
+        routes.setdefault(config.providers[binding.provider], binding)
+    if provider_id is not None and (route := config.providers.get(provider_id)) is not None:
+        routes.setdefault(route, None)
+    return routes
+
+
+def _check_pi_provider_host(route: ProviderRoute) -> None:
+    if route.hosts and HostId.PI not in route.hosts:
+        raise MissingBindingError(
+            "provider does not support target host", code="host_provider_mismatch"
+        )
+
+
 def _authorize_native_selection(
     config: LoadedConfig,
     resolution: EffectiveResolution,
@@ -1377,23 +1895,58 @@ def _authorize_native_selection(
     *,
     public_only: bool,
 ) -> dict[ProviderRoute, ModelBinding | None]:
-    models = tuple(_matching_native_models(config, provider_id, model_id))
-    route = config.providers.get(provider_id) if provider_id is not None else None
-    routes = (route, *(config.providers[model.provider] for model in models))
-    if any(item is not None and item.hosts and HostId.PI not in item.hosts for item in routes):
-        raise MissingBindingError(
-            "provider does not support target host", code="host_provider_mismatch"
-        )
+    routes = _native_selection_bindings(config, provider_id, model_id)
+    for route in routes:
+        _check_pi_provider_host(route)
     if public_only:
-        _require_public_session_bindings(*routes, *models)
-    provider, model = authorize_native_defaults(
+        _require_public_session_bindings(
+            *routes, *_matching_native_models(config, provider_id, model_id)
+        )
+    authorize_native_defaults(
         config, resolution, native_provider=provider_id, native_model=model_id
     )
-    providers = {provider: model} if provider is not None else {}
-    if provider_id is None:
-        for binding in models:
-            providers.setdefault(config.providers[binding.provider], binding)
-    return providers
+    return routes
+
+
+def _native_route_bindings(
+    config: LoadedConfig | None,
+    resolution: EffectiveResolution,
+    defaults: tuple[_NativeDefault, ...],
+    selections: tuple[_ScopedSelection, ...],
+    *,
+    public_only: bool = False,
+    for_readiness: bool = False,
+) -> Iterator[tuple[EffectiveResolution, tuple[str | None, ...] | None]]:
+    """Yield inherited routes (None) and each scoped or fallback route's model IDs."""
+    if config is None:
+        return
+
+    native_resolution = replace(resolution, provider=None, model=None, remote_model_id=None)
+
+    def bindings(
+        provider_id: str | None, model_id: str | None
+    ) -> dict[ProviderRoute, ModelBinding | None]:
+        if for_readiness:
+            return _native_selection_bindings(config, provider_id, model_id)
+        return _authorize_native_selection(
+            config, native_resolution, provider_id, model_id, public_only=public_only
+        )
+
+    for provider_id, model_id in defaults:
+        for provider, binding in bindings(provider_id, model_id).items():
+            yield (
+                replace(
+                    native_resolution, provider=provider, model=binding, remote_model_id=model_id
+                ),
+                None,
+            )
+
+    scoped: dict[ProviderRoute, dict[str | None, None]] = {}
+    for provider_id, selector, endpoint_model in selections:
+        for provider in bindings(provider_id, selector):
+            scoped.setdefault(provider, {})[endpoint_model] = None
+    for provider, model_ids in scoped.items():
+        yield replace(native_resolution, provider=provider), tuple(model_ids)
 
 
 def _extension_entries(
@@ -2004,14 +2557,7 @@ def _project_extensions(
     verify_replay_trust = (
         keep_discovered and approval is None and _has_pre_trust_extensions(project_settings_dir)
     )
-
-    def require_resolved_trust(trust: str | None) -> None:
-        if verify_replay_trust and trust == "unresolved":
-            raise ConflictOrDeniedError(
-                "cannot safely replay project extensions while project trust is unresolved; "
-                "pass --approve or --no-approve",
-                code="project_trust_unresolved",
-            )
+    project_scope = None
 
     if keep_discovered or any(ref.startswith("ext:") for ref in (*enabled_refs, *blocked_refs)):
         if keep_discovered:
@@ -2023,12 +2569,15 @@ def _project_extensions(
             approval, _ = _observe_trust(cwd, agent_dir, use_configured_default=True)
         project_trusted = approval == "trusted"
         agent_entries = _extension_entries(agent_extensions)
-        project_entries = _extension_entries(project_extensions, read_manifest=project_trusted)
+        project_entries = _extension_entries(
+            project_extensions, read_manifest=project_trusted or verify_replay_trust
+        )
+        project_scope = (project_settings_dir, cwd, project_entries)
         agent_scope = (agent_dir, agent_dir, agent_entries)
         scopes = [agent_scope]
         if project_trusted:
             authorized_roots.append(project_extensions)
-            scopes.insert(0, (project_settings_dir, cwd, project_entries))
+            scopes.insert(0, project_scope)
         sources = _settings_extension_sources(scopes, home)
         if verify_replay_trust:
             global_sources = (
@@ -2039,6 +2588,14 @@ def _project_extensions(
         # Explicit caller paths can include untrusted project entries. Keep them in the deny check.
         for path, origin in auto_entries.items():
             available.setdefault(path, (origin, False))
+
+    project_sources = (
+        _settings_extension_sources([project_scope], home)
+        if verify_replay_trust and project_scope is not None
+        else {}
+    )
+    for path, record in project_sources.items():
+        available.setdefault(path, record)
 
     def named_extensions(
         name: str, entries: dict[Path, tuple[Path, bool]]
@@ -2140,6 +2697,20 @@ def _project_extensions(
             code="unauthorized_plugin_override",
         )
 
+    remaining_project_paths = [
+        path
+        for path, (_, enabled) in project_sources.items()
+        if enabled and not _is_blocked_extension(str(path))
+    ]
+
+    def require_resolved_trust(trust: str | None) -> None:
+        if remaining_project_paths and trust == "unresolved":
+            raise ConflictOrDeniedError(
+                "cannot safely replay project extensions while project trust is unresolved, "
+                "pass --approve or --no-approve",
+                code="project_trust_unresolved",
+            )
+
     require_resolved_trust(approval)
     seen = {path_key(ref) for ref in parsed.caller_extensions}
     enabled_paths = []
@@ -2197,7 +2768,7 @@ def _project_extensions(
         injected.append(("--extension", ref, ("-e", ref)))
         has_injected_pre_trust |= required or (path in global_sources and global_sources[path][1])
         seen.add(key)
-    if verify_replay_trust and has_injected_pre_trust:
+    if remaining_project_paths and has_injected_pre_trust:
         require_resolved_trust(
             _effective_project_trust(
                 cwd,
@@ -2377,24 +2948,57 @@ class PiAdapter(HostAdapter):
         loaded_config: LoadedConfig | None,
         resolution: EffectiveResolution,
     ) -> NativeReadiness:
-        if loaded_config is None:
-            return NativeReadiness()
         instance = resolution.instance if resolution.authorization_verdict == "allowed" else None
+        machine = loaded_config.machine_config if loaded_config is not None else None
         home = env.get("HOME") or os.path.expanduser("~")
         default_agent_dir = os.path.join(home, ".pi", "agent")
         agent_dir = _local_path(
-            _agent_dir_override(env, loaded_config.machine_config, instance) or default_agent_dir,
-            cwd,
-            home,
+            _agent_dir_override(env, machine, instance) or default_agent_dir, cwd, home
         )
         ambient = _local_path(env.get("PI_CODING_AGENT_DIR") or default_agent_dir, cwd, home)
-        if instance is None and _uses_private_instance_root(
-            loaded_config.instances.values(), ambient, agent_dir
+        if (
+            loaded_config is not None
+            and instance is None
+            and _uses_private_instance_root(loaded_config.instances.values(), ambient, agent_dir)
         ):
             return NativeReadiness()
 
-        providers: dict[str, None] = {}
-        blockers = ()
+        providers: dict[ProviderRoute, None] = {}
+        blockers: dict[str, None] = {}
+        catalogs = None
+        try:
+            catalogs = _native_model_catalogs(cwd, agent_dir)
+        except ConflictOrDeniedError:
+            blockers["native_models_unverified"] = None
+
+        def check_route(
+            effective: EffectiveResolution,
+            *,
+            inherited_model: bool = False,
+            scoped_models: tuple[str | None, ...] = (),
+        ) -> None:
+            route = effective.provider
+            if route is None:
+                return
+            providers[route] = None
+            try:
+                _check_pi_provider_host(route)
+            except MissingBindingError:
+                blockers["host_provider_mismatch"] = None
+            if catalogs is not None:
+                try:
+                    _check_pi_endpoint_lock(
+                        cwd,
+                        agent_dir,
+                        effective,
+                        inherited_model=inherited_model,
+                        scoped_models=scoped_models,
+                        catalogs=catalogs,
+                    )
+                except InvalidInputError:
+                    blockers["endpoint_lock_violation"] = None
+
+        inherited_providers = set()
         try:
             groups = _project_extensions(
                 self.parse_args([], cwd),
@@ -2406,38 +3010,31 @@ class PiAdapter(HostAdapter):
             )
             trust = _effective_project_trust(cwd, agent_dir, groups, for_readiness=True)
             candidates = _native_settings_candidates(cwd, agent_dir, trust)
-            defaults = (
-                tuple(map(_native_default_selectors, candidates))
-                if resolution.model is None
-                else ()
-            )
-            for provider_id, model_id in defaults:
-                if provider_id in loaded_config.providers:
-                    providers[provider_id] = None
-                for model in _matching_native_models(loaded_config, provider_id, model_id):
-                    providers[model.provider] = None
-            selections = _native_model_selections(
-                loaded_config,
-                candidates,
-                defaults,
-                _native_model_catalogs(cwd, agent_dir),
-                env,
-                resolution.env_vars_to_scrub,
-                groups=groups,
-            )
-            providers.update((provider_id, None) for provider_id, _, _ in selections)
-        except ConflictOrDeniedError as exc:
-            blockers = (
-                ("native_models_unverified",)
-                if exc.code == "native_models_unverified"
-                else ("native_config_unverified",)
-            )
-        except (MissingBindingError, PathError, ValueError, RecursionError, OSError):
-            blockers = ("native_config_unverified",)
-        return NativeReadiness(
-            providers=tuple(loaded_config.providers[provider_id] for provider_id in providers),
-            blockers=blockers,
-        )
+            if catalogs is not None:
+                defaults, selections = _native_model_selections(
+                    loaded_config,
+                    candidates,
+                    catalogs,
+                    env,
+                    resolution.env_vars_to_scrub,
+                    groups=groups,
+                    inherit_defaults=resolution.model is None,
+                )
+                for effective, model_ids in _native_route_bindings(
+                    loaded_config, resolution, defaults, selections, for_readiness=True
+                ):
+                    if model_ids is None:
+                        inherited_providers.add(effective.provider)
+                    check_route(
+                        effective, inherited_model=model_ids is None, scoped_models=model_ids or ()
+                    )
+        except (ShebaError, ValueError, RecursionError, OSError):
+            blockers["native_config_unverified"] = None
+
+        model_id = _selected_model_id(resolution)
+        if model_id is not None or resolution.provider not in inherited_providers:
+            check_route(resolution, inherited_model=model_id is None)
+        return NativeReadiness(providers=tuple(providers), blockers=tuple(blockers))
 
     def parse_args(self, host_args: list[str], default_cwd: str) -> ParsedHostArgs:
         selections: dict[str, str] = {}
@@ -2535,68 +3132,38 @@ class PiAdapter(HostAdapter):
         groups = _project_extensions(
             parsed_args, resolution, loaded_config, effective_agent_dir, home
         )
+        trust = _effective_project_trust(cwd, effective_agent_dir, groups)
+        candidates = _native_settings_candidates(cwd, effective_agent_dir, trust)
+        catalogs = _native_model_catalogs(cwd, effective_agent_dir)
+        defaults, selections = _native_model_selections(
+            loaded_config,
+            candidates,
+            catalogs,
+            env,
+            resolution.env_vars_to_scrub,
+            groups=groups,
+            inherit_defaults=model is None,
+            can_restore_session=parsed_args.has_unverifiable_session_workspace,
+        )
         inherited_providers: dict[ProviderRoute, None] = {}
-        scoped_providers: dict[ProviderRoute, set[str | None]] = {}
-        catalogs = None
-        if loaded_config is not None:
-            trust = _effective_project_trust(cwd, effective_agent_dir, groups)
-            candidates = _native_settings_candidates(cwd, effective_agent_dir, trust)
-            defaults = tuple(map(_native_default_selectors, candidates)) if model is None else ()
-            catalogs = _native_model_catalogs(cwd, effective_agent_dir)
-            selections = _native_model_selections(
-                loaded_config,
-                candidates,
-                defaults,
-                catalogs,
-                env,
-                resolution.env_vars_to_scrub,
-                groups=groups,
-                can_restore_session=parsed_args.has_unverifiable_session_workspace,
+        scoped_providers: dict[ProviderRoute, None] = {}
+        for effective, model_ids in _native_route_bindings(
+            loaded_config, resolution, defaults, selections, public_only=public_only
+        ):
+            _check_pi_endpoint_lock(
+                cwd,
+                effective_agent_dir,
+                effective,
+                inherited_model=model_ids is None,
+                scoped_models=model_ids or (),
+                catalogs=catalogs,
             )
-            native_resolution = replace(resolution, provider=None, model=None, remote_model_id=None)
-            # Pi 0.85.1 ignores --provider when --model is omitted and falls back to saved defaults.
-            for native_provider, native_model in defaults:
-                matches = _authorize_native_selection(
-                    loaded_config,
-                    native_resolution,
-                    native_provider,
-                    native_model,
-                    public_only=public_only,
-                )
-                for provider, binding in matches.items():
-                    _check_pi_endpoint_lock(
-                        cwd,
-                        effective_agent_dir,
-                        replace(
-                            native_resolution,
-                            provider=provider,
-                            model=binding,
-                            remote_model_id=native_model,
-                        ),
-                        inherited_model=True,
-                        catalogs=catalogs,
-                    )
-                    inherited_providers[provider] = None
-
-            for provider_id, selector, endpoint_model in selections:
-                matches = _authorize_native_selection(
-                    loaded_config,
-                    native_resolution,
-                    provider_id,
-                    selector,
-                    public_only=public_only,
-                )
-                for provider in matches:
-                    scoped_providers.setdefault(provider, set()).add(endpoint_model)
-            for provider, model_ids in scoped_providers.items():
-                _check_pi_endpoint_lock(
-                    cwd,
-                    effective_agent_dir,
-                    replace(native_resolution, provider=provider),
-                    scoped_models=tuple(model_ids),
-                    catalogs=catalogs,
-                )
+            if effective.provider is not None:
+                providers = inherited_providers if model_ids is None else scoped_providers
+                providers[effective.provider] = None
         if model_id is not None or route not in inherited_providers:
+            if route is not None:
+                _check_pi_provider_host(route)
             _check_pi_endpoint_lock(
                 cwd,
                 effective_agent_dir,
