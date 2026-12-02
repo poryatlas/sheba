@@ -1342,15 +1342,13 @@ def _observe_binary(
 
 
 def _observe_trust(
-    cwd: str, agent_dir: str, *, use_configured_default: bool = False
+    cwd: str, agent_dir: str, *, for_diagnostics: bool = False
 ) -> tuple[str, str | None]:
     source: str | None = "pi-agent/trust.json"
     try:
         project = Path(os.path.realpath(cwd))
         trust, _ = _read_json_object(agent_dir, "trust.json")
     except FileNotFoundError:
-        if not use_configured_default:
-            return "unverified", None
         trust, source = {}, None
     except (PathError, ValueError, RecursionError):
         return "unverified", None
@@ -1360,13 +1358,24 @@ def _observe_trust(
     for directory in (project, *project.parents):
         decision = trust.get(str(directory))
         if isinstance(decision, bool):
+            if for_diagnostics and _has_pre_trust_extensions(agent_dir):
+                return "unverified", None
             return ("trusted" if decision else "untrusted"), source
-    if use_configured_default:
-        with suppress(FileNotFoundError, PathError, ValueError, RecursionError):
-            settings, _ = _read_json_object(agent_dir, "settings.json")
-            default = settings.get("defaultProjectTrust")
-            if default in ("always", "never"):
-                return ("trusted" if default == "always" else "untrusted"), "pi-agent/settings.json"
+    try:
+        settings, _ = _read_json_object(agent_dir, "settings.json")
+    except FileNotFoundError:
+        pass
+    except (PathError, ValueError, RecursionError):
+        if for_diagnostics:
+            return "unverified", None
+    else:
+        default = settings.get("defaultProjectTrust")
+        if default in ("always", "never") and (
+            not for_diagnostics or not _has_pre_trust_extensions(agent_dir)
+        ):
+            return ("trusted" if default == "always" else "untrusted"), "pi-agent/settings.json"
+    if for_diagnostics and source is None:
+        return "unverified", None
     return "unknown", source
 
 
@@ -1462,7 +1471,7 @@ def _effective_project_trust(
     ):
         # A pre-trust extension can override the recorded choice even in non-interactive modes.
         return "unresolved"
-    verdict, _ = _observe_trust(cwd, agent_dir, use_configured_default=True)
+    verdict, _ = _observe_trust(cwd, agent_dir)
     if verdict in ("trusted", "untrusted"):
         return verdict
     if verdict == "unverified":
@@ -2371,10 +2380,9 @@ def _extension_reachable_selectors(
             for model_ref in (model_id, f"{binding.provider}/{model_id}")
         ):
             yield binding.provider, binding.id, None
-    # Extensions can register an arbitrary model ID on any Pi-eligible provider.
-    for provider_id, route in config.providers.items():
-        if not route.hosts or HostId.PI in route.hosts:
-            yield provider_id, None, None
+    # Extensions can register arbitrary providers and model IDs before host checks.
+    for provider_id in config.providers:
+        yield provider_id, None, None
 
 
 def _scoped_model_selectors(
@@ -2693,6 +2701,7 @@ def _authorize_native_selection(
     model_id: str | None,
     *,
     public_only: bool,
+    preserve_selected_authorization: bool,
 ) -> dict[ProviderRoute, ModelBinding | None]:
     routes = _native_selection_bindings(config, provider_id, model_id)
     for route in routes:
@@ -2702,7 +2711,11 @@ def _authorize_native_selection(
             *routes, *_matching_native_models(config, provider_id, model_id)
         )
     authorize_native_defaults(
-        config, resolution, native_provider=provider_id, native_model=model_id
+        config,
+        resolution,
+        native_provider=provider_id,
+        native_model=model_id,
+        preserve_selected_authorization=preserve_selected_authorization,
     )
     return routes
 
@@ -2784,6 +2797,9 @@ def _native_route_bindings(
     if config is None:
         return
 
+    preserve_selected_authorization = (
+        not public_only and resolution.authorization_verdict == "allowed"
+    )
     native_resolution = replace(resolution, provider=None, model=None, remote_model_id=None)
 
     def bindings(
@@ -2791,7 +2807,12 @@ def _native_route_bindings(
     ) -> dict[ProviderRoute, ModelBinding | None]:
         try:
             return _authorize_native_selection(
-                config, native_resolution, provider_id, model_id, public_only=public_only
+                config,
+                resolution if preserve_selected_authorization else native_resolution,
+                provider_id,
+                model_id,
+                public_only=public_only,
+                preserve_selected_authorization=preserve_selected_authorization,
             )
         except (ConflictOrDeniedError, MissingBindingError) as exc:
             if blockers is None:
@@ -3418,7 +3439,7 @@ def _project_extensions(
             )
         elif approval is None:
             # Include saved-trusted entries when checking an ext: identifier for ambiguity.
-            approval, _ = _observe_trust(cwd, agent_dir, use_configured_default=True)
+            approval, _ = _observe_trust(cwd, agent_dir)
         project_trusted = approval == "trusted"
         agent_entries = _extension_entries(agent_extensions)
         project_entries = _extension_entries(
@@ -3736,7 +3757,6 @@ class PiAdapter(HostAdapter):
 
         settings: dict[str, object] = {}
         selection_source = None
-        fallback_source = None
         target_info = None
         fields: dict[str, object] = {}
         blockers: list[str] = []
@@ -3756,7 +3776,6 @@ class PiAdapter(HostAdapter):
                 continue
 
             settings.update(data)
-            fallback_source = label
             if (
                 _sanitize_native_label(data.get("defaultProvider")) is not None
                 or _sanitize_native_label(data.get("defaultModel")) is not None
@@ -3770,11 +3789,15 @@ class PiAdapter(HostAdapter):
                     for field in _MANAGED_FIELDS
                     if field.pointer[1:] in data
                 }
-        trust_verdict, trust_source = _observe_trust(cwd, agent_dir)
+        provider = _sanitize_native_label(settings.get("defaultProvider"))
+        model = _sanitize_native_label(settings.get("defaultModel"))
+        if provider is None and model is None:
+            selection_source = None
+        trust_verdict, trust_source = _observe_trust(cwd, agent_dir, for_diagnostics=True)
         return NativeObservation(
-            provider=_sanitize_native_label(settings.get("defaultProvider")),
-            model=_sanitize_native_label(settings.get("defaultModel")),
-            source=selection_source or fallback_source,
+            provider=provider,
+            model=model,
+            source=selection_source,
             config_observe_status=(
                 CapabilityState.FAILED if blockers else self.capability().config_observe_state
             ),
@@ -4122,7 +4145,12 @@ class PiAdapter(HostAdapter):
         )
 
     def check_multi_instance_models(
-        self, cwd: str, env: dict[str, str], loaded_config: LoadedConfig | None
+        self,
+        cwd: str,
+        env: dict[str, str],
+        loaded_config: LoadedConfig | None,
+        *,
+        resolution: EffectiveResolution | None = None,
     ) -> MultiInstanceModelsCheck:
         machine = loaded_config.machine_config if loaded_config is not None else None
         host = machine.hosts.get(self.host_id) if machine is not None else None
@@ -4138,19 +4166,64 @@ class PiAdapter(HostAdapter):
             roots.append(configured_agent_dir)
         selected_provider = selected_model = None
         post_scrub_env: Mapping[str, str] = env
+        denied_roots: tuple[str, ...] = ()
         if loaded_config is not None:
-            from sheba.policy import resolve_effective
+            if resolution is None:
+                from sheba.policy import resolve_effective
 
-            resolution = resolve_effective(
-                loaded_config, effective_cwd=cwd, env=env, host=self.host_id, raise_on_denied=False
+                resolution = resolve_effective(
+                    loaded_config,
+                    effective_cwd=cwd,
+                    env=env,
+                    host=self.host_id,
+                    raise_on_denied=False,
+                )
+            authorized_instance = (
+                resolution.instance if resolution.authorization_verdict == "allowed" else None
             )
+            if resolution.instance is not None and authorized_instance is None:
+                return MultiInstanceModelsCheck(
+                    ok=False,
+                    reason="affected Pi instance root is not authorized",
+                    models_json_digests={},
+                )
+            instances = loaded_config.instances.values()
+            grant_scopes = resolution.grant.scopes if resolution.grant is not None else ()
+            authorized_instances = tuple(
+                instance
+                for instance in instances
+                if instance.host is self.host_id
+                and (
+                    instance.visibility is Visibility.PUBLIC
+                    or (authorized_instance is not None and instance.id == authorized_instance.id)
+                    or (
+                        instance.visibility is Visibility.GRANTED_PROJECTS
+                        and ("*" in grant_scopes or f"instance:{instance.id}" in grant_scopes)
+                    )
+                )
+            )
+            denied_roots = tuple(
+                instance.root_dir
+                for instance in instances
+                if instance.visibility is not Visibility.PUBLIC
+                and instance not in authorized_instances
+            )
+            if authorized_instance is not None:
+                roots.append(authorized_instance.root_dir)
+            roots.extend(instance.root_dir for instance in authorized_instances)
             selected_provider = resolution.provider.id if resolution.provider is not None else None
             selected_model = _selected_model_id(resolution)
             post_scrub_env = _post_scrub_env(env, resolution)
-            roots.extend(
-                instance.root_dir
-                for instance in loaded_config.instances.values()
-                if instance.host is self.host_id
+
+        instance_roots = [(_local_path(path, cwd, home), True) for path in roots]
+        instance_roots.append((_local_path(_PROJECT_DIR, cwd, home), False))
+        if path_uses_denied_instance_root(
+            (root for root, _ in instance_roots), denied_roots, check_overlap=True
+        ):
+            return MultiInstanceModelsCheck(
+                ok=False,
+                reason="affected Pi instance root is not authorized",
+                models_json_digests={},
             )
 
         digests = {}
@@ -4162,8 +4235,6 @@ class PiAdapter(HostAdapter):
         unreadable = False
         affected_instances = 0
         seen_roots: set[str] = set()
-        instance_roots = [(_local_path(path, cwd, home), True) for path in roots]
-        instance_roots.append((_local_path(_PROJECT_DIR, cwd, home), False))
         for root, is_agent in instance_roots:
             try:
                 resolved = os.path.realpath(root)

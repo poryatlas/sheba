@@ -251,7 +251,12 @@ class HostAdapter(Protocol):
     ) -> LaunchProjection: ...
 
     def check_multi_instance_models(
-        self, cwd: str, env: dict[str, str], loaded_config: LoadedConfig | None
+        self,
+        cwd: str,
+        env: dict[str, str],
+        loaded_config: LoadedConfig | None,
+        *,
+        resolution: EffectiveResolution | None = None,
     ) -> MultiInstanceModelsCheck: ...
 
     def verify_write_window(self, cwd: str, target_relpath: str, env: dict[str, str]) -> bool: ...

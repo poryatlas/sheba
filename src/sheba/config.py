@@ -9,7 +9,8 @@ import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path, PureWindowsPath
-from urllib.parse import urlsplit
+from unicodedata import bidirectional, category, combining, normalize
+from urllib.parse import unquote, urlsplit
 
 from sheba.safeio import (
     contains_secret_component,
@@ -65,7 +66,17 @@ type TomlTable = dict[str, object]
 
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _URL_USERINFO = re.compile(r"://[^/\s?#]*@")
-_URL_AUTHORITY = re.compile(r"(?:\[[^\[\]]+\]|[\w.-]+)(?::[0-9]+)?")
+_URL_AUTHORITY = re.compile(r"(?:\[([0-9a-fA-F:.]+)\]|([^:/@?#\\\[\]\s]+))(?::[0-9]+)?")
+_URL_DOMAIN_LABEL = re.compile(r"[a-z0-9_-]+")
+_IPV4_HEX_PART = re.compile(r"0x[0-9a-f]*")
+_IDNA_DOTS = str.maketrans("。．｡", "...")
+# UTS #46 (Unicode 17) ignored code points and exclusions beyond category and dot checks.
+_IDNA_IGNORED = re.compile(
+    r"[\u00ad\u034f\u115f-\u1160\u17b4-\u17b5\u180b-\u180f\u200b"
+    r"\u2060-\u2064\u206a-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0"
+    r"\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U000e0100-\U000e01ef]"
+)
+_IDNA_EXCLUDED = re.compile(r"[\u2ff0-\u2fff\u31ef\ufe12\ufffc\ufffd]")
 _TOML_LOCATION = re.compile(r"\(at line ([0-9]+), column ([0-9]+)\)\Z")
 _UTC_TIMESTAMP = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|\+00:00)"
@@ -191,36 +202,143 @@ def _env_var(value: object) -> str:
     return name
 
 
+def _map_idna_domain(domain: str) -> str:
+    # UTS #46 applies per-code-point compatibility folding, then NFC across each label.
+    # Preserve the nontransitional deviations that Python's IDNA codec would fold away.
+    if domain.isascii():
+        return domain.lower()
+    mapped = []
+    for char in _IDNA_IGNORED.sub("", domain.translate(_IDNA_DOTS)):
+        if char.isascii() or char in "ßς\u200c\u200d":
+            mapped.append(char.lower())
+            continue
+        if category(char)[0] in "CZ" or _IDNA_EXCLUDED.fullmatch(char):
+            raise ValueError("invalid IDNA code point")
+        folded = "ß" if char == "ẞ" else normalize("NFKC", normalize("NFKC", char).casefold())
+        if "." in folded or any(category(piece)[0] in "CZ" for piece in folded):
+            raise ValueError("invalid IDNA mapping")
+        mapped.append(folded)
+    return normalize("NFC", "".join(mapped))
+
+
+def _validate_idna_bidi(labels: list[str]) -> None:
+    directions = [tuple(map(bidirectional, label)) for label in labels]
+    if not any({"R", "AL", "AN"}.intersection(label) for label in directions):
+        return
+    # In a bidi domain, check the start, significant end and allowed classes of every label.
+    for label in directions:
+        end = next((direction for direction in reversed(label) if direction != "NSM"), "")
+        classes = set(label)
+        if label[0] in ("R", "AL"):
+            valid = (
+                end in ("R", "AL", "EN", "AN")
+                and classes <= {"R", "AL", "EN", "AN", "ES", "CS", "ET", "ON", "BN", "NSM"}
+                and not {"AN", "EN"} <= classes
+            )
+        else:
+            valid = (
+                label[0] == "L"
+                and end in ("L", "EN")
+                and classes <= {"L", "EN", "ES", "CS", "ET", "ON", "BN", "NSM"}
+            )
+        if not valid:
+            raise ValueError("invalid IDNA bidirectional label")
+
+
+def _ascii_domain_labels(domain: str) -> list[str]:
+    labels = domain.removesuffix(".").split(".")
+    if not all(labels):
+        raise ValueError("empty domain label")
+    unicode_labels = []
+    ascii_labels = []
+    for label in labels:
+        is_punycode = label.startswith("xn--")
+        if is_punycode:
+            decoded = label[4:].encode("ascii").decode("punycode")
+            if (
+                decoded.isascii()
+                or decoded.startswith("xn--")
+                or "." in decoded
+                or _map_idna_domain(decoded) != decoded
+            ):
+                raise ValueError("invalid punycode label")
+        else:
+            decoded = label
+        if category(decoded[0]).startswith("M"):
+            raise ValueError("domain label begins with a combining mark")
+        # A virama verifies the joiner context using properties available in the stdlib.
+        if any(
+            char in "\u200c\u200d" and (index == 0 or combining(decoded[index - 1]) != 9)
+            for index, char in enumerate(decoded)
+        ):
+            raise ValueError("unverified IDNA joiner context")
+        encoded = decoded if decoded.isascii() else "xn--" + decoded.encode("punycode").decode()
+        if (is_punycode and encoded != label) or not _URL_DOMAIN_LABEL.fullmatch(encoded):
+            raise ValueError("invalid domain label")
+        ascii_labels.append(encoded)
+        unicode_labels.append(decoded)
+    if any(not label.isascii() for label in unicode_labels):
+        _validate_idna_bidi(unicode_labels)
+    return ascii_labels
+
+
+def _ipv4_number(part: str) -> int:
+    if _IPV4_HEX_PART.fullmatch(part):
+        return int(part[2:] or "0", 16)
+    if not part.isdecimal():
+        raise ValueError("invalid IPv4 part")
+    return int(part, 8 if part.startswith("0") else 10)
+
+
+def _normalize_url_domain(host: str) -> str:
+    domain = _map_idna_domain(unquote(host, errors="strict"))
+    parts = _ascii_domain_labels(domain)
+    # A numeric final label requires the WHATWG IPv4 parser, including for invalid octal.
+    if not (parts[-1].isdecimal() or _IPV4_HEX_PART.fullmatch(parts[-1])):
+        return ".".join(parts) + ("." if domain.endswith(".") else "")
+    if len(parts) > 4:
+        raise ValueError("too many IPv4 parts")
+    numbers = [_ipv4_number(part) for part in parts]
+    last = numbers[-1]
+    if any(number > 255 for number in numbers[:-1]) or last >= 256 ** (5 - len(numbers)):
+        raise ValueError("IPv4 part out of range")
+    address = last + sum(number << (24 - 8 * index) for index, number in enumerate(numbers[:-1]))
+    return str(ipaddress.IPv4Address(address))
+
+
 def normalize_origin(url: str, *, origin_only: bool = False) -> str:
     """Validate an HTTP(S) endpoint and return its normalized origin."""
     url = _text(url, "provider URL")
     try:
         parsed = urlsplit(url)
-        hostname, port = parsed.hostname, parsed.port
+        port = parsed.port
     except ValueError:
         raise InvalidInputError("invalid provider URL") from None
+    authority_match = _URL_AUTHORITY.fullmatch(parsed.netloc)
     if (
         parsed.scheme not in ("http", "https")
-        or not hostname
-        or not _URL_AUTHORITY.fullmatch(parsed.netloc)
-        or parsed.username is not None
-        or parsed.password is not None
+        or authority_match is None
         or any(char.isspace() for char in url)
         or any(char in url for char in "?#\\")
         or (origin_only and parsed.path not in ("", "/"))
     ):
         raise InvalidInputError("invalid provider URL or origin")
     reject_path_interpolation(parsed.path)
-    if parsed.netloc.startswith("["):
-        try:
-            host = f"[{ipaddress.IPv6Address(hostname).compressed}]"
-        except ValueError:
-            raise InvalidInputError("invalid provider URL or origin") from None
-    else:
-        try:
-            host = str(ipaddress.IPv4Address(hostname))
-        except ValueError:
-            host = hostname.lower()
+    ipv6, domain = authority_match.groups()
+    try:
+        if ipv6 is None:
+            host = _normalize_url_domain(domain)
+        else:
+            address = ipaddress.IPv6Address(ipv6)
+            mapped = address.ipv4_mapped
+            if mapped is None:
+                host = f"[{address.compressed}]"
+            else:
+                # WHATWG writes hex pieces even when ipaddress writes a dotted suffix.
+                bits = int(mapped)
+                host = f"[::ffff:{bits >> 16:x}:{bits & 0xFFFF:x}]"
+    except ValueError:
+        raise InvalidInputError("invalid provider URL or origin") from None
     default_port = 443 if parsed.scheme == "https" else 80
     authority = host if port in (None, default_port) else f"{host}:{port}"
     return f"{parsed.scheme}://{authority}"

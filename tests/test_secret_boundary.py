@@ -11,6 +11,7 @@ import subprocess
 import sys
 from collections.abc import Callable
 from contextlib import suppress
+from dataclasses import asdict
 from pathlib import Path
 from textwrap import dedent
 from unittest.mock import patch
@@ -30,8 +31,21 @@ from conftest import (
     run_cli_with_dual_audit,
 )
 from sheba.hosts._pi_catalog import PI_BUILTIN_MODEL_DATA_GENERATED_AT
-from sheba.safeio import reject_path_interpolation, safe_read_bytes
-from sheba.types import InvalidInputError, PathError
+from sheba.safeio import (
+    normalize_json_sha256,
+    reject_path_interpolation,
+    safe_read_bytes,
+    sha256_bytes,
+)
+from sheba.state import compute_target_key
+from sheba.types import (
+    FieldBaseline,
+    InvalidInputError,
+    JsonValueType,
+    LedgerTarget,
+    PathError,
+    PendingIntent,
+)
 
 _CONFIG_V1 = "schema_version = 1\n"
 _HOST_VERSIONS = {"pi": "pi 0.64.0", "codex": "codex-cli 0.172.0"}
@@ -2629,6 +2643,135 @@ def test_registered_native_commands_keep_canaries_closed_on_safe_paths(
     assert result.returncode in exit_codes, result.stderr
     assert settings.read_bytes() == before
     assert not (boundary_env.sheba_state_dir / "v1" / "ledger.json").exists()
+
+
+def _seed_pending_pi_sync(henv: HermeticEnv, repo: Path, settings: Path) -> None:
+    relative_path = settings.relative_to(repo).as_posix()
+    root, git_dir = str(repo.resolve()), str((repo / ".git").resolve())
+    key = compute_target_key(root, git_dir, relative_path)
+    txid = "1" * 16
+    staged = settings.with_name(f".sheba-tmp-{key[:8]}-{txid}")
+    next_fields = {"defaultProvider": "boundary", "defaultModel": "boundary-v1"}
+    data = json.loads(settings.read_bytes()) | next_fields
+    staged.write_text(json.dumps(data), encoding="utf-8")
+    staged.chmod(0o600)
+    parent_info, pre_info, staged_info = settings.parent.stat(), settings.stat(), staged.stat()
+    pending = PendingIntent(
+        txid=txid,
+        parent_dev=parent_info.st_dev,
+        parent_ino=parent_info.st_ino,
+        pre_exists=True,
+        pre_dev=pre_info.st_dev,
+        pre_ino=pre_info.st_ino,
+        pre_digest=sha256_bytes(settings.read_bytes()),
+        expected_digest=sha256_bytes(staged.read_bytes()),
+        staged_dev=staged_info.st_dev,
+        staged_ino=staged_info.st_ino,
+        temp_name=staged.name,
+        next_fields={
+            f"/{name}": FieldBaseline(
+                f"/{name}", JsonValueType.STRING, normalize_json_sha256(value)
+            )
+            for name, value in next_fields.items()
+        },
+    )
+    target = LedgerTarget(
+        key, root, git_dir, relative_path, pre_info.st_dev, pre_info.st_ino, pending=pending
+    )
+    ledger = henv.sheba_state_dir / "v1" / "ledger.json"
+    henv.sheba_state_dir.mkdir(mode=0o700)
+    ledger.parent.mkdir(mode=0o700)
+    ledger.write_text(
+        json.dumps({"schema_version": 1, "targets": {key: asdict(target)}}), encoding="utf-8"
+    )
+    ledger.chmod(0o600)
+
+
+@pytest.mark.parametrize("command", ["sync", "recover"])
+@pytest.mark.parametrize("visibility", ["granted-projects", "project-opt-in"])
+@pytest.mark.parametrize("ambient", [False, True], ids=["unselected", "ambient"])
+def test_pi_native_operations_keep_private_instance_roots_closed(
+    audit_cli: AuditCLI,
+    boundary_env: HermeticEnv,
+    configured_repo: Path,
+    command: str,
+    visibility: str,
+    ambient: bool,
+) -> None:
+    henv = boundary_env
+    tools = henv.root / "tools"
+    binary = make_fake_host_binary(tools, "pi", version_text="pi 0.85.1")
+    (tools / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "@earendil-works/pi-coding-agent",
+                "version": "0.85.1",
+                "bin": {"pi": "./pi"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    private = henv.root / "private-pi"
+    private.mkdir(mode=0o700)
+    henv.write_host_toml(
+        _CONFIG_V1
+        + f"""
+[hosts.pi]
+binary = {json.dumps(str(binary))}
+
+[hosts.pi.instances.private]
+root_dir = {json.dumps(str(private))}
+visibility = "{visibility}"
+"""
+    )
+    registries = ("models.json", "models-store.json")
+    for root in (henv.pi_agent_dir, private):
+        (root / "models.json").write_text('{"providers":{}}\n', encoding="utf-8")
+        (root / "models-store.json").write_text("{}\n", encoding="utf-8")
+    (private / "settings.json").write_text("{}\n", encoding="utf-8")
+    if ambient:
+        henv.env["PI_CODING_AGENT_DIR"] = str(private)
+
+    settings = configured_repo / ".pi" / "settings.json"
+    settings.write_text('{"theme":"dark"}\n', encoding="utf-8")
+    if command == "recover":
+        # A no-op recovery would return before reading the affected registries.
+        _seed_pending_pi_sync(henv, configured_repo, settings)
+    before = _snapshot_tree(settings.parent)
+    options = ("--yes",) if command == "sync" else ()
+
+    result = audit_cli(
+        command,
+        "--host",
+        "pi",
+        "--json",
+        *options,
+        cwd=configured_repo,
+        forbidden_paths=tuple(private / filename for filename in registries),
+    )
+
+    _assert_no_readable_opens_under(result, private)
+    assert result.returncode == (4 if ambient else 0), (result.stdout, result.stderr)
+    if ambient:
+        assert _snapshot_tree(settings.parent) == before
+    else:
+        status = "committed" if command == "sync" else "rolled_back"
+        assert json.loads(result.stdout)["status"] == status
+
+    for layer, events in (
+        ("Python audit hook", result.audit_events),
+        ("strace", result.strace_events),
+    ):
+        if layer == "strace" and not result.strace_available:
+            continue
+        opened = {Path(event.resolved_path or event.path) for event in events}
+        if ambient:
+            assert not any(path.is_relative_to(private) for path in opened), layer
+        else:
+            # Check that both audit layers saw the authorized registry scan.
+            assert {henv.pi_agent_dir / filename for filename in registries} <= opened, layer
+    if not result.strace_available:
+        pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
 
 
 def _assert_redacted_error(

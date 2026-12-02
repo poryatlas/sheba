@@ -625,13 +625,22 @@ def _select_target(
 
     pinned_version = capability.pinned_version if check_version else None
     version_matches = not check_version
+    authorized_instance = (
+        resolution.instance if resolution.authorization_verdict == "allowed" else None
+    )
     if (target_relpath is None and len(targets) > 1) or pinned_version is not None:
         try:
-            observed = adapter.observe_readonly(root, env, config)
+            observed = adapter.observe_readonly(
+                root, env, config, authorized_instance=authorized_instance
+            )
         except (OSError, ValueError, RecursionError, PathError):
             raise ConflictOrDeniedError(
                 "native target cannot be observed safely", code="unsafe_native_target"
             ) from None
+        if "private_instance_denied" in observed.blockers:
+            raise ConflictOrDeniedError(
+                "native instance root requires authorization", code="private_instance_denied"
+            )
         observed_path = observed.observed_target_relpath
         if target_relpath is None and observed_path is not None and observed_path in targets:
             relative_path = observed_path
@@ -1117,7 +1126,7 @@ def _snapshot(
         }
     )
     models = context.adapter.check_multi_instance_models(
-        context.target.worktree_root, env, context.config
+        context.target.worktree_root, env, context.config, resolution=context.resolution
     )
     if not models.ok:
         raise ConflictOrDeniedError(

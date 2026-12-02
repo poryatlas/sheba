@@ -153,10 +153,17 @@ class _TestPiAdapter(PiAdapter):
         return ()
 
     def observe_readonly(
-        self, cwd: str, env: dict[str, str], loaded_config: LoadedConfig | None
+        self,
+        cwd: str,
+        env: dict[str, str],
+        loaded_config: LoadedConfig | None,
+        *,
+        authorized_instance: object | None = None,
     ) -> NativeObservation:
         observed = replace(
-            super().observe_readonly(cwd, env, loaded_config),
+            super().observe_readonly(
+                cwd, env, loaded_config, authorized_instance=authorized_instance
+            ),
             host_binary_status="available",
             host_binary_version=_VERSION,
         )
@@ -1084,7 +1091,10 @@ def _models_file(agent_dir: Path, endpoint: str | None) -> Path:
 
 
 def _affected_models(
-    work: _Workspace, secondary_url: str | None = _PUBLIC_URL
+    work: _Workspace,
+    secondary_url: str | None = _PUBLIC_URL,
+    *,
+    visibility: Visibility = Visibility.PUBLIC,
 ) -> tuple[Path, Path]:
     secondary = work.env.root / "secondary-pi"
     config = work.env.sheba_config_dir / "host.toml"
@@ -1092,7 +1102,7 @@ def _affected_models(
         stream.write(
             "\n[hosts.pi.instances.secondary]\n"
             f"root_dir = {json.dumps(str(secondary))}\n"
-            'visibility = "public"\n'
+            f'visibility = "{visibility}"\n'
         )
     return _models_file(work.env.pi_agent_dir, _PUBLIC_URL), _models_file(secondary, secondary_url)
 
@@ -1318,6 +1328,156 @@ def test_multi_instance_provider_endpoint_mismatch_blocks_sync(
 
     _models_file(secondary.parent, _PUBLIC_URL)
     _assert_exit(cli("sync", "--yes"), 0)
+    _assert_committed(work, _settings(_NEW))
+
+
+def _guard_private_pi_root(monkeypatch: pytest.MonkeyPatch, root: Path) -> None:
+    """Fail on attempted file access, including descriptor-relative opens and stats."""
+    directories = {_identity(path.stat()): path for path in (root, root.parent)}
+
+    def reject(
+        path: str | Path | bytes | int, *, dir_fd: int | None = None, allow_root: bool = False
+    ) -> None:
+        if isinstance(path, int):
+            return
+        candidate = Path(os.fsdecode(path))
+        if dir_fd is not None and not candidate.is_absolute():
+            directory = directories.get(_identity(os.fstat(dir_fd)))
+            if directory is None:
+                return
+            candidate = directory / candidate
+        candidate = Path(os.path.abspath(candidate))
+        if candidate.is_relative_to(root) and (candidate != root or not allow_root):
+            pytest.fail(f"Attempted to access unauthorized Pi path: {candidate}")
+
+    read = pi_host.safe_read_bytes
+
+    def guarded_read(directory: str | Path, path: str, **kwargs: object):
+        reject(Path(directory) / path)
+        return read(directory, path, **kwargs)
+
+    def guard(operation: Callable[..., object], *, allow_root: bool = False):
+        def guarded(path, *args, **kwargs):
+            reject(path, dir_fd=kwargs.get("dir_fd"), allow_root=allow_root)
+            return operation(path, *args, **kwargs)
+
+        return guarded
+
+    monkeypatch.setattr(pi_host, "safe_read_bytes", guarded_read)
+    for module in (os, builtins, io):
+        monkeypatch.setattr(module, "open", guard(module.open))
+    # Resolving overlap may stat the root itself, without accessing its files.
+    monkeypatch.setattr(os, "stat", guard(os.stat, allow_root=True))
+    monkeypatch.setattr(os, "lstat", guard(os.lstat, allow_root=True))
+
+
+@pytest.mark.parametrize("command", ["sync", "recover"])
+def test_multi_instance_skips_ungranted_private_pi_registries(
+    work: _Workspace,
+    production_pi_cli: CLI,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+) -> None:
+    _, private_models = _affected_models(work, _PRIVATE_URL, visibility=Visibility.GRANTED_PROJECTS)
+    private_root = private_models.parent
+    (private_root / "models-store.json").write_bytes(b"{invalid JSON\n")
+    if command == "recover":
+        _interrupted_write(work, published=True)
+    else:
+        work.seed_owned()
+
+    with monkeypatch.context() as guarded:
+        _guard_private_pi_root(guarded, private_root)
+        args = ("--yes",) if command == "sync" else ()
+        result = production_pi_cli(command, *args, "--json")
+
+    assert result.returncode == 0, _output(result)
+    assert json.loads(result.stdout)["status"] == "committed"
+    assert json.loads(work.target.read_bytes()) == _settings(_NEW)
+    _assert_committed(work, _settings(_NEW))
+
+
+@pytest.mark.parametrize("command", ["sync", "recover"])
+@pytest.mark.parametrize("targeting", ["environment", "configured", "overlapping-instance"])
+def test_multi_instance_denies_targeted_private_pi_root_before_access(
+    work: _Workspace,
+    production_pi_cli: CLI,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    targeting: str,
+) -> None:
+    _, private_models = _affected_models(work, visibility=Visibility.GRANTED_PROJECTS)
+    private_root = private_models.parent
+    (private_root / "models-store.json").write_bytes(b"{}\n")
+    (private_root / "settings.json").write_bytes(_json_bytes(_settings()))
+    if targeting == "environment":
+        work.env.env["PI_CODING_AGENT_DIR"] = str(private_root)
+    else:
+        host_toml = work.env.sheba_config_dir / "host.toml"
+        with host_toml.open("a", encoding="utf-8") as stream:
+            if targeting == "configured":
+                stream.write(f"\n[hosts.pi]\nagent_dir = {json.dumps(str(private_root))}\n")
+            else:
+                stream.write(
+                    "\n[hosts.pi.instances.overlapping]\n"
+                    f"root_dir = {json.dumps(str(private_root.parent))}\n"
+                    'visibility = "public"\n'
+                )
+    if command == "recover":
+        _interrupted_write(work)
+    else:
+        work.seed_owned()
+    before = work.snapshot(work.env.xdg_state, private_root)
+
+    with monkeypatch.context() as guarded:
+        _guard_private_pi_root(guarded, private_root)
+        args = ("--yes",) if command == "sync" else ()
+        result = production_pi_cli(command, *args, "--json")
+
+    assert work.snapshot(work.env.xdg_state, private_root) == before
+    assert result.returncode == 4 and result.stderr, _output(result)
+    expected_code = (
+        "multi_instance_models_mismatch"
+        if targeting == "overlapping-instance"
+        else "private_instance_denied"
+    )
+    assert json.loads(result.stderr)["error"]["code"] == expected_code
+
+
+@pytest.mark.parametrize("scope", ["instance:secondary", "*"], ids=["instance", "wildcard"])
+def test_multi_instance_checks_granted_private_pi_registries(
+    work: _Workspace, production_pi_cli: CLI, monkeypatch: pytest.MonkeyPatch, scope: str
+) -> None:
+    _, private_models = _affected_models(work, _PRIVATE_URL, visibility=Visibility.GRANTED_PROJECTS)
+    private_store = private_models.with_name("models-store.json")
+    private_store.write_bytes(b"{}\n")
+    grant = production_pi_cli("grant", "--scope", scope, "--json", host=None)
+    assert grant.returncode == 0, _output(grant)
+    assert json.loads(grant.stdout)["scopes"] == [scope]
+    work.seed_owned()
+    before = work.snapshot()
+    reads: set[Path] = set()
+    read = pi_host.safe_read_bytes
+
+    def record_read(root: str | Path, path: str, **kwargs: object):
+        reads.add(Path(root) / path)
+        return read(root, path, **kwargs)
+
+    monkeypatch.setattr(pi_host, "safe_read_bytes", record_read)
+    blocked = production_pi_cli("sync", "--yes", "--json")
+
+    assert blocked.returncode == 4, _output(blocked)
+    assert json.loads(blocked.stderr)["error"]["code"] == "multi_instance_models_mismatch"
+    assert {private_models, private_store} <= reads
+    assert work.snapshot() == before
+
+    _models_file(private_models.parent, _PUBLIC_URL)
+    reads.clear()
+    synced = production_pi_cli("sync", "--yes", "--json")
+
+    assert synced.returncode == 0, _output(synced)
+    assert json.loads(synced.stdout)["status"] == "committed"
+    assert {private_models, private_store} <= reads
     _assert_committed(work, _settings(_NEW))
 
 

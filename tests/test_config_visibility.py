@@ -333,7 +333,7 @@ def test_codex_diagnostics_attribute_model_and_project_trust_independently(
         }
 
 
-@pytest.mark.parametrize("scope", ["root", "nested", "nested-override"])
+@pytest.mark.parametrize("scope", ["root", "nested", "nested-override", "alias-cwd", "alias-key"])
 def test_codex_diagnostics_attribute_canonical_and_inherited_trust(
     hermetic_env: HermeticEnv,
     repo: Path,
@@ -351,26 +351,59 @@ def test_codex_diagnostics_attribute_canonical_and_inherited_trust(
     alias.symlink_to(repo, target_is_directory=True)
     subdir = repo / "sub" / "deep"
     subdir.mkdir(parents=True)
-    _write_private_text(
-        system / "config.toml",
-        f'[projects.{json.dumps(str(repo))}]\ntrust_level = "trusted"\n',
-    )
-    home_trust = f'[projects.{json.dumps(str(alias))}]\ntrust_level = "untrusted"\n'
+    alias_only = scope == "alias-key"
+    if not alias_only:
+        _write_private_text(
+            system / "config.toml",
+            f'[projects.{json.dumps(str(repo.resolve()))}]\ntrust_level = "trusted"\n',
+        )
+    alias_verdict = "trusted" if alias_only else "untrusted"
+    home_trust = f'[projects.{json.dumps(str(alias))}]\ntrust_level = "{alias_verdict}"\n'
     if scope == "nested-override":
         home_trust += f'[projects.{json.dumps(str(subdir))}]\ntrust_level = "untrusted"\n'
     _write_private_text(henv.codex_home / "config.toml", home_trust)
-    cwd = repo if scope == "root" else subdir
-    expected_trust = (
-        {"verdict": "untrusted", "source": "CODEX_HOME/config.toml"}
-        if scope == "nested-override"
-        else {"verdict": "trusted", "source": "/etc/codex/config.toml"}
-    )
+    cwd = {"root": repo, "alias-cwd": alias, "alias-key": alias}.get(scope, subdir)
+    expected_trust = {"verdict": "trusted", "source": "/etc/codex/config.toml"}
+    if alias_only:
+        expected_trust = {"verdict": "unverified", "source": None}
+    elif scope == "nested-override":
+        expected_trust = {"verdict": "untrusted", "source": "CODEX_HOME/config.toml"}
 
     for command in ("check", "doctor"):
         with patch.dict(os.environ, henv.env, clear=True):
             assert main([command, "--host", "codex", "--cwd", str(cwd), "--json"]) == 0
         report = json.loads(capsys.readouterr().out)
         assert report["readiness"]["native_trust"] == expected_trust
+
+
+@pytest.mark.parametrize("managed_verdict", ["trusted", "untrusted"])
+def test_codex_diagnostics_attribute_trust_to_managed_config(
+    hermetic_env: HermeticEnv,
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    managed_verdict: str,
+) -> None:
+    from sheba.cli import main
+    from sheba.hosts import codex
+
+    henv = hermetic_env
+    system = henv.root / "system-codex"
+    monkeypatch.setattr(codex, "_SYSTEM_POLICY_DIR", str(system))
+    project = f"[projects.{json.dumps(str(repo.resolve()))}]\n"
+    _write_private_text(
+        system / "managed_config.toml", project + f'trust_level = "{managed_verdict}"\n'
+    )
+    if managed_verdict == "untrusted":
+        _write_private_text(henv.codex_home / "config.toml", project + 'trust_level = "trusted"\n')
+
+    for command in ("check", "doctor"):
+        with patch.dict(os.environ, henv.env, clear=True):
+            assert main([command, "--host", "codex", "--cwd", str(repo), "--json"]) == 0
+        readiness = json.loads(capsys.readouterr().out)["readiness"]
+        source = "/etc/codex/managed_config.toml"
+        assert readiness["host_managed_policy"] == {"status": "enforced", "source": source}
+        assert readiness["native_trust"] == {"verdict": managed_verdict, "source": source}
 
 
 @pytest.mark.parametrize(
@@ -462,6 +495,12 @@ _GATEWAY_BASE = (
     _GATEWAY_PROVIDER + _GATEWAY_OAUTH_TABLE + 'client_id = "fixture-client"\n'
     'authorization_url = "https://fixture.example.invalid/authorize"\n'
     'token_url = "https://fixture.example.invalid/token"\n'
+)
+_GATEWAY_HEADER_BASE = _GATEWAY_BASE + 'delivery = { kind = "header", name = "X-Old" }\n'
+_GATEWAY_EXPORT_BASE = (
+    _GATEWAY_PROVIDER
+    + _GATEWAY_OAUTH_TABLE
+    + 'credential_export = { command = "fixture-export", timeout_ms = 5000 }\n'
 )
 
 
@@ -735,6 +774,59 @@ _GATEWAY_BASE = (
         ),
         *(
             pytest.param(
+                "managed_config.toml",
+                f"[model_providers.p.gateway_oauth.{table}]\n{setting}\n",
+                status,
+                base,
+                id=case,
+            )
+            for case, table, setting, status, base in (
+                (
+                    "gateway-oauth-partial-header",
+                    "delivery",
+                    'name = "X-New"',
+                    "enforced",
+                    _GATEWAY_HEADER_BASE,
+                ),
+                (
+                    "gateway-oauth-reserved-header",
+                    "delivery",
+                    'name = "Proxy-Authorization"',
+                    "unverified",
+                    _GATEWAY_HEADER_BASE,
+                ),
+                (
+                    "gateway-oauth-invalid-kind",
+                    "delivery",
+                    'kind = "bearer"',
+                    "unverified",
+                    _GATEWAY_HEADER_BASE,
+                ),
+                (
+                    "gateway-export-partial-timeout",
+                    "credential_export",
+                    "timeout_ms = 10000",
+                    "enforced",
+                    _GATEWAY_EXPORT_BASE,
+                ),
+                (
+                    "gateway-export-invalid-timeout",
+                    "credential_export",
+                    "timeout_ms = 0",
+                    "unverified",
+                    _GATEWAY_EXPORT_BASE,
+                ),
+            )
+        ),
+        pytest.param(
+            "requirements.toml",
+            '[model_providers.p.gateway_oauth.delivery]\nname = "X-New"\n',
+            "unverified",
+            _GATEWAY_HEADER_BASE,
+            id="gateway-oauth-nested-partial-requirements",
+        ),
+        *(
+            pytest.param(
                 "requirements.toml", f'[config_server]\nbase_url = "{url}"\n', status, "", id=case
             )
             for case, url, status in (
@@ -861,6 +953,57 @@ def test_codex_policy_rejects_split_enterprise_mcp_across_system_and_user_config
         assert handoff.call_args.args[0][0] == str(binary)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix Codex system config source")
+@pytest.mark.parametrize(
+    ("system_config", "user_config", "blockers"),
+    [
+        pytest.param(
+            _ENTERPRISE_MCP,
+            '[mcp_servers.fixture]\nscopes = ["read"]\n',
+            ["native_config_unverified"],
+            id="split-scopes",
+        ),
+        pytest.param(
+            _HTTP_MCP_OAUTH + _MCP_CLIENT_ID,
+            _MCP_OAUTH_TABLE + _MCP_CLIENT_SECRET,
+            ["native_config_unverified"],
+            id="split-client-secret",
+        ),
+        pytest.param(
+            _ENTERPRISE_MCP,
+            "[mcp_servers.fixture]\nenabled = false\n",
+            [],
+            id="lifecycle-override",
+        ),
+    ],
+)
+def test_codex_diagnostics_check_enterprise_mcp_without_managed_policy(
+    hermetic_env: HermeticEnv,
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    system_config: str,
+    user_config: str,
+    blockers: list[str],
+) -> None:
+    from sheba.cli import main
+    from sheba.hosts import codex
+
+    henv = hermetic_env
+    system = henv.root / "system-codex"
+    monkeypatch.setattr(codex, "_SYSTEM_POLICY_DIR", str(system))
+    _write_private_text(system / "config.toml", system_config)
+    _write_private_text(henv.codex_home / "config.toml", user_config)
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+
+    for command in ("check", "doctor"):
+        with patch.dict(os.environ, henv.env, clear=True):
+            assert main([command, "--host", "codex", "--cwd", str(repo), "--json"]) == 0
+        report = json.loads(capsys.readouterr().out)
+        assert report["readiness"]["host_managed_policy"] == {"status": "none", "source": None}
+        assert report["blockers"] == blockers
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="Unix Codex system policy sources")
 @pytest.mark.parametrize("command", ["check", "doctor"])
 def test_codex_home_policy_does_not_report_unix_enforcement(
@@ -954,6 +1097,43 @@ def test_pi_config_observation_is_independent_of_binary_readiness(
     assert with_readout["on_disk"] == on_disk
     assert with_readout["runtime_observed"]["status"] == "passed"
     assert with_readout["runtime_observed"]["provider"] == evidence["provider"]
+
+
+@pytest.mark.parametrize(
+    ("default", "extension", "saved", "verdict", "source"),
+    [
+        pytest.param("always", False, False, "trusted", "pi-agent/settings.json", id="always"),
+        pytest.param("never", False, False, "untrusted", "pi-agent/settings.json", id="never"),
+        pytest.param("ask", False, False, "unverified", None, id="ask"),
+        pytest.param("always", True, False, "unverified", None, id="extension-with-default"),
+        pytest.param("ask", True, True, "unverified", None, id="extension-with-saved-verdict"),
+    ],
+)
+def test_pi_diagnostics_observe_effective_default_project_trust(
+    hermetic_env: HermeticEnv,
+    repo: Path,
+    default: str,
+    extension: bool,
+    saved: bool,
+    verdict: str,
+    source: str | None,
+) -> None:
+    henv = hermetic_env
+    _write_private_text(
+        henv.pi_agent_dir / "settings.json", json.dumps({"defaultProjectTrust": default})
+    )
+    if saved:
+        _write_private_text(
+            henv.pi_agent_dir / "trust.json", json.dumps({str(repo.resolve()): True})
+        )
+    if extension:
+        _write_private_text(
+            henv.pi_agent_dir / "extensions" / "fixture.ts", "export default () => {};\n"
+        )
+
+    for command in ("check", "doctor"):
+        report = _report(_diagnose(henv, repo, command, "--host", "pi"))
+        assert report["readiness"]["native_trust"] == {"verdict": verdict, "source": source}
 
 
 def test_check_redacts_credential_shaped_pi_native_labels(
@@ -1350,18 +1530,20 @@ def _field_baselines(settings: dict[str, str]) -> dict[str, dict[str, str]]:
     }
 
 
-def _ledger_target(repo: Path, settings_path: Path) -> dict[str, Any]:
+def _ledger_target(
+    repo: Path, settings_path: Path, *, relative_path: str = _PI_SETTINGS
+) -> dict[str, Any]:
     worktree_root = str(repo.resolve())
     git_dir = str((repo / ".git").resolve())
     target_key = hashlib.sha256(
-        json.dumps([worktree_root, git_dir, _PI_SETTINGS], separators=(",", ":")).encode("utf-8")
+        json.dumps([worktree_root, git_dir, relative_path], separators=(",", ":")).encode("utf-8")
     ).hexdigest()
     info = settings_path.stat()
     return {
         "target_key": target_key,
         "worktree_root": worktree_root,
         "git_dir": git_dir,
-        "relative_path": _PI_SETTINGS,
+        "relative_path": relative_path,
         "target_dev": info.st_dev,
         "target_ino": info.st_ino,
         "fields": _field_baselines(_PI_DEFAULTS),
@@ -1471,6 +1653,59 @@ def test_pi_diagnostics_merge_settings_from_worktree_root_and_track_project_fiel
     on_disk = observed()
     assert on_disk["source"] == "pi-agent/settings.json"
     assert on_disk["baseline_status"] == "invalidated" and on_disk["drifted"] is True
+
+
+@pytest.mark.parametrize(
+    ("host", "source"),
+    [("pi", "project"), ("codex", "home"), ("codex", "system")],
+)
+def test_diagnostics_leave_selection_empty_for_unrelated_native_settings(
+    hermetic_env: HermeticEnv,
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    host: str,
+    source: str,
+) -> None:
+    from sheba.cli import main
+    from sheba.hosts import codex
+
+    henv = hermetic_env
+    system = henv.root / "system-codex"
+    monkeypatch.setattr(codex, "_SYSTEM_POLICY_DIR", str(system))
+    if host == "pi":
+        native_path = repo / _PI_SETTINGS
+        relative_path = _PI_SETTINGS
+        original = json.dumps(_PI_DEFAULTS)
+        unrelated = '{"theme":"dark"}\n'
+        fields = _PI_DEFAULTS
+    else:
+        native_path = (system if source == "system" else henv.codex_home) / "config.toml"
+        relative_path = "config.toml"
+        original = 'model_provider = "fixture"\nmodel = "old-model"\n'
+        unrelated = "project_doc_max_bytes = 12345\n"
+        fields = {"model_provider": "fixture", "model": "old-model"}
+
+    if source == "system":
+        _write_private_text(native_path, unrelated)
+    else:
+        _write_private_text(native_path, original)
+        target = _ledger_target(repo, native_path, relative_path=relative_path)
+        target["fields"] = _field_baselines(fields)
+        _write_ledger(henv, _ledger_json(target))
+        # Replacing the file must still invalidate the recorded target identity.
+        replacement = native_path.with_suffix(".replacement")
+        _write_private_text(replacement, unrelated)
+        replacement.replace(native_path)
+
+    for command in ("check", "doctor"):
+        with patch.dict(os.environ, henv.env, clear=True):
+            assert main([command, "--host", host, "--cwd", str(repo), "--json"]) == 0
+        on_disk = json.loads(capsys.readouterr().out)["on_disk"]
+        assert on_disk["config_observe_status"] == "passed"
+        assert (on_disk["provider"], on_disk["model"], on_disk["source"]) == (None, None, None)
+        assert on_disk["baseline_status"] == ("missing" if source == "system" else "invalidated")
+        assert on_disk["drifted"] is (source != "system")
 
 
 @pytest.mark.parametrize("malformed", [True, False], ids=["invalid-json", "invalid-field-digest"])
@@ -2882,9 +3117,22 @@ plugins_enable = ["lock-fixture"]
 
 @pytest.mark.parametrize("command", ["check", "doctor"])
 @pytest.mark.parametrize("selection", ["enabled-models", "step-four"])
-@pytest.mark.parametrize("route_policy", ["private-provider", "private-model", "required-env"])
+@pytest.mark.parametrize(
+    ("route_policy", "blocker"),
+    [
+        ("private-provider", "native_default_denied"),
+        ("private-model", "native_default_denied"),
+        ("required-env", "missing_env_var:FIXTURE_EXTENSION_KEY"),
+        ("codex-only", "host_provider_mismatch"),
+    ],
+)
 def test_diagnostics_report_pi_extension_only_route_policy(
-    hermetic_env: HermeticEnv, repo: Path, command: str, selection: str, route_policy: str
+    hermetic_env: HermeticEnv,
+    repo: Path,
+    command: str,
+    selection: str,
+    route_policy: str,
+    blocker: str,
 ) -> None:
     henv = hermetic_env
     henv.env["OPENAI_API_KEY"] = "synthetic-openai-key"
@@ -2894,7 +3142,7 @@ def test_diagnostics_report_pi_extension_only_route_policy(
     extension_model = "gpt-4o" if selection == "enabled-models" else "fixture-extension-v1"
     provider_visibility = "granted-projects" if route_policy == "private-provider" else "public"
     model_visibility = "granted-projects" if route_policy == "private-model" else "public"
-    henv.write_host_toml(
+    config = (
         _CONFIG_V1
         + _PI_OPENAI_ROUTE
         + _PI_BUILTIN_GPT
@@ -2905,15 +3153,24 @@ auth_kind = "api-key"
 env_var = "FIXTURE_EXTENSION_KEY"
 base_url = "https://fixture.example.invalid/v1"
 visibility = "{provider_visibility}"
+"""
+    )
+    if route_policy == "codex-only":
+        # The extension can register the provider without a declared Sheba model binding.
+        config += 'hosts = ["codex"]\n'
+    else:
+        config += f"""
 
 [models.extension-model]
 provider = "extension-route"
 remote_id = "{extension_model}"
 visibility = "{model_visibility}"
 """
-    )
+    henv.write_host_toml(config)
     args = (command, "--host", "pi")
     settings: dict[str, object] = {"defaultProvider": "openai", "defaultModel": "gpt-4o"}
+    if route_policy == "codex-only" and selection == "step-four":
+        settings = {}
     if selection == "enabled-models":
         # The built-in matches the bare scope when the extension is disabled.
         settings["enabledModels"] = [extension_model]
@@ -2940,7 +3197,6 @@ export default (pi) => pi.registerProvider("extension-route", {{
 """,
     )
     report = _report(_diagnose(henv, repo, *args))
-    blocker = "missing_env_var:FIXTURE_EXTENSION_KEY" if needs_env else "native_default_denied"
     assert report["blockers"] == [blocker]
 
     if needs_env:
@@ -2997,6 +3253,61 @@ visibility = "granted-projects"
     )
     report = _report(_diagnose(henv, repo, *args))
     assert report["blockers"] == ["native_default_denied"]
+
+
+@pytest.mark.parametrize(
+    ("case", "blockers"),
+    [
+        ("allowed", []),
+        ("project-opt-in", ["native_default_denied"]),
+        ("granted-projects", ["native_default_denied"]),
+        ("wrong-origin", ["endpoint_lock_violation"]),
+        ("missing-env", ["missing_env_var:OPENAI_API_KEY"]),
+    ],
+)
+def test_diagnostics_authorize_pi_project_opt_in_repeated_in_enabled_models(
+    hermetic_env: HermeticEnv, repo: Path, case: str, blockers: list[str]
+) -> None:
+    henv = hermetic_env
+    enabled = ["openai/gpt-4o"]
+    config = (
+        _CONFIG_V1
+        + _PI_OPENAI_ROUTE.replace('visibility = "public"', 'visibility = "project-opt-in"')
+        + 'allowed_origins = ["https://api.openai.com"]\n'
+        + """
+[models.opt-in-gpt]
+provider = "openai"
+remote_id = "gpt-4o"
+visibility = "project-opt-in"
+"""
+    )
+    if case in {"project-opt-in", "granted-projects"}:
+        remote_id = "gpt-4o" if case == "project-opt-in" else "gpt-4o-mini"
+        config += f"""
+[models.additional-alias]
+provider = "openai"
+remote_id = "{remote_id}"
+visibility = "{case}"
+"""
+        if case == "granted-projects":
+            enabled.append(f"openai/{remote_id}")
+    henv.write_host_toml(config)
+    if case != "missing-env":
+        henv.env["OPENAI_API_KEY"] = "synthetic-openai-key"
+    if case == "wrong-origin":
+        _write_private_text(
+            henv.pi_agent_dir / "models.json",
+            '{"providers":{"openai":{"baseUrl":"https://other.example.invalid/v1"}}}',
+        )
+    _write_private_text(henv.pi_agent_dir / "settings.json", json.dumps({"enabledModels": enabled}))
+    _write_project(repo, 'default_model = "opt-in-gpt"\n')
+    make_fake_host_binary(henv.root / "bin", "pi", version_text="pi 0.85.1")
+
+    for command in ("check", "doctor"):
+        report = _report(_diagnose(henv, repo, command, "--host", "pi"))
+        assert report["declared"]["provider"] == "openai"
+        assert report["declared"]["model"] == "opt-in-gpt"
+        assert report["blockers"] == blockers
 
 
 @pytest.mark.parametrize("command", ["check", "doctor"])
@@ -3139,7 +3450,7 @@ def test_diagnostics_verify_codex_native_endpoint_locks(
 
 
 @pytest.mark.parametrize(
-    ("url", "equivalent_origin"),
+    ("url", "canonical"),
     [
         pytest.param(
             "https://[2001:0db8:0000:0000:0000:0000:0000:0001]:443/v1",
@@ -3147,24 +3458,83 @@ def test_diagnostics_verify_codex_native_endpoint_locks(
             id="expanded-ipv6",
         ),
         pytest.param(
-            "https://[::FFFF:c000:0280]", "https://[::ffff:192.0.2.128]", id="mapped-ipv4"
+            "https://[::FFFF:c000:0280]", "https://[::ffff:c000:280]", id="mapped-ipv4-hex"
+        ),
+        pytest.param(
+            "https://[::ffff:192.0.2.128]", "https://[::ffff:c000:280]", id="mapped-ipv4-dotted"
         ),
         pytest.param("https://[2001:0DB8::000A]", "https://[2001:db8::a]", id="uppercase-ipv6"),
         pytest.param("http://192.0.2.128:80/v1", "http://192.0.2.128", id="ipv4"),
+        pytest.param("http://127.1", "http://127.0.0.1", id="abbreviated-ipv4"),
+        pytest.param("http://2130706433", "http://127.0.0.1", id="decimal-ipv4"),
+        pytest.param("http://0x7f.1", "http://127.0.0.1", id="hex-ipv4"),
+        pytest.param("http://0177.0.0.1", "http://127.0.0.1", id="octal-ipv4"),
+        pytest.param("http://127.0.0.1.", "http://127.0.0.1", id="ipv4-trailing-dot"),
+        pytest.param("https://bücher.example", "https://xn--bcher-kva.example", id="unicode"),
+        pytest.param(
+            "https://BÜCHER.EXAMPLE", "https://xn--bcher-kva.example", id="uppercase-idna"
+        ),
     ],
 )
-def test_normalize_origin_matches_equivalent_ip_literals(url: str, equivalent_origin: str) -> None:
+def test_normalize_origin_matches_equivalent_hosts(url: str, canonical: str) -> None:
     from sheba.config import normalize_origin
 
-    assert normalize_origin(url) == normalize_origin(equivalent_origin, origin_only=True)
+    assert normalize_origin(url) == canonical
+    assert normalize_origin(canonical, origin_only=True) == canonical
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://127.0.0.256",
+        "http://1.2.3.4.5",
+        "http://09.1.1.1",
+        "https://xn--.example",
+        "https://bü\u200dcher.example",
+    ],
+)
+def test_normalize_origin_rejects_uncanonicalizable_hosts(url: str) -> None:
+    from sheba.config import normalize_origin
+    from sheba.types import InvalidInputError
+
+    with pytest.raises(InvalidInputError, match="invalid provider URL"):
+        normalize_origin(url, origin_only=True)
 
 
 @pytest.mark.parametrize("command", ["check", "doctor"])
-def test_diagnostics_match_granted_codex_ipv6_endpoint_origin(
-    hermetic_env: HermeticEnv, repo: Path, command: str
+@pytest.mark.parametrize(
+    ("origin", "equivalent", "distinct"),
+    [
+        pytest.param(
+            "https://[2001:db8::1]",
+            "https://[2001:0DB8:0000:0:0:0:0:0001]",
+            "https://[2001:db8::2]",
+            id="expanded-ipv6",
+        ),
+        pytest.param(
+            "https://[::ffff:c000:280]",
+            "https://[::ffff:192.0.2.128]",
+            "https://[::ffff:192.0.2.129]",
+            id="mapped-ipv6",
+        ),
+        pytest.param("http://127.0.0.1", "http://127.1", "http://127.0.0.2", id="ipv4"),
+        pytest.param(
+            "https://xn--bcher-kva.example",
+            "https://BÜCHER.EXAMPLE",
+            "https://bucher.example",
+            id="idna",
+        ),
+    ],
+)
+def test_diagnostics_match_granted_codex_endpoint_origins(
+    hermetic_env: HermeticEnv,
+    repo: Path,
+    command: str,
+    origin: str,
+    equivalent: str,
+    distinct: str,
 ) -> None:
     henv = hermetic_env
-    origin = "https://[2001:db8::1]"
     henv.write_host_toml(
         _CONFIG_V1
         + f"""
@@ -3176,11 +3546,12 @@ allowed_origins = ["{origin}"]
 visibility = "granted-projects"
 """
     )
-    _write_private_text(
-        henv.codex_home / "config.toml",
+    native = henv.codex_home / "config.toml"
+    config = (
         'model_provider = "ip-route"\n\n[model_providers.ip-route]\n'
-        'name = "Granted route"\nbase_url = "https://[2001:0DB8:0000:0:0:0:0:0001]/v1"\n',
+        'name = "Granted route"\nbase_url = "{endpoint}/v1"\n'
     )
+    _write_private_text(native, config.format(endpoint=equivalent))
     make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
     args = (command, "--host", "codex")
 
@@ -3188,10 +3559,12 @@ visibility = "granted-projects"
     assert denied["blockers"] == ["native_default_denied"]
 
     _assert_exit(_grant(henv, repo, "provider:ip-route"), 0)
-    before = _snapshot(henv.root)
-    allowed = _report(run_sheba_subprocess([*args, "--json"], henv.env, cwd=repo))
-    assert _snapshot(henv.root) == before
-    assert allowed["blockers"] == []
+    for endpoint, blockers in ((equivalent, []), (distinct, ["endpoint_lock_violation"])):
+        _write_private_text(native, config.format(endpoint=endpoint))
+        before = _snapshot(henv.root)
+        report = _report(run_sheba_subprocess([*args, "--json"], henv.env, cwd=repo))
+        assert _snapshot(henv.root) == before
+        assert report["blockers"] == blockers
 
 
 @pytest.mark.parametrize("command", ["check", "doctor"])

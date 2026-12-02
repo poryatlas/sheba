@@ -477,43 +477,62 @@ def authorize_native_defaults(
     native_provider: str | None = None,
     native_model: str | None = None,
     authorize_explicit_aliases: bool = False,
+    preserve_selected_authorization: bool = False,
 ) -> tuple[ProviderRoute | None, ModelBinding | None]:
-    """Authorize catalog bindings for native selectors and optional explicit aliases."""
+    """Authorize native selectors, optionally reusing Phase 2 for the selected bindings."""
     if config is None:
         return None, None
 
     policy = _VisibilityPolicy(resolution.grant, None, False)
-    matched_provider = (
-        _authorize_native_bindings(config, native_provider, resolution.host, policy)
-        if resolution.provider is None
-        else None
-    )
-    if native_model is None or (resolution.model is not None and not authorize_explicit_aliases):
+    selected_provider, selected_model = resolution.provider, resolution.model
+    if preserve_selected_authorization and resolution.authorization_verdict != "allowed":
+        selected_provider, selected_model = None, None
+    selected_provider_id = selected_provider.id if selected_provider is not None else None
+
+    matched_provider = None
+    effective_provider = native_provider
+    if preserve_selected_authorization:
+        if native_provider is not None:
+            if native_provider == selected_provider_id:
+                matched_provider = _provider_for_host(config, native_provider, resolution.host)
+            else:
+                matched_provider = _authorize_native_bindings(
+                    config, native_provider, resolution.host, policy
+                )
+    else:
+        if selected_provider_id is not None:
+            effective_provider = selected_provider_id
+        else:
+            matched_provider = _authorize_native_bindings(
+                config, native_provider, resolution.host, policy
+            )
+        if selected_model is not None and not authorize_explicit_aliases:
+            return matched_provider, None
+    if native_model is None:
         return matched_provider, None
 
-    effective_provider = (
-        resolution.provider.id if resolution.provider is not None else native_provider
-    )
     matched_model = None
     for model in config.models.values():
-        # The selected model already passed policy with its project opt-in, if any.
         if (
-            model is resolution.model
-            or (model.hosts and resolution.host not in model.hosts)
+            (model.hosts and resolution.host not in model.hosts)
             or (effective_provider is not None and effective_provider != model.provider)
             or native_model not in (model.id, model.remote_id)
         ):
             continue
-        route = _authorize_native_bindings(
-            config,
-            model.provider,
-            resolution.host,
-            policy,
-            model=model,
-            provider_authorized=(
-                resolution.provider is not None and model.provider == resolution.provider.id
-            ),
-        )
+        if model is selected_model:
+            if not preserve_selected_authorization:
+                continue
+            # The identical binding already passed Phase 2, including any project opt-in.
+            route = _provider_for_host(config, model.provider, resolution.host)
+        else:
+            route = _authorize_native_bindings(
+                config,
+                model.provider,
+                resolution.host,
+                policy,
+                model=model,
+                provider_authorized=model.provider == selected_provider_id,
+            )
         # A remote ID can match multiple bindings. Authorize every match.
         if matched_model is None:
             matched_model = model
