@@ -29,6 +29,7 @@ from sheba.safeio import (
     reject_secret_persisted_paths,
     resolve_state_dir,
     restore_backup_at,
+    safe_read_bytes,
     safe_stat_at,
     sha256_bytes,
     unlink_at,
@@ -317,6 +318,8 @@ def export_shims(
             retained_backups: set[str] = set()
             in_flight: tuple[str, bytes, tuple[bytes, int] | None, str | None, str] | None = None
             in_flight_staged_identity: tuple[int, int] | None = None
+            in_flight_prune: tuple[str, tuple[int, int], tuple[bytes, int] | None] | None = None
+            manifest_staged_identity: tuple[int, int] | None = None
             manifest_committed = False
 
             def _record_staged(staged_info: os.stat_result) -> None:
@@ -349,8 +352,6 @@ def export_shims(
                 written_info: os.stat_result,
             ) -> None:
                 nonlocal in_flight, in_flight_staged_identity
-                in_flight = None
-                in_flight_staged_identity = None
                 published.append(
                     (
                         target_name,
@@ -361,13 +362,40 @@ def export_shims(
                         temp_name,
                     )
                 )
+                in_flight = None
+                in_flight_staged_identity = None
 
             def _record_unlinked(target_name: str, snapshot: tuple[bytes, int]) -> None:
+                nonlocal in_flight_prune
                 unlinked.append((target_name, snapshot[0], snapshot[1]))
+                in_flight_prune = None
+
+            def _record_manifest_staged(staged_info: os.stat_result) -> None:
+                nonlocal manifest_staged_identity
+                manifest_staged_identity = _file_identity(staged_info)
 
             def _mark_manifest_committed(_info: os.stat_result) -> None:
                 nonlocal manifest_committed
                 manifest_committed = True
+
+            def _manifest_matches_committed() -> bool:
+                if manifest_staged_identity is None:
+                    return False
+                try:
+                    disk_bytes, disk_info = safe_read_bytes(
+                        state_dir,
+                        _MANIFEST_PATH,
+                        require_owner=True,
+                        required_mode=0o600,
+                        require_root_mode=0o700,
+                    )
+                except FileNotFoundError:
+                    return False
+                except (OSError, ShebaError):
+                    return True
+                return _file_identity(disk_info) == manifest_staged_identity and (
+                    disk_bytes == payload
+                )
 
             try:
                 for entry in entries:
@@ -422,6 +450,7 @@ def export_shims(
                         else partial(_revalidate_existing, name, existing[name], identity)
                     )
                     snapshot = preflight_snapshots.get(name)
+                    in_flight_prune = (name, identity, snapshot)
                     if not unlink_at(
                         dir_fd,
                         name,
@@ -431,41 +460,60 @@ def export_shims(
                             None if snapshot is None else partial(_record_unlinked, name, snapshot)
                         ),
                     ):
+                        in_flight_prune = None
                         raise ConflictOrDeniedError(
                             "retired shim changed during export", code="shim_conflict"
                         )
+                    in_flight_prune = None
                 atomic_write_bytes(
                     state_dir,
                     _MANIFEST_PATH,
                     payload,
                     mode=0o600,
                     create_parents=True,
+                    on_staged=_record_manifest_staged,
                     on_committed=_mark_manifest_committed,
                 )
             except BaseException:
+                if not manifest_committed and _manifest_matches_committed():
+                    manifest_committed = True
                 if not manifest_committed:
                     if in_flight is not None and in_flight_staged_identity is not None:
                         target_name, written_bytes, previous, backup_name, temp_name = in_flight
-                        try:
-                            current_info = safe_stat_at(dir_fd, target_name)
-                        except (OSError, ShebaError):
-                            if backup_name is not None:
-                                retained_backups.add(backup_name)
-                        else:
-                            if (
-                                current_info is not None
-                                and _file_identity(current_info) == in_flight_staged_identity
-                            ):
-                                published.append(
-                                    (
-                                        target_name,
-                                        in_flight_staged_identity,
-                                        written_bytes,
-                                        previous,
-                                        backup_name,
-                                        temp_name,
+                        if not any(
+                            item[0] == target_name and item[1] == in_flight_staged_identity
+                            for item in published
+                        ):
+                            try:
+                                current_info = safe_stat_at(dir_fd, target_name)
+                            except (OSError, ShebaError):
+                                if backup_name is not None:
+                                    retained_backups.add(backup_name)
+                            else:
+                                if (
+                                    current_info is not None
+                                    and _file_identity(current_info) == in_flight_staged_identity
+                                ):
+                                    published.append(
+                                        (
+                                            target_name,
+                                            in_flight_staged_identity,
+                                            written_bytes,
+                                            previous,
+                                            backup_name,
+                                            temp_name,
+                                        )
                                     )
-                                )
+                    if in_flight_prune is not None:
+                        prune_name, _prune_identity, prune_snapshot = in_flight_prune
+                        if prune_snapshot is not None and not any(
+                            item[0] == prune_name for item in unlinked
+                        ):
+                            with suppress(OSError, ShebaError):
+                                if safe_stat_at(dir_fd, prune_name) is None:
+                                    unlinked.append(
+                                        (prune_name, prune_snapshot[0], prune_snapshot[1])
+                                    )
                     for name, old_contents, old_mode in reversed(unlinked):
                         with suppress(OSError, ShebaError):
                             atomic_write_at(

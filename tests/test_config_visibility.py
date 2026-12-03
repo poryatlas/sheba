@@ -1619,8 +1619,9 @@ def test_day_one_readme_pi_example_matches_check_and_accepts_readout(
 
 
 @pytest.mark.parametrize("global_override", ["SHEBA_GLOBAL_CONFIG", "SHEBA_GLOBAL_DIR"])
+@pytest.mark.parametrize("existing_git_dir", [False, True], ids=["fresh-git-dir", "existing-repo"])
 def test_day_one_quickstart_walkthrough_isolates_exports_from_caller_repo(
-    hermetic_env: HermeticEnv, repo: Path, global_override: str
+    hermetic_env: HermeticEnv, repo: Path, global_override: str, existing_git_dir: bool
 ) -> None:
     henv = hermetic_env
     quickstart = Path(__file__).resolve().parents[1] / "specs/001-v01-core-launch/quickstart.md"
@@ -1632,6 +1633,8 @@ def test_day_one_quickstart_walkthrough_isolates_exports_from_caller_repo(
     assert script is not None
     caller_config = _write_project(repo, 'default_model = "elsewhere"\n')
     caller_bytes = caller_config.read_bytes()
+    caller_git_dir = repo / ".git" if existing_git_dir else henv.root / "caller.git"
+    caller_git_before = _snapshot(caller_git_dir) if existing_git_dir else None
     caller_bin = henv.root / "caller-bin"
     caller_bin.mkdir(mode=0o700)
     caller_bin_before = _snapshot(caller_bin)
@@ -1679,13 +1682,34 @@ visibility = "public"
         ["/bin/sh", "-e"],
         input=script[1],
         cwd=repo,
-        env=henv.env | {"TMPDIR": str(workspace)},
+        env=henv.env
+        | {
+            "TMPDIR": str(workspace),
+            "GIT_DIR": str(caller_git_dir),
+            "GIT_WORK_TREE": str(repo),
+        },
         text=True,
         capture_output=True,
         timeout=20,
     )
     _assert_exit(result, 0)
     (tmp,) = workspace.iterdir()
+    walkthrough_repo = tmp / "repo"
+    git_dir = walkthrough_repo / ".git"
+    assert git_dir.is_dir() and git_dir.resolve() == git_dir
+    git_location = run(
+        ["git", "-C", str(walkthrough_repo), "rev-parse", "--show-toplevel", "--absolute-git-dir"],
+        env=henv.env,
+        text=True,
+        capture_output=True,
+        timeout=20,
+    )
+    _assert_exit(git_location, 0)
+    assert git_location.stdout.splitlines() == [str(walkthrough_repo), str(git_dir)]
+    if caller_git_before is None:
+        assert not caller_git_dir.exists() and not caller_git_dir.is_symlink()
+    else:
+        assert _snapshot(caller_git_dir) == caller_git_before
     initial, doctor, preview, exported, final = [
         json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")
     ]
@@ -1703,7 +1727,7 @@ visibility = "public"
     directories = json.loads(manifest.read_bytes())["directories"]
     assert set(directories) == {str(shim_dir)}
     assert set(directories[str(shim_dir)]) == {shim.name for shim in shims}
-    assert final["effective_cwd"] == str(tmp / "repo")
+    assert final["effective_cwd"] == str(walkthrough_repo)
     assert final["entry"] == _PI_ENTRY
     assert final["shim"]["status"] == "current"
     assert final["blockers"] == []
@@ -4602,6 +4626,144 @@ def _pi_fixture_provider(provider: str, **settings: object) -> dict[str, object]
     }
 
 
+def _write_public_fixture_model(henv: HermeticEnv, provider: str) -> None:
+    provider_id = json.dumps(provider)
+    henv.write_global_config(
+        _CONFIG_V1
+        + f"""
+[defaults]
+model = "fixture-model"
+
+[providers.{provider_id}]
+protocol = "openai-compatible"
+auth_kind = "none"
+base_url = "https://fixture.example.invalid/v1"
+visibility = "public"
+
+[models.fixture-model]
+provider = {provider_id}
+remote_id = "fixture-model"
+visibility = "public"
+"""
+    )
+
+
+@pytest.mark.parametrize(
+    ("provider", "registry"),
+    [
+        pytest.param("fixture", "absent", id="absent"),
+        pytest.param("fixture", "registered", id="registered"),
+        pytest.param("openai", "builtin", id="builtin"),
+        pytest.param("fixture", "extension", id="active-extension"),
+        pytest.param("fixture", "unverified", id="unverified-pin"),
+    ],
+)
+def test_pi_diagnostics_check_declared_provider_against_pinned_registry(
+    hermetic_env: HermeticEnv, repo: Path, provider: str, registry: str
+) -> None:
+    henv = hermetic_env
+    _write_public_fixture_model(henv, provider)
+    providers = {"beta": _pi_fixture_provider("beta", apiKey="synthetic-beta-key")}
+    if registry == "registered":
+        providers[provider] = _pi_fixture_provider(provider, apiKey="synthetic-fixture-key")
+    _write_private_text(henv.pi_agent_dir / "models.json", json.dumps({"providers": providers}))
+    if registry == "extension":
+        _write_private_text(
+            henv.pi_agent_dir / "extensions" / "fixture.ts", "export default function () {}\n"
+        )
+    if registry == "unverified":
+        make_fake_host_binary(henv.root / "bin", "pi", version_text="pi 0.85.1")
+    else:
+        _install_pi_package(henv)
+
+    for command in ("check", "doctor"):
+        report = _report(_diagnose(henv, repo, command, "--host", "pi"))
+        assert report["declared"]["provider"] == provider
+        assert report["declared"]["visibility"] == "public"
+        assert report["readiness"]["host_binary"] == (
+            {"status": "unverified", "version": None}
+            if registry == "unverified"
+            else {"status": "available", "version": "0.85.1"}
+        )
+        assert report["blockers"] == (["missing_native_provider"] if registry == "absent" else [])
+
+
+_CREDENTIAL_SHAPED_PROVIDER = "-".join(("sk", "fixture", "provider123456"))
+
+
+@pytest.mark.parametrize(
+    ("provider", "registry", "expected_blockers"),
+    [
+        pytest.param("fixture", "absent", ["missing_provider_binding"], id="absent"),
+        pytest.param(
+            _CREDENTIAL_SHAPED_PROVIDER, "absent", ["missing_provider_binding"], id="redacted"
+        ),
+        pytest.param("fixture", "registered", [], id="registered"),
+        pytest.param("fixture", "unpackaged", ["native_config_unverified"], id="unpackaged"),
+        *(
+            pytest.param(provider, "builtin", [], id=provider)
+            for provider in (
+                "openai",
+                "ollama",
+                "lmstudio",
+                "amazon-bedrock",
+                "amazon-bedrock-runtime",
+                "gcp",
+            )
+        ),
+    ],
+)
+def test_codex_diagnostics_check_declared_provider_against_pinned_registry(
+    hermetic_env: HermeticEnv,
+    repo: Path,
+    provider: str,
+    registry: str,
+    expected_blockers: list[str],
+) -> None:
+    henv = hermetic_env
+    _write_public_fixture_model(henv, provider)
+    effective_home = henv.root / "effective-codex-home"
+    henv.env["CODEX_HOME"] = str(effective_home)
+    provider_table = f'[model_providers.{json.dumps(provider)}]\nname = "Fixture provider"\n'
+    if registry == "registered":
+        native_config = provider_table
+    else:
+        native_config = '[model_providers.unrelated]\nname = "Unrelated provider"\n'
+    _write_private_text(effective_home / "config.toml", native_config)
+    if registry == "absent":
+        # A matching entry in the default home cannot satisfy the effective CODEX_HOME.
+        _write_private_text(henv.codex_home / "config.toml", provider_table)
+
+    binary = make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+    if registry != "unpackaged":
+        _write_private_text(
+            binary.with_name("package.json"),
+            json.dumps(
+                {"name": "@openai/codex", "bin": {"codex": "./codex"}, "version": "0.172.0"}
+            ),
+        )
+
+    redacted = provider == _CREDENTIAL_SHAPED_PROVIDER
+    for command in ("check", "doctor"):
+        args = (command, "--host", "codex")
+        result = _diagnose(henv, repo, *args)
+        report = _report(result)
+        assert report["declared"]["provider"] == ("<redacted>" if redacted else provider)
+        assert report["declared"]["visibility"] == "public"
+        assert report["readiness"]["host_binary"] == (
+            {"status": "unverified", "version": None}
+            if registry == "unpackaged"
+            else {"status": "available", "version": "0.172.0"}
+        )
+        assert report["blockers"] == expected_blockers
+        if redacted:
+            _assert_no_echo(result, provider)
+            plain = run_sheba_subprocess(list(args), henv.env, cwd=repo)
+            _assert_exit(plain, 0)
+            _assert_no_echo(plain, provider)
+            assert "Blocker missing_provider_binding" in plain.stdout.splitlines()
+
+
 _PI_ALPHA_HOST_CONFIG = (
     _CONFIG_V1
     + """
@@ -4613,6 +4775,76 @@ visibility = "public"
 base_url = "https://alpha.example.invalid/v1"
 """
 )
+
+
+@pytest.mark.parametrize(
+    ("settings", "case"),
+    [
+        pytest.param({"defaultProvider": "alpha"}, "incomplete", id="provider-only"),
+        pytest.param({"defaultModel": "alpha-model"}, "incomplete", id="model-only"),
+        pytest.param(_PI_ALPHA_DEFAULT | {"defaultModel": ""}, "incomplete", id="empty-model"),
+        pytest.param(
+            _PI_ALPHA_DEFAULT | {"defaultProvider": ""}, "incomplete", id="empty-provider"
+        ),
+        pytest.param(_PI_ALPHA_DEFAULT, "complete", id="complete-pair"),
+        pytest.param({"defaultProvider": "alpha"}, "extension", id="active-extension"),
+        pytest.param({"defaultModel": "alpha-model"}, "unverified", id="unverified-pin"),
+    ],
+)
+def test_pi_diagnostics_skip_incomplete_saved_pair_with_opaque_auth(
+    hermetic_env: HermeticEnv, repo: Path, settings: dict[str, str], case: str
+) -> None:
+    henv = hermetic_env
+    extension = henv.pi_agent_dir / "extensions" / "fixture.ts"
+    _write_private_text(extension, "export default function () {}\n")
+    henv.write_host_toml(
+        _PI_ALPHA_HOST_CONFIG
+        + f"""
+[models.alpha-fixture]
+provider = "alpha"
+remote_id = "alpha-model"
+visibility = "public"
+
+[plugins.fixture-extension]
+host = "pi"
+native_ref = {json.dumps(str(extension))}
+visibility = "public"
+enabled_by_default = true
+"""
+    )
+    if case != "extension":
+        _write_project(repo, '[hosts.pi]\nplugins_disable = ["fixture-extension"]\n')
+    # Only beta can be selected as a native fallback in the incomplete-pair cases.
+    providers = {"beta": _pi_fixture_provider("beta", apiKey="$BETA_KEY")}
+    if case == "complete":
+        providers["alpha"] = _pi_fixture_provider("alpha", apiKey="synthetic-alpha-key")
+    _write_private_text(henv.pi_agent_dir / "models.json", json.dumps({"providers": providers}))
+    _write_private_text(henv.pi_agent_dir / "settings.json", json.dumps(settings))
+    auth = henv.pi_agent_dir / "auth.json"
+    _write_private_text(auth, '{"unrelated":{"type":"api_key","key":"synthetic-stored-key"}}')
+    henv.env["BETA_KEY"] = "synthetic-beta-key"
+    if case == "unverified":
+        make_fake_host_binary(henv.root / "bin", "pi", version_text="pi 0.85.1")
+    else:
+        _install_pi_package(henv)
+
+    expected_env = {"BETA_KEY": True}
+    if case != "incomplete":
+        expected_env["ALPHA_BINDING"] = False
+    for command in ("check", "doctor"):
+        report = _report(_diagnose(henv, repo, command, "--host", "pi", unreadable=auth))
+        assert report["declared"]["model"] is None
+        assert report["readiness"]["host_binary"] == (
+            {"status": "unverified", "version": None}
+            if case == "unverified"
+            else {"status": "available", "version": "0.85.1"}
+        )
+        assert {
+            item["name"]: item["present"] for item in report["readiness"]["env_vars"]
+        } == expected_env
+        assert report["blockers"] == (
+            [] if case == "incomplete" else ["missing_env_var:ALPHA_BINDING"]
+        )
 
 
 _PI_REMOVED_ALPHA_DEFAULT = _PI_ALPHA_DEFAULT | {"defaultModel": "removed-model"}
@@ -7888,6 +8120,18 @@ def test_zero_config_ready_shim_prompts_for_runtime_evidence(
 _SELECTOR_TOKEN = "a1b2c3d4" * 5
 
 
+def _register_pi_public_default(henv: HermeticEnv, *model_ids: str) -> None:
+    provider = _pi_fixture_provider(
+        "public_default",
+        baseUrl="https://public.example.invalid/v1",
+        apiKey="synthetic-public-key",
+        models=[{"id": model_id} for model_id in model_ids],
+    )
+    _write_private_text(
+        henv.pi_agent_dir / "models.json", json.dumps({"providers": {"public_default": provider}})
+    )
+
+
 @pytest.fixture
 def named_pi_shim(hermetic_env: HermeticEnv, repo: Path, public_catalog: None) -> None:
     henv = hermetic_env
@@ -7911,6 +8155,7 @@ default_model = "public-fast"
 """,
     )
     _install_pi_package(henv)
+    _register_pi_public_default(henv, "public-fast", "beta-model", "fixture-model")
     _assert_exit(run_sheba_subprocess(["export-bin"], henv.env, cwd=repo), 0)
 
 
@@ -7966,6 +8211,7 @@ def test_diagnostics_recheck_command_preserves_option_like_entry(
 ) -> None:
     henv = hermetic_env
     _install_pi_package(henv)
+    _register_pi_public_default(henv, "public-fast")
     _assert_exit(run_sheba_subprocess(["export-bin"], henv.env, cwd=repo), 0)
     args = ("--host", "pi", "--entry=--daily")
     report = _report(_diagnose(henv, repo, command, *args))

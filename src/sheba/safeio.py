@@ -12,7 +12,7 @@ import stat
 import sys
 import tomllib
 from collections.abc import Callable, Iterator
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
@@ -852,10 +852,13 @@ def _staged_file(
     if before_create is not None:
         before_create()
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW_FLAGS
-    fd = os.open(name, flags, mode, dir_fd=dir_fd)
+    fd: int | None = None
+    created = False
     initial_info = None
     try:
         try:
+            fd = os.open(name, flags, mode, dir_fd=dir_fd)
+            created = True
             initial_info = os.fstat(fd)
             _check_regular_file(initial_info)
             os.fchmod(fd, mode)
@@ -864,25 +867,30 @@ def _staged_file(
             info = os.fstat(fd)
             _check_regular_file(info)
         finally:
-            os.close(fd)
+            if fd is not None:
+                if initial_info is None:
+                    with suppress(OSError):
+                        initial_info = os.fstat(fd)
+                os.close(fd)
         yield info
     except BaseException:
-        for attempt in range(2):
-            try:
-                if initial_info is None:
-                    os.unlink(name, dir_fd=dir_fd)
-                else:
-                    expected = _identity(initial_info)
-                    if linked_target is not None and _matches_staged_links_at(
-                        dir_fd, linked_target, name, expected
-                    ):
+        if created or fd is not None:
+            for attempt in range(2):
+                try:
+                    if initial_info is None:
                         os.unlink(name, dir_fd=dir_fd)
                     else:
-                        _unlink_regular_at(dir_fd, name, expected)
-                break
-            except (OSError, PathError):
-                if attempt == 0:
-                    continue
+                        expected = _identity(initial_info)
+                        if linked_target is not None and _matches_staged_links_at(
+                            dir_fd, linked_target, name, expected
+                        ):
+                            os.unlink(name, dir_fd=dir_fd)
+                        else:
+                            _unlink_regular_at(dir_fd, name, expected)
+                    break
+                except (OSError, PathError):
+                    if attempt == 0:
+                        continue
         raise
 
 
@@ -1032,7 +1040,9 @@ def _publish_staged_at(
                 _check_filename(backup_name)
                 original = _stat_file_at(dir_fd, target_name)
                 if original is not None:
-                    original_identity = _identity(original)
+                    backed_up_identity = _identity(original)
+                    if on_backup_created is not None:
+                        on_backup_created(backed_up_identity)
                     os.link(
                         target_name,
                         backup_name,
@@ -1040,9 +1050,6 @@ def _publish_staged_at(
                         dst_dir_fd=dir_fd,
                         follow_symlinks=False,
                     )
-                    backed_up_identity = original_identity
-                    if on_backup_created is not None:
-                        on_backup_created(backed_up_identity)
             os.replace(temp_name, target_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         except BaseException:
             if backed_up_identity is not None and backup_name is not None:
@@ -1164,6 +1171,7 @@ def atomic_write_bytes(
     temp_name: str | None = None,
     create_parents: bool = False,
     before_replace: Callable[[], None] | None = None,
+    on_staged: Callable[[os.stat_result], None] | None = None,
     on_committed: Callable[[os.stat_result], None] | None = None,
 ) -> os.stat_result:
     """Replace a file with synchronized content staged in the same directory."""
@@ -1182,6 +1190,8 @@ def atomic_write_bytes(
         dir_fd, name = parent
         _stat_file_at(dir_fd, name)
         with _staged_file(dir_fd, temp_name, data, mode) as info:
+            if on_staged is not None:
+                on_staged(info)
             _publish_staged_at(
                 dir_fd,
                 temp_name,

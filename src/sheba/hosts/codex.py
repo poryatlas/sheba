@@ -9,7 +9,7 @@ import re
 import stat
 import sys
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import partial
 from ipaddress import IPv6Address, ip_address
 from itertools import chain
@@ -608,8 +608,6 @@ _CLI_FEATURE_NAMES = {
     "request_permissions",
     "telepathy",
     "web_search",
-    # Additional config key accepted by is_known_feature_key.
-    "tool_registry",
 }
 
 
@@ -1337,6 +1335,15 @@ _BUILTIN_PROVIDER_OVERRIDE_DEFAULTS = {
     "supports_websockets": False,
     "supports_standalone_web_search": False,
 }
+
+
+def _native_registry_lacks(config: dict[str, object], provider_id: str) -> bool:
+    providers = config.get("model_providers", {})
+    return (
+        provider_id not in _BUILTIN_CODEX_PROVIDERS
+        and isinstance(providers, dict)
+        and provider_id not in providers
+    )
 
 
 def _valid_model_providers_policy(
@@ -4141,6 +4148,41 @@ def _native_endpoint(config: dict[str, object], provider_id: str, field: str) ->
     return route.get(field) if isinstance(route, dict) else None
 
 
+def _cli_provider_registration(
+    provider: ProviderRoute, overrides: Mapping[str, str]
+) -> dict[str, object] | None:
+    """Accept a new provider entry bound to the declared endpoint and environment."""
+    entry: dict[str, object] = {}
+    prefix = f"model_providers.{provider.id}"
+    supports_dotted_key = "." not in provider.id
+    for key, raw in overrides.items():
+        value = _config_value(raw)
+        if supports_dotted_key and key.startswith(f"{prefix}."):
+            entry[key.removeprefix(f"{prefix}.")] = value
+            continue
+        if key == "model_providers" and isinstance(value, dict) and value.keys() == {provider.id}:
+            value = value[provider.id]
+        elif not supports_dotted_key or key != prefix:
+            return None
+        if not isinstance(value, dict):
+            return None
+        # A table assignment replaces the preceding dotted entries in the CLI layer.
+        entry = value.copy()
+
+    if (
+        entry.keys() - {"name", "base_url", "wire_api", "env_key", "requires_openai_auth"}
+        or provider.base_url is None
+        or entry.get("base_url", provider.base_url) != provider.base_url
+        or ("env_key" in entry and entry["env_key"] != provider.env_var)
+        or entry.get("requires_openai_auth", False) is not False
+    ):
+        return None
+    entry["base_url"] = provider.base_url
+    if not _valid_model_providers_policy({provider.id: entry}, is_requirements=False):
+        return None
+    return entry
+
+
 def _check_endpoint_overrides(
     overrides: dict[str, str],
     native_views: Sequence[tuple[dict[str, object], tuple[dict[str, object], ...]]],
@@ -4725,7 +4767,9 @@ def _toml_str(value: str) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
-def _endpoint_config_overrides(endpoints: dict[str, str]) -> list[str]:
+def _endpoint_config_overrides(
+    endpoints: dict[str, str], registration: tuple[str, dict[str, object]] | None
+) -> list[str]:
     overrides = []
     custom = {
         provider_id: url
@@ -4734,13 +4778,22 @@ def _endpoint_config_overrides(endpoints: dict[str, str]) -> list[str]:
     }
     if _DEFAULT_NATIVE_PROVIDER in endpoints:
         overrides.append(f"openai_base_url={_toml_str(endpoints[_DEFAULT_NATIVE_PROVIDER])}")
-    if any("." in provider_id for provider_id in custom):
-        # Codex splits dotted override keys literally, including within provider IDs.
-        entries = ", ".join(
-            f"{_toml_str(provider_id)}={{base_url={_toml_str(url)}}}"
-            for provider_id, url in custom.items()
-        )
-        overrides.append("model_providers={" + entries + "}")
+    if registration is not None or any("." in provider_id for provider_id in custom):
+        # One table preserves dotted IDs and every projected endpoint in the CLI layer.
+        definitions: dict[str, dict[str, object]] = {
+            provider_id: {"base_url": url} for provider_id, url in custom.items()
+        }
+        if registration is not None:
+            provider_id, entry = registration
+            definitions[provider_id] = entry
+        entries = []
+        for provider_id, definition in definitions.items():
+            fields = ", ".join(
+                f"{key}={json.dumps(value, ensure_ascii=False)}"
+                for key, value in definition.items()
+            )
+            entries.append(f"{_toml_str(provider_id)}={{{fields}}}")
+        overrides.append("model_providers={" + ", ".join(entries) + "}")
     else:
         overrides.extend(
             f"model_providers.{provider_id}.base_url={_toml_str(url)}"
@@ -4994,11 +5047,8 @@ def _active_native_defaults(
         )
         or not provider_id
         or (
-            provider_id not in _BUILTIN_CODEX_PROVIDERS
-            and not (isinstance(providers, dict) and isinstance(providers.get(provider_id), dict))
-        )
-        or (
             readiness_env is not None
+            and not _native_registry_lacks(active[0], provider_id)
             and not _valid_native_startup_files(startup_layers, readiness_env, denied_roots)
         )
     )
@@ -5166,6 +5216,11 @@ def _native_auth_pointers(
                             if key in declared_mcp_env_vars or key.lower() in _AUTH_KEYS
                         )
     return pointers
+
+
+@dataclass(frozen=True)
+class _ParsedCodexArgs(ParsedHostArgs):
+    displays_metadata: bool = False
 
 
 class CodexAdapter(HostAdapter):
@@ -5348,14 +5403,30 @@ class CodexAdapter(HostAdapter):
         legacy_profiles = user_config.get("profiles")
         if isinstance(legacy_profiles, dict) and native_profile in legacy_profiles:
             config_unverified = True
-        blockers = {"native_config_unverified"} if config_unverified else set()
-        env_bindings: dict[str, bool] = {}
         pinned_config = views[-1][0][0]
+        native_provider_id = _effective_native_provider_id(pinned_config)
+        blockers = set()
+        if _native_registry_lacks(pinned_config, native_provider_id):
+            # Package metadata establishes the registry rules without running Codex.
+            if (
+                not config_unverified
+                and loaded_config is not None
+                and native_provider_id in loaded_config.providers
+                and _observe_binary(
+                    cwd, env, loaded_config.machine_config, authorized_instance=resolution.instance
+                )[1]
+                == self.capability().pinned_version
+            ):
+                blockers.add("missing_provider_binding")
+            else:
+                config_unverified = True
+        if config_unverified:
+            blockers.add("native_config_unverified")
+
+        env_bindings: dict[str, bool] = {}
         definitions = pinned_config.get("model_providers")
         native_route = (
-            definitions.get(_effective_native_provider_id(pinned_config))
-            if isinstance(definitions, dict)
-            else None
+            definitions.get(native_provider_id) if isinstance(definitions, dict) else None
         )
         if not config_unverified and isinstance(native_route, dict):
             if "env_key" in native_route:
@@ -5746,6 +5817,9 @@ class CodexAdapter(HostAdapter):
                     else:
                         selections["model_provider"] = selection
                     continue
+                if root == "model_providers":
+                    # Keep the final assignment in order relative to parent-table overrides.
+                    overrides.pop(key, None)
                 overrides[key] = config_value
                 if root in _ENDPOINT_OVERRIDE_ROOTS or root == "plugins":
                     # These overrides are checked according to the subcommand and provider.
@@ -5802,7 +5876,7 @@ class CodexAdapter(HostAdapter):
                 "caller config override cannot modify managed Codex plugins",
                 code="unmanaged_plugin_override",
             )
-        return ParsedHostArgs(
+        return _ParsedCodexArgs(
             subcommand=subcommand,
             subcommand_kind=kind,
             is_standalone_probe=is_probe,
@@ -5817,6 +5891,7 @@ class CodexAdapter(HostAdapter):
             has_worktree="--worktree" in seen_options,
             has_no_daemon="--no-daemon" in seen_options,
             has_oss_or_local_provider=bool(seen_options & {"--oss", "--local-provider"}),
+            displays_metadata=displays_metadata,
         )
 
     def build_launch_projection(
@@ -5862,12 +5937,18 @@ class CodexAdapter(HostAdapter):
             )
 
         explicit_providers = (provider,) if provider is not None else ()
+        provider_overrides = {
+            key: value
+            for key, value in parsed_args.cli_config_overrides.items()
+            if _config_root(key) == "model_providers"
+        }
         native_defaults = []
         endpoint_views = []
+        registry_config = None
         extra_scrub_vars: frozenset[str] = frozenset()
         if reused:
             if any(
-                _config_root(key) not in _REUSED_CONFIG_ROOTS
+                key not in provider_overrides and _config_root(key) not in _REUSED_CONFIG_ROOTS
                 for key in parsed_args.cli_config_overrides
             ):
                 raise ConflictOrDeniedError(
@@ -5937,10 +6018,11 @@ class CodexAdapter(HostAdapter):
                     loaded_config is not None and (bool(system_config) or any(managed_layers))
                 )
                 verify_defaults = check_defaults or endpoint_locked or has_endpoint_override
-                if (verify_defaults or denied_roots) and any(
+                changes_discovery = any(
                     _config_root(key) in {"profile", "profiles", "projects", "project_root_markers"}
                     for key in parsed_args.cli_config_overrides
-                ):
+                )
+                if (verify_defaults or denied_roots) and changes_discovery:
                     raise ConflictOrDeniedError(
                         "caller Codex config override changes native default discovery",
                         code="native_default_denied",
@@ -5971,6 +6053,8 @@ class CodexAdapter(HostAdapter):
                         denied_roots=denied_roots,
                         read_configs=False,
                     )
+                if not verify_defaults and not changes_discovery and "profile" not in config:
+                    registry_config = config | _native_default_overrides(resolution)
             except (PathError, ValueError, RecursionError, OSError):
                 if endpoint_locked and not check_defaults:
                     raise InvalidInputError(
@@ -5981,6 +6065,49 @@ class CodexAdapter(HostAdapter):
                     "native Codex defaults could not be verified",
                     code="native_default_denied",
                 ) from None
+        if native_defaults:
+            # The last view represents the policy layers loaded by the pinned host.
+            registry_config, _, layers = native_defaults[-1]
+            if reused:
+                registry_config = _merge_managed_policy(
+                    registry_config | _native_default_overrides(resolution), layers
+                )
+
+        missing_provider = None
+        registration = None
+        if (
+            registry_config is not None
+            and loaded_config is not None
+            and not (isinstance(parsed_args, _ParsedCodexArgs) and parsed_args.displays_metadata)
+        ):
+            native_provider_id = _effective_native_provider_id(registry_config)
+            route = loaded_config.providers.get(native_provider_id)
+            if (
+                route is not None
+                and _native_registry_lacks(registry_config, route.id)
+                and read_codex_package_version(real_binary, denied_roots=denied_roots)
+                == self.capability().pinned_version
+            ):
+                missing_provider = route
+                views = native_defaults if reused else endpoint_views
+                if provider_overrides and all(
+                    _native_registry_lacks(view[0], route.id) for view in views
+                ):
+                    registration = _cli_provider_registration(route, provider_overrides)
+                    if registration is not None and reused:
+                        _check_public_config(
+                            {"model_providers": {route.id: registration}},
+                            loaded_config,
+                            resolution,
+                            set(),
+                            effective_provider=route.id,
+                        )
+        if reused and provider_overrides and registration is None:
+            raise ConflictOrDeniedError(
+                "caller Codex config override is not permitted on reused app-server",
+                code="reused_daemon_disallowed_config",
+            )
+
         effective_routes = dict.fromkeys(explicit_providers)
         for _, routes, _ in native_defaults:
             effective_routes.update(dict.fromkeys(routes))
@@ -6000,9 +6127,18 @@ class CodexAdapter(HostAdapter):
                         locked_endpoints[route.id] = endpoint
         if has_endpoint_override:
             _check_endpoint_overrides(
-                parsed_args.cli_config_overrides,
+                {
+                    key: value
+                    for key, value in parsed_args.cli_config_overrides.items()
+                    if registration is None or key not in provider_overrides
+                },
                 endpoint_views,
                 locked_endpoints=locked_endpoints,
+            )
+        if missing_provider is not None and registration is None:
+            raise MissingBindingError(
+                "selected Sheba provider is missing from the native Codex registry",
+                code="missing_provider_binding",
             )
         provider_id = provider.id if provider is not None else None
         model_id = (resolution.remote_model_id or model.id) if model is not None else None
@@ -6015,7 +6151,12 @@ class CodexAdapter(HostAdapter):
             argv.append("--no-daemon")
         if provider_id is not None:
             argv.extend(("-c", f"model_provider={_toml_str(provider_id)}"))
-        for override in _endpoint_config_overrides(locked_endpoints):
+        provider_registration = (
+            (missing_provider.id, registration)
+            if missing_provider is not None and registration is not None
+            else None
+        )
+        for override in _endpoint_config_overrides(locked_endpoints, provider_registration):
             argv.extend(("-c", override))
         if model_id is not None:
             argv.extend(("-c", f"model={_toml_str(model_id)}"))

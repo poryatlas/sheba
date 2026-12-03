@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+import signal
 import stat
 import sys
 import time
@@ -1547,7 +1548,7 @@ def _arg_groups(args: Sequence[str]) -> Iterator[_ArgGroup]:
         option = _LAUNCH_VALUE_OPTIONS.get(flag, flag)
         value = inline if equals else None
         prefixes = ("-", "@") if flag == "--list-models" else ("-",)
-        if equals and flag in _CONDITIONAL_VALUE_OPTIONS and inline.startswith(prefixes):
+        if equals and flag == "--list-models" and inline.startswith(prefixes):
             # Pi would interpret this token as an option after splitting the equals form.
             yield arg, None, (arg,)
             continue
@@ -1564,6 +1565,12 @@ def _arg_groups(args: Sequence[str]) -> Iterator[_ArgGroup]:
                 index += 1
         if flag in _LAUNCH_VALUE_OPTIONS and not value:
             raise InvalidInputError(f"{option} requires a value")
+        if option == "--use-theme" and (not value or value.startswith("-")):
+            raise InvalidInputError("--use-theme requires a theme name", code="invalid_arguments")
+        if option == "--tui-mode" and value not in ("regular", "fullscreen"):
+            raise InvalidInputError(
+                "--tui-mode requires regular or fullscreen", code="invalid_arguments"
+            )
         yield option, value, tuple(args[start:index])
 
 
@@ -2925,6 +2932,7 @@ def _native_model_selections(
     groups: tuple[_ArgGroup, ...],
     inherit_defaults: bool,
     possible_external_auth: frozenset[str],
+    static_registry_verified: bool,
     builtin_auth_verified: bool,
     can_restore_session: bool = False,
     has_active_extensions: bool = False,
@@ -2997,17 +3005,12 @@ def _native_model_selections(
             known_radius_providers = (
                 _radius_catalog_providers(layer.routes) - unknown_radius_providers
             )
-            # Pinned Pi requires both selectors and looks up their exact values.
+            # Pinned Pi skips a partial pair before doing any lookup or auth checks.
             # Uncached Radius catalogs may supply models outside the offline catalog.
-            saved_default_unselectable = builtin_auth_verified and (
-                saved_provider is None
-                or saved_model is None
-                or (
-                    saved_provider not in unknown_radius_providers
-                    and not any(
-                        model.id == saved_model for model in catalog.get(saved_provider, ())
-                    )
-                )
+            saved_default_unselectable = (static_registry_verified and None in saved) or (
+                builtin_auth_verified
+                and saved_provider not in unknown_radius_providers
+                and not any(model.id == saved_model for model in catalog.get(saved_provider, ()))
             )
             if (
                 not saved_default_unselectable
@@ -3116,6 +3119,23 @@ def _check_pi_provider_host(route: ProviderRoute) -> None:
     if route.hosts and HostId.PI not in route.hosts:
         raise MissingBindingError(
             "provider does not support target host", code="host_provider_mismatch"
+        )
+
+
+def _check_pi_native_provider(
+    route: ProviderRoute | None, model_id: str | None, agent_catalog: _NativeModelCatalog
+) -> None:
+    if route is None or model_id is None:
+        return
+    # Pi resolves CLI providers case-insensitively from the agent registry.
+    # The bundled llama.cpp extension can supply a provider outside models.json.
+    provider_id = route.id.lower()
+    if provider_id != "llama.cpp" and not any(
+        candidate.lower() == provider_id for candidate in agent_catalog.models
+    ):
+        raise MissingBindingError(
+            "selected provider is absent from the native Pi registry",
+            code="missing_native_provider",
         )
 
 
@@ -4398,13 +4418,22 @@ class PiAdapter(HostAdapter):
             )
             if catalogs is not None:
                 catalogs = _include_legacy_pi_api_keys(catalogs, agent_settings)
-                builtin_auth_verified = (
+                static_registry_verified = (
                     (loaded_config is not None or bool(catalogs[0].routes))
-                    and model_id is None
                     and not has_active_extensions
-                    and not catalogs[0].auth_store_may_override
                     and _observe_binary(cwd, env, machine, authorized_instance=instance)[1]
                     == _PINNED_VERSION
+                )
+                if static_registry_verified:
+                    try:
+                        _check_pi_native_provider(resolution.provider, model_id, catalogs[0])
+                    except MissingBindingError as exc:
+                        blockers[exc.code] = None
+                # Opaque credentials can change auth even when the registry is static.
+                builtin_auth_verified = (
+                    static_registry_verified
+                    and model_id is None
+                    and not catalogs[0].auth_store_may_override
                 )
                 possible_external_auth = _possible_external_pi_auth(startup_env, cwd, home)
                 defaults, selections = _native_model_selections(
@@ -4415,6 +4444,7 @@ class PiAdapter(HostAdapter):
                     groups=groups,
                     inherit_defaults=model_id is None,
                     possible_external_auth=possible_external_auth,
+                    static_registry_verified=static_registry_verified,
                     builtin_auth_verified=builtin_auth_verified,
                     has_active_extensions=has_active_extensions,
                 )
@@ -4656,16 +4686,10 @@ class PiAdapter(HostAdapter):
             if route is not None and route.allowed_origins:
                 raise _pi_endpoint_lock_violation() from None
             raise
-        builtin_auth_verified = False
-        if (
-            loaded_config is not None
-            and model_id is None
-            and not has_active_extensions
-            and not catalogs[0].auth_store_may_override
-        ):
-            # Only the pinned provider implementations establish absence of built-in auth.
+        static_registry_verified = False
+        if loaded_config is not None and not has_active_extensions:
             with suppress(ShebaError, OSError):
-                builtin_auth_verified = (
+                static_registry_verified = (
                     read_pi_package_version(
                         real_binary,
                         denied_roots=_machine_denied_instance_roots(
@@ -4674,6 +4698,13 @@ class PiAdapter(HostAdapter):
                     )
                     == _PINNED_VERSION
                 )
+        if static_registry_verified:
+            _check_pi_native_provider(route, model_id, catalogs[0])
+        builtin_auth_verified = (
+            static_registry_verified
+            and model_id is None
+            and not catalogs[0].auth_store_may_override
+        )
         defaults, selections = _native_model_selections(
             loaded_config,
             candidates,
@@ -4682,6 +4713,7 @@ class PiAdapter(HostAdapter):
             groups=groups,
             inherit_defaults=model_id is None,
             possible_external_auth=_possible_external_pi_auth(startup_env, cwd, home),
+            static_registry_verified=static_registry_verified,
             builtin_auth_verified=builtin_auth_verified,
             can_restore_session=parsed_args.can_restore_session_model,
             has_active_extensions=has_active_extensions,
@@ -5024,22 +5056,25 @@ class PiAdapter(HostAdapter):
 
             lock_lost = False
 
-            def lease_is_current(expected: os.stat_result) -> bool:
+            def lease_is_current(mtime_ns: int) -> bool:
                 return (
                     not lock_lost
                     and time.monotonic_ns() - lease_start_ns < _LEASE_BUDGET_NS
-                    and time.time_ns() - expected.st_mtime_ns < _LEASE_BUDGET_NS
+                    and time.time_ns() - mtime_ns < _LEASE_BUDGET_NS
                 )
 
-            def release_lock(expected: os.stat_result) -> None:
+            def release_lock(expected: os.stat_result, mtime_ns: int) -> None:
                 if not stat.S_ISDIR(expected.st_mode) or expected.st_uid != os.geteuid():
                     return
                 for attempt in range(2):
                     try:
+                        if not lease_is_current(mtime_ns):
+                            return
+                        current = stat_lock()
                         if (
-                            lease_is_current(expected)
-                            and _same_lock(expected, stat_lock())
-                            and lease_is_current(expected)
+                            os.path.samestat(expected, current)
+                            and current.st_mtime_ns == mtime_ns
+                            and lease_is_current(mtime_ns)
                         ):
                             os.rmdir(_SETTINGS_LOCK, dir_fd=parent_fd)
                         return
@@ -5049,29 +5084,36 @@ class PiAdapter(HostAdapter):
                         if exc.errno != errno.EIO or attempt:
                             raise
 
-            created = None
+            cleanup_lock: tuple[os.stat_result, int] | None = None
             acquired = False
             try:
                 parent = os.fstat(parent_fd)
                 lease_start_ns = time.monotonic_ns()
+                # Defer SIGINT until mkdir's result and the new inode are recorded.
+                mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
                 try:
-                    os.mkdir(_SETTINGS_LOCK, 0o700, dir_fd=parent_fd)
-                except FileExistsError:
-                    if not reclaim_stale:
-                        raise ConflictOrDeniedError(
-                            "Pi native settings.json.lock is already held",
-                            code="write_window_unavailable",
-                        ) from None
-                else:
                     try:
-                        created = stat_lock()
-                    except OSError as exc:
-                        if exc.errno == errno.EIO and (
-                            time.monotonic_ns() - lease_start_ns < _LEASE_BUDGET_NS
-                        ):
-                            # Retry the stat for cleanup within the new lock's lease budget.
+                        os.mkdir(_SETTINGS_LOCK, 0o700, dir_fd=parent_fd)
+                    except FileExistsError:
+                        if not reclaim_stale:
+                            raise ConflictOrDeniedError(
+                                "Pi native settings.json.lock is already held",
+                                code="write_window_unavailable",
+                            ) from None
+                    else:
+                        try:
                             created = stat_lock()
-                        raise
+                        except OSError as exc:
+                            if exc.errno == errno.EIO and (
+                                time.monotonic_ns() - lease_start_ns < _LEASE_BUDGET_NS
+                            ):
+                                # Retry identity capture for cleanup within the lease budget.
+                                created = stat_lock()
+                                cleanup_lock = (created, created.st_mtime_ns)
+                            raise
+                        cleanup_lock = (created, created.st_mtime_ns)
+                finally:
+                    signal.pthread_sigmask(signal.SIG_SETMASK, mask)
 
                 lock_fd = os.open(
                     _SETTINGS_LOCK, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd
@@ -5081,13 +5123,16 @@ class PiAdapter(HostAdapter):
                 lock = os.fstat(lock_fd)
                 if not stat.S_ISDIR(lock.st_mode) or lock.st_uid != os.geteuid():
                     raise _write_window_unavailable()
-                if created is None:
+                reclaiming = cleanup_lock is None
+                if cleanup_lock is None:
                     if not _is_stale_owned_lock(lock) or os.listdir(lock_fd):
                         raise _write_window_unavailable()
-                    # Refresh only this inode while holding the flock, even if the name changes.
-                    now_ns = time.time_ns()
-                    os.utime(lock_fd, ns=(now_ns, now_ns))
+                    # Record the renewed lease before utime or the following stat can fail.
+                    # Whole seconds make the expected timestamp valid on coarser filesystems.
+                    renewed_mtime_ns = time.time_ns() // 1_000_000_000 * 1_000_000_000
                     lease_start_ns = time.monotonic_ns()
+                    cleanup_lock = (lock, renewed_mtime_ns)
+                    os.utime(lock_fd, ns=(renewed_mtime_ns, renewed_mtime_ns))
                     adopted = os.fstat(lock_fd)
                     if (
                         adopted.st_mtime_ns == lock.st_mtime_ns
@@ -5095,38 +5140,39 @@ class PiAdapter(HostAdapter):
                     ):
                         raise _write_window_unavailable()
                     lock = adopted
-                elif not _same_lock(created, lock):
+                    cleanup_lock = (lock, lock.st_mtime_ns)
+                elif not _same_lock(cleanup_lock[0], lock):
                     lock_lost = True
                     raise _write_window_unavailable()
                 if not _same_lock(lock, stat_lock()):
                     lock_lost = True
                     raise _write_window_unavailable()
-                if created is None:
+                if reclaiming:
                     # A native stale reclaimer may already have inspected the old mtime.
                     time.sleep(0.05)
                     if not _same_lock(lock, stat_lock()):
                         lock_lost = True
                         raise _write_window_unavailable()
-                if not lease_is_current(lock):
+                if not lease_is_current(lock.st_mtime_ns):
                     lock_lost = True
                     raise _write_window_unavailable()
                 acquired = True
             except OSError:
                 raise _write_window_unavailable() from None
             finally:
-                if not acquired and created is not None:
+                if not acquired and cleanup_lock is not None:
                     with suppress(OSError):
-                        release_lock(created)
+                        release_lock(*cleanup_lock)
 
             def check_active() -> None:
                 nonlocal lock_lost
                 try:
-                    if not lease_is_current(lock):
+                    if not lease_is_current(lock.st_mtime_ns):
                         raise _write_window_unavailable()
                     with _directory_fd(cwd, (_PROJECT_DIR,)) as live_fd:
                         if not os.path.samestat(parent, os.fstat(live_fd)):
                             raise _write_window_unavailable()
-                    if not _same_lock(lock, stat_lock()) or not lease_is_current(lock):
+                    if not _same_lock(lock, stat_lock()) or not lease_is_current(lock.st_mtime_ns):
                         raise _write_window_unavailable()
                 except (ConflictOrDeniedError, OSError, PathError):
                     lock_lost = True
@@ -5136,7 +5182,7 @@ class PiAdapter(HostAdapter):
                 with _active_window_check(check_active):
                     yield
             finally:
-                release_lock(lock)
+                release_lock(lock, lock.st_mtime_ns)
 
     def require_active_write_window(self) -> None:
         check = _ACTIVE_WINDOW_CHECK.get()
