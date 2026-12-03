@@ -14,6 +14,7 @@ from sheba.types import (
     ExitCode,
     HostId,
     InvalidInputError,
+    PathError,
     ShebaError,
     StateIOError,
 )
@@ -133,14 +134,20 @@ def _cmd_launch(argv: list[str]) -> int:
 
 
 def _resolve_cwd(cwd: str | None) -> str:
-    try:
-        path = os.getcwd() if cwd is None else cwd
-        resolved = os.path.realpath(path, strict=True)
-        if path and os.path.isdir(resolved):
-            return resolved
-    except (OSError, ValueError):
-        pass
-    raise InvalidInputError("cwd must be an existing directory", code="invalid_cwd")
+    from sheba.safeio import is_io_oserror, resolve_existing_dir
+
+    if cwd is None:
+        try:
+            cwd = os.getcwd()
+        except OSError as exc:
+            if is_io_oserror(exc):
+                raise PathError(
+                    "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+                ) from None
+            raise InvalidInputError(
+                "cwd must be an existing directory", code="invalid_cwd"
+            ) from None
+    return resolve_existing_dir(cwd)
 
 
 def _environment() -> dict[str, str]:
@@ -163,8 +170,16 @@ def _reject_constant(_value: str) -> None:
     raise ValueError("non-finite JSON constant")
 
 
+def _is_valid_utf8_str(value: str) -> bool:
+    try:
+        value.encode("utf-8", errors="strict")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def _valid_evidence_label(value: object) -> bool:
-    return isinstance(value, str) and "\0" not in value
+    return isinstance(value, str) and "\0" not in value and _is_valid_utf8_str(value)
 
 
 def _read_evidence(source: str | None) -> dict | None:
@@ -174,11 +189,37 @@ def _read_evidence(source: str | None) -> dict | None:
         raise InvalidInputError("unsupported evidence source", code="invalid_evidence")
     import json
 
+    from sheba.safeio import is_io_oserror
+
+    raw_bytes: bytes | None = None
+    raw_text: str | None = None
+    try:
+        stdin_buffer = getattr(sys.stdin, "buffer", None)
+        if stdin_buffer is not None:
+            raw_bytes = stdin_buffer.read()
+        else:
+            raw_text = sys.stdin.read()
+    except UnicodeDecodeError:
+        raise InvalidInputError("invalid evidence UTF-8", code="invalid_evidence") from None
+    except OSError:
+        raise PathError(
+            "failed to read evidence stream", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+        ) from None
+
+    if raw_bytes is not None:
+        try:
+            raw_text = raw_bytes.decode("utf-8", errors="strict")
+        except UnicodeDecodeError:
+            raise InvalidInputError("invalid evidence UTF-8", code="invalid_evidence") from None
+    assert raw_text is not None
+    if not _is_valid_utf8_str(raw_text):
+        raise InvalidInputError("invalid evidence UTF-8", code="invalid_evidence")
+
     try:
         evidence = json.loads(
-            sys.stdin.read(), object_pairs_hook=_unique_object, parse_constant=_reject_constant
+            raw_text, object_pairs_hook=_unique_object, parse_constant=_reject_constant
         )
-    except (OSError, ValueError, RecursionError):
+    except (ValueError, RecursionError):
         raise InvalidInputError("invalid evidence JSON", code="invalid_evidence") from None
 
     if not isinstance(evidence, dict) or not (
@@ -203,6 +244,7 @@ def _read_evidence(source: str | None) -> dict | None:
         or not isinstance(cwd, str)
         or not cwd.startswith("/")
         or "\0" in cwd
+        or not _is_valid_utf8_str(cwd)
         or any(
             value is not None and not _valid_evidence_label(value) for value in (provider, model)
         )
@@ -220,7 +262,13 @@ def _read_evidence(source: str | None) -> dict | None:
 
     try:
         evidence["cwd"] = os.path.realpath(cwd)
-    except (OSError, ValueError):
+    except OSError as exc:
+        if is_io_oserror(exc):
+            raise PathError(
+                "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+            ) from None
+        raise InvalidInputError("invalid evidence fields", code="invalid_evidence") from None
+    except ValueError:
         raise InvalidInputError("invalid evidence fields", code="invalid_evidence") from None
     return evidence
 

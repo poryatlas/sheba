@@ -17,12 +17,13 @@ import tomllib
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from ctypes import set_errno
 from dataclasses import dataclass, replace
 from pathlib import Path
 from threading import Barrier
 from types import FrameType, SimpleNamespace
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -38,7 +39,7 @@ from conftest import (
     run_cli_with_dual_audit,
     run_sheba_subprocess,
 )
-from sheba import safeio, shims
+from sheba import cli, safeio, shims
 from sheba.cli import main
 from sheba.config import load_config
 from sheba.hosts._pi_catalog import PI_BUILTIN_MODEL_DATA_GENERATED_AT
@@ -883,6 +884,61 @@ def test_forced_export_restores_launcher_created_after_preflight(
     assert target.read_bytes() == contents
     assert set(target.parent.iterdir()) == {target}
     assert not manifest.exists()
+
+
+def test_forced_export_preserves_recorded_launcher_deletion_after_preflight(
+    isolated_cli: HermeticEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    henv = isolated_cli
+    launcher = henv.sheba_bin_dir / "sheba-pi"
+    manifest = _manifest_path(henv)
+    _assert_exit(_export(henv), 0)
+    manifest_before = manifest.read_bytes()
+    contents = launcher.read_bytes() + b"# local launcher edit\n"
+    launcher.write_bytes(contents)
+    launcher.chmod(0o750)
+    write_at = shims.atomic_write_at
+    staged = None
+    manifest_failures = 0
+
+    def write_after_launcher_deletion(
+        dir_fd: int, name: str, data: bytes, **options: Any
+    ) -> os.stat_result:
+        on_staged = options.get("on_staged")
+        if name == launcher.name and on_staged is not None:
+
+            def delete_launcher(info: os.stat_result) -> None:
+                nonlocal staged
+                on_staged(info)
+                assert launcher.read_bytes() == contents
+                assert stat.S_IMODE(launcher.stat().st_mode) == 0o750
+                launcher.unlink()
+                staged = info
+
+            options["on_staged"] = delete_launcher
+        return write_at(dir_fd, name, data, **options)
+
+    def inspect_publication() -> None:
+        nonlocal manifest_failures
+        assert staged is not None and os.path.samestat(launcher.stat(), staged)
+        assert _MARKER.encode() in launcher.read_bytes()
+        manifest_failures += 1
+
+    monkeypatch.chdir(henv.root)
+    with monkeypatch.context() as fault, patch.dict(os.environ, henv.env, clear=True):
+        fault.setattr(shims, "atomic_write_at", write_after_launcher_deletion)
+        _inject_manifest_replace_eio(fault, manifest, inspect_publication)
+        status = main(["export-bin", "--force"])
+
+    assert status == ExitCode.IO_OR_CORRUPT_STATE
+    assert manifest_failures == 1
+    assert manifest.read_bytes() == manifest_before
+    assert {path.name for path in launcher.parent.iterdir()} == set(_DEFAULT_SHIMS) - {
+        launcher.name
+    }
+
+    _assert_exit(_export(henv), 0)
+    assert _MARKER.encode() in launcher.read_bytes()
 
 
 def test_forced_export_refuses_launcher_created_just_before_no_overwrite_rename(
@@ -2352,6 +2408,14 @@ def _fake_host(henv: HermeticEnv, host: str, version: str) -> FakeHost:
     return FakeHost(binary, capture, version)
 
 
+def _configured_fake_host(henv: HermeticEnv, host: str) -> FakeHost:
+    fake = _fake_host(henv, host, _PINNED_CODEX if host == "codex" else "pi 0.85.1")
+    henv.write_host_toml(
+        _CONFIG_V1 + f"\n[hosts.{host}]\nbinary = {json.dumps(str(fake.binary))}\n"
+    )
+    return fake
+
+
 def _capture(host: FakeHost) -> dict[str, Any]:
     captured = json.loads(host.capture.read_bytes())
     assert Path(captured["argv"][0]).resolve() == host.binary.resolve()
@@ -2816,6 +2880,191 @@ def test_launch_classifies_native_binary_inspection_error(
     assert str(fake.binary) not in captured.err
     handoff.assert_not_called()
     assert not fake.capture.exists()
+
+
+@pytest.mark.parametrize("host", ["pi", "codex"])
+@pytest.mark.parametrize(
+    ("operation", "fault_errno", "unavailable_code"),
+    [
+        pytest.param("stat", errno.EIO, None, id="stat-eio"),
+        pytest.param("stat", errno.ENOENT, "missing_host_binary", id="stat-enoent"),
+        pytest.param("stat", errno.EACCES, "missing_host_binary", id="stat-eacces"),
+        pytest.param("execve", errno.EIO, None, id="execve-eio"),
+        pytest.param("execve", errno.ENOENT, "invalid_host_binary", id="execve-enoent"),
+        pytest.param("execve", errno.EACCES, "invalid_host_binary", id="execve-eacces"),
+        pytest.param("execve", errno.ENOEXEC, "invalid_host_binary", id="execve-enoexec"),
+    ],
+)
+def test_launch_classifies_executable_stat_and_execve_errors(
+    isolated_cli: HermeticEnv,
+    monkeypatch: pytest.MonkeyPatch,
+    host: str,
+    operation: str,
+    fault_errno: int,
+    unavailable_code: str | None,
+) -> None:
+    henv = isolated_cli
+    fake = _configured_fake_host(henv, host)
+    failures = 0
+
+    monkeypatch.chdir(henv.root)
+    with (
+        patch.dict(os.environ, henv.env, clear=True),
+        patch.object(cli, "_print_error", wraps=cli._print_error) as report_error,
+        patch.object(os, "execve", side_effect=AssertionError("unexpected native handoff")),
+        monkeypatch.context() as fault,
+    ):
+        original = getattr(os, operation)
+
+        def fail_binary_operation(path: str | bytes | Path | int, *args: Any, **kwargs: Any) -> Any:
+            nonlocal failures
+            if not isinstance(path, int) and os.fsdecode(path) == str(fake.binary):
+                failures += 1
+                raise OSError(fault_errno, f"injected executable {operation} failure")
+            return original(path, *args, **kwargs)
+
+        fault.setattr(os, operation, fail_binary_operation)
+        status = main(["_launch", "--host", host, "--", "--version"])
+
+    assert failures == 1
+    assert not fake.capture.exists()
+    if unavailable_code is None:
+        assert status == ExitCode.IO_OR_CORRUPT_STATE
+        assert isinstance(report_error.call_args.args[0], PathError)
+    else:
+        assert status == ExitCode.HOST_UNAVAILABLE
+        assert report_error.call_args.args[0].code == unavailable_code
+
+
+@pytest.mark.parametrize("host", ["pi", "codex"])
+@pytest.mark.parametrize(
+    "fault_errno",
+    [pytest.param(errno.EIO, id="eio"), pytest.param(errno.EACCES, id="eacces")],
+)
+def test_launch_classifies_executable_access_error(
+    isolated_cli: HermeticEnv, monkeypatch: pytest.MonkeyPatch, host: str, fault_errno: int
+) -> None:
+    henv = isolated_cli
+    fake = _configured_fake_host(henv, host)
+    args = ["_launch", "--host", host, "--", "--version"]
+
+    def fail_access(_path: bytes, _mode: int) -> int:
+        set_errno(fault_errno)
+        return -1
+
+    access = Mock(side_effect=fail_access)
+    monkeypatch.chdir(henv.root)
+    with (
+        patch.dict(os.environ, henv.env, clear=True),
+        patch.object(cli, "_print_error", wraps=cli._print_error) as report_error,
+        patch.object(safeio, "_load_libc_access", return_value=access),
+        patch.object(os, "execve", side_effect=AssertionError("unexpected native handoff")),
+    ):
+        status = main(args)
+
+    access.assert_called_once_with(os.fsencode(fake.binary), os.X_OK)
+    assert not fake.capture.exists()
+    if fault_errno == errno.EACCES:
+        assert status == ExitCode.HOST_UNAVAILABLE
+        assert report_error.call_args.args[0].code == "missing_host_binary"
+        return
+
+    assert status == ExitCode.IO_OR_CORRUPT_STATE
+    assert isinstance(report_error.call_args.args[0], PathError)
+    if (strace := shutil.which("strace")) is None:
+        return
+
+    trace = henv.root / "access.strace"
+    calls = "access,faccessat,faccessat2"
+    result = subprocess.run(
+        [
+            strace,
+            "-s",
+            "4096",
+            "-e",
+            f"trace={calls}",
+            "-e",
+            f"inject={calls}:error=EIO",
+            "-o",
+            str(trace),
+            "--",
+            str(henv.root / "tools" / "sheba"),
+            *args,
+        ],
+        cwd=henv.root,
+        env=henv.env,
+        capture_output=True,
+        check=False,
+        timeout=20,
+    )
+    _assert_no_handoff(henv, fake, result, ExitCode.IO_OR_CORRUPT_STATE)
+    assert not fake.capture.exists()
+    assert any(
+        f"{json.dumps(str(fake.binary))}, X_OK" in line and "EIO" in line and "(INJECTED)" in line
+        for line in trace.read_text(encoding="utf-8").splitlines()
+    )
+
+
+@pytest.mark.parametrize(
+    ("host", "option", "operation"),
+    [
+        pytest.param("pi", None, "chdir", id="exec-chdir"),
+        pytest.param("pi", None, "realpath", id="initial-realpath"),
+        pytest.param("pi", None, "stat", id="initial-stat"),
+        pytest.param("pi", "--cwd", "realpath", id="pi-cwd-realpath"),
+        pytest.param("pi", "--cwd", "stat", id="pi-cwd-stat"),
+        pytest.param("pi", "--cwd", None, id="pi-cwd-missing"),
+        pytest.param("codex", "-C", "realpath", id="codex-short-cd-realpath"),
+        pytest.param("codex", "-C", "stat", id="codex-short-cd-stat"),
+        pytest.param("codex", "-C", None, id="codex-short-cd-missing"),
+        pytest.param("codex", "--cd", "realpath", id="codex-cd-realpath"),
+        pytest.param("codex", "--cd", "stat", id="codex-cd-stat"),
+        pytest.param("codex", "--cd", None, id="codex-cd-missing"),
+    ],
+)
+def test_launch_classifies_cwd_errors(
+    isolated_cli: HermeticEnv,
+    monkeypatch: pytest.MonkeyPatch,
+    host: str,
+    option: str | None,
+    operation: str | None,
+) -> None:
+    henv = isolated_cli
+    fake = _configured_fake_host(henv, host)
+    directory = henv.root / "launch-cwd"
+    if operation is not None:
+        directory.mkdir()
+    args = [] if option is None else [option, str(directory)]
+    failures = 0
+    monkeypatch.chdir(directory if option is None else henv.root)
+    with (
+        monkeypatch.context() as fault,
+        patch.dict(os.environ, henv.env, clear=True),
+        patch.object(cli, "_print_error", wraps=cli._print_error) as report_error,
+        patch.object(os, "execve", side_effect=AssertionError("unexpected native handoff")),
+    ):
+        if operation is not None:
+            module = os.path if operation == "realpath" else os
+            original = getattr(module, operation)
+
+            def fail_cwd(path: str | bytes | Path | int, *args: Any, **kwargs: Any) -> Any:
+                nonlocal failures
+                if not isinstance(path, int) and os.fsdecode(path) == str(directory):
+                    failures += 1
+                    raise OSError(errno.EIO, f"injected cwd {operation} failure")
+                return original(path, *args, **kwargs)
+
+            fault.setattr(module, operation, fail_cwd)
+        status = main(["_launch", "--host", host, "--", *args, "--version"])
+
+    assert not fake.capture.exists()
+    if operation is None:
+        assert status == ExitCode.INVALID_INPUT_OR_SECURITY
+        assert report_error.call_args.args[0].code == "invalid_cwd"
+    else:
+        assert failures == 1
+        assert status == ExitCode.IO_OR_CORRUPT_STATE
+        assert isinstance(report_error.call_args.args[0], PathError)
 
 
 @pytest.mark.parametrize("host", ["pi", "codex"])
@@ -3752,6 +4001,114 @@ def test_pi_launch_allows_valid_mode_specific_operands(
 
     capture = _assert_handoff(henv, pinned_pi_host, result)
     assert capture["argv"][-len(args) :] == list(args)
+
+
+@pytest.mark.parametrize("key_present", [True, False], ids=["with-key", "without-key"])
+@pytest.mark.parametrize("benchmark", ["1", "true", "YES"])
+@pytest.mark.parametrize(
+    "args",
+    [
+        pytest.param(("--mode", "rpc", "--no-session"), id="rpc"),
+        pytest.param(("--mode", "json", "--no-session"), id="json"),
+        pytest.param(("-p", "hi"), id="short-print"),
+        pytest.param(("--print", "hi"), id="print"),
+        pytest.param((), id="non-tty"),
+    ],
+)
+def test_pi_startup_benchmark_rejects_noninteractive_assistant_launch(
+    pi_package_catalog: HermeticEnv,
+    clone_a: Path,
+    pinned_pi_host: FakeHost,
+    monkeypatch: pytest.MonkeyPatch,
+    key_present: bool,
+    benchmark: str,
+    args: tuple[str, ...],
+) -> None:
+    henv = pi_package_catalog
+    henv.env["PI_STARTUP_BENCHMARK"] = benchmark
+    if key_present:
+        henv.env["PI_FIXTURE_API_KEY"] = "fixture-public-key"
+
+    monkeypatch.chdir(clone_a)
+    # Give explicit modes a TTY to isolate mode validation from stdio validation.
+    with (
+        patch.dict(os.environ, henv.env, clear=True),
+        patch("sheba.hosts.pi._stdio_is_tty", return_value=bool(args)),
+        patch.object(cli, "_print_error", wraps=cli._print_error) as report_error,
+        patch.object(
+            shims, "_exec_host", side_effect=AssertionError("unexpected native handoff")
+        ) as handoff,
+    ):
+        status = main(["_launch", "--host", "pi", "--", *args])
+
+    assert status == ExitCode.INVALID_INPUT_OR_SECURITY
+    assert report_error.call_args.args[0].code == "invalid_arguments"
+    handoff.assert_not_called()
+    assert not pinned_pi_host.capture.exists()
+
+
+@pytest.mark.parametrize(
+    ("benchmark", "args"),
+    [
+        pytest.param(None, ("--mode", "rpc", "--no-session"), id="unset-rpc"),
+        pytest.param("0", ("--mode", "rpc", "--no-session"), id="zero-rpc"),
+        pytest.param("false", ("--mode", "rpc", "--no-session"), id="false-rpc"),
+        pytest.param("1", ("--version",), id="version"),
+        pytest.param("1", ("-v",), id="short-version"),
+        pytest.param("1", ("--help",), id="help"),
+        pytest.param("1", ("-h",), id="short-help"),
+        pytest.param("1", ("--list-models",), id="list-models"),
+        pytest.param("1", ("--export", "out.html"), id="export"),
+        pytest.param("1", ("auth", "--help"), id="auth-help"),
+        pytest.param("1", ("install", "-l", "--help"), id="install-help"),
+    ],
+)
+def test_pi_startup_benchmark_allows_early_exits_and_disabled_values(
+    pi_package_catalog: HermeticEnv,
+    clone_a: Path,
+    pinned_pi_host: FakeHost,
+    benchmark: str | None,
+    args: tuple[str, ...],
+) -> None:
+    henv = pi_package_catalog
+    henv.env["PI_FIXTURE_API_KEY"] = "fixture-public-key"
+    if benchmark is not None:
+        henv.env["PI_STARTUP_BENCHMARK"] = benchmark
+
+    result = _run(
+        henv.root / "tools" / "sheba", henv, "_launch", "--host", "pi", "--", *args, cwd=clone_a
+    )
+
+    _assert_exit(result, 0)
+    assert _exec_log(henv).is_file()
+    assert _capture(pinned_pi_host)["argv"][-len(args) :] == list(args)
+
+
+@pytest.mark.parametrize(
+    "args", [(), ("--mode", "rpc", "--mode", "text")], ids=["default", "last-mode-wins"]
+)
+def test_pi_startup_benchmark_allows_interactive_launch(
+    pi_package_catalog: HermeticEnv,
+    clone_a: Path,
+    pinned_pi_host: FakeHost,
+    monkeypatch: pytest.MonkeyPatch,
+    args: tuple[str, ...],
+) -> None:
+    env = pi_package_catalog.env | {
+        "PI_STARTUP_BENCHMARK": "1",
+        "PI_FIXTURE_API_KEY": "fixture-public-key",
+    }
+    monkeypatch.chdir(clone_a)
+    with (
+        patch.dict(os.environ, env, clear=True),
+        patch("sheba.hosts.pi._stdio_is_tty", return_value=True),
+        patch.object(os, "execve", side_effect=SystemExit(0)) as handoff,
+    ):
+        status = main(["_launch", "--host", "pi", "--", *args])
+
+    assert status == ExitCode.SUCCESS
+    handoff.assert_called_once()
+    assert handoff.call_args.args[0] == str(pinned_pi_host.binary)
 
 
 def test_pi_package_commands_enforce_profile_and_pretrust_extension_policy(

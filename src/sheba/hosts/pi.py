@@ -51,6 +51,7 @@ from sheba.safeio import (
     is_protected_segment,
     redact_secret_label,
     reject_protected_path,
+    resolve_existing_dir,
     safe_read_bytes,
     safe_read_text,
     sha256_bytes,
@@ -1756,6 +1757,40 @@ def _parse_auth_command_args(rest: Sequence[str]) -> tuple[_ArgGroup, ...]:
     if not any(value for _, value, _ in selectors.values()):
         raise InvalidInputError("Pi auth requires --provider or --model", code="invalid_arguments")
     return tuple(selectors.values())
+
+
+def _is_truthy_pi_env_flag(value: str | None) -> bool:
+    if not value:
+        return False
+    return value == "1" or value.lower() in ("true", "yes")
+
+
+def _validate_startup_benchmark(groups: Sequence[_ArgGroup], env: Mapping[str, str]) -> None:
+    if not _is_truthy_pi_env_flag(env.get("PI_STARTUP_BENCHMARK")):
+        return
+    options = {flag: value for flag, value, _ in groups if flag != "--export" or value is not None}
+    if (
+        "--version" in options
+        or "-v" in options
+        or options.get("--export")
+        or "--help" in options
+        or "-h" in options
+        or "--list-models" in options
+    ):
+        return
+    mode = None
+    for flag, value, _ in groups:
+        if flag == "--mode" and value in _VALID_MODES:
+            mode = value
+    if (
+        mode in _NONINTERACTIVE_MODES
+        or "--print" in options
+        or "-p" in options
+        or not _stdio_is_tty()
+    ):
+        raise InvalidInputError(
+            "PI_STARTUP_BENCHMARK only supports interactive mode", code="invalid_arguments"
+        )
 
 
 def _validate_assistant_args(groups: Sequence[_ArgGroup], *, mode_rpc: bool) -> None:
@@ -4959,14 +4994,7 @@ class PiAdapter(HostAdapter):
 
         cwd = default_cwd
         if "--cwd" in selections:
-            try:
-                cwd = os.path.realpath(os.path.join(cwd, selections["--cwd"]), strict=True)
-            except (OSError, ValueError):
-                raise InvalidInputError(
-                    "cwd must be an existing directory", code="invalid_cwd"
-                ) from None
-            if not os.path.isdir(cwd):
-                raise InvalidInputError("cwd must be an existing directory", code="invalid_cwd")
+            cwd = resolve_existing_dir(os.path.join(cwd, selections["--cwd"]))
 
         return ParsedHostArgs(
             subcommand=subcommand,
@@ -5092,6 +5120,7 @@ class PiAdapter(HostAdapter):
             return LaunchProjection(
                 argv=(real_binary, *args), env_updates=env_updates, effective_cwd=cwd
             )
+        _validate_startup_benchmark(parsed_args.parsed_groups, startup_env)
         route = resolution.provider
         model = resolution.model
         model_id = _selected_model_id(resolution)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import stat
@@ -25,9 +26,11 @@ from sheba.safeio import (
     ensure_private_dir,
     has_secret_path_component,
     is_host_env_value_usable,
+    is_io_oserror,
     open_publish_dir,
     reject_protected_path,
     reject_secret_persisted_paths,
+    resolve_existing_dir,
     resolve_state_dir,
     restore_backup_at,
     restore_unlinked_backup_at,
@@ -712,7 +715,7 @@ def export_shims(
                             else:
                                 for attempt in range(2):
                                     try:
-                                        if previous is None:
+                                        if previous is None or backup_name is not None:
                                             unlink_at(
                                                 dir_fd,
                                                 name,
@@ -834,15 +837,38 @@ def _require_codex_pin(
     )
 
 
+_EXEC_NON_IO_ERRNOS = frozenset(
+    {
+        errno.ENOENT,
+        errno.EACCES,
+        errno.ENOEXEC,
+        errno.EISDIR,
+        errno.ELOOP,
+        errno.ENAMETOOLONG,
+        errno.ENOTDIR,
+        errno.EPERM,
+        errno.ETXTBSY,
+    }
+)
+
+
 def _exec_host(argv: list[str], env: dict[str, str], cwd: str) -> NoReturn:
     if cwd:
         try:
             os.chdir(cwd)
-        except OSError:
+        except OSError as exc:
+            if is_io_oserror(exc):
+                raise PathError(
+                    "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+                ) from None
             raise InvalidInputError("launch cwd is unavailable", code="invalid_cwd") from None
     try:
         os.execve(argv[0], argv, env)
-    except OSError:
+    except OSError as exc:
+        if is_io_oserror(exc, non_io_errnos=_EXEC_NON_IO_ERRNOS):
+            raise PathError(
+                "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+            ) from None
         raise HostUnavailableError(
             "native host binary could not be executed", code="invalid_host_binary"
         ) from None
@@ -865,12 +891,7 @@ def launch_host(
     if depth != 1:
         raise _shim_loop()
 
-    try:
-        initial_cwd = os.path.realpath(cwd, strict=True)
-        if not cwd or not os.path.isdir(initial_cwd):
-            raise InvalidInputError("cwd must be an existing directory", code="invalid_cwd")
-    except (OSError, ValueError):
-        raise InvalidInputError("cwd must be an existing directory", code="invalid_cwd") from None
+    initial_cwd = resolve_existing_dir(cwd)
     adapter = get_adapter(host)
     standalone_probe = len(host_args) == 1 and host_args[0] in _PROBES
     if standalone_probe:

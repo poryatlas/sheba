@@ -14,6 +14,7 @@ from urllib.parse import unquote, urlsplit
 
 from sheba.safeio import (
     contains_secret_component,
+    is_io_oserror,
     reject_path_interpolation,
     safe_read_bytes,
     safe_read_text,
@@ -40,6 +41,7 @@ from sheba.types import (
     CloneIdentityRecord,
     CloneOverride,
     CodexModelNativeCompat,
+    ExitCode,
     GlobalConfig,
     HostHostConfig,
     HostId,
@@ -968,7 +970,9 @@ def _read_config(path: Path, layer: SourceLayer, *, required: bool = False) -> T
                 try:
                     if safe_stat(path.parent, path.name) is None:
                         return None
-                except PathError:
+                except PathError as exc:
+                    if exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
+                        raise
                     # The private reader can diagnose a root mode or owner mismatch.
                     pass
             data, _ = safe_read_bytes(
@@ -988,7 +992,9 @@ def _read_config(path: Path, layer: SourceLayer, *, required: bool = False) -> T
         if required:
             raise InvalidInputError("explicit configuration path is missing") from None
         return None
-    except PathError:
+    except PathError as exc:
+        if exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
+            raise
         if required and (layer is not SourceLayer.MACHINE or not _has_link(path)):
             raise InvalidInputError("explicit configuration path is unreadable") from None
         raise
@@ -1164,7 +1170,13 @@ def load_config(
 
     try:
         project_path = Path(worktree_root or os.path.realpath(cwd)).absolute() / "sheba.toml"
-    except (OSError, ValueError):
+    except OSError as exc:
+        if is_io_oserror(exc):
+            raise PathError(
+                "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+            ) from None
+        raise InvalidInputError("invalid project configuration directory") from None
+    except ValueError:
         raise InvalidInputError("invalid project configuration directory") from None
     project_data = _read_config(project_path, SourceLayer.PROJECT)
     project = _parse_project(project_data) if project_data is not None else None

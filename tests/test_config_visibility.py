@@ -35,6 +35,7 @@ from conftest import (
 
 _PI_ENTRY = "t3:sheba-pi"
 _PI_ARGS = ("--host", "pi", "--entry", _PI_ENTRY)
+_TERMINAL_EVIDENCE_ARGS = ("check", "--host", "pi", "--entry", "terminal", "--evidence", "-")
 _PI_SETTINGS = ".pi/settings.json"
 _PI_DEFAULTS = {"defaultProvider": "public_default", "defaultModel": "fast-v2"}
 _PI_ALPHA_DEFAULT = {"defaultProvider": "alpha", "defaultModel": "alpha-model"}
@@ -145,16 +146,33 @@ def _inject_file_eio(operation: str, target: Path) -> Iterator[None]:
             return read(fd, size)
 
         patch_io = patch.object(os, "read", side_effect=read_with_fault)
-    elif operation in ("lstat", "path_lstat"):
-        lstat_owner = Path if operation == "path_lstat" else os
-        lstat = lstat_owner.lstat
+    elif operation in ("stat", "lstat", "path_lstat"):
+        stat_owner = Path if operation == "path_lstat" else os
+        stat_name = "lstat" if operation == "path_lstat" else operation
+        stat_call = getattr(stat_owner, stat_name)
 
-        def lstat_with_fault(path, **kwargs):
+        def stat_with_fault(path, **kwargs):
             if kwargs.get("dir_fd") is None and path in (target, str(target)):
                 fail_once()
-            return lstat(path, **kwargs)
+            return stat_call(path, **kwargs)
 
-        patch_io = patch.object(lstat_owner, "lstat", lstat_with_fault)
+        patch_io = patch.object(stat_owner, stat_name, stat_with_fault)
+    elif operation == "access":
+        from ctypes import set_errno
+
+        from sheba import safeio
+
+        target_bytes = os.fsencode(target)
+
+        def access_with_fault(path: bytes, mode: int) -> int:
+            nonlocal injected
+            if path == target_bytes and mode == os.X_OK:
+                injected = True
+                set_errno(errno.EIO)
+                return -1
+            return 0 if os.access(path, mode) else -1
+
+        patch_io = patch.object(safeio, "_load_libc_access", return_value=access_with_fault)
     elif operation == "realpath":
         realpath = os.path.realpath
 
@@ -382,6 +400,36 @@ def test_diagnostics_propagate_host_binary_eio(
     binary.chmod(0o600)
     report = _report(_diagnose(henv, repo, *args))
     assert report["readiness"]["host_binary"] == {"status": "missing", "version": None}
+
+
+@pytest.mark.parametrize("command", ["check", "doctor"])
+@pytest.mark.parametrize("host", ["pi", "codex"])
+@pytest.mark.parametrize("operation", ["stat", "access"])
+def test_diagnostics_propagate_configured_binary_eio(
+    hermetic_env: HermeticEnv,
+    repo: Path,
+    capsys: pytest.CaptureFixture[str],
+    command: str,
+    host: str,
+    operation: str,
+) -> None:
+    from sheba.cli import main
+    from sheba.types import ExitCode
+
+    henv = hermetic_env
+    binary = make_fake_host_binary(henv.root / "native", host)
+    henv.write_host_toml(_CONFIG_V1 + f"[hosts.{host}]\nbinary = {json.dumps(str(binary))}\n")
+    args = (command, "--host", host)
+    report = _report(_diagnose(henv, repo, *args))
+    assert report["readiness"]["host_binary"]["status"] == "unverified"
+
+    before = _snapshot(henv.root)
+    with patch.dict(os.environ, henv.env, clear=True), _inject_file_eio(operation, binary):
+        status = main([*args, "--cwd", str(repo), "--json"])
+    output = capsys.readouterr()
+    assert status == ExitCode.IO_OR_CORRUPT_STATE, output
+    assert not output.out
+    assert _snapshot(henv.root) == before
 
 
 @pytest.mark.parametrize("has_binary", [True, False], ids=["write-capable-version", "missing"])
@@ -1629,6 +1677,86 @@ def _evidence(cwd: Path) -> dict[str, Any]:
 
 def _check_evidence(henv: HermeticEnv, repo: Path, payload: str) -> CompletedProcess[str]:
     return _diagnose(henv, repo, "check", *_PI_ARGS, "--evidence", "-", stdin_text=payload)
+
+
+@pytest.mark.parametrize("payload_kind", ["valid-utf8", "invalid-utf8", "truncated-json"])
+def test_check_stdin_evidence_utf8(
+    hermetic_env: HermeticEnv, repo: Path, payload_kind: str
+) -> None:
+    session_id = "fixture-é"
+    evidence = _evidence(repo) | {"entry": "terminal", "session_id": session_id}
+    payload = json.dumps(evidence, ensure_ascii=False).encode("utf-8")
+    if payload_kind == "invalid-utf8":
+        payload = payload.replace(session_id.encode("utf-8"), b"fixture\xff", 1)
+    elif payload_kind == "truncated-json":
+        payload = payload[:-1]
+
+    henv = hermetic_env
+    before = _snapshot(henv.root)
+    result = run(
+        [Path(sys.executable).with_name("sheba"), *_TERMINAL_EVIDENCE_ARGS, "--json"],
+        env=henv.env | {"LC_ALL": "C.UTF-8"},
+        cwd=repo,
+        input=payload,
+        capture_output=True,
+        check=False,
+    )
+    assert _snapshot(henv.root) == before
+
+    if payload_kind == "valid-utf8":
+        assert result.returncode == 0, result.stderr
+        report = json.loads(result.stdout)
+        assert report["declared"] is None
+        runtime = report["runtime_observed"]
+        assert runtime["evidence_received"] is True
+        assert runtime["status"] == "passed"
+        assert runtime["session_id"] == session_id
+    else:
+        assert result.returncode == 2, result.stdout + result.stderr
+        assert not result.stdout
+        assert json.loads(result.stderr)["error"]["code"] == "invalid_evidence"
+
+
+@pytest.mark.parametrize("field", ["session_id", "entry", "provider", "model", "cwd"])
+def test_check_rejects_escaped_surrogate_in_evidence(
+    hermetic_env: HermeticEnv, repo: Path, field: str
+) -> None:
+    evidence = _evidence(repo) | {"entry": "terminal"}
+    evidence[field] += "\udcff"
+    result = _diagnose(
+        hermetic_env, repo, *_TERMINAL_EVIDENCE_ARGS, stdin_text=json.dumps(evidence)
+    )
+
+    _assert_exit(result, 2)
+    assert not result.stdout
+    assert json.loads(result.stderr)["error"]["code"] == "invalid_evidence"
+
+
+@pytest.mark.parametrize("buffered", [True, False], ids=["buffer", "text"])
+def test_check_propagates_evidence_stdin_read_eio(
+    hermetic_env: HermeticEnv, repo: Path, capsys: pytest.CaptureFixture[str], buffered: bool
+) -> None:
+    from sheba.cli import main
+    from sheba.types import ExitCode
+
+    stdin = io.TextIOWrapper(io.BytesIO(), encoding="utf-8") if buffered else io.StringIO()
+    reader = stdin.buffer if isinstance(stdin, io.TextIOWrapper) else stdin
+    henv = hermetic_env
+    before = _snapshot(henv.root)
+    with (
+        stdin,
+        patch.dict(os.environ, henv.env, clear=True),
+        patch.object(sys, "stdin", stdin),
+        patch.object(
+            reader, "read", side_effect=OSError(errno.EIO, "injected read failure")
+        ) as read,
+    ):
+        status = main([*_TERMINAL_EVIDENCE_ARGS, "--cwd", str(repo), "--json"])
+    output = capsys.readouterr()
+    assert status == ExitCode.IO_OR_CORRUPT_STATE, output
+    read.assert_called_once()
+    assert not output.out
+    assert _snapshot(henv.root) == before
 
 
 @pytest.mark.parametrize("readme", ["README.md", "README.zh-CN.md"])
@@ -3610,6 +3738,50 @@ def test_check_rejects_corrupt_ledger_without_writes_or_echo(
     assert result.returncode == 6, result.stderr
     assert result.stdout.strip() or result.stderr.strip()
     _assert_no_echo(result, content, _LEDGER_CANARY)
+
+
+@pytest.mark.parametrize("command", ["init", "check", "grant"])
+@pytest.mark.parametrize("operation", ["realpath", "stat", "getcwd"])
+def test_commands_propagate_cwd_eio(
+    hermetic_env: HermeticEnv,
+    repo: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    operation: str,
+) -> None:
+    from sheba.cli import main
+    from sheba.types import ExitCode
+
+    henv = hermetic_env
+    cwd = repo.resolve()
+    before = _snapshot(henv.root)
+    with patch.dict(os.environ, henv.env, clear=True):
+        if operation == "getcwd":
+            monkeypatch.chdir(cwd)
+            error = OSError(errno.EIO, "injected getcwd failure")
+            with patch.object(os, "getcwd", side_effect=error) as getcwd:
+                status = main([command, "--json"])
+            getcwd.assert_called_once_with()
+        else:
+            with _inject_file_eio(operation, cwd):
+                status = main([command, "--cwd", str(cwd), "--json"])
+    output = capsys.readouterr()
+    assert status == ExitCode.IO_OR_CORRUPT_STATE, output
+    assert not output.out
+    assert _snapshot(henv.root) == before
+
+
+@pytest.mark.parametrize("command", ["init", "check", "grant"])
+@pytest.mark.parametrize("cwd_name", ["missing", "README.md"])
+def test_commands_reject_missing_or_non_directory_cwd(
+    hermetic_env: HermeticEnv, repo: Path, command: str, cwd_name: str
+) -> None:
+    result = _diagnose(hermetic_env, repo, command, "--cwd", str(repo / cwd_name))
+
+    _assert_exit(result, 2)
+    assert not result.stdout
+    assert json.loads(result.stderr)["error"]["code"] == "invalid_cwd"
 
 
 def test_init_creates_only_project_toml_then_preserves_custom_bytes(
@@ -8109,6 +8281,44 @@ def test_us2_rejects_broken_explicit_global_dir(
     hermetic_env.write_host_toml(_CONFIG_V1 + f"\n[global]\ndir = {json.dumps(str(missing_dir))}\n")
 
     _assert_exit(_check_config(hermetic_env, repo), 2)
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["default", "explicit"])
+@pytest.mark.parametrize("layer", ["host", "global"])
+def test_check_propagates_config_read_eio(
+    hermetic_env: HermeticEnv,
+    repo: Path,
+    capsys: pytest.CaptureFixture[str],
+    explicit: bool,
+    layer: str,
+) -> None:
+    from sheba.cli import main
+    from sheba.types import ExitCode
+
+    henv = hermetic_env
+    paths = {
+        "host": henv.write_host_toml(_CONFIG_V1),
+        "global": henv.write_global_config(_CONFIG_V1),
+    }
+    config = paths[layer]
+    env_var = f"SHEBA_{layer.upper()}_CONFIG"
+    if explicit:
+        henv.env[env_var] = str(config)
+
+    args = ("check", "--host", "pi")
+    _assert_exit(_diagnose(henv, repo, *args), 0)
+
+    before = _snapshot(henv.root)
+    with patch.dict(os.environ, henv.env, clear=True), _inject_file_eio("read", config):
+        status = main([*args, "--cwd", str(repo), "--json"])
+    output = capsys.readouterr()
+    assert status == ExitCode.IO_OR_CORRUPT_STATE, output
+    assert not output.out
+    assert _snapshot(henv.root) == before
+
+    if explicit:
+        henv.env[env_var] = str(config.with_name("missing.toml"))
+        _assert_exit(_diagnose(henv, repo, *args), 2)
 
 
 @pytest.mark.parametrize("privilege", ["providers", "grants", "api_key", "env_var", "base_url"])

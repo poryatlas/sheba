@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import re
 from contextlib import suppress
 from dataclasses import dataclass, replace
@@ -32,6 +31,7 @@ from sheba.safeio import (
     redact_secret_component,
     reject_path_interpolation,
     reject_secret_persisted_paths,
+    resolve_existing_dir,
     resolve_state_dir,
     try_acquire_existing_state_lock,
 )
@@ -100,13 +100,7 @@ def grant_covers_scope(grant: CloneGrant | None, typed_scope: str) -> bool:
 
 
 def _canonical_cwd(cwd: str) -> str:
-    try:
-        resolved = os.path.realpath(cwd, strict=True)
-        if cwd and os.path.isdir(resolved):
-            return resolved
-    except (OSError, ValueError):
-        pass
-    raise InvalidInputError("cwd must be an existing directory", code="invalid_cwd")
+    return resolve_existing_dir(cwd)
 
 
 def _matches_record(

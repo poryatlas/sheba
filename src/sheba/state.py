@@ -25,6 +25,7 @@ from sheba.safeio import (
     contains_secret_component,
     has_secret_path_component,
     inspect_interrupted_staged_link,
+    is_io_oserror,
     is_protected_segment,
     normalize_json_sha256,
     parse_native_toml,
@@ -1477,7 +1478,13 @@ def _locked_snapshot(
             if exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
                 raise
             raise _snapshot_changed() from None
-        except (OSError, ValueError):
+        except OSError as exc:
+            if is_io_oserror(exc):
+                raise PathError(
+                    "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+                ) from None
+            raise _snapshot_changed() from None
+        except ValueError:
             raise _snapshot_changed() from None
         if verified != preflight:
             raise _snapshot_changed()

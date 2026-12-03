@@ -12,7 +12,7 @@ import signal
 import stat
 import sys
 import tomllib
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from functools import cache
@@ -92,6 +92,98 @@ class _NativeTomlTemporal:
     literal: str
 
 
+_NON_IO_ERRNOS = frozenset(
+    {
+        errno.ENOENT,
+        errno.EACCES,
+        errno.EISDIR,
+        errno.ELOOP,
+        errno.EMLINK,
+        errno.ENAMETOOLONG,
+        errno.ENOTDIR,
+        errno.EPERM,
+    }
+)
+_ACCESS_NON_IO_ERRNOS = _NON_IO_ERRNOS | frozenset({errno.EROFS, errno.ETXTBSY})
+
+
+def is_io_oserror(exc: OSError, *, non_io_errnos: Collection[int] = _NON_IO_ERRNOS) -> bool:
+    """Return True when an OSError carries a filesystem/stream I/O errno."""
+    return exc.errno is not None and exc.errno not in non_io_errnos
+
+
+@cache
+def _load_libc_access() -> Callable[[bytes, int], int] | None:
+    try:
+        from ctypes import CDLL, c_char_p, c_int
+
+        func = CDLL(None, use_errno=True).access
+    except (ImportError, AttributeError, OSError):
+        return None
+    func.argtypes = [c_char_p, c_int]
+    func.restype = c_int
+    return func
+
+
+def check_executable_access(path: str | Path) -> bool:
+    """Check X_OK access while raising ExitCode.IO_OR_CORRUPT_STATE on kernel I/O errors."""
+    try:
+        raw = os.fsencode(path)
+    except (TypeError, ValueError):
+        return False
+    if b"\0" in raw:
+        return False
+    access_fn = _load_libc_access()
+    if access_fn is None:
+        return os.access(path, os.X_OK)
+    from ctypes import get_errno, set_errno
+
+    set_errno(0)
+    if access_fn(raw, os.X_OK) == 0:
+        return True
+    err = get_errno()
+    if err and err not in _ACCESS_NON_IO_ERRNOS:
+        raise PathError(
+            "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+        ) from None
+    return False
+
+
+def is_executable_file(path: str | Path) -> bool:
+    """Return True when path is an executable regular file, propagating I/O errors as exit 6."""
+    try:
+        info = os.stat(path)
+    except OSError as exc:
+        if is_io_oserror(exc):
+            raise PathError(
+                "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+            ) from None
+        return False
+    except ValueError:
+        return False
+    return stat.S_ISREG(info.st_mode) and check_executable_access(path)
+
+
+def resolve_existing_dir(path: str | Path) -> str:
+    """Resolve an existing directory while surfacing filesystem I/O errors as exit 6."""
+    try:
+        if not path:
+            raise InvalidInputError("cwd must be an existing directory", code="invalid_cwd")
+        resolved = os.path.realpath(path, strict=True)
+        info = os.stat(resolved)
+    except OSError as exc:
+        if is_io_oserror(exc):
+            raise PathError(
+                "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+            ) from None
+        raise InvalidInputError("cwd must be an existing directory", code="invalid_cwd") from None
+    except ValueError:
+        raise InvalidInputError("cwd must be an existing directory", code="invalid_cwd") from None
+    if not stat.S_ISDIR(info.st_mode):
+        raise InvalidInputError("cwd must be an existing directory", code="invalid_cwd")
+    return resolved
+
+
 def resolve_state_dir(env: dict[str, str]) -> Path:
     """Find the Sheba state root without touching the filesystem."""
     state_home = env.get("XDG_STATE_HOME") or os.path.join(env["HOME"], ".local", "state")
@@ -116,7 +208,7 @@ def find_executable_in_path(name: str, path_value: str | None) -> str | None:
         directories = path_value.split(os.pathsep)
     for directory in directories:
         candidate = os.path.join(directory, basename)
-        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+        if is_executable_file(candidate):
             return candidate
     return None
 
@@ -127,7 +219,7 @@ def resolve_configured_binary(
     """Resolve an absolute configured executable, or search PATH for the default."""
     if configured is None:
         return find_executable_in_path(default_name, path_value)
-    if os.path.isabs(configured) and os.path.isfile(configured) and os.access(configured, os.X_OK):
+    if os.path.isabs(configured) and is_executable_file(configured):
         return configured
     return None
 

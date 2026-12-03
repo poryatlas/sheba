@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import errno
 import json
 import os
 import re
@@ -14,8 +13,11 @@ from pathlib import Path
 from typing import Literal
 
 from sheba.safeio import (
+    check_executable_access,
     contains_secret_component,
     find_executable_in_path,
+    is_executable_file,
+    is_io_oserror,
     is_protected_segment,
     open_publish_dir,
     reject_path_interpolation,
@@ -51,18 +53,6 @@ _MANIFEST_PATH = "v1/shims.json"
 _MARKER_LINE = SHIM_MARKER.encode("utf-8")
 _PI_PACKAGES = ("@earendil-works/pi-coding-agent", "@mariozechner/pi-coding-agent")
 _PI_VERSION_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?")
-_NON_IO_ERRNOS = frozenset(
-    {
-        errno.ENOENT,
-        errno.EACCES,
-        errno.EISDIR,
-        errno.ELOOP,
-        errno.EMLINK,
-        errno.ENAMETOOLONG,
-        errno.ENOTDIR,
-        errno.EPERM,
-    }
-)
 
 
 def _corrupt_manifest() -> StateIOError:
@@ -474,10 +464,10 @@ def resolve_trusted_host_binary(
         reject_protected_path(binary)
         if binary != entry or stat.S_ISLNK(info.st_mode):
             info = binary.lstat()
-        if not stat.S_ISREG(info.st_mode) or not os.access(binary, os.X_OK):
+        if not stat.S_ISREG(info.st_mode) or not check_executable_access(binary):
             raise HostUnavailableError(missing, code="missing_host_binary")
     except OSError as exc:
-        if exc.errno not in _NON_IO_ERRNOS:
+        if is_io_oserror(exc):
             raise PathError(
                 "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
             ) from None
@@ -509,7 +499,7 @@ def resolve_trusted_host_binary(
                     code="ambiguous_host_binary",
                 )
     except OSError as exc:
-        if exc.errno not in _NON_IO_ERRNOS:
+        if is_io_oserror(exc):
             raise PathError(
                 "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
             ) from None
@@ -522,13 +512,13 @@ def resolve_trusted_host_binary(
 def resolve_sheba_bin(env: dict[str, str]) -> str:
     """Find the executable console entry point used by generated launchers."""
     invoked = Path(sys.argv[0])
-    if invoked.name == "sheba" and invoked.is_file() and os.access(invoked, os.X_OK):
+    if invoked.name == "sheba" and is_executable_file(invoked):
         return "/" + os.path.realpath(invoked).lstrip("/")
     installed = find_executable_in_path("sheba", env.get("PATH", ""))
     if installed is not None:
         return "/" + os.path.realpath(installed).lstrip("/")
     adjacent = Path(sys.executable).with_name("sheba")
-    if adjacent.is_file() and os.access(adjacent, os.X_OK):
+    if is_executable_file(adjacent):
         return "/" + os.path.realpath(adjacent).lstrip("/")
     raise HostUnavailableError(
         "Sheba console executable could not be found", code="missing_sheba_binary"

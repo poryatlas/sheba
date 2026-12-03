@@ -41,6 +41,7 @@ from sheba.safeio import (
     redact_secret_path,
     reject_path_interpolation,
     reject_protected_path,
+    resolve_existing_dir,
     safe_read_bytes_at,
     safe_read_text,
 )
@@ -5848,14 +5849,9 @@ class CodexAdapter(HostAdapter):
         cwd = default_cwd
         if "--cd" in selections:
             directory = selections["--cd"]
-            try:
-                cwd = os.path.realpath(os.path.join(default_cwd, directory), strict=True)
-            except (OSError, ValueError):
-                raise InvalidInputError(
-                    "cwd must be an existing directory", code="invalid_cwd"
-                ) from None
-            if not directory or not os.path.isdir(cwd):
+            if not directory:
                 raise InvalidInputError("cwd must be an existing directory", code="invalid_cwd")
+            cwd = resolve_existing_dir(os.path.join(default_cwd, directory))
 
         if seen_options & _UNVERIFIED_BACKEND_OPTIONS or subcommand == "":
             kind = "fail_closed_unverified"
