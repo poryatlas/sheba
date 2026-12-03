@@ -144,6 +144,95 @@ def discard_broken_stream(stream: object) -> None:
         os.close(devnull)
 
 
+def is_nonblocking_stream(stream: object) -> bool:
+    """Return True when stream wraps an OS file descriptor with O_NONBLOCK set."""
+    try:
+        fd = stream.fileno()  # type: ignore[attr-defined]
+    except OSError as exc:
+        if exc.errno is not None:
+            raise
+        return False
+    except (AttributeError, ValueError):
+        return False
+    if not isinstance(fd, int):
+        return False
+    try:
+        return not os.get_blocking(fd)
+    except OSError as exc:
+        if exc.errno is not None:
+            raise
+        return False
+    except (AttributeError, ValueError):
+        return False
+
+
+def stream_is_tty(stream: object) -> bool:
+    """Return True when stream wraps a terminal fd, propagating kernel I/O errors as exit 6."""
+    if stream is None:
+        return False
+    try:
+        fd = stream.fileno()  # type: ignore[attr-defined]
+    except OSError as exc:
+        if exc.errno is not None and exc.errno != errno.EBADF:
+            raise StateIOError(
+                "failed to inspect terminal descriptor", code="input_io_error"
+            ) from None
+        return False
+    except (AttributeError, ValueError):
+        return False
+    if not isinstance(fd, int):
+        return False
+    try:
+        import termios
+    except ImportError:
+        termios = None
+    if termios is not None:
+        non_tty_errnos = (errno.ENOTTY, errno.EINVAL, errno.ENODEV, errno.EOPNOTSUPP, errno.EBADF)
+        try:
+            termios.tcgetattr(fd)
+        except termios.error as exc:
+            err = exc.args[0] if exc.args else None
+            if err in non_tty_errnos:
+                return False
+            raise StateIOError(
+                "failed to inspect terminal descriptor", code="input_io_error"
+            ) from None
+        except OSError as exc:
+            if exc.errno in non_tty_errnos:
+                return False
+            raise StateIOError(
+                "failed to inspect terminal descriptor", code="input_io_error"
+            ) from None
+        return True
+    try:
+        return bool(stream.isatty() and os.isatty(fd))  # type: ignore[attr-defined]
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
+def write_bytes_checked(stream: object, data: bytes) -> None:
+    """Write exact bytes and verify every byte reaches the underlying stream."""
+    try:
+        if stream is None:
+            raise OSError(errno.EBADF, "output stream is unavailable")
+        buf = getattr(stream, "buffer", None)
+        if buf is not None:
+            stream.flush()  # type: ignore[attr-defined]
+            view = memoryview(data)
+            while view:
+                written = buf.write(view)
+                if written is None or written <= 0:
+                    raise OSError(errno.EAGAIN, "output stream write made no progress")
+                view = view[written:]
+            buf.flush()
+        else:
+            stream.write(os.fsdecode(data))  # type: ignore[attr-defined]
+            stream.flush()  # type: ignore[attr-defined]
+    except (OSError, ValueError):
+        discard_broken_stream(stream)
+        raise StateIOError("failed to write output stream", code="output_io_error") from None
+
+
 def write_text_checked(stream: object, text: str) -> None:
     """Write text and verify every byte reaches the underlying stream."""
     try:
@@ -156,7 +245,10 @@ def write_text_checked(stream: object, text: str) -> None:
             errors = getattr(stream, "errors", None) or "strict"
             if errors == "strict":
                 errors = "surrogateescape"
-            data = text.encode(encoding, errors=errors)
+            try:
+                data = text.encode(encoding, errors=errors)
+            except UnicodeEncodeError:
+                data = text.encode(encoding, errors="backslashreplace")
             view = memoryview(data)
             while view:
                 written = buf.write(view)
@@ -170,6 +262,58 @@ def write_text_checked(stream: object, text: str) -> None:
     except (OSError, ValueError):
         discard_broken_stream(stream)
         raise StateIOError("failed to write output stream", code="output_io_error") from None
+
+
+_TOML_FSBYTES_PREFIX = "fsbytes:"
+
+
+def is_os_representable_path(path: object) -> bool:
+    """Return True when path is a NUL-free str representable by the OS filesystem encoding."""
+    if not isinstance(path, str) or "\0" in path:
+        return False
+    try:
+        os.fsencode(path)
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def encode_toml_path(path: str) -> str:
+    """Encode an OS path as valid UTF-8 TOML text, using fsbytes:<hex> only for non-UTF-8 bytes."""
+    if not is_os_representable_path(path):
+        raise InvalidInputError("path cannot be represented by the filesystem")
+    try:
+        path.encode("utf-8", errors="strict")
+    except UnicodeEncodeError:
+        return _TOML_FSBYTES_PREFIX + os.fsencode(path).hex()
+    return path
+
+
+def decode_toml_path(value: str, field: str, *, canonical: bool = False) -> str:
+    """Decode a TOML path field, accepting canonical fsbytes:<hex> for non-UTF-8 POSIX paths."""
+    if value.startswith(_TOML_FSBYTES_PREFIX):
+        raw_hex = value[len(_TOML_FSBYTES_PREFIX) :]
+        if not raw_hex:
+            raise InvalidInputError(f"{field} has invalid fsbytes encoding")
+        try:
+            raw_bytes = bytes.fromhex(raw_hex)
+        except ValueError:
+            raise InvalidInputError(f"{field} has invalid fsbytes encoding") from None
+        if raw_hex != raw_bytes.hex() or b"\0" in raw_bytes:
+            raise InvalidInputError(f"{field} has invalid fsbytes encoding")
+        try:
+            raw_bytes.decode("utf-8", errors="strict")
+        except UnicodeDecodeError:
+            pass
+        else:
+            raise InvalidInputError(f"{field} must use plain UTF-8 text when representable")
+        value = os.fsdecode(raw_bytes)
+    value = reject_path_interpolation(value)
+    if not is_os_representable_path(value):
+        raise InvalidInputError(f"{field} cannot be represented by the filesystem")
+    if canonical and (Path(value).anchor != "/" or os.path.normpath(value) != value):
+        raise InvalidInputError(f"{field} must be a canonical absolute path")
+    return value
 
 
 @cache
@@ -301,6 +445,8 @@ def _join_realpath_preserving_io(
 def realpath_preserving_io(path: str | Path, *, strict: bool = False) -> str:
     """Resolve symlinks while surfacing kernel I/O errors as ExitCode.IO_OR_CORRUPT_STATE."""
     try:
+        if strict:
+            os.lstat(path)
         return os.path.realpath(path, strict=True)
     except OSError as exc:
         if is_io_oserror(exc):
@@ -334,6 +480,9 @@ def resolve_existing_dir(path: str | Path) -> str:
     try:
         if not path:
             raise InvalidInputError("cwd must be an existing directory", code="invalid_cwd")
+        raw_info = os.stat(path)
+        if not stat.S_ISDIR(raw_info.st_mode):
+            raise InvalidInputError("cwd must be an existing directory", code="invalid_cwd")
         resolved = os.path.realpath(path, strict=True)
         info = os.stat(resolved)
     except OSError as exc:
@@ -344,7 +493,7 @@ def resolve_existing_dir(path: str | Path) -> str:
         raise InvalidInputError("cwd must be an existing directory", code="invalid_cwd") from None
     except ValueError:
         raise InvalidInputError("cwd must be an existing directory", code="invalid_cwd") from None
-    if not stat.S_ISDIR(info.st_mode):
+    if not stat.S_ISDIR(info.st_mode) or not os.path.samestat(raw_info, info):
         raise InvalidInputError("cwd must be an existing directory", code="invalid_cwd")
     return resolved
 

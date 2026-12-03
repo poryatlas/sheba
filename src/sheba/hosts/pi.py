@@ -58,6 +58,7 @@ from sheba.safeio import (
     safe_read_bytes,
     safe_read_text,
     sha256_bytes,
+    stream_is_tty,
 )
 from sheba.shim_state import (
     denied_private_instance_roots,
@@ -1894,9 +1895,7 @@ def _has_pre_trust_extensions(agent_dir: str) -> bool:
 
 
 def _stdio_is_tty() -> bool:
-    with suppress(AttributeError, OSError, ValueError):
-        return bool(sys.stdin.isatty() and sys.stdout.isatty())
-    return False
+    return stream_is_tty(sys.stdin) and stream_is_tty(sys.stdout)
 
 
 def _effective_project_trust(

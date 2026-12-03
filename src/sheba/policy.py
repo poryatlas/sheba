@@ -26,6 +26,7 @@ from sheba.git_identity import (
 from sheba.safeio import (
     acquire_state_lock,
     contains_secret_component,
+    encode_toml_path,
     ensure_private_dir,
     is_host_env_value_usable,
     redact_secret_component,
@@ -746,6 +747,7 @@ def grant_clone(
                 host_toml_path=str(host_toml_path),
             )
 
+        persisted_realpath = encode_toml_path(common_dir_realpath)
         config_dir = _grant_config_dir(host_toml_path)
         if needs_id_write:
             ensure_private_dir(config_dir)
@@ -755,7 +757,7 @@ def grant_clone(
             existing_grant.granted_at if existing_grant is not None else None
         )
         fields: dict[str, object] = {
-            "common_dir_realpath": common_dir_realpath,
+            "common_dir_realpath": persisted_realpath,
             "common_dir_dev": identity.common_dir_dev,
             "common_dir_ino": identity.common_dir_ino,
         }
@@ -832,7 +834,7 @@ def revoke_clone(cwd: str | Path, env: dict[str, str]) -> GrantResult:
                 set_tables: dict[tuple[str, str], dict[str, object]] = {}
                 if record is None and clone_id not in machine.clone_overrides:
                     set_tables["clone_identities", clone_id] = {
-                        "common_dir_realpath": grant.common_dir_realpath,
+                        "common_dir_realpath": encode_toml_path(grant.common_dir_realpath),
                         "common_dir_dev": grant.common_dir_dev,
                         "common_dir_ino": grant.common_dir_ino,
                     }

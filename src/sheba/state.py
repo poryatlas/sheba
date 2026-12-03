@@ -26,6 +26,8 @@ from sheba.safeio import (
     has_secret_path_component,
     inspect_interrupted_staged_link,
     is_io_oserror,
+    is_nonblocking_stream,
+    is_os_representable_path,
     is_protected_segment,
     normalize_json_sha256,
     parse_native_toml,
@@ -38,6 +40,7 @@ from sheba.safeio import (
     safe_stat_at,
     sha256_bytes,
     stage_temp_file,
+    stream_is_tty,
     unlink_matching_file,
     write_text_checked,
 )
@@ -200,7 +203,7 @@ def _is_canonical_absolute_path(path: object) -> bool:
         isinstance(path, str)
         and path.startswith("/")
         and not path.startswith("//")
-        and "\x00" not in path
+        and is_os_representable_path(path)
         and os.path.normpath(path) == path
     )
 
@@ -208,7 +211,7 @@ def _is_canonical_absolute_path(path: object) -> bool:
 def _is_safe_relative_path(path: object) -> bool:
     return (
         isinstance(path, str)
-        and "\x00" not in path
+        and is_os_representable_path(path)
         and "\\" not in path
         and not PureWindowsPath(path).drive
         and all(part not in ("", ".", "..") for part in path.split("/"))
@@ -942,7 +945,8 @@ def _preflight_fallback_native_root_auth(
         raw_config = load_config(
             cwd, env, worktree_root=worktree.worktree_root, validate_references=False
         )
-    except (ShebaError, OSError):
+    except (ShebaError, OSError) as exc:
+        reraise_if_io_error(exc)
         return
 
     if raw_config is None:
@@ -964,7 +968,8 @@ def _preflight_fallback_native_root_auth(
                 verified_clone_id=clone_id,
                 validate_references=False,
             )
-        except (ShebaError, OSError):
+        except (ShebaError, OSError) as exc:
+            reraise_if_io_error(exc)
             return
         if merged.profile_name is not None and (
             merged.profile is None or merged.profile.host is not adapter.host_id
@@ -1002,8 +1007,9 @@ def _preflight_fallback_native_root_auth(
     try:
         native = _read_native(_target_for_path(worktree, path), root=target_root)
         _guarded_native_document(adapter, path, native.raw, declared_mcp_env_vars=mcp_env_vars)
-    except ShebaError as exc:
-        if exc.code == "plaintext_native_auth":
+    except (ShebaError, OSError) as exc:
+        reraise_if_io_error(exc)
+        if isinstance(exc, ShebaError) and exc.code == "plaintext_native_auth":
             raise
 
 
@@ -1026,7 +1032,8 @@ def _fallback_missing_binding_host(
             verified_clone_id=clone_id,
             validate_references=False,
         )
-    except (ShebaError, OSError):
+    except (ShebaError, OSError) as exc:
+        reraise_if_io_error(exc)
         return None
     if merged.profile_name is not None and merged.profile is None:
         return None
@@ -1088,8 +1095,9 @@ def _preflight_native_auth(
                             native.raw,
                             declared_mcp_env_vars=_declared_mcp_env_vars(machine),
                         )
-                    except ShebaError as exc:
-                        if exc.code == "plaintext_native_auth":
+                    except (ShebaError, OSError) as exc:
+                        reraise_if_io_error(exc)
+                        if isinstance(exc, ShebaError) and exc.code == "plaintext_native_auth":
                             raise
                 else:
                     _preflight_fallback_native_root_auth(
@@ -1312,7 +1320,13 @@ def _inputs_digest(config: LoadedConfig | None) -> str:
             except FileNotFoundError:
                 raise _snapshot_changed() from None
             inputs[label] = (path, sha256_bytes(raw))
-    return normalize_json_sha256(inputs)
+    return _snapshot_json_sha256(inputs)
+
+
+def _snapshot_json_sha256(value: object) -> str:
+    return sha256_bytes(
+        json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    )
 
 
 def _snapshot(
@@ -1330,7 +1344,7 @@ def _snapshot(
     if context.identity.reverse_gitdir_valid:
         with suppress(ConflictOrDeniedError):
             clone_id = read_clone_id(context.identity)
-    grants_digest = normalize_json_sha256(
+    grants_digest = _snapshot_json_sha256(
         {
             "worktree": asdict(context.identity),
             "clone_id": clone_id,
@@ -1536,12 +1550,48 @@ def _redacted_diff(
     return tuple(lines)
 
 
-def _confirm_sync(diff_lines: tuple[str, ...]) -> None:
+def _read_confirmation_line() -> str:
+    if sys.stdin is None:
+        raise StateIOError("failed to read confirmation input", code="input_io_error")
+    stdin_buffer = getattr(sys.stdin, "buffer", None)
     try:
-        interactive = sys.stdin is not None and sys.stdin.isatty() and os.isatty(sys.stdin.fileno())
-    except (AttributeError, OSError, ValueError):
-        interactive = False
-    if not interactive:
+        if stdin_buffer is not None:
+            is_nonblocking_stream(stdin_buffer)
+            byte_chunks: list[bytes] = []
+            while len(byte_chunks) < 65536:
+                chunk = stdin_buffer.read(1)
+                if chunk is None:
+                    raise StateIOError("failed to read confirmation input", code="input_io_error")
+                if not chunk:
+                    break
+                byte_chunks.append(chunk)
+                if chunk == b"\n":
+                    break
+            raw = b"".join(byte_chunks)
+            if not raw.endswith(b"\n"):
+                return ""
+            return raw.decode(getattr(sys.stdin, "encoding", None) or "utf-8", errors="replace")
+        nonblocking = is_nonblocking_stream(sys.stdin)
+        text_chunks: list[str] = []
+        while True:
+            text_chunk = sys.stdin.readline()
+            if text_chunk is None:
+                raise StateIOError("failed to read confirmation input", code="input_io_error")
+            if not text_chunk:
+                break
+            text_chunks.append(text_chunk)
+            if text_chunk.endswith("\n") or not nonblocking:
+                break
+        line = "".join(text_chunks)
+        return line if line.endswith("\n") else ""
+    except StateIOError:
+        raise
+    except (OSError, ValueError):
+        raise StateIOError("failed to read confirmation input", code="input_io_error") from None
+
+
+def _confirm_sync(diff_lines: tuple[str, ...]) -> None:
+    if not stream_is_tty(sys.stdin):
         raise ConflictOrDeniedError(
             "native settings changes require confirmation",
             code="confirmation_required",
@@ -1549,13 +1599,7 @@ def _confirm_sync(diff_lines: tuple[str, ...]) -> None:
         )
     prompt = "\n".join((*diff_lines, "Apply native settings changes? [y/N] "))
     write_text_checked(sys.stderr, prompt)
-    try:
-        answer = sys.stdin.readline()
-    except (OSError, ValueError):
-        raise StateIOError("failed to read confirmation input", code="input_io_error") from None
-    if not isinstance(answer, str):
-        raise StateIOError("failed to read confirmation input", code="input_io_error")
-    if answer.strip().lower() not in {"y", "yes"}:
+    if _read_confirmation_line().strip().lower() not in {"y", "yes"}:
         raise ConflictOrDeniedError(
             "native settings changes declined", code="confirmation_declined"
         )

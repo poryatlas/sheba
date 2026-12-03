@@ -18,6 +18,7 @@ from sheba.safeio import (
     find_executable_in_path,
     is_executable_file,
     is_io_oserror,
+    is_os_representable_path,
     is_protected_segment,
     open_publish_dir,
     realpath_preserving_io,
@@ -73,7 +74,7 @@ def _validate_recorded_path(path: object) -> str:
         not isinstance(path, str)
         or not path.startswith("/")
         or path.startswith("//")
-        or "\0" in path
+        or not is_os_representable_path(path)
         or os.path.normpath(path) != path
     ):
         raise _corrupt_manifest()

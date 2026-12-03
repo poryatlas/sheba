@@ -189,24 +189,9 @@ def _valid_evidence_label(value: object) -> bool:
 
 
 def _is_nonblocking_stream(stream: object) -> bool:
-    try:
-        fd = stream.fileno()  # type: ignore[attr-defined]
-    except OSError as exc:
-        if exc.errno is not None:
-            raise
-        return False
-    except (AttributeError, ValueError):
-        return False
-    if not isinstance(fd, int):
-        return False
-    try:
-        return not os.get_blocking(fd)
-    except OSError as exc:
-        if exc.errno is not None:
-            raise
-        return False
-    except (AttributeError, ValueError):
-        return False
+    from sheba.safeio import is_nonblocking_stream
+
+    return is_nonblocking_stream(stream)
 
 
 def _read_evidence(source: str | None) -> dict | None:
@@ -320,6 +305,16 @@ def _read_evidence(source: str | None) -> dict | None:
         raise InvalidInputError("invalid evidence fields", code="invalid_evidence")
 
     try:
+        try:
+            os.stat(cwd)
+        except OSError as exc:
+            if is_io_oserror(exc):
+                raise PathError(
+                    "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+                ) from None
+            if exc.errno == errno.ENOTDIR:
+                # Impossible POSIX directory traversal (e.g. file/..) cannot match a real cwd.
+                return evidence
         evidence["cwd"] = realpath_preserving_io(cwd)
     except OSError as exc:
         if is_io_oserror(exc):
@@ -825,6 +820,12 @@ def _discard_broken_stream(stream: object) -> None:
     discard_broken_stream(stream)
 
 
+def _write_bytes_checked(stream: object, data: bytes) -> None:
+    from sheba.safeio import write_bytes_checked
+
+    write_bytes_checked(stream, data)
+
+
 def _write_text_checked(stream: object, text: str) -> None:
     from sheba.safeio import write_text_checked
 
@@ -966,7 +967,11 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 _print_check(report)
 
-        _emit_stdout(_emit_report)
+        if not args.json and args.command == "export-bin":
+            payload = b"".join(os.fsencode(entry["path"]) + b"\n" for entry in report["entries"])
+            _write_bytes_checked(sys.stdout, payload)
+        else:
+            _emit_stdout(_emit_report)
     except ShebaError as exc:
         return _print_error(exc, errors_as_json)
     except OSError:

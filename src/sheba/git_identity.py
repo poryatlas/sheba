@@ -7,7 +7,13 @@ import os
 import stat
 from pathlib import Path
 
-from sheba.safeio import atomic_write_bytes, reject_protected_path, safe_read_text, safe_stat
+from sheba.safeio import (
+    atomic_write_bytes,
+    reject_protected_path,
+    safe_read_bytes,
+    safe_read_text,
+    safe_stat,
+)
 from sheba.types import (
     HEX32_RE,
     CloneGrant,
@@ -59,8 +65,10 @@ def _resolve_pointer(directory: Path, contents: str) -> Path | None:
     if not target or "\0" in target:
         return None
     reject_protected_path(directory, target)
+    joined = os.path.join(directory, target)
     try:
-        resolved = Path(os.path.realpath(os.path.join(directory, target), strict=True))
+        os.stat(joined)
+        resolved = Path(os.path.realpath(joined, strict=True))
     except (FileNotFoundError, NotADirectoryError):
         return None
     except OSError as exc:
@@ -75,7 +83,8 @@ def _resolve_pointer(directory: Path, contents: str) -> Path | None:
 
 def _gitfile_target(worktree_root: Path) -> Path | None:
     reject_protected_path(worktree_root, ".git")
-    contents, _ = safe_read_text(worktree_root, ".git")
+    raw, _ = safe_read_bytes(worktree_root, ".git")
+    contents = os.fsdecode(raw)
     prefix = "gitdir: "
     if not contents.startswith(prefix):
         return None
@@ -85,17 +94,17 @@ def _gitfile_target(worktree_root: Path) -> Path | None:
 def _common_dir(git_dir: Path) -> Path | None:
     reject_protected_path(git_dir, "commondir")
     try:
-        contents, _ = safe_read_text(git_dir, "commondir")
+        raw, _ = safe_read_bytes(git_dir, "commondir")
     except FileNotFoundError:
         return git_dir
-    return _resolve_pointer(git_dir, contents)
+    return _resolve_pointer(git_dir, os.fsdecode(raw))
 
 
 def _reverse_gitdir_matches(git_dir: Path, dot_git: Path) -> bool:
     reject_protected_path(git_dir, "gitdir")
     try:
-        contents, _ = safe_read_text(git_dir, "gitdir")
-        return _resolve_pointer(git_dir, contents) == dot_git
+        raw, _ = safe_read_bytes(git_dir, "gitdir")
+        return _resolve_pointer(git_dir, os.fsdecode(raw)) == dot_git
     except FileNotFoundError:
         return False
     except PathError as exc:
@@ -107,8 +116,14 @@ def _reverse_gitdir_matches(git_dir: Path, dot_git: Path) -> bool:
 def resolve_worktree_details(cwd: str | Path) -> tuple[WorktreeIdentity, str] | None:
     """Return the worktree identity and canonical Git directory without invoking Git."""
     try:
+        if not cwd:
+            raise InvalidInputError("cwd must be an existing directory", code="invalid_cwd")
+        raw_info = os.stat(cwd)
+        if not stat.S_ISDIR(raw_info.st_mode):
+            raise InvalidInputError("cwd must be an existing directory", code="invalid_cwd")
         cwd_real = Path(os.path.realpath(cwd, strict=True))
-        if not cwd or not stat.S_ISDIR(os.stat(cwd_real).st_mode):
+        real_info = os.stat(cwd_real)
+        if not stat.S_ISDIR(real_info.st_mode) or not os.path.samestat(raw_info, real_info):
             raise InvalidInputError("cwd must be an existing directory", code="invalid_cwd")
     except OSError as exc:
         if exc.errno not in _NON_IO_ERRNOS:

@@ -571,17 +571,26 @@ def test_export_dry_run_creates_no_directories_or_files(
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX byte paths")
-@pytest.mark.parametrize("raw_name", [b"bin-control", b"bin-\xff"], ids=["ascii", "non-utf8"])
-@pytest.mark.parametrize("json_output", [False, True], ids=["plain", "json"])
+@pytest.mark.parametrize(
+    ("raw_name", "json_output", "io_encoding"),
+    [
+        pytest.param(b"bin-control", False, "utf-8:strict", id="plain-ascii"),
+        pytest.param(b"bin-\xff", False, "utf-8:strict", id="plain-non-utf8"),
+        pytest.param(b"bin-control", True, "utf-8:strict", id="json-ascii"),
+        pytest.param(b"bin-\xff", True, "utf-8:strict", id="json-non-utf8"),
+        pytest.param(b"bin-\xff", False, "utf-8:backslashreplace", id="plain-backslashreplace"),
+        pytest.param(b"bin-\xff", False, "utf-8:replace", id="plain-replace"),
+        pytest.param("café".encode(), False, "ascii:strict", id="plain-ascii-stdout"),
+    ],
+)
 def test_export_preserves_raw_posix_path_bytes(
-    isolated_cli: HermeticEnv, raw_name: bytes, json_output: bool
+    isolated_cli: HermeticEnv, raw_name: bytes, json_output: bool, io_encoding: str
 ) -> None:
     henv = isolated_cli
     raw_bin_dir = os.path.join(os.fsencode(henv.root), raw_name)
     bin_dir = Path(os.fsdecode(raw_bin_dir))
     expected_paths = {name: os.path.join(raw_bin_dir, name.encode()) for name in _DEFAULT_SHIMS}
-    # Explicit strict stdout encoding exercises the writer's surrogate handling.
-    env = henv.env | {"PYTHONIOENCODING": "utf-8:strict"}
+    env = henv.env | {"PYTHONIOENCODING": io_encoding}
 
     def export(*options: str) -> subprocess.CompletedProcess[bytes]:
         return subprocess.run(
@@ -607,7 +616,9 @@ def test_export_preserves_raw_posix_path_bytes(
                 expected_paths
             )
         else:
-            assert sorted(result.stdout.splitlines()) == sorted(expected_paths.values())
+            assert sorted(result.stdout.splitlines(keepends=True)) == sorted(
+                path + b"\n" for path in expected_paths.values()
+            )
         if dry_run:
             assert not bin_dir.exists()
             assert not _manifest_path(henv).exists()
@@ -2524,6 +2535,48 @@ def test_export_refuses_corrupt_manifest(
         _assert_exit(_export(henv), 6)
         assert not henv.sheba_bin_dir.exists()
         assert _snapshot(path.parent) == before
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX byte paths")
+@pytest.mark.parametrize("dry_run", [False, True], ids=["write", "dry-run"])
+@pytest.mark.parametrize(
+    ("suffix", "exit_code"),
+    [
+        pytest.param("\ud800", ExitCode.IO_OR_CORRUPT_STATE, id="unrepresentable"),
+        pytest.param("\udcff", ExitCode.SUCCESS, id="surrogateescape"),
+    ],
+)
+def test_export_validates_persisted_directory_encoding(
+    isolated_cli: HermeticEnv, dry_run: bool, suffix: str, exit_code: ExitCode
+) -> None:
+    henv = isolated_cli
+    _assert_exit(_export(henv), ExitCode.SUCCESS)
+    manifest = _manifest(henv)
+    directories = manifest["directories"]
+    original_dir = str(henv.sheba_bin_dir)
+    recorded_dir = original_dir + suffix
+    directories[recorded_dir] = directories.pop(original_dir)
+    _manifest_path(henv).write_text(json.dumps(manifest), encoding="utf-8")
+    before = _snapshot(henv.root)
+    bin_dir = henv.root / "new-bin"
+    options = ("--dry-run",) if dry_run else ()
+
+    result = _export(henv, "--bin-dir", str(bin_dir), "--json", *options)
+
+    _assert_exit(result, exit_code)
+    if exit_code == ExitCode.SUCCESS:
+        report = json.loads(result.stdout)
+        assert report["dry_run"] is dry_run
+        assert {entry["name"] for entry in report["entries"]} == set(_DEFAULT_SHIMS)
+        if not dry_run:
+            assert {path.name for path in bin_dir.iterdir()} == set(_DEFAULT_SHIMS)
+            assert set(_manifest(henv)["directories"]) == {recorded_dir, str(bin_dir)}
+            return
+    else:
+        assert not result.stdout
+        assert json.loads(result.stderr)["error"]["code"] == "corrupt_shim_manifest"
+    assert not bin_dir.exists()
+    assert _snapshot(henv.root) == before
 
 
 @pytest.mark.parametrize("field", ["directory-key", "sheba-bin"])

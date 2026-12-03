@@ -2015,6 +2015,27 @@ def test_check_reports_evidence_mismatch_for_missing_cwd(
     assert any(blocker.startswith("evidence_mismatch:") for blocker in report["blockers"])
 
 
+def test_check_rejects_evidence_cwd_through_regular_file(
+    hermetic_env: HermeticEnv, repo: Path
+) -> None:
+    ordinary_file = repo / "ordinary-file"
+    ordinary_file.touch()
+    subdir = repo / "subdir"
+    subdir.mkdir()
+    args = ("check", "--cwd", str(repo), "--host", "pi", "--evidence", "-")
+    evidence = _evidence(subdir / "..") | {"entry": "sheba-pi"}
+
+    control = _report(_diagnose(hermetic_env, repo, *args, stdin_text=json.dumps(evidence)))
+    assert control["runtime_observed"]["evidence_received"] is True
+    assert control["runtime_observed"]["status"] == "passed"
+
+    evidence["cwd"] = str(ordinary_file / "..")
+    report = _report(_diagnose(hermetic_env, repo, *args, stdin_text=json.dumps(evidence)))
+    assert report["runtime_observed"]["evidence_received"] is False
+    assert report["runtime_observed"]["status"] == "unverified"
+    assert any(blocker.startswith("evidence_mismatch:") for blocker in report["blockers"])
+
+
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX stdin descriptors")
 @pytest.mark.parametrize(
     ("stdin_source", "expected_exit"), [("closed", 6), ("nonblocking-pipe", 6), ("devnull", 2)]
@@ -4281,6 +4302,30 @@ def test_commands_reject_missing_or_non_directory_cwd(
     _assert_exit(result, 2)
     assert not result.stdout
     assert json.loads(result.stderr)["error"]["code"] == "invalid_cwd"
+
+
+def test_check_and_init_reject_cwd_through_regular_file(
+    hermetic_env: HermeticEnv, repo: Path
+) -> None:
+    ordinary_file = repo / "ordinary-file"
+    ordinary_file.touch()
+    subdir = repo / "subdir"
+    subdir.mkdir()
+
+    invalid_cwd = str(ordinary_file / "..")
+    for args in (("check", "--host", "pi"), ("init",)):
+        result = _diagnose(hermetic_env, repo, *args, "--cwd", invalid_cwd)
+        _assert_exit(result, 2)
+        assert not result.stdout
+        assert json.loads(result.stderr)["error"]["code"] == "invalid_cwd"
+    assert not (repo / "sheba.toml").exists()
+
+    valid_cwd = str(subdir / "..")
+    check = _diagnose(hermetic_env, repo, "check", "--cwd", valid_cwd, "--host", "pi")
+    assert _report(check)["effective_cwd"] == str(repo.resolve())
+    init = run_sheba_subprocess(["init", "--cwd", valid_cwd, "--json"], hermetic_env.env, cwd=repo)
+    assert _report(init)["status"] == "created"
+    assert (repo / "sheba.toml").is_file()
 
 
 @pytest.mark.skipif(
@@ -10003,6 +10048,94 @@ def test_grant_propagates_linked_worktree_eio(
     assert _snapshot(henv.root) == before
 
     assert _granted_clone(_grant(henv, linked), repo, status="unchanged") == clone_id
+
+
+def _add_detached_worktree(henv: HermeticEnv, repo: Path, worktree: Path) -> None:
+    run(
+        ["git", "-C", str(repo), "worktree", "add", "--detach", "-q", str(worktree)],
+        env=henv.env,
+        check=True,
+        capture_output=True,
+    )
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX byte paths")
+def test_linked_worktrees_with_non_utf8_paths_share_clone_grant(
+    hermetic_env: HermeticEnv, repo: Path, private_catalog: Path
+) -> None:
+    henv = hermetic_env
+    clone_id = _granted_clone(_grant(henv, repo), repo)
+    non_utf8_parent = henv.root / os.fsdecode(b"parent-\xff")
+    non_utf8_parent.mkdir()
+    worktrees = (
+        henv.root / "linked",
+        henv.root / os.fsdecode(b"wt-\xff"),
+        non_utf8_parent / "wt",
+    )
+    for worktree in worktrees:
+        _add_detached_worktree(henv, repo, worktree)
+        assert _granted_clone(_grant(henv, worktree), repo, status="unchanged") == clone_id
+        result = _check_config(henv, worktree, "--host", "pi", *_CORP_SELECTION)
+        declared = _declared(result, "corp", "corp-fast")
+        assert declared["visibility"] == "granted-projects"
+        assert declared["grant"]["clone_id"] == clone_id
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX byte paths")
+def test_grant_and_revoke_primary_clone_with_non_utf8_path(
+    hermetic_env: HermeticEnv, private_catalog: Path
+) -> None:
+    henv, host_toml = hermetic_env, private_catalog
+    with patch.dict(os.environ, henv.env, clear=True):
+        repo = init_git_repo(henv.root / os.fsdecode(b"main-\xff"))
+    selection = ("--host", "pi", *_CORP_SELECTION)
+    _assert_exit(_check_config(henv, repo, *selection), 4)
+
+    clone_id = _granted_clone(_grant(henv, repo), repo)
+    granted_bytes = host_toml.read_bytes()
+    granted = tomllib.loads(granted_bytes.decode("utf-8"))
+    persisted_path = "fsbytes:" + os.fsencode((repo / ".git").resolve()).hex()
+    binding = granted["clone_identities"][clone_id]
+    assert binding["common_dir_realpath"] == persisted_path
+    assert granted["grants"][clone_id]["common_dir_realpath"] == persisted_path
+
+    assert _granted_clone(_grant(henv, repo), repo, status="unchanged") == clone_id
+    assert host_toml.read_bytes() == granted_bytes
+
+    linked = henv.root / "linked"
+    _add_detached_worktree(henv, repo, linked)
+    for worktree in (repo, linked):
+        declared = _declared(_check_config(henv, worktree, *selection), "corp", "corp-fast")
+        assert declared["grant"]["clone_id"] == clone_id
+
+    revoked = _report(_grant(henv, repo, revoke=True))
+    assert (revoked["status"], revoked["clone_id"]) == ("revoked", clone_id)
+    config = _load_host_toml(host_toml)
+    assert config["clone_identities"][clone_id] == binding
+    assert clone_id not in config.get("grants", {})
+    for worktree in (repo, linked):
+        _assert_exit(_check_config(henv, worktree, *selection), 4)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX byte paths")
+@pytest.mark.parametrize(
+    "encoded_path",
+    [
+        pytest.param("fsbytes:zz", id="malformed-hex"),
+        pytest.param("fsbytes:" + b"/main-\xff\0/.git".hex(), id="embedded-nul"),
+        pytest.param("fsbytes:" + b"/main/.git".hex(), id="utf8-representable"),
+    ],
+)
+def test_decode_toml_path_rejects_invalid_fsbytes(encoded_path: str) -> None:
+    from sheba.safeio import decode_toml_path
+    from sheba.types import InvalidInputError
+
+    field = "common_dir_realpath"
+    raw_path = b"/main-\xff/.git"
+    assert decode_toml_path("fsbytes:" + raw_path.hex(), field) == os.fsdecode(raw_path)
+    assert decode_toml_path("/main/.git", field) == "/main/.git"
+    with pytest.raises(InvalidInputError):
+        decode_toml_path(encoded_path, field)
 
 
 def test_us2_copy_safe_grants_for_main_and_linked_worktrees(

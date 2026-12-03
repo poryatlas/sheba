@@ -14,6 +14,7 @@ from urllib.parse import unquote, urlsplit
 
 from sheba.safeio import (
     contains_secret_component,
+    decode_toml_path,
     is_io_oserror,
     realpath_preserving_io,
     reject_path_interpolation,
@@ -814,8 +815,10 @@ def _machine_hosts(data: TomlTable) -> dict[HostId, HostHostConfig]:
 def _clone_identity(clone_id: str, table: TomlTable) -> CloneIdentityRecord:
     return CloneIdentityRecord(
         clone_id=clone_id,
-        common_dir_realpath=_path(
-            table.get("common_dir_realpath"), "common_dir_realpath", canonical=True
+        common_dir_realpath=decode_toml_path(
+            _text(table.get("common_dir_realpath"), "common_dir_realpath"),
+            "common_dir_realpath",
+            canonical=True,
         ),
         common_dir_dev=_integer(table.get("common_dir_dev"), "common_dir_dev", 0),
         common_dir_ino=_integer(table.get("common_dir_ino"), "common_dir_ino", 0),

@@ -11,11 +11,13 @@ import json
 import os
 import pty
 import re
+import select
 import shutil
 import signal
 import stat
 import subprocess
 import sys
+import termios
 import time
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack
@@ -911,6 +913,65 @@ instance_id = "private"
     else:
         assert report["error"]["code"] == "plaintext_native_auth"
         assert any(event.resolved_path == str(pinned_codex_target) for event in result.audit_events)
+
+
+@pytest.mark.parametrize("host", ["pi", "codex"])
+def test_sync_read_error_precedes_missing_model_binding(
+    work: _Workspace,
+    production_pi_cli: CLI,
+    pinned_codex_target: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    host: str,
+) -> None:
+    work.select("absent")
+    monkeypatch.setattr(codex_host, "_SYSTEM_POLICY_DIR", str(work.env.root / "system-codex"))
+    target = work.target if host == "pi" else pinned_codex_target
+    target.write_bytes(b"{}\n" if host == "pi" else b"")
+    roots = (work.env.xdg_state, work.env.codex_home)
+    before = work.snapshot(*roots)
+    args = ("sync", "--yes", "--json")
+
+    control = production_pi_cli(*args, host=host)
+
+    assert control.returncode == ExitCode.MISSING_BINDING, control
+    assert not control.stdout
+    assert json.loads(control.stderr)["error"]["message"] == "missing model binding"
+    assert work.snapshot(*roots) == before
+
+    read = os.read
+    target_info = target.stat()
+    failures = 0
+
+    def read_with_fault(fd: int, size: int) -> bytes:
+        nonlocal failures
+        if os.path.samestat(os.fstat(fd), target_info):
+            failures += 1
+            raise OSError(errno.EIO, "injected native target read failure")
+        return read(fd, size)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(os, "read", read_with_fault)
+        failed = production_pi_cli(*args, host=host)
+
+    assert failures == 1
+    assert failed.returncode == ExitCode.IO_OR_CORRUPT_STATE, failed
+    assert not failed.stdout
+    assert json.loads(failed.stderr)["error"]["code"] == "unsafe_path"
+    assert work.snapshot(*roots) == before
+
+    if host == "codex":
+        target.write_text(
+            f'experimental_bearer_token = "{_PLAINTEXT_CREDENTIAL}"\n', encoding="utf-8"
+        )
+        before = work.snapshot(*roots)
+
+        denied = production_pi_cli(*args, host=host)
+
+        assert denied.returncode == ExitCode.CONFLICT_OR_DENIED, denied
+        assert not denied.stdout
+        assert json.loads(denied.stderr)["error"]["code"] == "plaintext_native_auth"
+        _assert_no_echo(denied.stderr, _PLAINTEXT_CREDENTIAL)
+        assert work.snapshot(*roots) == before
 
 
 @pytest.mark.parametrize(
@@ -2869,6 +2930,43 @@ def test_non_tty_planned_writes_require_yes(work: _Workspace, cli: CLI, plan: st
     _assert_committed(work, _settings(_NEW))
 
 
+@pytest.mark.skipif(os.name != "posix", reason="requires a POSIX terminal")
+@pytest.mark.usefixtures("pinned_pi_binary")
+@pytest.mark.parametrize(
+    ("terminal_errno", "exit_code", "error_code"),
+    [
+        pytest.param(errno.EIO, ExitCode.IO_OR_CORRUPT_STATE, "input_io_error", id="eio"),
+        pytest.param(
+            errno.ENOTTY, ExitCode.CONFLICT_OR_DENIED, "confirmation_required", id="enotty"
+        ),
+    ],
+)
+def test_sync_classifies_terminal_ioctl_error(
+    work: _Workspace,
+    capsys: pytest.CaptureFixture[str],
+    terminal_errno: int,
+    exit_code: ExitCode,
+    error_code: str,
+) -> None:
+    before = work.snapshot(work.env.xdg_state)
+    stdin = SimpleNamespace(fileno=lambda: 0, isatty=lambda: False)
+    error = termios.error(terminal_errno, os.strerror(terminal_errno))
+    with (
+        patch.dict(os.environ, work.env.env, clear=True),
+        patch.object(sys, "stdin", stdin),
+        patch.object(termios, "tcgetattr", side_effect=error) as tcgetattr,
+    ):
+        code = main(["sync", "--host", "pi", "--cwd", str(work.repo), "--json"])
+    captured = capsys.readouterr()
+
+    tcgetattr.assert_called_once_with(0)
+    assert code == exit_code, captured
+    assert not captured.out
+    assert json.loads(captured.err)["error"]["code"] == error_code
+    assert not work.target.exists() and not work.ledger.exists()
+    assert work.snapshot(work.env.xdg_state) == before
+
+
 @pytest.mark.usefixtures("pinned_pi_binary")
 @pytest.mark.parametrize("close_stdin", [False, True], ids=["devnull", "closed-fd"])
 def test_sync_requires_confirmation_with_unavailable_interactive_stdin(
@@ -2895,6 +2993,99 @@ def test_sync_requires_confirmation_with_unavailable_interactive_stdin(
     assert not result.stdout
     assert not work.target.exists()
     assert work.snapshot(work.env.xdg_state) == before
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires a nonblocking POSIX PTY")
+@pytest.mark.usefixtures("pinned_pi_binary")
+@pytest.mark.parametrize("unbuffered", [False, True], ids=["buffered", "unbuffered"])
+@pytest.mark.parametrize(
+    ("reply", "exit_code", "error_code"),
+    [
+        pytest.param(b"y", ExitCode.IO_OR_CORRUPT_STATE, "input_io_error", id="partial"),
+        pytest.param(
+            b"yesterday\n", ExitCode.CONFLICT_OR_DENIED, "confirmation_declined", id="declined"
+        ),
+        pytest.param(b"y\n", ExitCode.SUCCESS, None, id="confirmed"),
+    ],
+)
+def test_sync_nonblocking_pty_requires_complete_confirmation_line(
+    work: _Workspace, unbuffered: bool, reply: bytes, exit_code: ExitCode, error_code: str | None
+) -> None:
+    assert not work.target.exists() and not work.ledger.exists()
+    before = work.snapshot(work.env.xdg_state)
+    args = ["sync", "--host", "pi", "--cwd", str(work.repo), "--json"]
+    env = work.env.env.copy()
+    if unbuffered:
+        env["PYTHONUNBUFFERED"] = "1"
+
+    with ExitStack() as fds:
+        master, slave = pty.openpty()
+        fds.callback(os.close, master)
+        fds.callback(os.close, slave)
+        attributes = termios.tcgetattr(slave)
+        attributes[3] &= ~(termios.ICANON | termios.ECHO)
+        attributes[6][termios.VMIN] = 1
+        attributes[6][termios.VTIME] = 0
+        termios.tcsetattr(slave, termios.TCSANOW, attributes)
+        os.set_blocking(slave, False)
+        assert os.write(master, reply) == len(reply)
+        assert select.select([slave], [], [], 5)[0]
+
+        result = subprocess.run(
+            [sys.executable, "-m", "sheba", *args],
+            cwd=work.repo,
+            env=env,
+            stdin=slave,
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+
+        assert result.returncode == exit_code, result
+        if reply == b"y":
+            suffix = b"esterday\n"
+            assert os.write(master, suffix) == len(suffix)
+            assert select.select([slave], [], [], 5)[0]
+            assert os.read(slave, 16) == suffix
+
+    _, prompt, error = result.stderr.partition(b"Apply native settings changes? [y/N] ")
+    assert prompt
+    if error_code is not None:
+        assert not result.stdout
+        assert json.loads(error)["error"]["code"] == error_code
+        assert not work.target.exists() and not work.ledger.exists()
+        assert work.snapshot(work.env.xdg_state) == before
+    else:
+        assert not error
+        assert json.loads(result.stdout)["status"] == "committed"
+        assert json.loads(work.target.read_bytes()) == _settings(_NEW)
+        _assert_committed(work, _settings(_NEW))
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX byte paths")
+@pytest.mark.usefixtures("pinned_pi_binary")
+@pytest.mark.parametrize(
+    "non_utf8_path", [None, "repo", "global-config"], ids=["ascii", "repo", "global-config"]
+)
+def test_sync_commits_with_non_utf8_snapshot_paths(
+    work: _Workspace, non_utf8_path: str | None
+) -> None:
+    if non_utf8_path == "repo":
+        work.repo = work.repo.rename(work.repo.with_name(os.fsdecode(b"repo-\xff")))
+    elif non_utf8_path == "global-config":
+        original = work.env.sheba_global_dir / "config.toml"
+        config = original.rename(original.with_name(os.fsdecode(b"global-\xff.toml")))
+        work.env.env["SHEBA_GLOBAL_CONFIG"] = str(config)
+    assert not work.target.exists() and not work.ledger.exists()
+
+    result = run_sheba_subprocess(
+        ["sync", "--yes", "--host", "pi", "--json"], work.env.env, cwd=work.repo
+    )
+
+    assert result.returncode == ExitCode.SUCCESS, result
+    assert json.loads(result.stdout)["status"] == "committed"
+    assert json.loads(work.target.read_bytes()) == _settings(_NEW)
+    _assert_committed(work, _settings(_NEW))
 
 
 @pytest.mark.usefixtures("pinned_pi_binary")
@@ -3155,6 +3346,40 @@ def test_claim_invalidation_vs_corrupt_ledger(work: _Workspace, cli: CLI, fault:
             _assert_exit(corrupt, 6)
             assert json.loads(corrupt.stderr)["error"]["code"] == "corrupt_ledger"
         assert not work.lock.exists()
+    assert work.snapshot(work.env.xdg_state) == before
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX byte paths")
+@pytest.mark.parametrize(
+    ("suffix", "exit_code"),
+    [
+        pytest.param("\ud800", ExitCode.IO_OR_CORRUPT_STATE, id="unrepresentable"),
+        pytest.param("\udcff", ExitCode.SUCCESS, id="surrogateescape"),
+    ],
+)
+def test_recover_validates_persisted_path_encoding(
+    work: _Workspace, suffix: str, exit_code: ExitCode
+) -> None:
+    worktree_root = str(work.repo.with_name("previous-worktree" + suffix))
+    git_dir = str(Path(worktree_root) / ".git")
+    work.save(
+        replace(
+            work.entry({}),
+            worktree_root=worktree_root,
+            git_dir=git_dir,
+            target_key=state.compute_target_key(worktree_root, git_dir, _A),
+        )
+    )
+    before = work.snapshot(work.env.xdg_state)
+
+    result = run_sheba_subprocess(["recover", "--json"], work.env.env, cwd=work.repo)
+
+    assert result.returncode == exit_code, result
+    if exit_code == ExitCode.SUCCESS:
+        assert json.loads(result.stdout)["status"] == "noop"
+    else:
+        assert not result.stdout
+        assert json.loads(result.stderr)["error"]["code"] == "corrupt_ledger"
     assert work.snapshot(work.env.xdg_state) == before
 
 
