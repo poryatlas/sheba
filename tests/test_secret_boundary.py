@@ -1515,6 +1515,17 @@ def test_export_rejects_auth_json_shim_name_without_opening_it(
     _assert_snapshot_preserved(henv, before)
 
 
+def _register_boundary_codex_provider(codex_home: Path) -> None:
+    with (codex_home / "config.toml").open("a", encoding="utf-8") as config:
+        config.write(
+            f"""
+[model_providers.boundary]
+name = "Boundary fixture"
+base_url = "{_BOUNDARY_ORIGIN}/v1"
+"""
+        )
+
+
 def _launch_boundary_host(
     audit_cli: AuditCLI,
     henv: HermeticEnv,
@@ -1799,6 +1810,14 @@ def test_launch_keeps_canaries_closed_through_handoff(
     host: str,
     host_args: tuple[str, ...],
 ) -> None:
+    if host == "codex":
+        codex_home = (
+            boundary_env.codex_public_home
+            if host_args[:1] == ("app-server",)
+            else boundary_env.codex_home
+        )
+        _register_boundary_codex_provider(codex_home)
+
     result = _launch_boundary_host(audit_cli, boundary_env, configured_repo, host, *host_args)
     assert result.returncode == 0, result.stderr
     assert result.stdout == f"{host} handoff\n"
@@ -2013,6 +2032,122 @@ visibility = "public"
     assert report["readiness"]["env_vars"] == [{"name": "BETA_KEY", "present": True}]
     assert report["blockers"] == []
     expected_reads = {str(registry), str(saved_settings), str(manifest)}
+    assert expected_reads <= {event.resolved_path for event in result.audit_events}
+    if not result.strace_available:
+        pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
+    assert expected_reads <= set(result.strace_opens)
+
+
+@pytest.mark.parametrize("command", ["check", "doctor"])
+@pytest.mark.parametrize(
+    ("provider", "case"),
+    [
+        pytest.param("retired", "deleted-pair", id="deleted-saved-model"),
+        pytest.param("retired", "deleted-scope", id="deleted-inherited-enabled-model"),
+        pytest.param("alpha", "registered", id="existing-saved-model"),
+        pytest.param("retired", "extension", id="active-extension"),
+        pytest.param("retired", "unverified", id="unverified-pin"),
+        pytest.param("llama.cpp", "llama-cache", id="dynamic-llama-catalog"),
+        pytest.param("radius-alias", "uncached-radius", id="uncached-radius-alias"),
+    ],
+)
+def test_pi_diagnostics_keep_opaque_auth_store_closed_for_deleted_native_selectors(
+    audit_cli: AuditCLI,
+    boundary_env: HermeticEnv,
+    canaries: CanaryFiles,
+    repo: Path,
+    command: str,
+    provider: str,
+    case: str,
+) -> None:
+    henv = boundary_env
+    canaries.pi_auth.write_text(
+        json.dumps({"unrelated": {"type": "api_key", "key": CANARY_AUTH_TOKEN}}), encoding="utf-8"
+    )
+    model = "alpha-model" if case == "registered" else "gone"
+    provider_id = json.dumps(provider)
+    henv.write_host_toml(
+        _CONFIG_V1
+        + f"""
+[providers.{provider_id}]
+protocol = "openai-compatible"
+auth_kind = "api-key"
+env_var = "SAVED_BINDING"
+visibility = "public"
+base_url = "https://{provider}.example.invalid/v1"
+
+[models.saved-fixture]
+provider = {provider_id}
+remote_id = "{model}"
+visibility = "public"
+"""
+    )
+    providers: dict[str, dict[str, object]] = {
+        "beta": {
+            "api": "openai-completions",
+            "baseUrl": "https://beta.example.invalid/v1",
+            "apiKey": "$BETA_KEY",
+            "models": [{"id": "working", "headers": {"X-Fixture": "$BETA_WORKING_HEADER"}}],
+        }
+    }
+    if case in {"registered", "uncached-radius"}:
+        route: dict[str, object] = {
+            "api": "openai-completions",
+            "baseUrl": f"https://{provider}.example.invalid/v1",
+        }
+        if case == "registered":
+            route.update(models=[{"id": model}], apiKey="synthetic-alpha-key")
+        else:
+            route.update(models=[], oauth="radius")
+        providers[provider] = route
+    if case == "extension":
+        extensions = henv.pi_agent_dir / "extensions"
+        extensions.mkdir(mode=0o700)
+        (extensions / "fixture.ts").write_text("export default function () {}\n", encoding="utf-8")
+
+    settings = (
+        {"enabledModels": [f"{provider}/{model}"]}
+        if case == "deleted-scope"
+        else {"defaultProvider": provider, "defaultModel": model}
+    )
+    registry = henv.pi_agent_dir / "models.json"
+    registry.write_text(json.dumps({"providers": providers}), encoding="utf-8")
+    saved_settings = henv.pi_agent_dir / "settings.json"
+    saved_settings.write_text(json.dumps(settings), encoding="utf-8")
+    expected_reads = {str(registry), str(saved_settings)}
+    if case == "llama-cache":
+        store = henv.pi_agent_dir / "models-store.json"
+        store.write_text('{"llama.cpp":{"lastModified":0,"models":[]}}', encoding="utf-8")
+        expected_reads.add(str(store))
+    if case == "unverified":
+        make_fake_host_binary(henv.root / "tools", "pi", version_text="pi 0.85.1")
+    else:
+        expected_reads.add(str(_install_pinned_pi(henv).with_name("package.json")))
+    henv.env.update(BETA_KEY="synthetic-beta-key", BETA_WORKING_HEADER="synthetic-working-header")
+    before = _snapshot(henv)
+
+    result = audit_cli(command, "--host", "pi", "--json", cwd=repo)
+
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["readiness"]["host_binary"] == (
+        {"status": "unverified", "version": None}
+        if case == "unverified"
+        else {"status": "available", "version": "0.85.1"}
+    )
+    expected_env = {"BETA_KEY": True, "BETA_WORKING_HEADER": True}
+    expected_blockers = []
+    if case not in {"deleted-pair", "deleted-scope"}:
+        expected_env["SAVED_BINDING"] = False
+        expected_blockers.append("missing_env_var:SAVED_BINDING")
+    assert {
+        item["name"]: item["present"] for item in report["readiness"]["env_vars"]
+    } == expected_env
+    assert report["blockers"] == expected_blockers
+    _assert_no_echo(result, "synthetic-beta-key", "synthetic-working-header")
+    _assert_no_write_opens(result)
+    _assert_snapshot_preserved(henv, before)
+    assert all(Path(path).name != "auth.json" for path in result.audit_opens + result.strace_opens)
     assert expected_reads <= {event.resolved_path for event in result.audit_events}
     if not result.strace_available:
         pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
@@ -2384,6 +2519,8 @@ def test_launch_finds_unconfigured_host_binary_on_path(
 ) -> None:
     henv = boundary_env
     henv.write_host_toml(_CONFIG_V1)
+    if host == "codex":
+        _register_boundary_codex_provider(henv.codex_home)
 
     result = _launch_boundary_host(audit_cli, henv, configured_repo, host)
 
@@ -3087,6 +3224,8 @@ def test_launch_scrubs_granted_env_bindings_for_other_hosts(
     audit_cli: AuditCLI, boundary_env: HermeticEnv, configured_repo: Path, host: str
 ) -> None:
     henv = boundary_env
+    if host == "codex":
+        _register_boundary_codex_provider(henv.codex_home)
     private_values = {
         "BOUNDARY_CODEX_PROVIDER_TOKEN": "synthetic-provider-fixture",
         "BOUNDARY_CODEX_MCP_TOKEN": "synthetic-mcp-fixture",

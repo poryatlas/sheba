@@ -9,6 +9,7 @@ import os
 import pty
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -1298,9 +1299,143 @@ def test_export_reconciles_interrupt_at_manifest_rename(
         _assert_exit(_export(henv, "--prune", "--dry-run"), 0)
 
 
-@pytest.mark.parametrize("replaced", [False, True], ids=["restore-retired", "preserve-replacement"])
+@pytest.mark.parametrize("boundary", ["before-rename", "after-rename"])
+def test_forced_export_preserves_original_when_manifest_readback_fails(
+    isolated_cli: HermeticEnv, monkeypatch: pytest.MonkeyPatch, boundary: str
+) -> None:
+    henv = isolated_cli
+    bin_dir = henv.sheba_bin_dir
+    bin_dir.mkdir(parents=True, mode=0o700)
+    target = bin_dir / "sheba-pi"
+    original = b"#!/bin/sh\n# original user launcher\nexit 7\n"
+    target.write_bytes(original)
+    target.chmod(0o750)
+    original_info = target.stat()
+    manifest = _manifest_path(henv)
+    renamed = boundary == "after-rename"
+    write_manifest = shims.atomic_write_bytes
+    read_bytes = shims.safe_read_bytes
+    published_info = None
+    readback_failures = 0
+
+    def interrupt_manifest(*_args: object) -> None:
+        nonlocal published_info
+        assert manifest.exists() is renamed
+        assert target.read_bytes() != original
+        published_info = target.stat()
+        raise KeyboardInterrupt("interrupted at manifest publication")
+
+    def write_with_interrupt(
+        root: Path, relpath: str, data: bytes, **options: Any
+    ) -> os.stat_result:
+        assert root / relpath == manifest
+        # Replace the callback so the corresponding publication flag stays unset.
+        callback = "on_committed" if renamed else "before_replace"
+        options[callback] = interrupt_manifest
+        return write_manifest(root, relpath, data, **options)
+
+    def fail_readback(
+        root: str | Path, relpath: str, **options: Any
+    ) -> tuple[bytes, os.stat_result]:
+        nonlocal readback_failures
+        if published_info is not None and Path(root) / relpath == manifest:
+            readback_failures += 1
+            raise OSError(errno.EIO, "injected manifest readback failure")
+        return read_bytes(root, relpath, **options)
+
+    with (
+        monkeypatch.context() as fault,
+        pytest.raises(KeyboardInterrupt, match="interrupted at manifest publication"),
+    ):
+        fault.setattr(shims, "atomic_write_bytes", write_with_interrupt)
+        fault.setattr(shims, "safe_read_bytes", fail_readback)
+        shims.export_shims(henv.root, henv.env, force=True)
+
+    assert published_info is not None
+    if renamed:
+        # An indeterminate readback preserves the published shim and the displaced original.
+        assert readback_failures == 1
+        assert os.path.samestat(target.stat(), published_info)
+        assert stat.S_IMODE(target.stat().st_mode) == 0o700
+        record = _manifest(henv)["directories"][str(bin_dir)][target.name]
+        assert record["sha256"] == hashlib.sha256(target.read_bytes()).hexdigest()
+        (backup,) = bin_dir.glob(".sheba-bak-*")
+        assert set(path.name for path in bin_dir.iterdir()) == {*_DEFAULT_SHIMS, backup.name}
+        original_path = backup
+    else:
+        # Before any rename attempt the exporter can roll back without reading the manifest.
+        assert readback_failures == 0
+        assert not manifest.exists()
+        assert set(bin_dir.iterdir()) == {target}
+        original_path = target
+
+    assert original_path.read_bytes() == original
+    assert os.path.samestat(original_path.stat(), original_info)
+    assert stat.S_IMODE(original_path.stat().st_mode) == 0o750
+    assert original_path.stat().st_nlink == 1
+    if not renamed:
+        _assert_exit(_export(henv, "--force"), 0)
+        assert set(path.name for path in bin_dir.iterdir()) == set(_DEFAULT_SHIMS)
+        record = _manifest(henv)["directories"][str(bin_dir)][target.name]
+        assert record["sha256"] == hashlib.sha256(target.read_bytes()).hexdigest()
+
+
+@pytest.mark.parametrize("interrupt", ["keyboard-interrupt", "sigint"])
+def test_forced_export_completes_committed_backup_cleanup_after_interrupt(
+    isolated_cli: HermeticEnv, monkeypatch: pytest.MonkeyPatch, interrupt: str
+) -> None:
+    henv = isolated_cli
+    bin_dir = henv.sheba_bin_dir
+    bin_dir.mkdir(parents=True, mode=0o700)
+    launchers = [bin_dir / name for name in _DEFAULT_SHIMS]
+    for path in launchers:
+        path.write_bytes(b"#!/bin/sh\n# original user launcher\nexit 7\n")
+        path.chmod(0o750)
+    committed_paths = [*launchers, _manifest_path(henv)]
+    committed: dict[Path, tuple[int, bytes]] = {}
+    unlink_at = shims.unlink_at
+
+    def interrupt_first_cleanup(dir_fd: int, name: str, **options: Any) -> bool:
+        assert name.startswith(".sheba-bak-")
+        if not committed:
+            assert len(list(bin_dir.glob(".sheba-bak-*"))) == len(launchers)
+            committed.update(
+                (path, (path.stat().st_ino, path.read_bytes())) for path in committed_paths
+            )
+            if interrupt == "keyboard-interrupt":
+                raise KeyboardInterrupt
+            signal.raise_signal(signal.SIGINT)
+        return unlink_at(dir_fd, name, **options)
+
+    with monkeypatch.context() as fault, pytest.raises(KeyboardInterrupt):
+        fault.setattr(shims, "unlink_at", interrupt_first_cleanup)
+        shims.export_shims(henv.root, henv.env, force=True)
+
+    assert {path: (path.stat().st_ino, path.read_bytes()) for path in committed_paths} == committed
+    assert set(bin_dir.iterdir()) == set(launchers)
+    records = _manifest(henv)["directories"][str(bin_dir)]
+    assert records.keys() == _DEFAULT_SHIMS.keys()
+    for path in launchers:
+        assert stat.S_IMODE(path.stat().st_mode) == 0o700
+        assert records[path.name]["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+    retry = _report(_export(henv, "--json"))
+    assert {entry["action"] for entry in retry["entries"]} == {"unchanged"}
+    assert set(bin_dir.iterdir()) == set(launchers)
+
+
+@pytest.mark.parametrize(
+    ("replaced", "transient_eio"),
+    [
+        pytest.param(False, False, id="restore-retired"),
+        pytest.param(False, True, id="retry-restore-after-eio"),
+        pytest.param(True, False, id="preserve-replacement"),
+    ],
+)
 def test_export_prune_reconciles_interrupt_after_unlink(
-    isolated_cli: HermeticEnv, monkeypatch: pytest.MonkeyPatch, replaced: bool
+    isolated_cli: HermeticEnv,
+    monkeypatch: pytest.MonkeyPatch,
+    replaced: bool,
+    transient_eio: bool,
 ) -> None:
     henv = isolated_cli
     bin_dir = henv.sheba_bin_dir
@@ -1321,6 +1456,8 @@ def test_export_prune_reconciles_interrupt_after_unlink(
         replacement.chmod(0o755)
     replacement_info = None
     unlink = os.unlink
+    write_at = shims.atomic_write_at
+    restore_attempts = 0
     interrupt_message = "interrupted after unlinking retired shim"
 
     def interrupt_after_unlink(name: str, *, dir_fd: int | None = None) -> None:
@@ -1336,13 +1473,26 @@ def test_export_prune_reconciles_interrupt_after_unlink(
                 assert not os.path.samestat(replacement_info, original_info)
             raise KeyboardInterrupt(interrupt_message)
 
+    def restore_retired(dir_fd: int, name: str, contents: bytes, **options: Any) -> os.stat_result:
+        nonlocal restore_attempts
+        if name == target.name:
+            assert contents == original
+            assert options["mode"] == 0o750
+            assert options["allow_existing"] is False
+            restore_attempts += 1
+            if transient_eio and restore_attempts == 1:
+                raise OSError(errno.EIO, "injected retired shim restoration failure")
+        return write_at(dir_fd, name, contents, **options)
+
     with (
         monkeypatch.context() as fault,
         pytest.raises(KeyboardInterrupt, match=interrupt_message),
     ):
         fault.setattr(safeio.os, "unlink", interrupt_after_unlink)
+        fault.setattr(shims, "atomic_write_at", restore_retired)
         shims.export_shims(henv.root, henv.env, prune=True)
 
+    assert restore_attempts == (2 if transient_eio else 1)
     assert manifest.read_bytes() == original_manifest
     assert set(path.name for path in bin_dir.iterdir()) == {*_DEFAULT_SHIMS, target.name}
     final = target.stat()
@@ -1877,6 +2027,10 @@ default_model = "opt-in-fast"
 def _append_host_toml(henv: HermeticEnv, text: str) -> None:
     with (henv.sheba_config_dir / "host.toml").open("a", encoding="utf-8") as config:
         config.write(text)
+
+
+def _codex_provider_registration(provider: str, base_url: str) -> str:
+    return f'\n[model_providers.{provider}]\nname = "Fixture provider"\nbase_url = "{base_url}"\n'
 
 
 def _grant_clone(henv: HermeticEnv, clone: Path, *scopes: str) -> str:
@@ -2498,6 +2652,31 @@ def test_pi_launch_rejects_invalid_theme_and_tui_options(
 
 
 @pytest.mark.parametrize(
+    "option", ["--name", "-n", "-t", "-xt", "-Z", "-ab", "-l", "-Z=fixture-private-value"]
+)
+def test_pi_launch_rejects_missing_operands_and_invalid_short_options(
+    isolated_cli: HermeticEnv, clone_a: Path, pinned_pi_host: FakeHost, option: str
+) -> None:
+    henv = isolated_cli
+    prompt = "fixture private prompt"
+    args = (prompt, option)
+    result = _run(
+        henv.root / "tools" / "sheba", henv, "_launch", "--host", "pi", "--", *args, cwd=clone_a
+    )
+
+    _assert_no_handoff(henv, pinned_pi_host, result, 2)
+    assert not pinned_pi_host.capture.exists()
+    error = _launch_error(henv, "pi", clone_a, args)
+    assert error.code == "invalid_arguments"
+    assert error.message.encode() in result.stderr
+    assert not result.stdout
+    assert prompt.encode() not in result.stderr
+    if option in {"-Z", "-ab", "-l"} or "=" in option:
+        assert option.encode() not in result.stderr
+        assert b"fixture-private-value" not in result.stderr
+
+
+@pytest.mark.parametrize(
     "args",
     [
         pytest.param(("--use-theme", "foo"), id="theme"),
@@ -2506,9 +2685,16 @@ def test_pi_launch_rejects_invalid_theme_and_tui_options(
         pytest.param(("--tui-mode", "regular", "--version"), id="version"),
         pytest.param(("--", "--use-theme"), id="literal-theme"),
         pytest.param(("--", "--tui-mode", "invalid-mode"), id="literal-mode"),
+        pytest.param(("--", "-Z"), id="literal-unknown-short"),
+        pytest.param(("--", "--name"), id="literal-name"),
+        pytest.param(("--name", "foo"), id="long-name"),
+        pytest.param(("-n", "foo"), id="short-name"),
+        pytest.param(("-ne", "-p", "-ns"), id="native-short-switches"),
+        pytest.param(("install", "-l", "npm:fixture-package"), id="local-package-command"),
+        pytest.param(("--custom-ext-flag", "fixture-value"), id="extension-option"),
     ],
 )
-def test_pi_launch_forwards_valid_theme_tui_options_and_operands(
+def test_pi_launch_forwards_valid_native_options_and_operands(
     isolated_cli: HermeticEnv, clone_a: Path, pinned_pi_host: FakeHost, args: tuple[str, ...]
 ) -> None:
     henv = isolated_cli
@@ -2519,6 +2705,57 @@ def test_pi_launch_forwards_valid_theme_tui_options_and_operands(
     argv = _assert_handoff(henv, pinned_pi_host, result)["argv"]
     assert argv[-len(args) :] == list(args)
     assert not result.stderr
+
+
+@pytest.mark.parametrize(
+    ("precedence", "pin_model", "exit_code"),
+    [
+        pytest.param("profile-wins", True, 0, id="profile-model-wins"),
+        pytest.param("caller-wins", True, 3, id="caller-provider-wins"),
+        pytest.param("profile-wins", False, 3, id="profile-without-model"),
+    ],
+)
+def test_pi_launch_validates_caller_provider_after_profile_precedence(
+    isolated_cli: HermeticEnv,
+    clone_a: Path,
+    pinned_pi_host: FakeHost,
+    precedence: str,
+    pin_model: bool,
+    exit_code: int,
+) -> None:
+    henv = isolated_cli
+    henv.env["OPENAI_API_KEY"] = "fixture-native-key"
+    config = _CONFIG_V1 + _PI_OPENAI_ROUTE + _PI_BUILTIN_GPT
+    config += f'\n[profiles.fixture]\nhost = "pi"\narg_precedence = "{precedence}"\n'
+    if pin_model:
+        config += 'default_model = "builtin-gpt"\n'
+    henv.write_host_toml(config)
+    args = ("--provider", "retired")
+
+    result = _run(
+        henv.root / "tools" / "sheba",
+        henv,
+        "_launch",
+        "--host",
+        "pi",
+        "--profile",
+        "fixture",
+        "--",
+        *args,
+        cwd=clone_a,
+    )
+
+    if exit_code == 0:
+        argv = _assert_handoff(henv, pinned_pi_host, result)["argv"]
+        assert _option_values(argv, "--provider") == ["openai"]
+        assert _option_values(argv, "--model") == ["gpt-4o"]
+        assert "retired" not in argv
+    else:
+        _assert_no_handoff(henv, pinned_pi_host, result, exit_code)
+        error = _launch_error(henv, "pi", clone_a, args, profile="fixture")
+        assert isinstance(error, MissingBindingError)
+        assert error.message == "missing provider binding"
+        assert error.message.encode() in result.stderr
 
 
 def _assert_t3_session_env(henv: HermeticEnv, final_env: dict[str, str]) -> None:
@@ -3407,7 +3644,9 @@ visibility = "granted-projects"
 """
     )
     (henv.codex_home / "config.toml").write_text(
-        'model = "baseline-model"\nmodel_provider = "openai"\n', encoding="utf-8"
+        'model = "baseline-model"\nmodel_provider = "openai"\n'
+        + _codex_provider_registration("demo", _PUBLIC_URL),
+        encoding="utf-8",
     )
     bare = f'{key}="{value}"'
     if quoted:
@@ -3888,6 +4127,9 @@ def test_codex_aliases_have_equivalent_selection_and_security_verdicts(
     verdict: str,
 ) -> None:
     henv = launch_catalog
+    (henv.root / "codex-corp-home" / "config.toml").write_text(
+        _codex_provider_registration("corp", _CORP_URL), encoding="utf-8"
+    )
     _grant_clone(henv, clone_a)
     _assert_exit(_export(henv), 0)
     from_dir, to_dir = (clone_a, clone_b) if verdict == "ungranted-cwd" else (clone_b, clone_a)
@@ -3939,6 +4181,15 @@ def test_bare_codex_always_requests_standalone_and_projects_model_and_plugin_sta
     private_plugin: bool,
 ) -> None:
     henv = launch_catalog
+    native_home = {
+        "sheba-codex": henv.codex_home,
+        "codex-public": henv.codex_public_home,
+        "codex-corp": henv.root / "codex-corp-home",
+    }[entry]
+    (native_home / "config.toml").write_text(
+        _codex_provider_registration(provider, _CORP_URL if provider == "corp" else _PUBLIC_URL),
+        encoding="utf-8",
+    )
     _grant_clone(henv, clone_a)
     _assert_exit(_export(henv), 0)
     capture = _assert_handoff(henv, codex_host, _run_shim(henv, entry, clone_a))
@@ -3970,6 +4221,9 @@ def test_codex_interactive_root_prompt_uses_standalone(
     launch_catalog: HermeticEnv, clone_a: Path, codex_host: FakeHost, prefix: tuple[str, ...]
 ) -> None:
     henv = launch_catalog
+    (henv.codex_home / "config.toml").write_text(
+        _codex_provider_registration("public_default", _PUBLIC_URL), encoding="utf-8"
+    )
     _assert_exit(_export(henv), 0)
     args = (*prefix, _CODEX_ROOT_PROMPT)
 
@@ -4033,7 +4287,9 @@ enabled_by_default = true
     )
     private_plugins = (auto_plugin, _CORP_PLUGIN, _CLONE_PLUGIN)
     native = henv.codex_home / "config.toml"
-    original = "".join(f'[plugins."{ref}"]\nenabled = true\n' for ref in private_plugins)
+    original = _codex_provider_registration("public_default", _PUBLIC_URL) + "".join(
+        f'[plugins."{ref}"]\nenabled = true\n' for ref in private_plugins
+    )
     native.write_text(original, encoding="utf-8")
     sheba = henv.root / "tools" / "sheba"
     _assert_exit(_export(henv), 0)
@@ -5224,7 +5480,9 @@ visibility = "public"
 native_profile = "{native_profile}"
 """
     _append_host_toml(henv, profile)
-    (henv.codex_home / "config.toml").write_text(native, encoding="utf-8")
+    (henv.codex_home / "config.toml").write_text(
+        native + _codex_provider_registration("public_default", _PUBLIC_URL), encoding="utf-8"
+    )
     (henv.codex_home / f"{native_profile}.config.toml").write_text(
         f'model_provider = "corp"\nmodel = "{_CORP_REMOTE}"\n', encoding="utf-8"
     )
@@ -7533,6 +7791,15 @@ _PI_REMOVED_DEFAULT = {
 }
 
 
+def _write_opaque_pi_auth_store(agent_dir: Path) -> None:
+    auth = agent_dir / "auth.json"
+    auth.write_text(
+        json.dumps({"unrelated": {"type": "api_key", "key": "fixture-unrelated-key"}}),
+        encoding="utf-8",
+    )
+    auth.chmod(0o600)
+
+
 @pytest.mark.parametrize(
     ("settings", "launch_mode", "exit_code"),
     [
@@ -7678,16 +7945,15 @@ visibility = "public"
         "models": [{"id": "beta-model"}],
     }
     agent_dir = henv.pi_agent_dir
-    (agent_dir / "models.json").write_text(
-        json.dumps({"providers": {"beta": beta}}), encoding="utf-8"
-    )
+    providers = {"beta": beta}
+    if settings == _PI_ALPHA_DEFAULT:
+        providers["alpha"] = beta | {
+            "apiKey": "$ALPHA_BINDING",
+            "models": [{"id": "alpha-model"}],
+        }
+    (agent_dir / "models.json").write_text(json.dumps({"providers": providers}), encoding="utf-8")
     (agent_dir / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
-    auth = agent_dir / "auth.json"
-    auth.write_text(
-        json.dumps({"unrelated": {"type": "api_key", "key": "fixture-unrelated-key"}}),
-        encoding="utf-8",
-    )
-    auth.chmod(0o600)
+    _write_opaque_pi_auth_store(agent_dir)
     args = _PI_FALLBACK_ARGS
     if launch_mode == "active-extension":
         extension = create_pi_fixture_extension(henv.root / "caller-extension")
@@ -7714,15 +7980,124 @@ visibility = "public"
 
 
 @pytest.mark.parametrize(
-    "registry", ["absent", "models-json", "builtin", "explicit", "auto", "unpinned"]
+    ("provider", "catalog", "exit_code"),
+    [
+        pytest.param("retired", "static", 0, id="missing-from-static-catalog"),
+        pytest.param("retired", "active-extension", 3, id="active-extension"),
+        pytest.param("retired", "unverified-pin", 3, id="unverified-pin"),
+        pytest.param("llama.cpp", "cached", 3, id="cached-llama"),
+        pytest.param("radius-alias", "uncached", 3, id="uncached-radius-alias"),
+    ],
 )
-def test_pinned_pi_launch_checks_declared_provider_in_native_registry(
-    isolated_cli: HermeticEnv, clone_a: Path, pinned_pi_host: FakeHost, registry: str
+def test_pinned_pi_launch_checks_saved_pairs_against_static_catalog_with_opaque_auth(
+    isolated_cli: HermeticEnv,
+    clone_a: Path,
+    pinned_pi_host: FakeHost,
+    provider: str,
+    catalog: str,
+    exit_code: int,
 ) -> None:
     henv = isolated_cli
-    provider = "openai" if registry == "builtin" else "custom-fixture"
+    henv.env["BETA_NATIVE_KEY"] = "fixture-beta-key"
+    henv.write_host_toml(
+        _CONFIG_V1
+        + f"""
+[providers."{provider}"]
+protocol = "openai-compatible"
+auth_kind = "api-key"
+env_var = "SAVED_BINDING"
+visibility = "public"
+
+[providers.beta]
+protocol = "openai-compatible"
+auth_kind = "api-key"
+env_var = "BETA_NATIVE_KEY"
+visibility = "public"
+"""
+    )
+    agent_dir = henv.pi_agent_dir
+    providers = {
+        "beta": {
+            "api": "openai-completions",
+            "baseUrl": _PUBLIC_URL,
+            "apiKey": "$BETA_NATIVE_KEY",
+            "models": [{"id": "working"}],
+        }
+    }
+    if catalog == "uncached":
+        providers[provider] = {"oauth": "radius", "baseUrl": f"{_RADIUS_ORIGIN}/v1"}
+    elif catalog == "cached":
+        store = {
+            provider: {
+                "lastModified": PI_BUILTIN_MODEL_DATA_GENERATED_AT + 1,
+                "models": [{"provider": provider, "id": "gone", "baseUrl": _PUBLIC_URL}],
+            }
+        }
+        (agent_dir / "models-store.json").write_text(json.dumps(store), encoding="utf-8")
+    (agent_dir / "models.json").write_text(json.dumps({"providers": providers}), encoding="utf-8")
+    settings = {
+        "defaultProvider": provider,
+        "defaultModel": "gone",
+        "enabledModels": [f"{provider}/gone"],
+    }
+    (agent_dir / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
+    _write_opaque_pi_auth_store(agent_dir)
+    args = _PI_FALLBACK_ARGS
+    if catalog == "active-extension":
+        extension = create_pi_fixture_extension(henv.root / "caller-extension")
+        args += ("-e", str(extension))
+    elif catalog == "unverified-pin":
+        pinned_pi_host.binary.with_name("package.json").unlink()
+
+    result = _run(
+        henv.root / "tools" / "sheba", henv, "_launch", "--host", "pi", "--", *args, cwd=clone_a
+    )
+
+    if exit_code == 0:
+        capture = _assert_handoff(henv, pinned_pi_host, result)
+        assert not result.stderr
+        assert not _option_values(capture["argv"], "--model", "--provider", "--models")
+        assert capture["env"]["BETA_NATIVE_KEY"] == henv.env["BETA_NATIVE_KEY"]
+        assert "SAVED_BINDING" not in capture["env"]
+    else:
+        _assert_no_handoff(henv, pinned_pi_host, result, exit_code)
+        error = _launch_error(henv, "pi", clone_a, args)
+        assert error.code == "missing_env_var"
+        assert error.message.encode() in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("provider", "registry", "exit_code"),
+    [
+        pytest.param("audit", "absent", 3, id="absent"),
+        pytest.param("audit", "models-json", 0, id="models-json"),
+        pytest.param("audit", "empty-models", 3, id="empty-models-json"),
+        pytest.param("openai", "builtin", 0, id="builtin"),
+        pytest.param("audit", "explicit", 0, id="explicit"),
+        pytest.param("audit", "explicit-empty", 0, id="explicit-extension-with-empty-models"),
+        pytest.param("audit", "auto", 0, id="auto"),
+        pytest.param("audit", "unpinned", 0, id="unpinned"),
+        pytest.param("radius", "empty-cache", 3, id="empty-radius-cache"),
+        pytest.param("radius", "uncached", 0, id="uncached-radius"),
+        pytest.param("radius-alias", "empty-cache", 3, id="empty-radius-alias-cache"),
+        pytest.param("radius-alias", "uncached", 0, id="uncached-radius-alias"),
+    ],
+)
+def test_pinned_pi_launch_checks_declared_provider_in_native_registry(
+    isolated_cli: HermeticEnv,
+    clone_a: Path,
+    pinned_pi_host: FakeHost,
+    provider: str,
+    registry: str,
+    exit_code: int,
+) -> None:
+    henv = isolated_cli
     model = "gpt-4o" if registry == "builtin" else "fixture-v1"
-    env_var = "OPENAI_API_KEY" if registry == "builtin" else "PI_FIXTURE_API_KEY"
+    env_var = {
+        "openai": "OPENAI_API_KEY",
+        "radius": "RADIUS_API_KEY",
+        "radius-alias": "RADIUS_API_KEY",
+    }.get(provider, "PI_FIXTURE_API_KEY")
     henv.env[env_var] = "fixture-native-key"
     henv.write_host_toml(
         _CONFIG_V1
@@ -7740,17 +8115,26 @@ visibility = "public"
 """
     )
     args = ("--mode", "rpc", "--no-session", "--model", "fixture-model")
-    if registry == "models-json":
+    agent_dir = henv.pi_agent_dir
+    registration = {}
+    if registry in {"models-json", "empty-models", "explicit-empty"}:
         registration = {
             "api": "openai-completions",
             "baseUrl": _PUBLIC_URL,
             "apiKey": f"${env_var}",
-            "models": [{"id": model}],
+            "models": [{"id": model}] if registry == "models-json" else [],
         }
-        (henv.pi_agent_dir / "models.json").write_text(
+    elif provider == "radius-alias":
+        registration = {"oauth": "radius", "baseUrl": f"{_RADIUS_ORIGIN}/v1"}
+    if registration:
+        (agent_dir / "models.json").write_text(
             json.dumps({"providers": {provider: registration}}), encoding="utf-8"
         )
-    elif registry == "explicit":
+    if registry == "empty-cache":
+        (agent_dir / "models-store.json").write_text(
+            json.dumps({provider: {"models": []}}), encoding="utf-8"
+        )
+    elif registry in {"explicit", "explicit-empty"}:
         extension = create_pi_fixture_extension(henv.root / "caller-extension")
         args += ("-e", str(extension))
     elif registry == "auto":
@@ -7763,8 +8147,9 @@ visibility = "public"
         henv.root / "tools" / "sheba", henv, "_launch", "--host", "pi", "--", *args, cwd=clone_a
     )
 
-    if registry == "absent":
-        _assert_no_handoff(henv, pinned_pi_host, result, 3)
+    if exit_code:
+        _assert_no_handoff(henv, pinned_pi_host, result, exit_code)
+        assert not pinned_pi_host.capture.exists()
         error = _launch_error(henv, "pi", clone_a, args)
         assert isinstance(error, MissingBindingError)
         assert error.code == "missing_native_provider"
@@ -8477,6 +8862,13 @@ plugins_enable = ["clone-tools", "corp-tools"]
 plugins_disable = ["public-tools"]
 """,
     )
+    (henv.codex_home / "config.toml").write_text(
+        _codex_provider_registration("opt-in", "https://opt-in.example.invalid/v1"),
+        encoding="utf-8",
+    )
+    (henv.codex_public_home / "config.toml").write_text(
+        _codex_provider_registration("public_default", _PUBLIC_URL), encoding="utf-8"
+    )
     _assert_exit(_export(henv), 0)
 
     # Establish that this clone activates the private preferences in a standalone process.
@@ -8715,7 +9107,9 @@ def test_codex_foreground_app_server_checks_public_project_trust(
 ) -> None:
     henv = launch_catalog
     (henv.codex_public_home / "config.toml").write_text(
-        config.format(project=json.dumps(str(clone_a))), encoding="utf-8"
+        config.format(project=json.dumps(str(clone_a)))
+        + _codex_provider_registration("public_default", _PUBLIC_URL),
+        encoding="utf-8",
     )
     _assert_exit(_export(henv), 0)
 
@@ -8761,7 +9155,9 @@ def test_codex_foreground_app_server_checks_public_provider_endpoints_and_env(
         if field != "base_url":
             header += f'base_url = "{_PUBLIC_URL}"\n'
     (henv.codex_public_home / "config.toml").write_text(
-        f"{header}{field} = {value}\n", encoding="utf-8"
+        f"{header}{field} = {value}\n"
+        + _codex_provider_registration("public_default", _PUBLIC_URL),
+        encoding="utf-8",
     )
     _assert_exit(_export(henv), 0)
 
@@ -8914,9 +9310,14 @@ def test_codex_foreground_app_server_checks_public_discovery_urls(
             f'authorization_url = "{_PUBLIC_URL}/authorization_url"\n'
             f'token_url = "{_PUBLIC_URL}/token_url"\n'
         )
-    if source == "system":
+    registration = _codex_provider_registration("public_default", _PUBLIC_URL)
+    if target == public_config:
+        config = registration + config
+    elif source == "system":
         # The public home shadows the system URL in the merged config.
-        public_config.write_text(config, encoding="utf-8")
+        public_config.write_text(registration + config, encoding="utf-8")
+    else:
+        public_config.write_text(registration, encoding="utf-8")
     target.write_text(config.replace(public_endpoint, f"{_CORP_ORIGIN}/{field}"), encoding="utf-8")
     args = ("app-server", "--stdio")
 
@@ -9000,25 +9401,31 @@ base_url = "{endpoint}"
     "command", [(), ("app-server", "--stdio")], ids=["standalone", "foreground"]
 )
 @pytest.mark.parametrize("registry", ["absent", "config-toml", "cli-override", "builtin"])
+@pytest.mark.parametrize("packaged", [True, False], ids=["packaged", "unpackaged"])
 def test_pinned_codex_launch_checks_declared_provider_in_native_registry(
     isolated_cli: HermeticEnv,
     clone_a: Path,
     codex_host: FakeHost,
     command: tuple[str, ...],
     registry: str,
+    packaged: bool,
 ) -> None:
     henv = isolated_cli
-    codex_host.binary.with_name("package.json").write_text(
-        json.dumps(
-            {
-                "name": "@openai/codex",
-                "bin": {"codex": codex_host.binary.name},
-                "version": _PINNED_CODEX.removeprefix("codex-cli "),
-            }
-        ),
-        encoding="utf-8",
-    )
-    provider = "openai" if registry == "builtin" else "custom-fixture"
+    package = codex_host.binary.with_name("package.json")
+    if packaged:
+        package.write_text(
+            json.dumps(
+                {
+                    "name": "@openai/codex",
+                    "bin": {"codex": codex_host.binary.name},
+                    "version": _PINNED_CODEX.removeprefix("codex-cli "),
+                }
+            ),
+            encoding="utf-8",
+        )
+    else:
+        assert not package.exists()
+    provider = "openai" if registry == "builtin" else "audit"
     henv.write_host_toml(
         _CONFIG_V1
         + f"""
@@ -9036,9 +9443,7 @@ visibility = "public"
     native_config = f'model_provider = "{provider}"\n'
     provider_table = f"model_providers.{provider}"
     if registry == "config-toml":
-        native_config += (
-            f'\n[{provider_table}]\nname = "Fixture provider"\nbase_url = "{_PUBLIC_URL}"\n'
-        )
+        native_config += _codex_provider_registration(provider, _PUBLIC_URL)
     (native_home / "config.toml").write_text(native_config, encoding="utf-8")
     args = command
     if registry == "cli-override":
@@ -9049,12 +9454,24 @@ visibility = "public"
             f'{provider_table}.base_url="{_PUBLIC_URL}"',
         )
 
-    result = _run(
-        henv.root / "tools" / "sheba", henv, "_launch", "--host", "codex", "--", *args, cwd=clone_a
-    )
+    sheba = henv.root / "tools" / "sheba"
+    if not packaged and registry == "absent" and not command:
+        for diagnostic in ("check", "doctor"):
+            report = _report(
+                _run(sheba, henv, diagnostic, "--host", "codex", "--json", cwd=clone_a)
+            )
+            assert report["readiness"]["host_binary"] == {"status": "unverified", "version": None}
+            assert not codex_host.capture.exists()
+            assert not _exec_log(henv).exists()
+
+    result = _run(sheba, henv, "_launch", "--host", "codex", "--", *args, cwd=clone_a)
 
     if registry == "absent":
         _assert_no_handoff(henv, codex_host, result, 3)
+        if packaged:
+            assert not codex_host.capture.exists()
+        else:
+            assert _capture(codex_host)["argv"][1:] == ["--version"]
         error = _launch_error(henv, "codex", clone_a, args)
         assert isinstance(error, MissingBindingError)
         assert error.code == "missing_provider_binding"
@@ -9399,16 +9816,33 @@ def test_codex_foreground_app_server_rejects_nonpublic_discovery_surface(
     assert b"public" in result.stderr
 
 
-def test_codex_foreground_app_server_requires_pinned_version_before_handoff(
-    launch_catalog: HermeticEnv, clone_a: Path
+@pytest.mark.parametrize(
+    ("version", "args", "backend"),
+    [
+        pytest.param("0.171.0", ("app-server", "--stdio"), "foreground app-server", id="older"),
+        pytest.param("0.173.0", (), "standalone", id="newer-standalone"),
+        pytest.param(
+            "0.173.0", ("app-server", "--stdio"), "foreground app-server", id="newer-foreground"
+        ),
+    ],
+)
+def test_codex_launch_requires_pinned_version_before_handoff(
+    launch_catalog: HermeticEnv,
+    clone_a: Path,
+    version: str,
+    args: tuple[str, ...],
+    backend: str,
 ) -> None:
     henv = launch_catalog
-    unpinned = _fake_host(henv, "codex", "codex-cli 0.171.0")
+    unpinned = _fake_host(henv, "codex", f"codex-cli {version}")
+    assert not unpinned.binary.with_name("package.json").exists()
     _assert_exit(_export(henv), 0)
 
-    result = _run_shim(henv, "sheba-codex", clone_a, "app-server", "--stdio")
+    result = _run_shim(henv, "sheba-codex", clone_a, *args)
     _assert_no_handoff(henv, unpinned, result, 4)
-    assert b"verified foreground app-server isolation" in result.stderr
+    assert _capture(unpinned)["argv"][1:] == ["--version"]
+    assert f"verified {backend} isolation".encode() in result.stderr
+    assert _launch_error(henv, "codex", clone_a, args).code == "unsupported_codex_backend"
 
 
 @pytest.mark.parametrize(

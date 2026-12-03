@@ -8,7 +8,6 @@ import json
 import math
 import os
 import re
-import signal
 import stat
 import sys
 import time
@@ -47,6 +46,7 @@ from sheba.policy import authorize_native_defaults
 from sheba.safeio import (
     JS_TRIM_CHARS,
     _directory_fd,
+    defer_termination_signals,
     is_host_env_value_usable,
     is_protected_segment,
     redact_secret_label,
@@ -88,6 +88,7 @@ from sheba.types import (
 )
 
 _PINNED_VERSION = "0.85.1"
+_LLAMA_CPP_PROVIDER = "llama.cpp"
 _CREDENTIAL_FILTERED_PROVIDERS = frozenset({"github-copilot"})
 # defaultModelPerProvider in the pinned model resolver.
 _DEFAULT_MODEL_PER_PROVIDER = {
@@ -288,6 +289,11 @@ _NATIVE_VALUE_OPTIONS = frozenset(
     }
 )
 _CONDITIONAL_VALUE_OPTIONS = ("--list-models", "--tui-mode", "--use-theme")
+# Pi 0.85.1 matches whole short options, including the multi-letter switches.
+_NATIVE_SHORT_SWITCHES = frozenset(
+    {"-h", "-v", "-c", "-r", "-nt", "-nbt", "-p", "-ne", "-ns", "-np", "-nc", "-a", "-na"}
+)
+_LOCAL_PACKAGE_COMMANDS = frozenset({"install", "remove", "uninstall", "config"})
 _NONINTERACTIVE_MODES = ("rpc", "json")
 _VALID_MODES = ("text", *_NONINTERACTIVE_MODES)
 _NO_EXTENSIONS = ("--no-extensions", "-ne")
@@ -805,7 +811,7 @@ type _AuthStoreState = Literal["absent", "too_small", "opaque"]
 class _NativeModelCatalog:
     routes: _ModelRegistry
     models: _ModelCatalog
-    unknown_radius_providers: frozenset[str]
+    unknown_model_providers: frozenset[str]
     auth_store_state: _AuthStoreState
 
     @property
@@ -1125,7 +1131,7 @@ def _explicit_cli_winner_models(
     *,
     verified_english: bool,
 ) -> tuple[list[_CatalogModel], bool]:
-    if provider_id in catalog.unknown_radius_providers:
+    if provider_id in catalog.unknown_model_providers:
         return [], True
     return (
         _cli_model_contenders(
@@ -1308,7 +1314,7 @@ def _check_pi_endpoint_lock(
     try:
         for catalog in catalogs:
             models = catalog.models.get(provider.id)
-            if models is None or provider.id in catalog.unknown_radius_providers:
+            if models is None or provider.id in catalog.unknown_model_providers:
                 break
             route = catalog.routes.get(provider.id, {})
             if scoped_models and None not in scoped_models:
@@ -1558,13 +1564,17 @@ def _arg_groups(args: Sequence[str]) -> Iterator[_ArgGroup]:
                 if not next_arg.startswith(prefixes):
                     value = next_arg
             elif next_arg == "--" and option in ("--cwd", "--profile"):
-                raise InvalidInputError("Pi option requires a value before --")
+                raise InvalidInputError(
+                    "Pi option requires a value before --", code="invalid_arguments"
+                )
             else:
                 value = next_arg
             if value is not None:
                 index += 1
         if flag in _LAUNCH_VALUE_OPTIONS and not value:
-            raise InvalidInputError(f"{option} requires a value")
+            raise InvalidInputError(f"{option} requires a value", code="invalid_arguments")
+        if flag in ("--name", "-n", "-t", "-xt") and value is None:
+            raise InvalidInputError(f"{option} requires a value", code="invalid_arguments")
         if option == "--use-theme" and (not value or value.startswith("-")):
             raise InvalidInputError("--use-theme requires a theme name", code="invalid_arguments")
         if option == "--tui-mode" and value not in ("regular", "fullscreen"):
@@ -1811,11 +1821,14 @@ def _native_model_catalogs(cwd: str, agent_dir: str) -> tuple[_NativeModelCatalo
         )
         # Pi registers configured Radius aliases with its built-in providers.
         radius_providers = _radius_catalog_providers(agent)
+        # The bundled llama.cpp extension restores its cached models even offline.
+        unknown_stored_providers = stored_providers & {_LLAMA_CPP_PROVIDER}
         provider_order = dict.fromkeys(
             (
                 *sorted(bundled_provider_ids() | {"radius"}),
                 *(provider_id for provider_id in registry_order if provider_id in radius_providers),
                 *registry_order,
+                *unknown_stored_providers,
             )
         )
         agent_catalog = {
@@ -1837,7 +1850,10 @@ def _native_model_catalogs(cwd: str, agent_dir: str) -> tuple[_NativeModelCatalo
     auth_store_state = _auth_store_state(agent_dir)
     catalogs = (
         _NativeModelCatalog(
-            agent, agent_catalog, radius_providers - stored_providers, auth_store_state
+            agent,
+            agent_catalog,
+            (radius_providers - stored_providers) | unknown_stored_providers,
+            auth_store_state,
         ),
     )
     if project_models:
@@ -1849,7 +1865,7 @@ def _native_model_catalogs(cwd: str, agent_dir: str) -> tuple[_NativeModelCatalo
             _NativeModelCatalog(
                 merged,
                 agent_catalog | project_models,
-                _radius_catalog_providers(merged) - stored_providers,
+                (_radius_catalog_providers(merged) - stored_providers) | unknown_stored_providers,
                 auth_store_state,
             ),
         )
@@ -2564,7 +2580,7 @@ def _scoped_glob_body(pattern: str) -> str:
     return prefix if colon and suffix in VALID_PI_THINKING_LEVELS else pattern
 
 
-def _unknown_radius_selectors(
+def _unknown_model_selectors(
     config: LoadedConfig, provider_id: str, *, glob_pattern: str | None = None
 ) -> Iterator[_ScopedSelection]:
     yield provider_id, None, None
@@ -2615,7 +2631,7 @@ def _scoped_model_selectors(
     ]
     native_ids = {(model.provider, model.id) for model in available}
     radius_providers = _radius_catalog_providers(layer.routes)
-    known_radius_providers = radius_providers - layer.unknown_radius_providers
+    known_radius_providers = radius_providers - layer.unknown_model_providers
     bindings = {}
     for binding in _pi_model_bindings(config):
         if (
@@ -2634,16 +2650,15 @@ def _scoped_model_selectors(
     ]
 
     route_ids = {_node_lower(provider_id): provider_id for provider_id in config.providers}
-    unknown_radius_providers = [
+    unknown_model_providers = [
         provider_id
         for provider_id in config.providers
-        if provider_id in layer.unknown_radius_providers
-        and provider_id not in unavailable_providers
+        if provider_id in layer.unknown_model_providers and provider_id not in unavailable_providers
     ]
-    unknown_radius_lower = {
-        _node_lower(provider_id) for provider_id in layer.unknown_radius_providers
+    unknown_provider_ids = {
+        _node_lower(provider_id) for provider_id in layer.unknown_model_providers
     }
-    unknown_radius_prefixes = tuple(f"{provider_id}/" for provider_id in unknown_radius_lower)
+    unknown_provider_prefixes = tuple(f"{provider_id}/" for provider_id in unknown_provider_ids)
     selections: dict[_ScopedSelection, None] = {}
     guaranteed_match = False
     for pattern in patterns:
@@ -2686,9 +2701,9 @@ def _scoped_model_selectors(
                     _extension_reachable_selectors(config, glob_pattern=body if glob else None)
                 )
             )
-        if not unknown_radius_providers:
+        if not unknown_model_providers:
             continue
-        # A legacy Radius catalog can match via a slash-containing ID or a
+        # An unverified catalog can match via a slash-containing ID or a
         # display name unless a guaranteed qualified exact match takes precedence.
         trimmed_body = _js_trim(body)
         reference = _node_lower(trimmed_body)
@@ -2698,22 +2713,22 @@ def _scoped_model_selectors(
         if (
             (exact := _exact_model(available, body)) is not None
             and exact.provider in guaranteed_providers
-            and not reference.startswith(unknown_radius_prefixes)
+            and not reference.startswith(unknown_provider_prefixes)
             and (
                 reference == _node_lower(f"{exact.provider}/{exact.id}")
                 or (
                     tier2_slash
                     and tier2_provider == _node_lower(exact.provider)
                     and tier2_model == _node_lower(exact.id)
-                    and tier2_provider not in unknown_radius_lower
+                    and tier2_provider not in unknown_provider_ids
                 )
             )
         ):
             continue
-        for provider_id in unknown_radius_providers:
+        for provider_id in unknown_model_providers:
             selections.update(
                 dict.fromkeys(
-                    _unknown_radius_selectors(
+                    _unknown_model_selectors(
                         config, provider_id, glob_pattern=body if glob else None
                     )
                 )
@@ -2731,7 +2746,7 @@ def _guaranteed_pi_model_auth(
     # models.json. Pinned Pi retains those definitions during offline refresh.
     if builtin_auth_verified:
         return guaranteed_auth
-    return guaranteed_auth - catalog.unknown_radius_providers
+    return guaranteed_auth - catalog.unknown_model_providers
 
 
 def _usable_saved_default(
@@ -2799,7 +2814,7 @@ def _native_readiness_selections(
             and model_id is not None
             and (
                 has_active_extensions
-                or provider_id in catalog.unknown_radius_providers
+                or provider_id in catalog.unknown_model_providers
                 or any(model.id == model_id for model in catalog.models.get(provider_id, ()))
             )
         ):
@@ -2833,8 +2848,8 @@ def _native_readiness_selections(
     for provider_id, entries in catalog.models.items():
         if provider_id not in fallback_auth or provider_id in providers_with_defaults:
             continue
-        if catalog.auth_store_may_override and provider_id in catalog.unknown_radius_providers:
-            # Radius OAuth can supply a legacy catalog inside the credential store.
+        if catalog.auth_store_may_override and provider_id in catalog.unknown_model_providers:
+            # Radius OAuth or the bundled llama.cpp extension can supply more models.
             yield provider_id, None
         fallback = entries if provider_id in _CREDENTIAL_FILTERED_PROVIDERS else entries[:1]
         yield from ((model.provider, model.id) for model in fallback)
@@ -2903,12 +2918,12 @@ def _restorable_session_selectors(
         if provider_id in config.providers
         for model in models
     }
-    unknown_radius_providers = frozenset().union(
-        *(catalog.unknown_radius_providers for catalog in catalogs)
+    unknown_model_providers = frozenset().union(
+        *(catalog.unknown_model_providers for catalog in catalogs)
     )
     for binding in _pi_model_bindings(config):
         endpoint_model = binding.remote_id or binding.id
-        unknown_endpoint = has_active_extensions or binding.provider in unknown_radius_providers
+        unknown_endpoint = has_active_extensions or binding.provider in unknown_model_providers
         if (
             unknown_endpoint
             or (binding.provider, binding.id) in native_ids
@@ -2916,7 +2931,7 @@ def _restorable_session_selectors(
         ):
             _require_public_session_bindings(binding)
             yield binding.provider, binding.id, None if unknown_endpoint else endpoint_model
-    providers = {provider_id for provider_id, _ in native_ids} | unknown_radius_providers
+    providers = {provider_id for provider_id, _ in native_ids} | unknown_model_providers
     for provider_id, route in config.providers.items():
         if has_active_extensions or provider_id in providers:
             _require_public_session_bindings(route)
@@ -2968,7 +2983,7 @@ def _native_model_selections(
             continue
         for layer in catalogs:
             catalog = layer.models
-            unknown_radius_providers = layer.unknown_radius_providers
+            unknown_model_providers = layer.unknown_model_providers
             guaranteed_model_auth = _guaranteed_pi_model_auth(
                 layer,
                 guaranteed_provider_auth,
@@ -2994,7 +3009,7 @@ def _native_model_selections(
                 guaranteed_available,
                 unavailable_providers=frozenset() if has_cli_scope else unavailable_providers,
                 verified_english=verified_english,
-                check_unlisted_models=has_cli_scope or not builtin_auth_verified,
+                check_unlisted_models=has_cli_scope or not static_registry_verified,
                 has_active_extensions=has_active_extensions,
             )
             selections.update(dict.fromkeys(scoped))
@@ -3003,13 +3018,13 @@ def _native_model_selections(
             saved = _native_default_selectors(settings)
             saved_provider, saved_model = saved
             known_radius_providers = (
-                _radius_catalog_providers(layer.routes) - unknown_radius_providers
+                _radius_catalog_providers(layer.routes) - unknown_model_providers
             )
-            # Pinned Pi skips a partial pair before doing any lookup or auth checks.
-            # Uncached Radius catalogs may supply models outside the offline catalog.
+            # Pinned Pi requires a complete pair and an exact catalog match regardless of auth.
+            # Unverified catalogs may supply models outside the static registry.
             saved_default_unselectable = (static_registry_verified and None in saved) or (
-                builtin_auth_verified
-                and saved_provider not in unknown_radius_providers
+                static_registry_verified
+                and saved_provider not in unknown_model_providers
                 and not any(model.id == saved_model for model in catalog.get(saved_provider, ()))
             )
             if (
@@ -3020,12 +3035,9 @@ def _native_model_selections(
                 defaults[saved] = None
             guaranteed_saved = guaranteed_model_auth - unavailable_providers
             if _usable_saved_default(catalog, guaranteed_saved, *saved):
-                if (
-                    saved_provider in unknown_radius_providers
-                    and saved_provider in config.providers
-                ):
+                if saved_provider in unknown_model_providers and saved_provider in config.providers:
                     selections.update(
-                        dict.fromkeys(_unknown_radius_selectors(config, saved_provider))
+                        dict.fromkeys(_unknown_model_selectors(config, saved_provider))
                     )
                 continue
             can_cut_off_fallback = not (has_active_extensions or layer.auth_store_may_override)
@@ -3035,10 +3047,10 @@ def _native_model_selections(
                 if provider_id in unavailable_providers:
                     continue
                 has_default = any(model.id == model_id for model in catalog.get(provider_id, ()))
-                if provider_id in unknown_radius_providers:
+                if provider_id in unknown_model_providers:
                     if provider_id in config.providers:
                         selections.update(
-                            dict.fromkeys(_unknown_radius_selectors(config, provider_id))
+                            dict.fromkeys(_unknown_model_selectors(config, provider_id))
                         )
                 elif has_default:
                     if provider_id not in _CREDENTIAL_FILTERED_PROVIDERS:
@@ -3057,9 +3069,9 @@ def _native_model_selections(
                     ):
                         continue
                     if provider_id in config.providers:
-                        if provider_id in unknown_radius_providers:
+                        if provider_id in unknown_model_providers:
                             selections.update(
-                                dict.fromkeys(_unknown_radius_selectors(config, provider_id))
+                                dict.fromkeys(_unknown_model_selectors(config, provider_id))
                             )
                         else:
                             fallback = (
@@ -3127,11 +3139,13 @@ def _check_pi_native_provider(
 ) -> None:
     if route is None or model_id is None:
         return
-    # Pi resolves CLI providers case-insensitively from the agent registry.
+    # Pi resolves CLI providers case-insensitively from the agent catalog's model rows.
     # The bundled llama.cpp extension can supply a provider outside models.json.
     provider_id = route.id.lower()
-    if provider_id != "llama.cpp" and not any(
-        candidate.lower() == provider_id for candidate in agent_catalog.models
+    if provider_id != _LLAMA_CPP_PROVIDER and not any(
+        candidate.lower() == provider_id
+        and (models or candidate in agent_catalog.unknown_model_providers)
+        for candidate, models in agent_catalog.models.items()
     ):
         raise MissingBindingError(
             "selected provider is absent from the native Pi registry",
@@ -3184,10 +3198,10 @@ def _authorize_explicit_cli_model(
     verified_english = _is_verified_english_locale(env)
     winner_ids: dict[str, None] = {}
     for catalog in catalogs:
-        winners, unknown_radius = _explicit_cli_winner_models(
+        winners, unknown_catalog = _explicit_cli_winner_models(
             route.id, model_id, catalog, verified_english=verified_english
         )
-        if unknown_radius:
+        if unknown_catalog:
             winner_ids.update(
                 dict.fromkeys(binding.id for binding in _pi_model_bindings(config, route.id))
             )
@@ -4565,6 +4579,14 @@ class PiAdapter(HostAdapter):
             if value is not None and option in {"--cwd", "--model", "--provider", "--profile"}:
                 selections[option] = value
                 continue
+            if (
+                value is None
+                and option.startswith("-")
+                and not option.startswith("--")
+                and option not in _NATIVE_SHORT_SWITCHES
+                and (option != "-l" or not groups or groups[0][0] not in _LOCAL_PACKAGE_COMMANDS)
+            ):
+                raise InvalidInputError("unknown Pi short option", code="invalid_arguments")
             if option == "--mode" and value in _VALID_MODES:
                 mode_rpc = value == "rpc"
             if option == "--extension" and value is not None:
@@ -5084,14 +5106,29 @@ class PiAdapter(HostAdapter):
                         if exc.errno != errno.EIO or attempt:
                             raise
 
+            def check_active() -> None:
+                nonlocal lock_lost
+                try:
+                    if not lease_is_current(lock.st_mtime_ns):
+                        raise _write_window_unavailable()
+                    with _directory_fd(cwd, (_PROJECT_DIR,)) as live_fd:
+                        if not os.path.samestat(parent, os.fstat(live_fd)):
+                            raise _write_window_unavailable()
+                    if not _same_lock(lock, stat_lock()) or not lease_is_current(lock.st_mtime_ns):
+                        raise _write_window_unavailable()
+                except (ConflictOrDeniedError, OSError, PathError) as exc:
+                    # Cleanup can recheck the inode and lease after EIO.
+                    if not isinstance(exc, OSError) or exc.errno != errno.EIO:
+                        lock_lost = True
+                    raise _write_window_unavailable() from None
+
             cleanup_lock: tuple[os.stat_result, int] | None = None
             acquired = False
+            # Arm cleanup before creation or renewal and keep it through the active window.
             try:
-                parent = os.fstat(parent_fd)
-                lease_start_ns = time.monotonic_ns()
-                # Defer SIGINT until mkdir's result and the new inode are recorded.
-                mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
-                try:
+                with defer_termination_signals():
+                    parent = os.fstat(parent_fd)
+                    lease_start_ns = time.monotonic_ns()
                     try:
                         os.mkdir(_SETTINGS_LOCK, 0o700, dir_fd=parent_fd)
                     except FileExistsError:
@@ -5112,77 +5149,65 @@ class PiAdapter(HostAdapter):
                                 cleanup_lock = (created, created.st_mtime_ns)
                             raise
                         cleanup_lock = (created, created.st_mtime_ns)
-                finally:
-                    signal.pthread_sigmask(signal.SIG_SETMASK, mask)
 
-                lock_fd = os.open(
-                    _SETTINGS_LOCK, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd
-                )
-                stack.callback(os.close, lock_fd)
-                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                lock = os.fstat(lock_fd)
-                if not stat.S_ISDIR(lock.st_mode) or lock.st_uid != os.geteuid():
-                    raise _write_window_unavailable()
-                reclaiming = cleanup_lock is None
-                if cleanup_lock is None:
-                    if not _is_stale_owned_lock(lock) or os.listdir(lock_fd):
+                    lock_fd = os.open(
+                        _SETTINGS_LOCK,
+                        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                        dir_fd=parent_fd,
+                    )
+                    stack.callback(os.close, lock_fd)
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    lock = os.fstat(lock_fd)
+                    if not stat.S_ISDIR(lock.st_mode) or lock.st_uid != os.geteuid():
                         raise _write_window_unavailable()
-                    # Record the renewed lease before utime or the following stat can fail.
-                    # Whole seconds make the expected timestamp valid on coarser filesystems.
-                    renewed_mtime_ns = time.time_ns() // 1_000_000_000 * 1_000_000_000
-                    lease_start_ns = time.monotonic_ns()
-                    cleanup_lock = (lock, renewed_mtime_ns)
-                    os.utime(lock_fd, ns=(renewed_mtime_ns, renewed_mtime_ns))
-                    adopted = os.fstat(lock_fd)
-                    if (
-                        adopted.st_mtime_ns == lock.st_mtime_ns
-                        or time.time_ns() - adopted.st_mtime_ns >= 2_000_000_000
-                    ):
+                    reclaiming = cleanup_lock is None
+                    if cleanup_lock is None:
+                        if not _is_stale_owned_lock(lock) or os.listdir(lock_fd):
+                            raise _write_window_unavailable()
+                        # Record the renewed lease before utime or the following stat can fail.
+                        # Whole seconds also work on coarser filesystems.
+                        renewed_mtime_ns = time.time_ns() // 1_000_000_000 * 1_000_000_000
+                        lease_start_ns = time.monotonic_ns()
+                        cleanup_lock = (lock, renewed_mtime_ns)
+                        os.utime(lock_fd, ns=(renewed_mtime_ns, renewed_mtime_ns))
+                        adopted = os.fstat(lock_fd)
+                        if (
+                            adopted.st_mtime_ns == lock.st_mtime_ns
+                            or time.time_ns() - adopted.st_mtime_ns >= 2_000_000_000
+                        ):
+                            raise _write_window_unavailable()
+                        lock = adopted
+                        cleanup_lock = (lock, lock.st_mtime_ns)
+                    elif not _same_lock(cleanup_lock[0], lock):
+                        lock_lost = True
                         raise _write_window_unavailable()
-                    lock = adopted
-                    cleanup_lock = (lock, lock.st_mtime_ns)
-                elif not _same_lock(cleanup_lock[0], lock):
-                    lock_lost = True
-                    raise _write_window_unavailable()
-                if not _same_lock(lock, stat_lock()):
-                    lock_lost = True
-                    raise _write_window_unavailable()
-                if reclaiming:
-                    # A native stale reclaimer may already have inspected the old mtime.
-                    time.sleep(0.05)
                     if not _same_lock(lock, stat_lock()):
                         lock_lost = True
                         raise _write_window_unavailable()
-                if not lease_is_current(lock.st_mtime_ns):
-                    lock_lost = True
-                    raise _write_window_unavailable()
-                acquired = True
-            except OSError:
-                raise _write_window_unavailable() from None
-            finally:
-                if not acquired and cleanup_lock is not None:
-                    with suppress(OSError):
-                        release_lock(*cleanup_lock)
-
-            def check_active() -> None:
-                nonlocal lock_lost
-                try:
-                    if not lease_is_current(lock.st_mtime_ns):
-                        raise _write_window_unavailable()
-                    with _directory_fd(cwd, (_PROJECT_DIR,)) as live_fd:
-                        if not os.path.samestat(parent, os.fstat(live_fd)):
+                    if reclaiming:
+                        # A native stale reclaimer may already have inspected the old mtime.
+                        time.sleep(0.05)
+                        if not _same_lock(lock, stat_lock()):
+                            lock_lost = True
                             raise _write_window_unavailable()
-                    if not _same_lock(lock, stat_lock()) or not lease_is_current(lock.st_mtime_ns):
+                    if not lease_is_current(lock.st_mtime_ns):
+                        lock_lost = True
                         raise _write_window_unavailable()
-                except (ConflictOrDeniedError, OSError, PathError):
-                    lock_lost = True
-                    raise _write_window_unavailable() from None
-
-            try:
+                    acquired = True
                 with _active_window_check(check_active):
                     yield
+            except OSError:
+                if acquired:
+                    raise
+                raise _write_window_unavailable() from None
             finally:
-                release_lock(lock, lock.st_mtime_ns)
+                if cleanup_lock is not None:
+                    with defer_termination_signals():
+                        try:
+                            release_lock(*cleanup_lock)
+                        except OSError:
+                            if acquired:
+                                raise
 
     def require_active_write_window(self) -> None:
         check = _ACTIVE_WINDOW_CHECK.get()

@@ -3288,6 +3288,59 @@ def test_sync_cleans_staged_fd_on_interrupt_after_exclusive_open(
     assert not list(work.ledger.parent.glob(".sheba-tmp-*"))
 
 
+def test_sync_cleans_staged_fd_on_sigint_at_open_c_return(
+    work: _Workspace, production_pi_cli: CLI
+) -> None:
+    stage_code = safeio._staged_file.__wrapped__.__code__
+    native_parent = work.target.parent.stat()
+    interrupted = False
+
+    def interrupt_at_open_return(frame: FrameType, event: str, arg: object) -> None:
+        nonlocal interrupted
+        if (
+            interrupted
+            or event != "c_return"
+            or arg is not os.open
+            or frame.f_code is not stage_code
+        ):
+            return
+        if not os.path.samestat(os.fstat(frame.f_locals["dir_fd"]), native_parent):
+            return
+        # os.open has created the staging file, but Python has not assigned its fd.
+        assert frame.f_locals["fd"] is None
+        assert frame.f_locals["flags"] & os.O_EXCL
+        assert (work.target.parent / frame.f_locals["name"]).is_file()
+        interrupted = True
+        os.kill(os.getpid(), signal.SIGINT)
+
+    fd_count = len(os.listdir("/proc/self/fd"))
+    previous_profile = sys.getprofile()
+    try:
+        # CPython exposes C-return events through the profiling hook.
+        sys.setprofile(interrupt_at_open_return)
+        with pytest.raises(KeyboardInterrupt):
+            production_pi_cli("sync", "--yes", "--json")
+    finally:
+        sys.setprofile(previous_profile)
+
+    assert interrupted
+    assert len(os.listdir("/proc/self/fd")) == fd_count
+    assert not list(work.target.parent.glob(".sheba-tmp-*"))
+    assert not work.target.exists()
+    assert not work.ledger.exists()
+
+    recovered = production_pi_cli("recover", "--json")
+    _assert_exit(recovered, 0)
+    assert json.loads(recovered.stdout)["status"] == "noop"
+
+    retried = production_pi_cli("sync", "--yes", "--json")
+    _assert_exit(retried, 0)
+    assert json.loads(retried.stdout)["status"] == "committed"
+    assert json.loads(work.target.read_bytes()) == _settings(_NEW)
+    _assert_committed(work, _settings(_NEW))
+    assert not list(work.ledger.parent.glob(".sheba-tmp-*"))
+
+
 @pytest.mark.parametrize("boundary", ["ledger-replace", "ledger-fsync", "after-ledger-replace"])
 def test_sync_reconciles_initial_intent_publication_failure(
     work: _Workspace, production_pi_cli: CLI, monkeypatch: pytest.MonkeyPatch, boundary: str
@@ -4135,6 +4188,135 @@ def test_sync_cleans_fresh_pi_lock_on_sigint_after_mkdir(
     assert json.loads(work.target.read_bytes()) == _settings(_NEW)
     _assert_committed(work, _settings(_NEW))
     assert not native_lock.exists()
+
+
+@pytest.mark.parametrize("stale", [False, True], ids=["fresh-lock", "renewed-lock"])
+def test_sync_cleans_pi_lock_on_sigint_at_acquisition_handoff(
+    work: _Workspace, production_pi_cli: CLI, stale: bool
+) -> None:
+    work.seed_owned()
+    native_before = _fingerprint(work.target)
+    ledger_before = _fingerprint(work.ledger)
+    native_lock = work.target.with_name("settings.json.lock")
+    stale_info = None
+    if stale:
+        native_lock.mkdir(mode=0o700)
+        stale_time = time.time_ns() - 30_000_000_000
+        os.utime(native_lock, ns=(stale_time, stale_time))
+        stale_info = native_lock.stat()
+    window_code = PiAdapter.acquire_write_window.__wrapped__.__code__
+    interrupted = False
+
+    def interrupt_at_handoff(frame: FrameType, event: str, _arg: object) -> object:
+        nonlocal interrupted
+        if frame.f_code is not window_code:
+            return None
+        if event == "line" and not interrupted and frame.f_locals.get("acquired"):
+            info = native_lock.stat()
+            assert stat.S_ISDIR(info.st_mode)
+            if stale_info is not None:
+                assert os.path.samestat(info, stale_info)
+                assert info.st_mtime_ns > stale_info.st_mtime_ns
+            interrupted = True
+            signal.raise_signal(signal.SIGINT)
+        return interrupt_at_handoff
+
+    previous_trace = sys.gettrace()
+    try:
+        sys.settrace(interrupt_at_handoff)
+        with pytest.raises(KeyboardInterrupt):
+            production_pi_cli("sync", "--yes", "--json")
+    finally:
+        sys.settrace(previous_trace)
+
+    assert interrupted
+    assert not native_lock.exists()
+    assert _fingerprint(work.target) == native_before
+    assert _fingerprint(work.ledger) == ledger_before
+
+    recovered = production_pi_cli("recover", "--json")
+    _assert_exit(recovered, 0)
+    assert json.loads(recovered.stdout)["status"] == "noop"
+
+    retried = production_pi_cli("sync", "--yes", "--json")
+    _assert_exit(retried, 0)
+    assert json.loads(retried.stdout)["status"] == "committed"
+    assert json.loads(work.target.read_bytes()) == _settings(_NEW)
+    _assert_committed(work, _settings(_NEW))
+    assert not native_lock.exists()
+
+
+@pytest.mark.parametrize("fault", ["active-check", "cleanup-stat", "replaced-lock"])
+def test_sync_reconciles_pi_lock_after_first_active_check_eio(
+    work: _Workspace, production_pi_cli: CLI, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    work.seed_owned()
+    native_before = _fingerprint(work.target)
+    ledger_before = _fingerprint(work.ledger)
+    native_parent = work.target.parent.stat()
+    native_lock = work.target.with_name("settings.json.lock")
+    assert not native_lock.exists()
+    check_window = PiAdapter.require_active_write_window
+    real_stat = os.stat
+    checking = False
+    lock_stats = 0
+    replacement_before = None
+
+    def check_active(adapter: PiAdapter) -> None:
+        nonlocal checking
+        checking = True
+        check_window(adapter)
+
+    def fail_lock_stat(
+        path: str | Path | int, *, dir_fd: int | None = None, follow_symlinks: bool = True
+    ) -> os.stat_result:
+        nonlocal lock_stats, replacement_before
+        if (
+            checking
+            and path == native_lock.name
+            and dir_fd is not None
+            and os.path.samestat(os.fstat(dir_fd), native_parent)
+        ):
+            lock_stats += 1
+            if lock_stats == 1:
+                if fault == "replaced-lock":
+                    original = native_lock.stat()
+                    native_lock.rename(native_lock.with_name("displaced-lock"))
+                    native_lock.mkdir(mode=0o700)
+                    os.utime(native_lock, ns=(original.st_atime_ns, original.st_mtime_ns))
+                    replacement = native_lock.stat()
+                    assert replacement.st_mtime_ns == original.st_mtime_ns
+                    assert not os.path.samestat(replacement, original)
+                    replacement_before = _fingerprint(native_lock)
+                raise OSError(errno.EIO, "injected first Pi active-lock check failure")
+            if lock_stats == 2 and fault == "cleanup-stat":
+                raise OSError(errno.EIO, "injected Pi lock cleanup stat failure")
+        return real_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(PiAdapter, "require_active_write_window", check_active)
+        scoped.setattr(os, "stat", fail_lock_stat)
+        denied = production_pi_cli("sync", "--yes", "--json")
+
+    assert lock_stats == (3 if fault == "cleanup-stat" else 2)
+    _assert_exit(denied, 4)
+    assert json.loads(denied.stderr)["error"]["code"] == "write_window_unavailable"
+    assert _fingerprint(work.target) == native_before
+    assert _fingerprint(work.ledger) == ledger_before
+    assert (replacement_before is not None) is (fault == "replaced-lock")
+    assert _fingerprint(native_lock) == replacement_before
+
+    recovered = production_pi_cli("recover", "--json")
+    _assert_exit(recovered, 0)
+    assert json.loads(recovered.stdout)["status"] == "noop"
+    assert _fingerprint(native_lock) == replacement_before
+    if fault != "replaced-lock":
+        retried = production_pi_cli("sync", "--yes", "--json")
+        _assert_exit(retried, 0)
+        assert json.loads(retried.stdout)["status"] == "committed"
+        assert json.loads(work.target.read_bytes()) == _settings(_NEW)
+        _assert_committed(work, _settings(_NEW))
+        assert not native_lock.exists()
 
 
 def test_confirmed_sync_reclaims_stale_pi_lock_after_noop_recover(

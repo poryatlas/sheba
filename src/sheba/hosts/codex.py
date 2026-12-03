@@ -5902,6 +5902,33 @@ class CodexAdapter(HostAdapter):
         loaded_config: LoadedConfig | None,
         real_binary: str,
     ) -> LaunchProjection:
+        return self._build_launch_projection(
+            parsed_args, resolution, env, loaded_config, real_binary, pin_verified=False
+        )
+
+    def verify_pinned_launch_provider(
+        self,
+        parsed_args: ParsedHostArgs,
+        resolution: EffectiveResolution,
+        env: dict[str, str],
+        loaded_config: LoadedConfig | None,
+        real_binary: str,
+    ) -> None:
+        if loaded_config is not None and loaded_config.providers:
+            self._build_launch_projection(
+                parsed_args, resolution, env, loaded_config, real_binary, pin_verified=True
+            )
+
+    def _build_launch_projection(
+        self,
+        parsed_args: ParsedHostArgs,
+        resolution: EffectiveResolution,
+        env: dict[str, str],
+        loaded_config: LoadedConfig | None,
+        real_binary: str,
+        *,
+        pin_verified: bool,
+    ) -> LaunchProjection:
         provider, model, instance = resolution.provider, resolution.model, resolution.instance
         compat = model.native.get(self.host_id) if model is not None else None
         native_profile = (
@@ -6082,26 +6109,30 @@ class CodexAdapter(HostAdapter):
         ):
             native_provider_id = _effective_native_provider_id(registry_config)
             route = loaded_config.providers.get(native_provider_id)
-            if (
-                route is not None
-                and _native_registry_lacks(registry_config, route.id)
-                and read_codex_package_version(real_binary, denied_roots=denied_roots)
-                == self.capability().pinned_version
-            ):
-                missing_provider = route
-                views = native_defaults if reused else endpoint_views
-                if provider_overrides and all(
-                    _native_registry_lacks(view[0], route.id) for view in views
-                ):
-                    registration = _cli_provider_registration(route, provider_overrides)
-                    if registration is not None and reused:
-                        _check_public_config(
-                            {"model_providers": {route.id: registration}},
-                            loaded_config,
-                            resolution,
-                            set(),
-                            effective_provider=route.id,
-                        )
+            if route is not None and _native_registry_lacks(registry_config, route.id):
+                pinned_version = self.capability().pinned_version
+                version = (
+                    pinned_version
+                    if pin_verified
+                    else read_codex_package_version(real_binary, denied_roots=denied_roots)
+                )
+                if version in (None, pinned_version):
+                    # Project an authorized CLI registration before the runtime pin check.
+                    pin_verified = pin_verified or version is not None
+                    missing_provider = route
+                    views = native_defaults if reused else endpoint_views
+                    if provider_overrides and all(
+                        _native_registry_lacks(view[0], route.id) for view in views
+                    ):
+                        registration = _cli_provider_registration(route, provider_overrides)
+                        if registration is not None and reused:
+                            _check_public_config(
+                                {"model_providers": {route.id: registration}},
+                                loaded_config,
+                                resolution,
+                                set(),
+                                effective_provider=route.id,
+                            )
         if reused and provider_overrides and registration is None:
             raise ConflictOrDeniedError(
                 "caller Codex config override is not permitted on reused app-server",
@@ -6135,7 +6166,7 @@ class CodexAdapter(HostAdapter):
                 endpoint_views,
                 locked_endpoints=locked_endpoints,
             )
-        if missing_provider is not None and registration is None:
+        if pin_verified and missing_provider is not None and registration is None:
             raise MissingBindingError(
                 "selected Sheba provider is missing from the native Codex registry",
                 code="missing_provider_binding",

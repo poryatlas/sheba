@@ -1351,10 +1351,19 @@ def merge_preferences(
     )
     instance_id, _ = choose("instance", instance_options)
 
+    effective_cli_provider = cli_provider
+    if (
+        effective_cli_provider is not None
+        and profile is not None
+        and profile.arg_precedence is ArgPrecedence.PROFILE_WINS
+        and profile.default_model is not None
+    ):
+        effective_cli_provider = None
+
     if config is not None:
         if validate_references:
             _require_binding(model_id, config.models, "model")
-            _require_binding(cli_provider, config.providers, "provider")
+            _require_binding(effective_cli_provider, config.providers, "provider")
         if instance_id is not None:
             _require_binding((selected_host, instance_id), config.instances, "instance")
         if model_id is not None and model_id in config.models:
@@ -1364,8 +1373,8 @@ def merge_preferences(
                 model_source.source_layer,
                 model_source.source_label,
             )
-    if cli_provider is not None:
-        provenance["provider"] = ProvenanceField(cli_provider, *cli_source)
+    if effective_cli_provider is not None:
+        provenance["provider"] = ProvenanceField(effective_cli_provider, *cli_source)
 
     # Phase 2 authorizes catalog defaults. These preferences reflect explicit selections.
     plugin_preferences: dict[str, ProvenanceField] = {}
@@ -1402,7 +1411,7 @@ def merge_preferences(
         profile_name=profile_name,
         profile=profile,
         model_id=model_id,
-        provider_override=cli_provider,
+        provider_override=effective_cli_provider,
         instance_id=instance_id,
         plugins_enabled=enabled,
         plugins_disabled=tuple(

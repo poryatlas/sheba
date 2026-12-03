@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import re
+import signal
 import stat
 import sys
 import tomllib
@@ -839,6 +840,19 @@ def _check_write_size(data: bytes) -> None:
 
 
 @contextmanager
+def defer_termination_signals() -> Iterator[None]:
+    """Defer SIGINT/SIGTERM across micro-second descriptor or cleanup critical sections."""
+    if not hasattr(signal, "pthread_sigmask"):
+        yield
+        return
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+
+
+@contextmanager
 def _staged_file(
     dir_fd: int,
     name: str,
@@ -857,9 +871,10 @@ def _staged_file(
     initial_info = None
     try:
         try:
-            fd = os.open(name, flags, mode, dir_fd=dir_fd)
-            created = True
-            initial_info = os.fstat(fd)
+            with defer_termination_signals():
+                fd = os.open(name, flags, mode, dir_fd=dir_fd)
+                created = True
+                initial_info = os.fstat(fd)
             _check_regular_file(initial_info)
             os.fchmod(fd, mode)
             _write_all(fd, data, error_message="temporary file write failed")

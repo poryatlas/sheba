@@ -1631,10 +1631,24 @@ def test_day_one_quickstart_walkthrough_isolates_exports_from_caller_repo(
         re.MULTILINE | re.DOTALL,
     )
     assert script is not None
-    caller_config = _write_project(repo, 'default_model = "elsewhere"\n')
-    caller_bytes = caller_config.read_bytes()
-    caller_git_dir = repo / ".git" if existing_git_dir else henv.root / "caller.git"
-    caller_git_before = _snapshot(caller_git_dir) if existing_git_dir else None
+    _write_project(repo, 'default_model = "elsewhere"\n')
+    git_sentinels = henv.root / "caller-git"
+    git_sentinels.mkdir()
+    caller_git_paths = {
+        "GIT_DIR": repo / ".git" if existing_git_dir else git_sentinels / "git-dir",
+        "GIT_WORK_TREE": repo,
+        "GIT_COMMON_DIR": git_sentinels / "common",
+        "GIT_INDEX_FILE": git_sentinels / "index",
+        "GIT_OBJECT_DIRECTORY": git_sentinels / "objects",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES": git_sentinels / "alternate-objects",
+    }
+    for name in ("GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"):
+        directory = caller_git_paths[name]
+        directory.mkdir()
+        (directory / "sentinel").write_text(f"{name}\n", encoding="utf-8")
+    caller_git_paths["GIT_INDEX_FILE"].write_bytes((repo / ".git" / "index").read_bytes())
+    caller_git_before = _snapshot(git_sentinels)
+    caller_repo_before = _snapshot(repo)
     caller_bin = henv.root / "caller-bin"
     caller_bin.mkdir(mode=0o700)
     caller_bin_before = _snapshot(caller_bin)
@@ -1685,8 +1699,7 @@ visibility = "public"
         env=henv.env
         | {
             "TMPDIR": str(workspace),
-            "GIT_DIR": str(caller_git_dir),
-            "GIT_WORK_TREE": str(repo),
+            **{name: str(path) for name, path in caller_git_paths.items()},
         },
         text=True,
         capture_output=True,
@@ -1706,10 +1719,8 @@ visibility = "public"
     )
     _assert_exit(git_location, 0)
     assert git_location.stdout.splitlines() == [str(walkthrough_repo), str(git_dir)]
-    if caller_git_before is None:
-        assert not caller_git_dir.exists() and not caller_git_dir.is_symlink()
-    else:
-        assert _snapshot(caller_git_dir) == caller_git_before
+    assert _snapshot(git_sentinels) == caller_git_before
+    assert _snapshot(repo) == caller_repo_before
     initial, doctor, preview, exported, final = [
         json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")
     ]
@@ -1731,7 +1742,6 @@ visibility = "public"
     assert final["entry"] == _PI_ENTRY
     assert final["shim"]["status"] == "current"
     assert final["blockers"] == []
-    assert caller_config.read_bytes() == caller_bytes
     assert not list(caller_bin.iterdir())
     assert _snapshot(caller_bin) == caller_bin_before
     assert not henv.sheba_state_dir.exists()
@@ -3807,6 +3817,63 @@ def test_us2_selection_precedence_and_redacted_provenance(
     )
 
 
+@pytest.mark.parametrize(
+    ("profile", "expected_exit"),
+    [("profile-wins", 0), ("caller-wins", 3), ("unpinned-profile-wins", 3)],
+)
+def test_us2_provider_validation_respects_profile_precedence(
+    hermetic_env: HermeticEnv,
+    repo: Path,
+    precedence_toml: str,
+    profile: str,
+    expected_exit: int,
+) -> None:
+    from sheba.config import load_config
+    from sheba.policy import resolve_effective
+    from sheba.types import EffectiveResolution, MissingBindingError
+
+    henv = hermetic_env
+    henv.write_host_toml(
+        precedence_toml
+        + """
+[profiles.unpinned-profile-wins]
+host = "pi"
+arg_precedence = "profile-wins"
+"""
+    )
+
+    # The caller provider is a launch selector. Diagnostics expose the profile selector.
+    def resolve() -> EffectiveResolution:
+        return resolve_effective(
+            load_config(repo, henv.env),
+            effective_cwd=str(repo),
+            env=henv.env,
+            cli_profile=profile,
+            cli_provider="retired",
+        )
+
+    if expected_exit == 3:
+        with pytest.raises(MissingBindingError, match="^missing provider binding$") as exc:
+            resolve()
+        assert exc.value.exit_code == expected_exit
+        return
+
+    resolution = resolve()
+    assert resolution.provider is not None and resolution.provider.id == "public_default"
+    assert resolution.model is not None and resolution.model.id == "profile-fast"
+    assert resolution.provenance["provider"].source_layer == "profile"
+
+    _install_pi_package(henv)
+    _register_pi_public_default(henv, "profile-fast")
+    for command in ("check", "doctor"):
+        report = _report(_diagnose(henv, repo, command, "--profile", profile))
+        assert report["blockers"] == []
+        declared = report["declared"]
+        assert (declared["provider"], declared["model"]) == ("public_default", "profile-fast")
+        _assert_provenance(declared, "provider", "public_default", "profile")
+        _assert_provenance(declared, "model", "profile-fast", "profile")
+
+
 def test_us2_model_inherits_template_remote_id_with_provider_and_native_compat(
     hermetic_env: HermeticEnv, repo: Path, public_catalog: None
 ) -> None:
@@ -4626,7 +4693,9 @@ def _pi_fixture_provider(provider: str, **settings: object) -> dict[str, object]
     }
 
 
-def _write_public_fixture_model(henv: HermeticEnv, provider: str) -> None:
+def _write_public_fixture_model(
+    henv: HermeticEnv, provider: str, *, remote_id: str = "fixture-model"
+) -> None:
     provider_id = json.dumps(provider)
     henv.write_global_config(
         _CONFIG_V1
@@ -4642,7 +4711,7 @@ visibility = "public"
 
 [models.fixture-model]
 provider = {provider_id}
-remote_id = "fixture-model"
+remote_id = {json.dumps(remote_id)}
 visibility = "public"
 """
     )
@@ -4652,7 +4721,12 @@ visibility = "public"
     ("provider", "registry"),
     [
         pytest.param("fixture", "absent", id="absent"),
+        pytest.param("fixture", "empty-models", id="empty-custom-models"),
         pytest.param("fixture", "registered", id="registered"),
+        pytest.param("radius", "empty-cache", id="empty-radius-cache"),
+        pytest.param("radius-alias", "empty-cache", id="empty-radius-alias-cache"),
+        pytest.param("radius", "uncached", id="uncached-radius"),
+        pytest.param("radius-alias", "uncached", id="uncached-radius-alias"),
         pytest.param("openai", "builtin", id="builtin"),
         pytest.param("fixture", "extension", id="active-extension"),
         pytest.param("fixture", "unverified", id="unverified-pin"),
@@ -4662,11 +4736,21 @@ def test_pi_diagnostics_check_declared_provider_against_pinned_registry(
     hermetic_env: HermeticEnv, repo: Path, provider: str, registry: str
 ) -> None:
     henv = hermetic_env
-    _write_public_fixture_model(henv, provider)
+    _write_public_fixture_model(henv, provider, remote_id="audit-1")
     providers = {"beta": _pi_fixture_provider("beta", apiKey="synthetic-beta-key")}
-    if registry == "registered":
-        providers[provider] = _pi_fixture_provider(provider, apiKey="synthetic-fixture-key")
+    if registry in {"empty-models", "registered"}:
+        providers[provider] = _pi_fixture_provider(
+            provider,
+            apiKey="synthetic-fixture-key",
+            models=[{"id": "audit-1"}] if registry == "registered" else [],
+        )
+    if provider == "radius-alias":
+        providers[provider] = _pi_fixture_provider(provider, oauth="radius", models=[])
     _write_private_text(henv.pi_agent_dir / "models.json", json.dumps({"providers": providers}))
+    if registry == "empty-cache":
+        _write_private_text(
+            henv.pi_agent_dir / "models-store.json", json.dumps({provider: {"models": []}})
+        )
     if registry == "extension":
         _write_private_text(
             henv.pi_agent_dir / "extensions" / "fixture.ts", "export default function () {}\n"
@@ -4685,7 +4769,11 @@ def test_pi_diagnostics_check_declared_provider_against_pinned_registry(
             if registry == "unverified"
             else {"status": "available", "version": "0.85.1"}
         )
-        assert report["blockers"] == (["missing_native_provider"] if registry == "absent" else [])
+        assert report["blockers"] == (
+            ["missing_native_provider"]
+            if registry in {"absent", "empty-models", "empty-cache"}
+            else []
+        )
 
 
 _CREDENTIAL_SHAPED_PROVIDER = "-".join(("sk", "fixture", "provider123456"))
@@ -4927,6 +5015,99 @@ visibility = "public"
         else:
             assert env_vars == {"BETA_KEY": True}
             assert report["blockers"] == []
+
+
+@pytest.mark.parametrize(
+    ("provider", "case"),
+    [
+        pytest.param("retired", "deleted-pair", id="deleted-saved-model"),
+        pytest.param("retired", "deleted-scope", id="deleted-inherited-enabled-model"),
+        pytest.param("alpha", "registered", id="existing-saved-model"),
+        pytest.param("retired", "extension", id="active-extension"),
+        pytest.param("retired", "unverified", id="unverified-pin"),
+        pytest.param("llama.cpp", "llama-cache", id="dynamic-llama-catalog"),
+        pytest.param("radius-alias", "uncached-radius", id="uncached-radius-alias"),
+    ],
+)
+def test_pi_diagnostics_skip_deleted_native_selectors_with_opaque_auth(
+    hermetic_env: HermeticEnv, repo: Path, provider: str, case: str
+) -> None:
+    henv = hermetic_env
+    model = "alpha-model" if case == "registered" else "gone"
+    provider_id = json.dumps(provider)
+    henv.write_host_toml(
+        _CONFIG_V1
+        + f"""
+[providers.{provider_id}]
+protocol = "openai-compatible"
+auth_kind = "api-key"
+env_var = "SAVED_BINDING"
+visibility = "public"
+base_url = "https://{provider}.example.invalid/v1"
+
+[models.saved-fixture]
+provider = {provider_id}
+remote_id = "{model}"
+visibility = "public"
+"""
+    )
+    providers = {
+        "beta": _pi_fixture_provider(
+            "beta",
+            apiKey="$BETA_KEY",
+            models=[
+                {"id": "working", "headers": {"X-Fixture": "$BETA_WORKING_HEADER"}},
+                {"id": "spare", "headers": {"X-Fixture": "$BETA_SPARE_HEADER"}},
+            ],
+        ),
+    }
+    if case == "registered":
+        providers[provider] = _pi_fixture_provider(provider, apiKey="synthetic-alpha-key")
+    if case == "uncached-radius":
+        providers[provider] = _pi_fixture_provider(provider, oauth="radius", models=[])
+    if case == "llama-cache":
+        _write_private_text(
+            henv.pi_agent_dir / "models-store.json", '{"llama.cpp":{"lastModified":0,"models":[]}}'
+        )
+    if case == "extension":
+        _write_private_text(
+            henv.pi_agent_dir / "extensions" / "fixture.ts", "export default function () {}\n"
+        )
+    if case == "unverified":
+        make_fake_host_binary(henv.root / "bin", "pi", version_text="pi 0.85.1")
+    else:
+        _install_pi_package(henv)
+
+    settings = (
+        {"enabledModels": [f"{provider}/{model}"]}
+        if case == "deleted-scope"
+        else {"defaultProvider": provider, "defaultModel": model}
+    )
+    _write_private_text(henv.pi_agent_dir / "settings.json", json.dumps(settings))
+    _write_private_text(henv.pi_agent_dir / "models.json", json.dumps({"providers": providers}))
+    auth = henv.pi_agent_dir / "auth.json"
+    _write_private_text(auth, '{"unrelated":{"type":"api_key","key":"synthetic-stored-key"}}')
+    henv.env.update(BETA_KEY="synthetic-beta-key", BETA_WORKING_HEADER="synthetic-working-header")
+
+    # Only the first beta model's header is required on the fallback path.
+    expected_env = {"BETA_KEY": True, "BETA_WORKING_HEADER": True}
+    expected_blockers = []
+    if case not in {"deleted-pair", "deleted-scope"}:
+        expected_env["SAVED_BINDING"] = False
+        expected_blockers.append("missing_env_var:SAVED_BINDING")
+
+    for command in ("check", "doctor"):
+        report = _report(_diagnose(henv, repo, command, "--host", "pi", unreadable=auth))
+        assert report["on_disk"]["config_observe_status"] == "passed"
+        assert report["readiness"]["host_binary"] == (
+            {"status": "unverified", "version": None}
+            if case == "unverified"
+            else {"status": "available", "version": "0.85.1"}
+        )
+        assert {
+            item["name"]: item["present"] for item in report["readiness"]["env_vars"]
+        } == expected_env
+        assert report["blockers"] == expected_blockers
 
 
 @pytest.mark.parametrize(

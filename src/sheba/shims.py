@@ -21,6 +21,7 @@ from sheba.safeio import (
     acquire_state_lock,
     atomic_write_at,
     atomic_write_bytes,
+    defer_termination_signals,
     ensure_private_dir,
     has_secret_path_component,
     is_host_env_value_usable,
@@ -57,6 +58,7 @@ from sheba.types import (
     ID_RE,
     RESERVED_DEFAULT_SHIM_NAMES,
     ConflictOrDeniedError,
+    ExitCode,
     HostId,
     HostInstance,
     HostUnavailableError,
@@ -320,6 +322,7 @@ def export_shims(
             in_flight_staged_identity: tuple[int, int] | None = None
             in_flight_prune: tuple[str, tuple[int, int], tuple[bytes, int] | None] | None = None
             manifest_staged_identity: tuple[int, int] | None = None
+            manifest_replace_attempted = False
             manifest_committed = False
 
             def _record_staged(staged_info: os.stat_result) -> None:
@@ -374,13 +377,19 @@ def export_shims(
                 nonlocal manifest_staged_identity
                 manifest_staged_identity = _file_identity(staged_info)
 
+            def _mark_manifest_replace_attempted() -> None:
+                nonlocal manifest_replace_attempted
+                manifest_replace_attempted = True
+
             def _mark_manifest_committed(_info: os.stat_result) -> None:
                 nonlocal manifest_committed
                 manifest_committed = True
 
-            def _manifest_matches_committed() -> bool:
-                if manifest_staged_identity is None:
-                    return False
+            def _manifest_commit_state() -> str:
+                if manifest_committed:
+                    return "committed"
+                if manifest_staged_identity is None or not manifest_replace_attempted:
+                    return "uncommitted"
                 try:
                     disk_bytes, disk_info = safe_read_bytes(
                         state_dir,
@@ -390,12 +399,12 @@ def export_shims(
                         require_root_mode=0o700,
                     )
                 except FileNotFoundError:
-                    return False
+                    return "uncommitted"
                 except (OSError, ShebaError):
-                    return True
-                return _file_identity(disk_info) == manifest_staged_identity and (
-                    disk_bytes == payload
-                )
+                    return "unknown"
+                if _file_identity(disk_info) == manifest_staged_identity and disk_bytes == payload:
+                    return "committed"
+                return "uncommitted"
 
             try:
                 for entry in entries:
@@ -471,13 +480,37 @@ def export_shims(
                     payload,
                     mode=0o600,
                     create_parents=True,
+                    before_replace=_mark_manifest_replace_attempted,
                     on_staged=_record_manifest_staged,
                     on_committed=_mark_manifest_committed,
                 )
+                with defer_termination_signals():
+                    cleanup_failed = False
+                    cleanup_interrupted: KeyboardInterrupt | None = None
+                    for backup_name, original_identity in reversed(created_backups):
+                        if backup_name in retained_backups:
+                            continue
+                        try:
+                            if not _cleanup_backup(backup_name, original_identity):
+                                cleanup_failed = True
+                        except KeyboardInterrupt as exc:
+                            cleanup_interrupted = exc
+                            if not _cleanup_backup(backup_name, original_identity):
+                                cleanup_failed = True
+                    created_backups.clear()
+                    if cleanup_interrupted is not None:
+                        raise cleanup_interrupted
+                    if cleanup_failed:
+                        raise StateIOError(
+                            "failed to clean up forced-export backup after shim export",
+                            code="shim_backup_cleanup_failed",
+                        )
             except BaseException:
-                if not manifest_committed and _manifest_matches_committed():
-                    manifest_committed = True
-                if not manifest_committed:
+                commit_state = _manifest_commit_state()
+                if commit_state == "unknown":
+                    # Retain displaced originals whenever manifest commit state cannot be confirmed.
+                    retained_backups.update(name for name, _ in created_backups)
+                elif commit_state == "uncommitted":
                     if in_flight is not None and in_flight_staged_identity is not None:
                         target_name, written_bytes, previous, backup_name, temp_name = in_flight
                         if not any(
@@ -509,16 +542,24 @@ def export_shims(
                         if prune_snapshot is not None and not any(
                             item[0] == prune_name for item in unlinked
                         ):
-                            with suppress(OSError, ShebaError):
-                                if safe_stat_at(dir_fd, prune_name) is None:
-                                    unlinked.append(
-                                        (prune_name, prune_snapshot[0], prune_snapshot[1])
-                                    )
+                            unlinked.append((prune_name, prune_snapshot[0], prune_snapshot[1]))
                     for name, old_contents, old_mode in reversed(unlinked):
-                        with suppress(OSError, ShebaError):
-                            atomic_write_at(
-                                dir_fd, name, old_contents, mode=old_mode, allow_existing=False
-                            )
+                        for attempt in range(2):
+                            try:
+                                atomic_write_at(
+                                    dir_fd,
+                                    name,
+                                    old_contents,
+                                    mode=old_mode,
+                                    allow_existing=False,
+                                )
+                                break
+                            except PathError as exc:
+                                if exc.exit_code == ExitCode.CONFLICT_OR_DENIED or attempt == 1:
+                                    break
+                            except (OSError, ShebaError):
+                                if attempt == 1:
+                                    break
                     for (
                         name,
                         new_identity,
@@ -576,23 +617,12 @@ def export_shims(
                                         expected_identity=new_identity,
                                         before_replace=verify,
                                     )
-                for backup_name, original_identity in reversed(created_backups):
-                    if backup_name in retained_backups:
-                        continue
-                    _cleanup_backup(backup_name, original_identity)
+                with defer_termination_signals():
+                    for backup_name, original_identity in reversed(created_backups):
+                        if backup_name in retained_backups:
+                            continue
+                        _cleanup_backup(backup_name, original_identity)
                 raise
-            else:
-                cleanup_failed = False
-                for backup_name, original_identity in reversed(created_backups):
-                    if backup_name in retained_backups:
-                        continue
-                    if not _cleanup_backup(backup_name, original_identity):
-                        cleanup_failed = True
-                if cleanup_failed:
-                    raise StateIOError(
-                        "failed to clean up forced-export backup after shim export",
-                        code="shim_backup_cleanup_failed",
-                    )
 
     if prune:
         return _PrunedExportResult(
@@ -815,4 +845,6 @@ def launch_host(
             backend=backend,
             denied_roots=denied_roots,
         )
+        if (verify_provider := getattr(adapter, "verify_pinned_launch_provider", None)) is not None:
+            verify_provider(parsed, resolution, env, config, real_binary)
     _exec_host(list(projection.argv), final_env, projection.effective_cwd)
