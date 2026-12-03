@@ -13,6 +13,7 @@ import stat
 import sys
 import tomllib
 from contextlib import suppress
+from dataclasses import replace
 from datetime import time
 from pathlib import Path
 from subprocess import CompletedProcess, run
@@ -1184,20 +1185,28 @@ def _install_pi_package(henv: HermeticEnv, capture: Path | None = None) -> Path:
     ("host", "package_name", "pinned"),
     [("pi", "@earendil-works/pi-coding-agent", "0.85.1"), ("codex", "@openai/codex", "0.172.0")],
 )
-@pytest.mark.parametrize("prerelease", [False, True], ids=["pinned", "credential-shaped"])
+@pytest.mark.parametrize(
+    ("separator", "marker"),
+    [
+        pytest.param("", "", id="pinned"),
+        pytest.param("-rc.", "a1b2c3d4" * 5, id="hex-prerelease"),
+        pytest.param("+", "a1b2c3d4" * 5, id="hex-build"),
+        pytest.param("-", "-".join(("sk", "fixture", "token123456")), id="token-prerelease"),
+    ],
+)
 def test_diagnostics_render_host_versions_from_package_metadata(
     hermetic_env: HermeticEnv,
     repo: Path,
     host: str,
     package_name: str,
     pinned: str,
-    prerelease: bool,
+    separator: str,
+    marker: str,
 ) -> None:
     henv = hermetic_env
-    segment = "a1b2c3d4" * 5
-    version = f"{pinned}-{segment}" if prerelease else pinned
-    expected_version = "<redacted>" if prerelease else pinned
-    expected_blockers = ["unsupported_codex_backend"] if host == "codex" and prerelease else []
+    version = f"{pinned}{separator}{marker}"
+    expected_version = "<redacted>" if marker else pinned
+    expected_blockers = ["unsupported_codex_backend"] if host == "codex" and marker else []
     capture = henv.root / "host-invoked.json"
     binary = make_fake_host_binary(henv.root / "bin", host, capture, version_text="fixture 9.9.9")
     _write_private_text(
@@ -1209,8 +1218,9 @@ def test_diagnostics_render_host_versions_from_package_metadata(
         args = (command, "--host", host)
         structured = _diagnose(henv, repo, *args)
         plain = run_sheba_subprocess(list(args), henv.env, cwd=repo)
-        _assert_no_echo(structured, segment)
-        _assert_no_echo(plain, segment)
+        if marker:
+            _assert_no_echo(structured, marker)
+            _assert_no_echo(plain, marker)
         report = _report(structured)
         assert report["readiness"]["host_binary"] == {
             "status": "available",
@@ -2766,6 +2776,14 @@ def _codex_catalog_with_approvals(approvals: object) -> str:
     return json.dumps(catalog)
 
 
+def _codex_catalog_with_duplicate_model_field(field: str, positional: bool) -> str:
+    model = json.loads(_CODEX_MODEL_CATALOG)["models"][0]
+    model.setdefault(field, "Fixture comment")
+    duplicate = json.dumps({field: model[field]})
+    model_json = f"{json.dumps(model)[:-1]}, {duplicate[1:]}"
+    return f"[[{model_json}]]" if positional else f'{{"models":[{model_json}]}}'
+
+
 @pytest.mark.parametrize(
     "setting", ["model_catalog_json", "model_instructions_file", "experimental_compact_prompt_file"]
 )
@@ -2895,6 +2913,15 @@ def codex_startup_layer(
         ),
         pytest.param("[[]]", False, id="empty-positional-models"),
         pytest.param("[]", False, id="empty-positional-record"),
+        *(
+            pytest.param(
+                _codex_catalog_with_duplicate_model_field(field, positional),
+                valid,
+                id=f"duplicate-{field}-{envelope}",
+            )
+            for field, valid in (("comment", True), ("priority", False))
+            for positional, envelope in ((False, "object"), (True, "positional"))
+        ),
     ],
 )
 def test_codex_diagnostics_validate_referenced_model_catalog(
@@ -2957,6 +2984,10 @@ _VALID_CODEX_STARTUP_SETTINGS = (
     "tool_output_token_limit = 10\n"
     'chatgpt_base_url = "https://chatgpt.example.invalid/backend-api/"\n'
     'experimental_compact_prompt_file = "compact.md"\n'
+    "apps._default.enabled = false\n"
+    'forced_chatgpt_workspace_id = "fixture-workspace"\n'
+    "ghost_snapshot.disable_warnings = true\n"
+    'projects.example.trust_level = "untrusted"\n'
     '[plugins."demo@fixture"]\nenabled = false\n'
 )
 
@@ -2970,6 +3001,10 @@ _VALID_CODEX_STARTUP_SETTINGS = (
         pytest.param(
             'experimental_compact_prompt_file = "missing.md"\n', False, id="missing-compact-prompt"
         ),
+        pytest.param('apps._default.enabled = "no"\n', False, id="app-default-enabled"),
+        pytest.param("forced_chatgpt_workspace_id = 42\n", False, id="workspace-id"),
+        pytest.param('ghost_snapshot.disable_warnings = "no"\n', False, id="ghost-warnings"),
+        pytest.param("projects.example.trust_level = 1\n", False, id="project-trust-level"),
         pytest.param(_VALID_CODEX_STARTUP_SETTINGS, True, id="valid-settings"),
     ],
 )
@@ -3019,18 +3054,24 @@ def test_codex_diagnostics_validate_startup_settings_after_v2_profile_overrides(
 
 
 @pytest.mark.parametrize(
-    ("mode", "link", "valid"),
+    "setting", ["model_instructions_file", "model_catalog_json", "experimental_compact_prompt_file"]
+)
+@pytest.mark.parametrize(
+    ("home_mode", "mode", "link", "valid"),
     [
-        pytest.param(0o644, None, True, id="0644"),
-        pytest.param(0o664, None, True, id="0664"),
-        *([pytest.param(0o000, None, False, id="unreadable")] if os.geteuid() != 0 else []),
-        pytest.param(0o644, "symlink", False, id="symlink"),
-        pytest.param(0o644, "hardlink", False, id="hardlink"),
+        pytest.param(0o700, 0o644, None, True, id="0700-0644"),
+        pytest.param(0o700, 0o664, None, True, id="0700-0664"),
+        pytest.param(0o777, 0o644, None, False, id="0777-0644"),
+        *([pytest.param(0o700, 0o000, None, False, id="unreadable")] if os.geteuid() != 0 else []),
+        pytest.param(0o700, 0o644, "symlink", False, id="symlink"),
+        pytest.param(0o700, 0o644, "hardlink", False, id="hardlink"),
     ],
 )
-def test_codex_diagnostics_validate_instructions_file_inside_private_home(
+def test_codex_diagnostics_validate_startup_file_permissions(
     hermetic_env: HermeticEnv,
     repo: Path,
+    setting: str,
+    home_mode: int,
     mode: int,
     link: str | None,
     valid: bool,
@@ -3039,16 +3080,18 @@ def test_codex_diagnostics_validate_instructions_file_inside_private_home(
     make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
     _write_private_text(
         henv.codex_home / "config.toml",
-        'model = "gpt-5.4"\nmodel_instructions_file = "instructions.md"\n',
+        f'model = "gpt-5.4"\n{setting} = "startup-data"\n',
     )
-    instructions = henv.codex_home / "instructions.md"
-    target = instructions if link is None else henv.codex_home / "original.md"
-    _write_private_text(target, "Fixture instructions.\n")
+    startup_file = henv.codex_home / "startup-data"
+    target = startup_file if link is None else henv.codex_home / "original"
+    contents = _CODEX_MODEL_CATALOG if setting == "model_catalog_json" else "Fixture prompt.\n"
+    _write_private_text(target, contents)
     target.chmod(mode)
     if link == "symlink":
-        instructions.symlink_to(target.name)
+        startup_file.symlink_to(target.name)
     elif link == "hardlink":
-        os.link(target, instructions)
+        os.link(target, startup_file)
+    henv.codex_home.chmod(home_mode)
 
     for command in ("check", "doctor"):
         report = _report(
@@ -4079,9 +4122,11 @@ base_url = "https://beta.example.invalid/v1"
     ("auth_state", "expected_env"),
     [
         pytest.param("unset", {"BETA_HEADER": True}, id="falls-back-to-beta"),
-        pytest.param("set", {"ALPHA_BINDING": True}, id="selects-alpha"),
+        pytest.param("set", {"ALPHA_BINDING": True, "ALPHA_HEADER": True}, id="selects-alpha"),
         pytest.param(
-            "stored", {"ALPHA_BINDING": False, "BETA_HEADER": True}, id="uncertain-stored-auth"
+            "stored",
+            {"ALPHA_BINDING": False, "ALPHA_HEADER": False, "BETA_HEADER": True},
+            id="uncertain-stored-auth",
         ),
     ],
 )
@@ -4118,14 +4163,14 @@ base_url = "https://beta.example.invalid/v1"
         }
         for provider in ("alpha", "beta")
     }
-    providers["alpha"]["apiKey"] = "$ALPHA_BINDING"
+    providers["alpha"].update(apiKey="$ALPHA_BINDING", headers={"X-Fixture": "$ALPHA_HEADER"})
     providers["beta"].update(apiKey="synthetic-beta-key", headers={"X-Fixture": "$BETA_HEADER"})
     _write_private_text(henv.pi_agent_dir / "models.json", json.dumps({"providers": providers}))
     auth = henv.pi_agent_dir / "auth.json"
     if auth_state == "stored":
         _write_private_text(auth, '{"alpha":{"type":"api_key","key":"synthetic-stored-key"}}')
     elif auth_state == "set":
-        henv.env["ALPHA_BINDING"] = "synthetic-alpha-key"
+        henv.env.update(ALPHA_BINDING="synthetic-alpha-key", ALPHA_HEADER="synthetic-alpha-header")
     henv.env["BETA_HEADER"] = "synthetic-beta-header"
     _install_pi_package(henv)
 
@@ -4138,8 +4183,58 @@ base_url = "https://beta.example.invalid/v1"
             item["name"]: item["present"] for item in report["readiness"]["env_vars"]
         } == expected_env
         assert report["blockers"] == (
-            ["missing_env_var:ALPHA_BINDING"] if auth_state == "stored" else []
+            ["missing_env_var:ALPHA_BINDING", "missing_env_var:ALPHA_HEADER"]
+            if auth_state == "stored"
+            else []
         )
+
+
+@pytest.mark.parametrize(
+    "anthropic_available", [False, True], ids=["fallback-to-beta", "selects-anthropic"]
+)
+def test_pi_diagnostics_skip_unavailable_builtin_fallback(
+    hermetic_env: HermeticEnv, repo: Path, anthropic_available: bool
+) -> None:
+    henv = hermetic_env
+    henv.write_host_toml(
+        _CONFIG_V1
+        + """
+[providers.anthropic]
+protocol = "anthropic-messages"
+auth_kind = "api-key"
+env_var = "ANTHROPIC_API_KEY"
+visibility = "public"
+base_url = "https://api.anthropic.com"
+
+[providers.beta]
+protocol = "openai-compatible"
+auth_kind = "none"
+visibility = "public"
+base_url = "https://beta.example.invalid/v1"
+"""
+    )
+    beta = {
+        "api": "openai-completions",
+        "baseUrl": "https://beta.example.invalid/v1",
+        "models": [{"id": "beta-model"}],
+        "apiKey": "synthetic-beta-key",
+        "headers": {"X-Fixture": "$BETA_HEADER"},
+    }
+    _write_private_text(
+        henv.pi_agent_dir / "models.json", json.dumps({"providers": {"beta": beta}})
+    )
+    _install_pi_package(henv)
+    henv.env["BETA_HEADER"] = "synthetic-beta-header"
+    if anthropic_available:
+        henv.env["ANTHROPIC_API_KEY"] = "synthetic-anthropic-key"
+    expected_env = "ANTHROPIC_API_KEY" if anthropic_available else "BETA_HEADER"
+
+    for command in ("check", "doctor"):
+        result = _diagnose(henv, repo, command, "--host", "pi")
+        report = _report(result)
+        assert report["readiness"]["host_binary"] == {"status": "available", "version": "0.85.1"}
+        assert report["readiness"]["env_vars"] == [{"name": expected_env, "present": True}]
+        assert report["blockers"] == []
 
 
 @pytest.mark.parametrize("value", [" ", "\ufeff"], ids=["space", "bom"])
@@ -5274,6 +5369,68 @@ def test_diagnostics_verify_active_codex_profile_with_an_explicit_model(
     assert report["declared"]["provider"] == "public_default"
     assert report["on_disk"]["config_observe_status"] == "passed"
     assert report["blockers"] == ([] if valid else ["native_config_unverified"])
+
+
+@pytest.mark.parametrize(
+    ("native_profile", "valid"),
+    [pytest.param("with.dot", False, id="dotted"), pytest.param("work-profile", True, id="hyphen")],
+)
+def test_codex_validates_native_profile_names_in_config_and_readiness(
+    hermetic_env: HermeticEnv, repo: Path, public_catalog: None, native_profile: str, valid: bool
+) -> None:
+    from sheba.config import load_config
+    from sheba.hosts.codex import CodexAdapter
+    from sheba.policy import resolve_effective
+    from sheba.types import CodexModelNativeCompat, HostId, InvalidInputError
+
+    henv = hermetic_env
+    logical_profile = "demo.v1"
+    global_config = henv.sheba_global_dir / "config.toml"
+    _append_toml(
+        global_config,
+        f'\n[profiles."{logical_profile}"]\nhost = "codex"\ndefault_model = "public-fast"\n',
+    )
+    _write_private_text(
+        henv.codex_home / "config.toml",
+        'model_providers.public_default.name = "Public default"\n',
+    )
+    _write_private_text(
+        henv.codex_home / f"{native_profile}.config.toml",
+        'model_providers.public_default.env_key = "PROFILE_KEY"\n',
+    )
+    henv.env["PROFILE_KEY"] = "synthetic-profile-key"
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+
+    loaded = load_config(repo, henv.env)
+    resolution = resolve_effective(
+        loaded, effective_cwd=str(repo), env=henv.env, cli_profile=logical_profile
+    )
+    assert resolution.model is not None
+    model = replace(
+        resolution.model,
+        native={HostId.CODEX: CodexModelNativeCompat(native_profile=native_profile)},
+    )
+    readiness = CodexAdapter().effective_native_readiness_readonly(
+        str(repo), henv.env, loaded, replace(resolution, model=model)
+    )
+    assert readiness.blockers == (() if valid else ("native_config_unverified",))
+    assert readiness.native_env_vars == ((("PROFILE_KEY", True),) if valid else ())
+
+    _append_toml(
+        global_config, f'\n[models.public-fast.native.codex]\nnative_profile = "{native_profile}"\n'
+    )
+    if not valid:
+        with pytest.raises(InvalidInputError, match="native_profile"):
+            load_config(repo, henv.env)
+    for command in ("check", "doctor"):
+        result = _diagnose(henv, repo, command, "--profile", logical_profile)
+        if valid:
+            report = _report(result)
+            assert report["profile"] == logical_profile
+            assert report["blockers"] == []
+            assert report["readiness"]["env_vars"] == [{"name": "PROFILE_KEY", "present": True}]
+        else:
+            _assert_exit(result, 2)
 
 
 @pytest.mark.parametrize(

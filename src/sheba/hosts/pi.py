@@ -87,6 +87,8 @@ from sheba.types import (
 
 _PINNED_VERSION = "0.85.1"
 _CREDENTIAL_FILTERED_PROVIDERS = frozenset({"github-copilot"})
+# Environment groups alone do not describe AWS credential chains or Vertex ADC.
+_EXTERNAL_PI_AUTH_PROVIDERS = frozenset({"amazon-bedrock", "google-vertex"})
 # defaultModelPerProvider in the pinned model resolver.
 _DEFAULT_MODEL_PER_PROVIDER = {
     "amazon-bedrock": "us.anthropic.claude-opus-4-6-v1",
@@ -678,8 +680,12 @@ def _guaranteed_pi_auth_providers(
     )
 
 
-def _providers_with_unresolved_pi_keys(
-    registry: _ModelRegistry, env: Mapping[str, str]
+def _unavailable_pi_fallback_providers(
+    registry: _ModelRegistry,
+    env: Mapping[str, str],
+    configured_auth: frozenset[str],
+    *,
+    builtin_auth_verified: bool,
 ) -> frozenset[str]:
     # Pi and the shim can populate these before the startup auth check.
     startup_env_vars = {
@@ -690,7 +696,7 @@ def _providers_with_unresolved_pi_keys(
         "PI_SKIP_VERSION_CHECK",
         "SHEBA_SHIM_DEPTH",
     }
-    return frozenset(
+    unresolved_keys = frozenset(
         provider_id
         for provider_id, route in registry.items()
         if isinstance(key := route.get("apiKey"), str)
@@ -698,6 +704,21 @@ def _providers_with_unresolved_pi_keys(
             name not in startup_env_vars and not is_host_env_value_usable(HostId.PI, env.get(name))
             for name in _pi_config_value_env_names(key)
         )
+    )
+    if not builtin_auth_verified:
+        return unresolved_keys
+    # Registry keys and Radius overrides can provide auth independently of a
+    # built-in's default env groups.
+    registry_auth = {
+        provider_id
+        for provider_id, route in registry.items()
+        if "apiKey" in route or "oauth" in route
+    }
+    return unresolved_keys | (
+        PI_PROVIDER_ENV_AUTH_GROUPS.keys()
+        - _EXTERNAL_PI_AUTH_PROVIDERS
+        - configured_auth
+        - registry_auth
     )
 
 
@@ -1686,7 +1707,12 @@ type _ScopedSelection = tuple[str, str | None, str | None]
 def _auth_store_may_override(agent_dir: str) -> bool:
     try:
         with _directory_fd(agent_dir) as dir_fd:
-            info = os.stat("auth.json", dir_fd=dir_fd, follow_symlinks=False)
+            try:
+                info = os.stat("auth.json", dir_fd=dir_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                # Pi can migrate legacy OAuth credentials on startup.
+                os.stat("oauth.json", dir_fd=dir_fd, follow_symlinks=False)
+                return True
     except FileNotFoundError:
         return False
     except (PathError, OSError):
@@ -1694,6 +1720,16 @@ def _auth_store_may_override(agent_dir: str) -> bool:
     # Stored credentials can displace configured keys. A regular file smaller
     # than the shortest credential object cannot contain one.
     return not stat.S_ISREG(info.st_mode) or info.st_size >= len('{"type":"oauth"}')
+
+
+def _include_legacy_pi_api_keys(
+    catalogs: tuple[_NativeModelCatalog, ...], agent_settings: Mapping[str, object]
+) -> tuple[_NativeModelCatalog, ...]:
+    # Pi can also migrate keys from agent settings before model selection.
+    api_keys = agent_settings.get("apiKeys")
+    if isinstance(api_keys, dict) and any(isinstance(key, str) for key in api_keys.values()):
+        return tuple(replace(catalog, auth_store_may_override=True) for catalog in catalogs)
+    return catalogs
 
 
 def _native_model_catalogs(cwd: str, agent_dir: str) -> tuple[_NativeModelCatalog, ...]:
@@ -2632,9 +2668,14 @@ def _native_readiness_selections(
     groups: tuple[_ArgGroup, ...],
     *,
     has_active_extensions: bool,
-) -> Iterator[tuple[str, str]]:
-    configured_auth = _guaranteed_pi_auth_providers(catalog.routes, env)
-    available_auth = configured_auth - (
+) -> Iterator[tuple[str, str | None]]:
+    # A stored entry can also displace auth for a saved or scoped model.
+    guaranteed_auth = (
+        frozenset()
+        if catalog.auth_store_may_override
+        else _guaranteed_pi_auth_providers(catalog.routes, env)
+    )
+    available_auth = guaranteed_auth - (
         _CREDENTIAL_FILTERED_PROVIDERS | catalog.unknown_radius_providers
     )
     models = [model for entries in catalog.models.values() for model in entries]
@@ -2666,26 +2707,35 @@ def _native_readiness_selections(
         ):
             yield provider_id, model_id
         fallback_reachable |= not _usable_saved_default(
-            catalog.models, configured_auth, provider_id, model_id
+            catalog.models, guaranteed_auth, provider_id, model_id
         )
 
     if not fallback_reachable:
         return
     can_cut_off_fallback = not (has_active_extensions or catalog.auth_store_may_override)
-    # Readiness only reports fallback models with auth evidenced by non-secret inputs.
+    # An opaque auth store can provide or replace credentials for any provider.
+    fallback_auth = (
+        frozenset(catalog.models) if catalog.auth_store_may_override else guaranteed_auth
+    )
     # Pi tries predefined defaults before the first available model in catalog order.
+    providers_with_defaults = set()
     for provider_id, model_id in _DEFAULT_MODEL_PER_PROVIDER.items():
-        if not _usable_saved_default(catalog.models, configured_auth, provider_id, model_id):
+        if not _usable_saved_default(catalog.models, fallback_auth, provider_id, model_id):
             continue
+        if provider_id not in _CREDENTIAL_FILTERED_PROVIDERS:
+            providers_with_defaults.add(provider_id)
         yield provider_id, model_id
         if can_cut_off_fallback and provider_id in available_auth:
             return
     for provider_id, entries in catalog.models.items():
-        if provider_id not in configured_auth or not entries:
+        if provider_id not in fallback_auth or provider_id in providers_with_defaults:
             continue
+        if catalog.auth_store_may_override and provider_id in catalog.unknown_radius_providers:
+            # Radius OAuth can supply a legacy catalog inside the credential store.
+            yield provider_id, None
         fallback = entries if provider_id in _CREDENTIAL_FILTERED_PROVIDERS else entries[:1]
         yield from ((model.provider, model.id) for model in fallback)
-        if can_cut_off_fallback and provider_id in available_auth:
+        if can_cut_off_fallback and entries and provider_id in available_auth:
             return
 
 
@@ -2732,6 +2782,7 @@ def _native_model_selections(
     *,
     groups: tuple[_ArgGroup, ...],
     inherit_defaults: bool,
+    builtin_auth_verified: bool,
     can_restore_session: bool = False,
     has_active_extensions: bool = False,
 ) -> tuple[tuple[_NativeDefault, ...], tuple[_ScopedSelection, ...]]:
@@ -2787,10 +2838,14 @@ def _native_model_selections(
             if _usable_saved_default(catalog, guaranteed_saved, *saved):
                 continue
             can_cut_off_fallback = not (has_active_extensions or layer.auth_store_may_override)
-            # Stored credentials take precedence over registry keys. Active extensions
-            # can also replace them, so unresolved keys only rule out static fallback.
+            # Stored credentials and extensions can supply fallback authentication.
             unavailable_providers = (
-                _providers_with_unresolved_pi_keys(layer.routes, env)
+                _unavailable_pi_fallback_providers(
+                    layer.routes,
+                    env,
+                    guaranteed_provider_auth,
+                    builtin_auth_verified=builtin_auth_verified,
+                )
                 if can_cut_off_fallback
                 else frozenset()
             )
@@ -4164,6 +4219,15 @@ class PiAdapter(HostAdapter):
                 cwd, agent_dir, groups, trust, (agent_settings, *candidates)
             )
             if catalogs is not None:
+                catalogs = _include_legacy_pi_api_keys(catalogs, agent_settings)
+                builtin_auth_verified = (
+                    loaded_config is not None
+                    and model_id is None
+                    and not has_active_extensions
+                    and not catalogs[0].auth_store_may_override
+                    and _observe_binary(cwd, env, machine, authorized_instance=instance)[1]
+                    == _PINNED_VERSION
+                )
                 defaults, selections = _native_model_selections(
                     loaded_config,
                     candidates,
@@ -4171,6 +4235,7 @@ class PiAdapter(HostAdapter):
                     post_scrub_env,
                     groups=groups,
                     inherit_defaults=model_id is None,
+                    builtin_auth_verified=builtin_auth_verified,
                     has_active_extensions=has_active_extensions,
                 )
                 for effective, model_ids in _native_route_bindings(
@@ -4377,11 +4442,30 @@ class PiAdapter(HostAdapter):
         )
         try:
             catalogs = _native_model_catalogs(cwd, effective_agent_dir)
+            catalogs = _include_legacy_pi_api_keys(catalogs, agent_settings)
         except ConflictOrDeniedError:
             if route is not None and route.allowed_origins:
                 raise _pi_endpoint_lock_violation() from None
             raise
         post_scrub_env = _post_scrub_env(env, resolution)
+        builtin_auth_verified = False
+        if (
+            loaded_config is not None
+            and model_id is None
+            and not has_active_extensions
+            and not catalogs[0].auth_store_may_override
+        ):
+            # Only the pinned provider implementations establish absence of built-in auth.
+            with suppress(ShebaError, OSError):
+                builtin_auth_verified = (
+                    read_pi_package_version(
+                        real_binary,
+                        denied_roots=_machine_denied_instance_roots(
+                            machine, authorized_instance=instance
+                        ),
+                    )
+                    == _PINNED_VERSION
+                )
         defaults, selections = _native_model_selections(
             loaded_config,
             candidates,
@@ -4389,6 +4473,7 @@ class PiAdapter(HostAdapter):
             post_scrub_env,
             groups=groups,
             inherit_defaults=model_id is None,
+            builtin_auth_verified=builtin_auth_verified,
             can_restore_session=parsed_args.can_restore_session_model,
             has_active_extensions=has_active_extensions,
         )

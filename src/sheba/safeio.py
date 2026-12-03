@@ -44,6 +44,7 @@ _SECRET_SUFFIX_PATTERN = re.compile(
 )
 _PATH_COMPONENT = re.compile(rf"[^{re.escape(os.sep + '/')}]+")
 _URL_OR_PATH_TOKEN = re.compile(rf"[^{re.escape(os.sep + '/?#&=;')}]+")
+_SEMVER_COMPONENT = re.compile(rf"[^{re.escape(os.sep + '/-+.')}]+")
 _SAFE_ENV_VAR_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
 JS_TRIM_CHARS = (
     "\t\n\x0b\x0c\r \xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006"
@@ -158,6 +159,15 @@ def redact_secret_component(value: str) -> str:
 def redact_env_var_name(value: str) -> str:
     """Return a safe display label for an environment variable name."""
     if not _SAFE_ENV_VAR_NAME.fullmatch(value) or contains_secret_component(value):
+        return "<redacted>"
+    return value
+
+
+def redact_host_version(value: str) -> str:
+    """Redact credential-shaped host version strings, including SemVer prerelease/build tags."""
+    if contains_secret_component(value):
+        return "<redacted>"
+    if any(_contains_secret_segment(match[0]) for match in _SEMVER_COMPONENT.finditer(value)):
         return "<redacted>"
     return value
 
@@ -976,6 +986,8 @@ def _publish_staged_at(
     expected_identity: tuple[int, int] | None = None,
     target_conflict_message: str | None = None,
     before_replace: Callable[[], None] | None = None,
+    backup_name: str | None = None,
+    on_committed: Callable[[], None] | None = None,
 ) -> None:
     info = _stat_file_at(dir_fd, temp_name)
     if info is None or _identity(info) != expected_staged:
@@ -991,7 +1003,25 @@ def _publish_staged_at(
             ) from None
         if before_replace is not None:
             before_replace()
-        os.replace(temp_name, target_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        backed_up = False
+        if backup_name is not None:
+            _check_filename(backup_name)
+            with suppress(FileNotFoundError):
+                os.link(
+                    target_name,
+                    backup_name,
+                    src_dir_fd=dir_fd,
+                    dst_dir_fd=dir_fd,
+                    follow_symlinks=False,
+                )
+                backed_up = True
+        try:
+            os.replace(temp_name, target_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        except BaseException:
+            if backed_up and backup_name is not None:
+                with suppress(OSError):
+                    os.unlink(backup_name, dir_fd=dir_fd)
+            raise
     else:
         try:
             if not _rename_noreplace_at(
@@ -1012,6 +1042,8 @@ def _publish_staged_at(
                 target_conflict_message or "unexpected file exists at target",
                 exit_code=ExitCode.CONFLICT_OR_DENIED,
             ) from None
+    if on_committed is not None:
+        on_committed()
     _fsync_directory(dir_fd)
 
 
@@ -1024,6 +1056,8 @@ def atomic_write_at(
     allow_existing: bool = True,
     expected_identity: tuple[int, int] | None = None,
     before_replace: Callable[[], None] | None = None,
+    backup_name: str | None = None,
+    on_committed: Callable[[os.stat_result], None] | None = None,
 ) -> os.stat_result:
     """Publish synchronized file contents within an already authorized directory."""
     from secrets import token_hex
@@ -1045,8 +1079,29 @@ def atomic_write_at(
                 allow_existing=allow_existing,
                 expected_identity=expected_identity,
                 before_replace=before_replace,
+                backup_name=backup_name,
+                on_committed=(None if on_committed is None else lambda: on_committed(info)),
             )
             return info
+
+
+def restore_backup_at(
+    dir_fd: int,
+    backup_name: str,
+    target_name: str,
+    *,
+    expected_identity: tuple[int, int],
+    before_replace: Callable[[], None] | None = None,
+) -> None:
+    """Restore a retained backup link over a verified replacement without reading it."""
+    _check_filename(backup_name)
+    _check_filename(target_name)
+    with _redact_os_errors():
+        _check_target_at(dir_fd, target_name, expected_identity=expected_identity)
+        if before_replace is not None:
+            before_replace()
+        os.replace(backup_name, target_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        _fsync_directory(dir_fd)
 
 
 def atomic_write_bytes(
@@ -1059,6 +1114,7 @@ def atomic_write_bytes(
     temp_name: str | None = None,
     create_parents: bool = False,
     before_replace: Callable[[], None] | None = None,
+    on_committed: Callable[[os.stat_result], None] | None = None,
 ) -> os.stat_result:
     """Replace a file with synchronized content staged in the same directory."""
     if temp_name is None:
@@ -1077,7 +1133,12 @@ def atomic_write_bytes(
         _stat_file_at(dir_fd, name)
         with _staged_file(dir_fd, temp_name, data, mode) as info:
             _publish_staged_at(
-                dir_fd, temp_name, name, _identity(info), before_replace=before_replace
+                dir_fd,
+                temp_name,
+                name,
+                _identity(info),
+                before_replace=before_replace,
+                on_committed=(None if on_committed is None else lambda: on_committed(info)),
             )
             return info
 
@@ -1200,12 +1261,15 @@ def unlink_at(
     *,
     expected_identity: tuple[int, int] | None = None,
     before_unlink: Callable[[], None] | None = None,
+    on_committed: Callable[[], None] | None = None,
 ) -> bool:
     """Unlink and synchronize a verified file within an already authorized directory."""
     _check_filename(name)
     with _redact_os_errors():
         if not _unlink_regular_at(dir_fd, name, expected_identity, before_unlink=before_unlink):
             return False
+        if on_committed is not None:
+            on_committed()
         _fsync_directory(dir_fd)
         return True
 

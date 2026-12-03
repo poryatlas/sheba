@@ -832,11 +832,20 @@ def test_codex_sync_guards_declared_mcp_env_before_preview(
 
 @pytest.mark.parametrize("command", ["claim", "sync"])
 @pytest.mark.parametrize("private", [False, True], ids=["default-root", "ungranted-instance"])
+@pytest.mark.parametrize(
+    "host_args", [(), ("--host", "codex")], ids=["implicit-host", "explicit-host"]
+)
 def test_codex_native_auth_preflight_with_missing_model_binding(
-    work: _Workspace, pinned_codex_target: Path, command: str, private: bool
+    work: _Workspace,
+    pinned_codex_target: Path,
+    command: str,
+    private: bool,
+    host_args: tuple[str, ...],
 ) -> None:
     henv = work.env
     work.select("missing-model")
+    with work.project.open("a", encoding="utf-8") as project:
+        project.write('default_host = "codex"\n')
     host_config = _MACHINE_CONFIG + '\n[mcp_env.demo]\nenv_var = "DEMO_API_KEY"\n'
     native_config = '[mcp_servers.demo.env]\nDEMO_API_KEY = ""\n'
     pinned_codex_target.write_text(native_config, encoding="utf-8")
@@ -857,7 +866,7 @@ instance_id = "private"
             project.write('\n[hosts.codex]\nprofile = "private"\n')
     host_toml = henv.write_host_toml(host_config)
     before = work.snapshot(henv.xdg_state, henv.codex_home, private_root)
-    argv = [command, "--host", "codex", "--cwd", str(work.repo), "--json"]
+    argv = [command, *host_args, "--cwd", str(work.repo), "--json"]
     if command == "sync":
         argv.append("--yes")
 

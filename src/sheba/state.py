@@ -992,6 +992,32 @@ def _preflight_fallback_native_root_auth(
             raise
 
 
+def _fallback_missing_binding_host(
+    cwd: str | Path, env: dict[str, str], worktree: WorktreeIdentity
+) -> HostId | None:
+    from sheba.config import merge_preferences
+    from sheba.policy import _canonical_cwd, _resolve_clone
+
+    try:
+        raw_config = load_config(
+            cwd, env, worktree_root=worktree.worktree_root, validate_references=False
+        )
+        if raw_config is None:
+            return None
+        clone_id, _, _ = _resolve_clone(_canonical_cwd(str(cwd)), raw_config.machine_config)
+        merged = merge_preferences(
+            raw_config,
+            None,
+            verified_clone_id=clone_id,
+            validate_references=False,
+        )
+    except (ShebaError, OSError):
+        return None
+    if merged.profile_name is not None and merged.profile is None:
+        return None
+    return merged.host
+
+
 def _preflight_native_auth(
     cwd: str | Path,
     env: dict[str, str],
@@ -1015,11 +1041,17 @@ def _preflight_native_auth(
             ledger=ledger,
         )
     except MissingBindingError:
-        # An explicitly selected target can still be credential-checked when its
-        # authorized native root does not depend on the missing binding.
-        if host is not None and candidates:
-            adapter, primary_path = candidates[0]
-            paths = tuple(path for _, path in candidates)
+        # A target with an unambiguous host and authorized native root can still
+        # be credential-checked when an unrelated model binding is missing.
+        resolved_host = host
+        if resolved_host is None:
+            resolved_host = _fallback_missing_binding_host(cwd, env, worktree)
+        resolved_candidates = (
+            candidates if resolved_host is host else tuple(_candidate_write_targets(resolved_host))
+        )
+        if resolved_host is not None and resolved_candidates:
+            adapter, primary_path = resolved_candidates[0]
+            paths = tuple(path for _, path in resolved_candidates)
             if target_relpath is None or target_relpath in paths:
                 native_config_root = getattr(adapter, "native_config_root", None)
                 if native_config_root is None:

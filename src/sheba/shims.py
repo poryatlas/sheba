@@ -18,6 +18,7 @@ from sheba.hosts import get_adapter
 from sheba.policy import resolve_effective
 from sheba.safeio import (
     MAX_DATA_FILE_BYTES,
+    _fsync_directory,
     acquire_state_lock,
     atomic_write_at,
     atomic_write_bytes,
@@ -28,6 +29,7 @@ from sheba.safeio import (
     reject_protected_path,
     reject_secret_persisted_paths,
     resolve_state_dir,
+    restore_backup_at,
     sha256_bytes,
     unlink_at,
 )
@@ -300,19 +302,58 @@ def export_shims(
                         "published shim changed before rollback", code="shim_conflict"
                     )
 
-            published: list[tuple[str, tuple[int, int], bytes, tuple[bytes, int] | None]] = []
+            from secrets import token_hex
+
+            published: list[
+                tuple[str, tuple[int, int], bytes, tuple[bytes, int] | None, str | None]
+            ] = []
             unlinked: list[tuple[str, bytes, int]] = []
+            backups: list[str] = []
+            manifest_committed = False
+
+            def _record_published(
+                target_name: str,
+                written_bytes: bytes,
+                previous: tuple[bytes, int] | None,
+                backup_name: str | None,
+                written_info: os.stat_result,
+            ) -> None:
+                published.append(
+                    (
+                        target_name,
+                        _file_identity(written_info),
+                        written_bytes,
+                        previous,
+                        backup_name,
+                    )
+                )
+
+            def _record_unlinked(target_name: str, snapshot: tuple[bytes, int]) -> None:
+                unlinked.append((target_name, snapshot[0], snapshot[1]))
+
+            def _mark_manifest_committed(_info: os.stat_result) -> None:
+                nonlocal manifest_committed
+                manifest_committed = True
+
             try:
                 for entry in entries:
                     if entry["action"] != "unchanged":
                         name = entry["name"]
                         identity = preflight_identities[name]
+                        previous = preflight_snapshots.get(name)
+                        backup_name = (
+                            f".sheba-bak-{token_hex(8)}"
+                            if identity is not None and previous is None
+                            else None
+                        )
+                        if backup_name is not None:
+                            backups.append(backup_name)
                         before_replace = (
                             None
                             if force or identity is None
                             else partial(_revalidate_existing, name, existing.get(name), identity)
                         )
-                        written_info = atomic_write_at(
+                        atomic_write_at(
                             dir_fd,
                             name,
                             scripts[name],
@@ -320,14 +361,10 @@ def export_shims(
                             allow_existing=force or identity is not None,
                             expected_identity=None if force else identity,
                             before_replace=before_replace,
-                        )
-                        published.append(
-                            (
-                                name,
-                                _file_identity(written_info),
-                                scripts[name],
-                                preflight_snapshots.get(name),
-                            )
+                            backup_name=backup_name,
+                            on_committed=partial(
+                                _record_published, name, scripts[name], previous, backup_name
+                            ),
                         )
                 for name, identity in pruned.items():
                     before_unlink = (
@@ -335,47 +372,77 @@ def export_shims(
                         if force
                         else partial(_revalidate_existing, name, existing[name], identity)
                     )
+                    snapshot = preflight_snapshots.get(name)
                     if not unlink_at(
-                        dir_fd, name, expected_identity=identity, before_unlink=before_unlink
+                        dir_fd,
+                        name,
+                        expected_identity=identity,
+                        before_unlink=before_unlink,
+                        on_committed=(
+                            None if snapshot is None else partial(_record_unlinked, name, snapshot)
+                        ),
                     ):
                         raise ConflictOrDeniedError(
                             "retired shim changed during export", code="shim_conflict"
                         )
-                    if (snapshot := preflight_snapshots.get(name)) is not None:
-                        unlinked.append((name, snapshot[0], snapshot[1]))
                 atomic_write_bytes(
-                    state_dir, _MANIFEST_PATH, payload, mode=0o600, create_parents=True
+                    state_dir,
+                    _MANIFEST_PATH,
+                    payload,
+                    mode=0o600,
+                    create_parents=True,
+                    on_committed=_mark_manifest_committed,
                 )
             except BaseException:
-                for name, old_contents, old_mode in reversed(unlinked):
-                    with suppress(OSError, ShebaError):
-                        atomic_write_at(
-                            dir_fd, name, old_contents, mode=old_mode, allow_existing=False
-                        )
-                for name, new_identity, written_bytes, previous in reversed(published):
-                    verify = partial(
-                        _verify_published, name, records[name], new_identity, written_bytes
-                    )
-                    with suppress(OSError, ShebaError):
-                        if previous is None:
-                            unlink_at(
-                                dir_fd,
-                                name,
-                                expected_identity=new_identity,
-                                before_unlink=verify,
-                            )
-                        else:
-                            old_contents, old_mode = previous
+                if not manifest_committed:
+                    for name, old_contents, old_mode in reversed(unlinked):
+                        with suppress(OSError, ShebaError):
                             atomic_write_at(
-                                dir_fd,
-                                name,
-                                old_contents,
-                                mode=old_mode,
-                                allow_existing=True,
-                                expected_identity=new_identity,
-                                before_replace=verify,
+                                dir_fd, name, old_contents, mode=old_mode, allow_existing=False
                             )
+                    for name, new_identity, written_bytes, previous, backup_name in reversed(
+                        published
+                    ):
+                        verify = partial(
+                            _verify_published, name, records[name], new_identity, written_bytes
+                        )
+                        with suppress(OSError, ShebaError):
+                            if backup_name is not None:
+                                restore_backup_at(
+                                    dir_fd,
+                                    backup_name,
+                                    name,
+                                    expected_identity=new_identity,
+                                    before_replace=verify,
+                                )
+                            elif previous is None:
+                                unlink_at(
+                                    dir_fd,
+                                    name,
+                                    expected_identity=new_identity,
+                                    before_unlink=verify,
+                                )
+                            else:
+                                old_contents, old_mode = previous
+                                atomic_write_at(
+                                    dir_fd,
+                                    name,
+                                    old_contents,
+                                    mode=old_mode,
+                                    allow_existing=True,
+                                    expected_identity=new_identity,
+                                    before_replace=verify,
+                                )
                 raise
+            finally:
+                cleaned_backup = False
+                for backup_name in reversed(backups):
+                    with suppress(FileNotFoundError, OSError):
+                        os.unlink(backup_name, dir_fd=dir_fd)
+                        cleaned_backup = True
+                if cleaned_backup:
+                    with suppress(OSError):
+                        _fsync_directory(dir_fd)
 
     if prune:
         return _PrunedExportResult(

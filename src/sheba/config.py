@@ -20,6 +20,7 @@ from sheba.safeio import (
     safe_stat,
 )
 from sheba.types import (
+    CODEX_NATIVE_PROFILE_RE,
     ENV_VAR_RE,
     HEX32_RE,
     ID_RE,
@@ -541,6 +542,15 @@ def _providers(data: TomlTable, layer: SourceLayer) -> dict[str, ProviderRoute]:
     return providers
 
 
+def _optional_codex_native_profile(table: TomlTable, key: str) -> str | None:
+    if key not in table:
+        return None
+    value = _text(table[key], key)
+    if not CODEX_NATIVE_PROFILE_RE.fullmatch(value):
+        raise InvalidInputError(f"invalid Codex {key}")
+    return value
+
+
 def _native_compat(table: TomlTable) -> dict[HostId, PiModelNativeCompat | CodexModelNativeCompat]:
     native = _table(table.get("native", {}), "model native compatibility", {"pi", "codex"})
     result: dict[HostId, PiModelNativeCompat | CodexModelNativeCompat] = {}
@@ -580,7 +590,7 @@ def _native_compat(table: TomlTable) -> dict[HostId, PiModelNativeCompat | Codex
                 if "reasoning_effort" in codex
                 else None
             ),
-            native_profile=_optional_id(codex, "native_profile"),
+            native_profile=_optional_codex_native_profile(codex, "native_profile"),
         )
     return result
 

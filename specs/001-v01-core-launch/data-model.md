@@ -46,7 +46,7 @@ Strict closed schemas replacing unconstrained `Any`:
 - `PiModelNativeCompat.thinking_level_map`: `dict[str, str]`, optional, keys & values in allowed thinking levels.
 - `PiModelNativeCompat.max_tokens_field`: `str | None`, optional, enum `{"max_tokens", "max_completion_tokens"}`.
 - `CodexModelNativeCompat.reasoning_effort`: `str | None`, optional, enum `{"low", "medium", "high", "xhigh", "max"}`.
-- `CodexModelNativeCompat.native_profile`: `str | None`, optional, regex `^[a-z0-9][a-z0-9._-]{0,63}$`.
+- `CodexModelNativeCompat.native_profile`: `str | None`, optional, regex `^[a-z0-9][a-z0-9_-]{0,63}$` (Codex V2 plain profile name; no dots).
 
 ### `ModelBinding` (Global or Machine-Local Layer)
 Connects a logical model ID to a `ModelTemplate`, `ProviderRoute`, and closed per-host native compat tables (matching TOML `[models.<id>.native.<host>]`).

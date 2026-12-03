@@ -349,6 +349,7 @@ def _check(args) -> dict:
     from sheba.safeio import (
         is_host_env_value_usable,
         redact_env_var_name,
+        redact_host_version,
         redact_secret_component,
         redact_secret_path,
         resolve_state_dir,
@@ -580,7 +581,7 @@ def _check(args) -> dict:
             "host_binary": {
                 "status": observation.host_binary_status,
                 "version": (
-                    redact_secret_component(observation.host_binary_version)
+                    redact_host_version(observation.host_binary_version)
                     if observation.host_binary_version is not None
                     else None
                 ),

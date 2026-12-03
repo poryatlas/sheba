@@ -15,6 +15,7 @@ if TYPE_CHECKING:
 # ---------------------------------------------------------------------------
 
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+CODEX_NATIVE_PROFILE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 PLUGIN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._:-]{0,63}$")
 ENV_VAR_RE = re.compile(r"^[A-Z_][A-Z0-9_]{0,127}$")
 HEX32_RE = re.compile(r"^[0-9a-f]{32}$")

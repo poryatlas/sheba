@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -14,7 +15,7 @@ import sys
 import tomllib
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from threading import Barrier
 from types import SimpleNamespace
@@ -35,15 +36,23 @@ from conftest import (
     run_cli_with_dual_audit,
     run_sheba_subprocess,
 )
-from sheba import shims
+from sheba import safeio, shims
 from sheba.cli import main
 from sheba.config import load_config
 from sheba.hosts._pi_catalog import PI_BUILTIN_MODEL_DATA_GENERATED_AT
+from sheba.hosts.codex import CodexAdapter
 from sheba.policy import resolve_effective
 from sheba.safeio import acquire_state_lock
 from sheba.shim_state import inspect_shim_status_readonly
 from sheba.shims import launch_host
-from sheba.types import HostId, MissingBindingError, ShebaError, StateIOError
+from sheba.types import (
+    CodexModelNativeCompat,
+    HostId,
+    InvalidInputError,
+    MissingBindingError,
+    ShebaError,
+    StateIOError,
+)
 
 _CONFIG_V1 = "schema_version = 1\n"
 _MARKER = "# managed-by: sheba export-bin"
@@ -705,6 +714,145 @@ def test_export_rolls_back_shims_when_manifest_publication_fails(
         )
     assert {path.name for path in bin_dir.iterdir()} == expected_names
     assert set(_manifest(henv)["directories"][str(bin_dir)]) == expected_names
+
+
+@pytest.mark.parametrize("edit", [False, True], ids=["restore-original", "preserve-user-edit"])
+def test_forced_export_preserves_unrecorded_shim_on_manifest_failure(
+    isolated_cli: HermeticEnv, edit: bool
+) -> None:
+    henv = isolated_cli
+    bin_dir = henv.sheba_bin_dir
+    bin_dir.mkdir(parents=True, mode=0o700)
+    target = bin_dir / "sheba-pi"
+    original = b"#!/bin/sh\n# original user launcher\nexit 7\n"
+    user_edit = b"#!/bin/sh\n# changed during export\nexit 9\n"
+    target.write_bytes(original)
+    target.chmod(0o755)
+    initial = target.stat()
+    identity = (initial.st_dev, initial.st_ino)
+    manifest = _manifest_path(henv)
+
+    result = run_cli_with_dual_audit(
+        ["export-bin", "--force", "--json"],
+        henv.env,
+        cwd=henv.root,
+        log_dir=henv.root,
+        subprocess_setup=f"""
+from pathlib import Path
+from sheba import shims
+from sheba.types import StateIOError
+
+def fail_manifest(root, relpath, *args, **kwargs):
+    assert root / relpath == Path({str(manifest)!r})
+    target = Path({str(target)!r})
+    published = target.stat()
+    assert (published.st_dev, published.st_ino) != {identity!r}
+    assert {_MARKER.encode()!r} in target.read_bytes()
+    if {edit!r}:
+        target.write_bytes({user_edit!r})
+        assert target.stat().st_ino == published.st_ino
+    raise StateIOError("injected manifest publication failure")
+
+shims.atomic_write_bytes = fail_manifest
+""",
+    )
+
+    assert result.returncode == 6, result.stderr
+    assert not result.stdout
+    assert json.loads(result.stderr)["error"]["message"] == "injected manifest publication failure"
+    assert result.audit_events
+    # The original inode may be reachable by a temporary backup name during publication.
+    assert not [
+        event.path
+        for event in result.audit_events
+        if event.identity == identity
+        and isinstance(event.flags, int)
+        and not event.flags & (os.O_WRONLY | getattr(os, "O_PATH", 0))
+    ]
+    assert list(bin_dir.iterdir()) == [target]
+    assert not manifest.exists()
+    assert target.read_bytes() == (user_edit if edit else original)
+    final = target.stat()
+    assert stat.S_IMODE(final.st_mode) == (0o700 if edit else 0o755)
+    if not edit:
+        assert (final.st_dev, final.st_ino) == identity
+
+
+@pytest.mark.parametrize("operation", ["create", "update", "prune", "manifest"])
+def test_export_reconciles_post_mutation_fsync_failure(
+    isolated_cli: HermeticEnv, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    henv = isolated_cli
+    bin_dir = henv.sheba_bin_dir
+    manifest = _manifest_path(henv)
+    target = bin_dir / "pi-fixture"
+    prune = operation == "prune"
+    manifest_committed = operation == "manifest"
+    before_manifest = None
+    if operation == "create":
+        bin_dir.mkdir(parents=True, mode=0o700)
+    else:
+        henv.write_host_toml(_CONFIG_V1 + _shim_profile("original", target.name))
+        _assert_exit(_export(henv), 0)
+        target.chmod(0o750)
+        before_manifest = manifest.read_bytes()
+        henv.write_host_toml(_CONFIG_V1 + ("" if prune else _shim_profile("revised", target.name)))
+
+    def shim_contents() -> dict[str, tuple[bytes, int]]:
+        return {
+            path.name: (path.read_bytes(), stat.S_IMODE(path.stat().st_mode))
+            for path in bin_dir.iterdir()
+        }
+
+    before_shims = shim_contents()
+    fsync_directory = safeio._fsync_directory
+    fault_directory = (manifest.parent if manifest_committed else bin_dir).stat()
+    calls_until_failure = 2 if operation == "create" else 1
+
+    def fail_after_mutation(dir_fd: int) -> None:
+        nonlocal calls_until_failure
+        if calls_until_failure and os.path.samestat(os.fstat(dir_fd), fault_directory):
+            calls_until_failure -= 1
+            if calls_until_failure == 0:
+                if operation == "create":
+                    assert {path.name for path in bin_dir.iterdir()} == set(_DEFAULT_SHIMS)
+                elif prune:
+                    assert not target.exists()
+                elif manifest_committed:
+                    assert manifest.read_bytes() != before_manifest
+                else:
+                    assert target.read_bytes() != before_shims[target.name][0]
+                raise OSError(errno.EIO, "injected directory fsync failure")
+        fsync_directory(dir_fd)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(safeio, "_fsync_directory", fail_after_mutation)
+        with pytest.raises(ShebaError) as error:
+            shims.export_shims(henv.root, henv.env, prune=prune)
+
+    assert calls_until_failure == 0
+    assert error.value.exit_code == 6
+    if manifest_committed:
+        contents, mode = shim_contents()[target.name]
+        assert contents != before_shims[target.name][0]
+        assert mode == 0o700
+        record = _manifest(henv)["directories"][str(bin_dir)][target.name]
+        assert record["profile"] == "revised"
+        assert record["sha256"] == hashlib.sha256(contents).hexdigest()
+    else:
+        assert shim_contents() == before_shims
+        assert (manifest.read_bytes() if manifest.exists() else None) == before_manifest
+    assert list(manifest.parent.iterdir()) == ([manifest] if before_manifest is not None else [])
+
+    retry = _report(_export(henv, "--json", *(("--prune",) if prune else ())))
+    expected = dict.fromkeys(_DEFAULT_SHIMS, "create" if operation == "create" else "unchanged")
+    if operation in {"update", "manifest"}:
+        expected[target.name] = "unchanged" if manifest_committed else "update"
+    assert {entry["name"]: entry["action"] for entry in retry["entries"]} == expected
+    if prune:
+        assert retry["pruned"] == [target.name]
+    assert {path.name for path in bin_dir.iterdir()} == expected.keys()
+    assert _manifest(henv)["directories"][str(bin_dir)].keys() == expected.keys()
 
 
 @pytest.mark.parametrize("replace", [False, True], ids=["edited-bytes", "replaced-inode"])
@@ -2734,6 +2882,11 @@ visibility = "{winner}"
         pytest.param(("exec", "--json", "--json"), id="exec-json"),
         pytest.param(("exec", "--ephemeral", "--ephemeral"), id="exec-ephemeral"),
         pytest.param(("exec", "--color", "never", "--color", "never"), id="exec-color"),
+        pytest.param(("exec", "fork"), id="exec-fork-missing-session"),
+        pytest.param(
+            ("exec", "review", "--uncommitted", "--base", "main"), id="exec-review-conflict"
+        ),
+        pytest.param(("exec", "one", "two"), id="exec-extra-positional"),
     ],
 )
 def test_codex_rejects_invalid_option_counts_and_arity_before_projection(
@@ -4092,6 +4245,40 @@ native_profile = "private_native"
         assert not _option_values(capture["argv"], "-p", "--profile")
     else:
         _assert_no_handoff(henv, codex_host, result, 4)
+
+
+@pytest.mark.parametrize(("native_profile", "valid"), [("with.dot", False), ("work-profile", True)])
+def test_codex_projection_validates_programmatic_native_profile(
+    launch_catalog: HermeticEnv,
+    clone_a: Path,
+    codex_host: FakeHost,
+    native_profile: str,
+    valid: bool,
+) -> None:
+    henv = launch_catalog
+    adapter = CodexAdapter()
+    parsed = adapter.parse_args([], str(clone_a))
+    config = load_config(clone_a, henv.env)
+    resolution = resolve_effective(config, effective_cwd=str(clone_a), env=henv.env, host="codex")
+    assert resolution.model is not None
+    model = replace(
+        resolution.model,
+        native={HostId.CODEX: CodexModelNativeCompat(native_profile=native_profile)},
+    )
+    resolution = replace(resolution, model=model)
+
+    if valid:
+        projection = adapter.build_launch_projection(
+            parsed, resolution, henv.env, config, str(codex_host.binary)
+        )
+        assert _option_values(list(projection.argv), "--profile") == [native_profile]
+    else:
+        with pytest.raises(InvalidInputError) as error:
+            adapter.build_launch_projection(
+                parsed, resolution, henv.env, config, str(codex_host.binary)
+            )
+        assert error.value.exit_code == 2
+        assert error.value.code == "invalid_profile"
 
 
 @pytest.mark.parametrize("location", ["project", "agent"])
@@ -6195,6 +6382,67 @@ visibility = "public"
     capture = _capture(pi)
     assert "UNUSED_KEY" not in capture["env"]
     assert capture["env"]["ALPHA_NATIVE_KEY"] == henv.env["ALPHA_NATIVE_KEY"]
+    assert not _option_values(capture["argv"], "--model", "--provider")
+
+
+def test_pinned_pi_launch_skips_unavailable_anthropic_fallback(
+    isolated_cli: HermeticEnv, clone_a: Path
+) -> None:
+    henv = isolated_cli
+    pi = _fake_host(henv, "pi", "pi 0.85.1")
+    pi.binary.with_name("package.json").write_text(
+        json.dumps(
+            {
+                "name": "@earendil-works/pi-coding-agent",
+                "bin": {"pi": "./pi"},
+                "version": "0.85.1",
+            }
+        ),
+        encoding="utf-8",
+    )
+    henv.env["BETA_NATIVE_KEY"] = "fixture-beta-key"
+    henv.write_host_toml(
+        _CONFIG_V1
+        + """
+[providers.anthropic]
+protocol = "anthropic-messages"
+auth_kind = "api-key"
+env_var = "ANTHROPIC_API_KEY"
+visibility = "public"
+
+[providers.beta]
+protocol = "openai-compatible"
+auth_kind = "api-key"
+env_var = "BETA_NATIVE_KEY"
+visibility = "public"
+"""
+    )
+    (henv.pi_agent_dir / "models.json").write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "beta": {
+                        "api": "openai-completions",
+                        "baseUrl": _PUBLIC_URL,
+                        "apiKey": "$BETA_NATIVE_KEY",
+                        "models": [{"id": "beta-fixture"}],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    args = ("--mode", "rpc", "--no-session")
+    result = _run(
+        henv.root / "tools" / "sheba", henv, "_launch", "--host", "pi", "--", *args, cwd=clone_a
+    )
+
+    capture = _assert_handoff(henv, pi, result)
+    assert not result.stderr
+    assert capture["cwd"] == str(clone_a)
+    assert capture["env"]["BETA_NATIVE_KEY"] == henv.env["BETA_NATIVE_KEY"]
+    assert "ANTHROPIC_API_KEY" not in capture["env"]
     assert not _option_values(capture["argv"], "--model", "--provider")
 
 

@@ -19,6 +19,7 @@ from unittest.mock import patch
 import pytest
 
 from conftest import (
+    CANARY_AUTH_TOKEN,
     CanaryFiles,
     DualAuditResult,
     HermeticEnv,
@@ -537,6 +538,15 @@ def test_check_redacts_token_shaped_native_labels(
 )
 @pytest.mark.parametrize("command", ["check", "doctor"])
 @pytest.mark.parametrize("json_output", [True, False], ids=["json", "text"])
+@pytest.mark.parametrize(
+    ("separator", "marker"),
+    [
+        pytest.param("", "", id="pinned"),
+        pytest.param("-rc.", "d4c3b2a1" * 5, id="hex-prerelease"),
+        pytest.param("+", "d4c3b2a1" * 5, id="hex-build"),
+        pytest.param("-", "-".join(("sk", "fixture", "token123456")), id="token-prerelease"),
+    ],
+)
 def test_diagnostics_redact_host_version_with_dual_audit(
     audit_cli: AuditCLI,
     boundary_env: HermeticEnv,
@@ -546,33 +556,38 @@ def test_diagnostics_redact_host_version_with_dual_audit(
     metadata: dict[str, object],
     command: str,
     json_output: bool,
+    separator: str,
+    marker: str,
 ) -> None:
     henv = boundary_env
-    segment = "d4c3b2a1" * 5
     pinned = "0.85.1" if host == "pi" else "0.172.0"
+    expected_version = "<redacted>" if marker else pinned
+    expected_blockers = ["unsupported_codex_backend"] if host == "codex" and marker else []
     package = henv.root / "host-package"
     capture = henv.root / "host-invoked.json"
     binary = make_fake_host_binary(package / "bin", host, capture, version_text="fixture 9.9.9")
     henv.env["PATH"] = os.pathsep.join((str(binary.parent), henv.env["PATH"]))
     manifest = package / filename
-    manifest.write_text(json.dumps(metadata | {"version": f"{pinned}-{segment}"}), encoding="utf-8")
+    manifest.write_text(
+        json.dumps(metadata | {"version": f"{pinned}{separator}{marker}"}), encoding="utf-8"
+    )
 
     output_args = ("--json",) if json_output else ()
     result = audit_cli(command, "--host", host, *output_args, cwd=repo)
 
-    _assert_no_echo(result, segment)
+    if marker:
+        _assert_no_echo(result, marker)
     assert result.returncode == 0, result.stderr
-    expected_blockers = ["unsupported_codex_backend"] if host == "codex" else []
     if json_output:
         report = json.loads(result.stdout)
         assert report["readiness"]["host_binary"] == {
             "status": "available",
-            "version": "<redacted>",
+            "version": expected_version,
         }
         assert report["blockers"] == expected_blockers
     else:
         lines = result.stdout.splitlines()
-        assert "Host binary available (version '<redacted>')" in lines
+        assert f"Host binary available (version {expected_version!r})" in lines
         assert [line for line in lines if line.startswith("Blocker ")] == [
             f"Blocker {blocker}" for blocker in expected_blockers
         ]
@@ -790,6 +805,38 @@ def test_trusted_codex_project_keeps_rejected_startup_files_closed(
     assert expected_reads <= set(result.strace_opens)
 
 
+@pytest.mark.parametrize("command", ["check", "doctor"])
+@pytest.mark.parametrize(
+    "setting", ["model_instructions_file", "model_catalog_json", "experimental_compact_prompt_file"]
+)
+def test_codex_diagnostics_keep_startup_file_closed_in_writable_home(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, repo: Path, command: str, setting: str
+) -> None:
+    henv = boundary_env
+    make_fake_host_binary(henv.root / "tools", "codex", version_text=_HOST_VERSIONS["codex"])
+    native = henv.codex_home / "config.toml"
+    native.write_text(f'model = "gpt-5.4"\n{setting} = "startup-data"\n', encoding="utf-8")
+    target = henv.codex_home / "startup-data"
+    target.write_text("Synthetic startup data.\n", encoding="utf-8")
+    target.chmod(0o644)
+    henv.codex_home.chmod(0o777)
+    before = _snapshot(henv)
+
+    result = audit_cli(command, "--host", "codex", "--json", cwd=repo)
+
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["on_disk"]["config_observe_status"] == "passed"
+    assert report["blockers"] == ["native_config_unverified"]
+    _assert_no_readable_opens_under(result, target)
+    _assert_no_write_opens(result)
+    _assert_snapshot_preserved(henv, before)
+    assert str(native) in {event.resolved_path for event in result.audit_events}
+    if not result.strace_available:
+        pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
+    assert str(native) in result.strace_opens
+
+
 @pytest.mark.parametrize("present", [False, True], ids=["unset", "present"])
 def test_check_pi_native_env_key_keeps_auth_json_closed(
     audit_cli: AuditCLI, boundary_env: HermeticEnv, repo: Path, present: bool
@@ -884,6 +931,59 @@ def test_pi_diagnostics_keep_auth_json_closed_during_native_fallback(
     if not result.strace_available:
         pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
     assert expected_reads <= set(result.strace_opens)
+
+
+@pytest.mark.parametrize("command", ["check", "doctor"])
+@pytest.mark.parametrize("stored", [False, True], ids=["no-store", "opaque-store"])
+def test_pi_fallback_headers_keep_auth_json_closed(
+    audit_cli: AuditCLI,
+    boundary_env: HermeticEnv,
+    canaries: CanaryFiles,
+    repo: Path,
+    command: str,
+    stored: bool,
+) -> None:
+    henv = boundary_env
+    providers = {
+        provider: {
+            "api": "openai-completions",
+            "baseUrl": f"https://{provider}.example.invalid/v1",
+            "models": [{"id": f"{provider}-model"}],
+            "headers": {"X-Fixture": f"${provider.upper()}_HEADER"},
+        }
+        for provider in ("alpha", "beta")
+    }
+    providers["beta"]["apiKey"] = "synthetic-beta-key"
+    registry = henv.pi_agent_dir / "models.json"
+    registry.write_text(json.dumps({"providers": providers}), encoding="utf-8")
+    if stored:
+        canaries.pi_auth.write_text(
+            json.dumps({"alpha": {"type": "api_key", "key": CANARY_AUTH_TOKEN}}),
+            encoding="utf-8",
+        )
+    else:
+        canaries.pi_auth.unlink()
+    henv.env["BETA_HEADER"] = "synthetic-beta-header"
+    _install_pinned_pi(henv)
+    before = _snapshot(henv)
+
+    result = audit_cli(command, "--host", "pi", "--json", cwd=repo)
+
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    expected_env = {"ALPHA_HEADER": False, "BETA_HEADER": True} if stored else {"BETA_HEADER": True}
+    assert {
+        item["name"]: item["present"] for item in report["readiness"]["env_vars"]
+    } == expected_env
+    assert report["blockers"] == (["missing_env_var:ALPHA_HEADER"] if stored else [])
+    _assert_no_echo(result, "synthetic-beta-key", "synthetic-beta-header")
+    _assert_no_write_opens(result)
+    _assert_snapshot_preserved(henv, before)
+    assert all(Path(path).name != "auth.json" for path in result.audit_opens + result.strace_opens)
+    assert str(registry) in {event.resolved_path for event in result.audit_events}
+    if not result.strace_available:
+        pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
+    assert str(registry) in result.strace_opens
 
 
 @pytest.mark.parametrize("command", ["check", "doctor"])

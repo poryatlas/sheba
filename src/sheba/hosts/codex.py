@@ -12,6 +12,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from functools import partial
 from ipaddress import IPv6Address, ip_address
+from itertools import chain
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
@@ -29,18 +30,17 @@ from sheba.hosts.base import (
     ParsedHostArgs,
     validate_host_adapter_capability,
 )
-from sheba.jsonedit import _Parser
 from sheba.policy import authorize_native_defaults, unauthorized_host_plugins
 from sheba.safeio import (
     RUST_TRIM_CHARS,
     _directory_fd,
+    _open_child_directory,
     is_protected_segment,
     parse_native_toml,
     redact_secret_label,
     redact_secret_path,
     reject_path_interpolation,
     reject_protected_path,
-    safe_read_bytes,
     safe_read_bytes_at,
     safe_read_text,
 )
@@ -51,6 +51,7 @@ from sheba.shim_state import (
     resolve_trusted_host_binary,
 )
 from sheba.types import (
+    CODEX_NATIVE_PROFILE_RE,
     CapabilityState,
     CodexModelNativeCompat,
     ConflictOrDeniedError,
@@ -79,6 +80,7 @@ _DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 _SYSTEM_POLICY_DIR = "/etc/codex"
 _SYSTEM_CONFIG_SOURCE = "/etc/codex/config.toml"
 _MANAGED_POLICY_FILES = ("managed_config.toml", "requirements.toml")
+_PROJECT_TRUST_LEVELS = {"trusted", "untrusted"}
 _NATIVE_SELECTION_KEYS = ("model_provider", "model")
 _MANAGED_FIELDS = (
     ManagedFieldSpec("/model_provider", JsonValueType.STRING),
@@ -87,6 +89,7 @@ _MANAGED_FIELDS = (
 _AUTH_KEYS = {"api_key", "bearer_token", "experimental_bearer_token", "openai_api_key"}
 _AUTH_HEADERS = {"api-key", "authorization", "proxy-authorization", "x-api-key"}
 _VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.+-]+)?")
+_V2_PROFILE_NAME = re.compile(r"[A-Za-z0-9_-]+")
 _DISCOVERY_DIRS = (
     ("plugins",),
     (".agents", "plugins"),
@@ -205,7 +208,7 @@ _INTERACTIVE_SINGLETON_OPTIONS = {
     "--search",
     "--worktree",
 }
-_EXEC_SUBCOMMANDS = {"resume", "fork", "review"}
+_EXEC_SUBCOMMANDS = {"resume", "fork", "review", "help"}
 # Clap accepts globals on each side of a subcommand, counting each scope separately.
 _EXEC_GLOBAL_VALUE_OPTIONS = {
     "--config",
@@ -338,10 +341,16 @@ def _native_trust_verdict(projects: object, canonical_path: Path) -> str:
 
 
 def _project_trust_level(project: object) -> str:
-    trust_level = project.get("trust_level") if isinstance(project, dict) else None
+    if isinstance(project, dict):
+        trust_level = project.get("trust_level")
+    elif isinstance(project, list) and len(project) == 1:
+        trust_level = project[0]
+    else:
+        return "unverified"
+    trust_level = _normalize_native_enums(trust_level, _PROJECT_TRUST_LEVELS)
     if not isinstance(trust_level, str) or not trust_level:
         return "unverified"
-    return trust_level if trust_level in ("trusted", "untrusted") else "unknown"
+    return trust_level if trust_level in _PROJECT_TRUST_LEVELS else "unknown"
 
 
 _APPROVAL_POLICIES = {"untrusted", "on-request", "never"}
@@ -382,12 +391,19 @@ type _PolicyShape = (
 
 
 def _required_policy_fields(
-    shape: dict[str, _PolicyShape], *required: str
+    shape: dict[str, _PolicyShape], *required: str, aliases: Mapping[str, str] | None = None
 ) -> Callable[[object], bool]:
+    if aliases:
+        shape = shape | {alias: shape[key] for alias, key in aliases.items()}
+
     def matches(value: object) -> bool:
         return (
             isinstance(value, dict)
             and all(key in value for key in required)
+            and (
+                not aliases
+                or not any(alias in value and key in value for alias, key in aliases.items())
+            )
             and _matches_policy_shape(value, shape)
         )
 
@@ -1220,8 +1236,8 @@ _BROWSER_ORIGIN_POLICY = {
     "persistent_approval": bool,
     "access_approval_lifetime": {"turn", "thread"},
 }
-_HOOK_HANDLER = (
-    _required_policy_fields(
+_HOOK_HANDLER_FIELDS = (
+    (
         {
             "type": {"command"},
             "command": str,
@@ -1232,10 +1248,9 @@ _HOOK_HANDLER = (
             "statusMessage": str,
             "additionalContextLimit": _U64,
         },
-        "type",
-        "command",
+        ("type", "command"),
     ),
-    _required_policy_fields(
+    (
         {
             "type": {"mcp_tool"},
             "server": str,
@@ -1244,11 +1259,12 @@ _HOOK_HANDLER = (
             "timeout": _U64,
             "statusMessage": str,
         },
-        "type",
-        "server",
-        "tool",
+        ("type", "server", "tool"),
     ),
-    _required_policy_fields({"type": {"prompt", "agent"}}, "type"),
+    ({"type": {"prompt", "agent"}}, ("type",)),
+)
+_HOOK_HANDLER = tuple(
+    _required_policy_fields(fields, *required) for fields, required in _HOOK_HANDLER_FIELDS
 )
 _HOOK_GROUP = _required_policy_fields({"matcher": str, "hooks": [_HOOK_HANDLER]}, "hooks")
 _OTEL_TRANSPORT = {
@@ -1894,7 +1910,7 @@ _MANAGED_POLICY_TYPES = _SHARED_POLICY_TYPES | {
     "project_doc_fallback_filenames": _TEXT_LIST,
     "project_doc_max_bytes": _U64,
     "project_root_markers": _TEXT_LIST,
-    "projects": {"*": {"trust_level": {"trusted", "untrusted"}}},
+    "projects": {"*": {"trust_level": _PROJECT_TRUST_LEVELS}},
     "realtime": {
         "transport": {"webrtc", "websocket"},
         "type": {"conversational", "transcription"},
@@ -2078,6 +2094,18 @@ _NATIVE_PROFILE_STARTUP_TYPES = {
 }
 
 
+class _CatalogObject(dict[str, object]):
+    """Keep the earlier values of repeated JSON members for schema validation."""
+
+    def __init__(self, pairs: list[tuple[str, object]]) -> None:
+        super().__init__()
+        self.repeated_members: list[tuple[str, object]] = []
+        for key, value in pairs:
+            if key in self:
+                self.repeated_members.append((key, self[key]))
+            self[key] = value
+
+
 def _matches_policy_shape(value: object, shape: _PolicyShape) -> bool:
     if isinstance(shape, type):
         return type(value) is shape
@@ -2090,9 +2118,18 @@ def _matches_policy_shape(value: object, shape: _PolicyShape) -> bool:
             _matches_policy_shape(item, shape[0]) for item in value
         )
     if isinstance(shape, dict):
-        return isinstance(value, dict) and all(
-            (field := shape.get(key, shape.get("*"))) is not None
-            and _matches_policy_shape(item, field)
+        if not isinstance(value, dict):
+            return False
+        fallback = shape.get("*")
+        if isinstance(value, _CatalogObject) and any(
+            (key != "*" and key in shape)
+            or fallback is None
+            or not _matches_policy_shape(item, fallback)
+            for key, item in value.repeated_members
+        ):
+            return False
+        return all(
+            (field := shape.get(key, fallback)) is not None and _matches_policy_shape(item, field)
             for key, item in value.items()
         )
     return shape(value)
@@ -2160,11 +2197,32 @@ def _native_struct(
     *,
     required: tuple[str, ...] = (),
     minimum_fields: int = 0,
+    aliases: Mapping[str, str] | None = None,
 ) -> _PolicyShape:
     named = fields | _IGNORE_UNKNOWN_FIELDS
     return (
-        _required_policy_fields(named, *required) if required else named,
+        _required_policy_fields(named, *required, aliases=aliases)
+        if required or aliases
+        else named,
         _native_struct_array(*fields.values(), minimum_fields=minimum_fields),
+    )
+
+
+def _startup_struct(
+    fields: dict[str, _PolicyShape],
+    *,
+    required: tuple[str, ...] = (),
+    minimum_fields: int | None = None,
+    aliases: Mapping[str, str] | None = None,
+) -> _PolicyShape:
+    return _native_struct(
+        {
+            key: _native_enum(shape) if isinstance(shape, set) else shape
+            for key, shape in fields.items()
+        },
+        required=required,
+        minimum_fields=len(fields) if minimum_fields is None else minimum_fields,
+        aliases=aliases,
     )
 
 
@@ -2282,7 +2340,27 @@ _ORDINARY_TUI = (
     }
 )
 _ORDINARY_WEB_SEARCH = _MANAGED_POLICY_TYPES["tools"]["web_search"][1]
-_ORDINARY_PLUGIN_APP = _native_struct(
+_ORDINARY_TOOLS = _startup_struct(
+    {
+        "client_search_provider": {"standalone", "search_mcp"},
+        "web_search": (
+            bool,
+            _native_struct(
+                {
+                    "context_size": _ORDINARY_WEB_SEARCH["context_size"],
+                    "allowed_domains": _TEXT_LIST,
+                    "location": _startup_struct(
+                        dict.fromkeys(("country", "region", "city", "timezone"), str)
+                    ),
+                },
+                minimum_fields=3,
+            ),
+        ),
+        "experimental_request_user_input": _native_struct(_FEATURE_TOGGLE),
+        "update_plan": _native_struct(_FEATURE_TOGGLE),
+    }
+)
+_ORDINARY_APP = _native_struct(
     {
         key: _APP_POLICY[key]
         for key in (
@@ -2307,6 +2385,22 @@ _ORDINARY_PLUGIN_APP = _native_struct(
         "links": {"*": _native_struct(_APP_POLICY["links"]["*"])},
     }
 )
+_ORDINARY_APPS = {
+    "_default": _startup_struct(
+        {
+            key: _APP_POLICY[key]
+            for key in (
+                "enabled",
+                "approvals_reviewer",
+                "destructive_enabled",
+                "open_world_enabled",
+                "default_tools_approval_mode",
+            )
+        },
+        minimum_fields=0,
+    ),
+    "*": _ORDINARY_APP,
+}
 _ORDINARY_PLUGIN_MCP_SERVER = _native_struct(
     {
         "enabled": bool,
@@ -2326,10 +2420,136 @@ _ORDINARY_PLUGINS = {
             "release_id": str,
             "auto_provision": bool,
             "mcp_servers": {"*": _ORDINARY_PLUGIN_MCP_SERVER},
-            "apps": {"*": _ORDINARY_PLUGIN_APP},
+            "apps": {"*": _ORDINARY_APP},
         }
     ),
 }
+
+_ORDINARY_FEATURE_TOGGLE = _startup_struct(_FEATURE_TOGGLE)
+_ORDINARY_BROWSER_ORIGIN = _startup_struct(
+    {
+        key: _BROWSER_ORIGIN_POLICY[key]
+        for key in ("access", "downloads", "uploads", "full_cdp_access")
+    }
+)
+_ORDINARY_APP_ACCESS_MAP = {"*": _native_enum(_ALLOW_DENY)}
+_ORDINARY_COMPUTER_USE_WINDOWS = _startup_struct(
+    {
+        "aumids": _ORDINARY_APP_ACCESS_MAP,
+        "exes": [
+            _startup_struct(
+                _SHARED_POLICY_TYPES["computer_use"]["windows"]["exes"][0],
+                required=("publisher_name", "product_name", "access"),
+            )
+        ],
+    }
+)
+_ORDINARY_HOOK_HANDLER = tuple(
+    _required_policy_fields(
+        fields | _IGNORE_UNKNOWN_FIELDS,
+        *required,
+        aliases={"command_windows": "commandWindows"} if "commandWindows" in fields else None,
+    )
+    for fields, required in _HOOK_HANDLER_FIELDS
+)
+_ORDINARY_HOOK_GROUP = _native_struct({"matcher": str, "hooks": [_ORDINARY_HOOK_HANDLER]})
+_ORDINARY_HOOKS = (
+    {
+        "state": {"*": _native_struct(_SHARED_POLICY_TYPES["hooks"]["state"]["*"])},
+    }
+    | dict.fromkeys(
+        (
+            "PreModelRequest",
+            "PostModelRequest",
+            "PreToolUse",
+            "PermissionRequest",
+            "PostToolUse",
+            "PreCompact",
+            "PostCompact",
+            "SessionStart",
+            "SessionEnd",
+            "UserPromptSubmit",
+            "SubagentStart",
+            "SubagentStop",
+            "Stop",
+            "Interrupt",
+        ),
+        [_ORDINARY_HOOK_GROUP],
+    )
+    | _IGNORE_UNKNOWN_FIELDS
+)
+_ORDINARY_TOOL_SUGGEST_ENTRY = _startup_struct(
+    {"type": {"connector", "plugin"}, "id": str}, required=("type", "id")
+)
+_ORDINARY_MCP_ENTERPRISE_IDP = _required_policy_fields(
+    {
+        "issuer": str,
+        "client_id": str,
+        "client_secret": str,
+        "token_endpoint_auth_method": _native_enum({"client_secret_basic", "client_secret_post"}),
+    },
+    "issuer",
+    "client_id",
+)
+_ORDINARY_MCP_ENTERPRISE_AUTH = (
+    _ORDINARY_MCP_ENTERPRISE_IDP,
+    _native_struct_array(
+        str,
+        str,
+        str,
+        _native_enum({"client_secret_basic", "client_secret_post"}),
+        minimum_fields=2,
+    ),
+)
+_ORDINARY_NOTICE = _startup_struct(
+    {
+        key: _MANAGED_POLICY_TYPES["notice"][key]
+        for key in (
+            "hide_gov_cloud_guidance",
+            "hide_full_access_warning",
+            "hide_world_writable_warning",
+            "fast_default_opt_out",
+            "hide_rate_limit_model_nudge",
+            "hide_gpt5_1_migration_prompt",
+            "hide_gpt-5.1-codex-max_migration_prompt",
+            "model_migrations",
+        )
+    }
+    | {
+        "external_config_migration_prompts": _startup_struct(
+            {
+                "home": bool,
+                "home_last_prompted_at": _I64,
+                "projects": _BOOL_MAP,
+                "project_last_prompted_at": {"*": _I64},
+            },
+            minimum_fields=2,
+        )
+    },
+    minimum_fields=7,
+)
+_ORDINARY_MEMORIES = _startup_struct(
+    {
+        "version": _MANAGED_POLICY_TYPES["memories"]["version"],
+        **dict.fromkeys(
+            (
+                "dual_write",
+                "disable_on_external_context",
+                "generate_memories",
+                "use_memories",
+                "dedicated_tools",
+            ),
+            bool,
+        ),
+        "max_raw_memories_for_consolidation": _U64,
+        **dict.fromkeys(("max_unused_days", "max_rollout_age_days"), _I64),
+        "max_rollouts_per_startup": _U64,
+        **dict.fromkeys(("min_rollout_idle_hours", "min_rate_limit_remaining_percent"), _I64),
+        **dict.fromkeys(
+            ("extract_model", "consolidation_model", "consolidation_service_tier"), str
+        ),
+    }
+)
 _NATIVE_STARTUP_TYPES = (
     _NATIVE_PROFILE_STARTUP_TYPES
     | {
@@ -2346,6 +2566,7 @@ _NATIVE_STARTUP_TYPES = (
             "daybreak",
             "default_permissions",
             "developer_instructions",
+            "desktop",
             "disable_paste_burst",
             "experimental_compact_prompt_file",
             "experimental_realtime_start_instructions",
@@ -2358,6 +2579,7 @@ _NATIVE_STARTUP_TYPES = (
             "experimental_use_unified_exec_tool",
             "features",
             "file_opener",
+            "forced_chatgpt_workspace_id",
             "forced_login_method",
             "hide_agent_reasoning",
             "include_apps_instructions",
@@ -2366,6 +2588,8 @@ _NATIVE_STARTUP_TYPES = (
             "include_environment_context_time",
             "include_permissions_instructions",
             "instructions",
+            "js_repl_node_module_dirs",
+            "js_repl_node_path",
             "log_dir",
             "mcp_oauth_callback_port",
             "mcp_oauth_callback_url",
@@ -2405,58 +2629,172 @@ _NATIVE_STARTUP_TYPES = (
             ),
             "*": _MANAGED_POLICY_TYPES["agents"]["*"] | _IGNORE_UNKNOWN_FIELDS,
         },
+        "apps": _ORDINARY_APPS,
+        "audio": _startup_struct(
+            {
+                "microphone_channel": (_MICROPHONE_CHANNEL, [_MICROPHONE_CHANNEL]),
+                "microphone": str,
+                "speaker": str,
+            }
+        ),
+        "auto_review": _startup_struct(
+            {
+                "timeout_ms": _U32,
+                "circuit_break_action": {"default", "strict"},
+                "policy": str,
+                "experimental_conversation_history_prompt": str,
+                "conversation_history_max_output_tokens": _NONZERO_U64,
+            }
+        ),
+        "browser_use": _startup_struct(
+            {
+                "allow_history_access": bool,
+                "default_origin_policy": _ORDINARY_BROWSER_ORIGIN,
+                "origins": {"*": _ORDINARY_BROWSER_ORIGIN},
+            }
+        ),
+        "cloud": _startup_struct({"skills": _ORDINARY_FEATURE_TOGGLE}),
+        "code_mode": _startup_struct(_MANAGED_POLICY_TYPES["code_mode"]),
+        "computer_use": _startup_struct(
+            {
+                "default_app_access": _ALLOW_DENY,
+                "macos": _startup_struct({"bundle_ids": _ORDINARY_APP_ACCESS_MAP}),
+                "windows": _ORDINARY_COMPUTER_USE_WINDOWS,
+            }
+        ),
+        "experimental_thread_store": (
+            _required_policy_fields({"type": {"local"}} | _IGNORE_UNKNOWN_FIELDS, "type"),
+            _required_policy_fields(
+                {"type": {"in_memory"}, "id": str} | _IGNORE_UNKNOWN_FIELDS, "type", "id"
+            ),
+        ),
+        "ghost_snapshot": _startup_struct(
+            {
+                "ignore_large_untracked_files": _I64,
+                "ignore_large_untracked_dirs": _I64,
+                "disable_warnings": bool,
+            },
+            aliases={
+                "ignore_untracked_files_over_bytes": "ignore_large_untracked_files",
+                "large_untracked_dir_warning_threshold": "ignore_large_untracked_dirs",
+            },
+        ),
+        "goals": _startup_struct(_MANAGED_POLICY_TYPES["goals"]),
         "history": (
             _MANAGED_POLICY_TYPES["history"]
             | _IGNORE_UNKNOWN_FIELDS
             | {"persistence": _HISTORY_PERSISTENCE},
             _native_struct_array(_HISTORY_PERSISTENCE, _U64),
         ),
+        "hooks": _ORDINARY_HOOKS,
+        "marketplaces": {
+            "*": _startup_struct(
+                {
+                    "auto_update": bool,
+                    "last_updated": str,
+                    "last_revision": str,
+                    "source_type": {"git", "local"},
+                    "source": str,
+                    "ref": str,
+                    "sparse_paths": _TEXT_LIST,
+                },
+                minimum_fields=0,
+            )
+        },
+        "mcp_enterprise_managed_auth": (
+            _required_policy_fields({"idp": _ORDINARY_MCP_ENTERPRISE_AUTH}, "idp"),
+            _native_struct_array(_ORDINARY_MCP_ENTERPRISE_AUTH, minimum_fields=1),
+        ),
         "mcp_servers": partial(_valid_mcp_servers_policy, ordinary_config=True),
-        "memories": _MANAGED_POLICY_TYPES["memories"]
-        | _IGNORE_UNKNOWN_FIELDS
-        | {
-            "max_raw_memories_for_consolidation": _U64,
-            "max_rollouts_per_startup": _U64,
-            "min_rate_limit_remaining_percent": _I64,
-            "version": _native_enum({"v1", "v2"}),
-        },
-        "notice": _MANAGED_POLICY_TYPES["notice"]
-        | _IGNORE_UNKNOWN_FIELDS
-        | {
-            "external_config_migration_prompts": (
-                _MANAGED_POLICY_TYPES["notice"]["external_config_migration_prompts"]
-                | _IGNORE_UNKNOWN_FIELDS
-            ),
-        },
+        "memories": _ORDINARY_MEMORIES,
+        "notice": _ORDINARY_NOTICE,
+        "orchestrator": _startup_struct(dict.fromkeys(("skills", "mcp"), _ORDINARY_FEATURE_TOGGLE)),
         "otel": _MANAGED_POLICY_TYPES["otel"]
         | _IGNORE_UNKNOWN_FIELDS
         | dict.fromkeys(("exporter", "metrics_exporter", "trace_exporter"), _ORDINARY_OTEL_EXPORTER)
         | {"tool_result": _MANAGED_POLICY_TYPES["otel"]["tool_result"] | _IGNORE_UNKNOWN_FIELDS},
         "permissions": _ORDINARY_PERMISSIONS,
         "plugins": _ORDINARY_PLUGINS,
+        "projects": {"*": _startup_struct({"trust_level": _PROJECT_TRUST_LEVELS})},
+        "realtime": _startup_struct(
+            {
+                key: _MANAGED_POLICY_TYPES["realtime"][key]
+                for key in ("version", "type", "transport", "voice")
+            }
+        ),
+        "responses": _startup_struct(_MANAGED_POLICY_TYPES["responses"]),
+        "rollout_trace": _startup_struct({"max_payload_bytes": _U64, "max_bytes": _U64}),
         "sandbox_workspace_write": (
             _MANAGED_POLICY_TYPES["sandbox_workspace_write"] | _IGNORE_UNKNOWN_FIELDS,
             _native_struct_array(_TEXT_LIST, bool, bool, bool),
         ),
         "shell_environment_policy": _ORDINARY_SHELL_POLICY,
-        "tools": _MANAGED_POLICY_TYPES["tools"]
-        | _IGNORE_UNKNOWN_FIELDS
-        | {
-            "client_search_provider": _native_enum({"standalone", "search_mcp"}),
-            "experimental_request_user_input": _FEATURE_TOGGLE | _IGNORE_UNKNOWN_FIELDS,
-            "update_plan": _FEATURE_TOGGLE | _IGNORE_UNKNOWN_FIELDS,
-            "web_search": (
-                bool,
-                _ORDINARY_WEB_SEARCH
-                | _IGNORE_UNKNOWN_FIELDS
-                | {"location": _ORDINARY_WEB_SEARCH["location"] | _IGNORE_UNKNOWN_FIELDS},
-            ),
-        },
+        "skills": _startup_struct(
+            {
+                "bundled": _native_struct(_FEATURE_TOGGLE),
+                "include_instructions": bool,
+                "max_context_tokens": _NONZERO_U64,
+                "config": [
+                    _startup_struct(
+                        {"path": str, "name": str, "enabled": bool}, required=("enabled",)
+                    )
+                ],
+            },
+            minimum_fields=0,
+        ),
+        "tool_suggest": _native_struct(
+            dict.fromkeys(("discoverables", "disabled_tools"), [_ORDINARY_TOOL_SUGGEST_ENTRY])
+        ),
+        "tools": _ORDINARY_TOOLS,
         "tui": _ORDINARY_TUI,
+        "windows": _startup_struct(
+            {"sandbox": _MANAGED_POLICY_TYPES["windows"]["sandbox"], "allow_mxc": bool}
+        ),
     }
 )
 
 
+_NATIVE_STARTUP_TYPES["profiles"] = {
+    "*": _startup_struct(
+        {
+            key: _NATIVE_STARTUP_TYPES[key]
+            for key in (
+                "model",
+                "service_tier",
+                "model_provider",
+                "approval_policy",
+                "approvals_reviewer",
+                "sandbox_mode",
+                "model_reasoning_effort",
+                "plan_mode_reasoning_effort",
+                "model_reasoning_summary",
+                "model_verbosity",
+                "model_catalog_json",
+                "personality",
+                "chatgpt_base_url",
+                "model_instructions_file",
+                "js_repl_node_path",
+                "js_repl_node_module_dirs",
+                "experimental_compact_prompt_file",
+                "include_permissions_instructions",
+                "include_apps_instructions",
+                "include_collaboration_mode_instructions",
+                "include_environment_context",
+                "include_environment_context_time",
+                "experimental_use_unified_exec_tool",
+                "tools",
+                "web_search",
+                "analytics",
+            )
+        }
+        | {
+            "tui": _startup_struct(
+                {"session_picker_view": _TUI_POLICY["session_picker_view"]}, minimum_fields=0
+            )
+        }
+        | {key: _NATIVE_STARTUP_TYPES[key] for key in ("windows", "features", "oss_provider")}
+    )
+}
 _NATIVE_STARTUP_ENUMS = {
     key: shape for key, shape in _NATIVE_STARTUP_TYPES.items() if isinstance(shape, set)
 } | {
@@ -2464,6 +2802,7 @@ _NATIVE_STARTUP_ENUMS = {
     "history": {"persistence": _MANAGED_POLICY_TYPES["history"]["persistence"]},
     "memories": {"version": _MANAGED_POLICY_TYPES["memories"]["version"]},
     "model_providers": {"*": {"capabilities": _MODEL_PROVIDER_CAPABILITIES}},
+    "projects": {"*": {"trust_level": _PROJECT_TRUST_LEVELS}},
     "shell_environment_policy": _SHELL_ENVIRONMENT_POLICY,
 }
 
@@ -2483,12 +2822,15 @@ def _normalize_native_startup_layer(config: dict[str, object]) -> dict[str, obje
             )
             for key, value in tui.items()
         }
-    agents = config.get("agents")
-    if isinstance(agents, dict) and "max_threads" in agents:
-        # Each native layer canonicalizes the alias before the layers are merged.
-        agents = dict(agents)
-        agents.setdefault("max_concurrent_threads_per_session", agents.pop("max_threads"))
-        return config | {"agents": agents}
+    # Codex canonicalizes these aliases in each layer before merging.
+    for table, alias, key in (
+        ("agents", "max_threads", "max_concurrent_threads_per_session"),
+        ("memories", "no_memories_if_mcp_or_web_search", "disable_on_external_context"),
+    ):
+        if isinstance(values := config.get(table), dict) and alias in values:
+            values = dict(values)
+            values.setdefault(key, values.pop(alias))
+            config[table] = values
     return config
 
 
@@ -2535,28 +2877,34 @@ def _valid_native_startup_settings(layers: Sequence[dict[str, object]]) -> bool:
         ):
             return False
     config = _merge_codex_config({}, *layers)
-    if (
-        "profile" in config
-        or config.get("approval_policy") == "untrusted"
-        or not all(
+    return (
+        "profile" not in config
+        and config.get("approval_policy") != "untrusted"
+        and all(
             _matches_native_config_value(config[key], shape)
             for key, shape in _NATIVE_STARTUP_TYPES.items()
             if key in config
         )
-        or not _valid_native_permissions(config)
-    ):
-        return False
-    # The merged config deserializes all legacy profile entries, even unused ones.
-    profiles = config.get("profiles", {})
-    return isinstance(profiles, dict) and all(
-        isinstance(profile, dict)
-        and all(
-            _matches_native_config_value(profile[key], shape)
-            for key, shape in _NATIVE_PROFILE_STARTUP_TYPES.items()
-            if key in profile
-        )
-        for profile in profiles.values()
+        and _valid_native_permissions(config)
     )
+
+
+def _valid_native_enterprise_registration(layers: Sequence[Mapping[str, object]]) -> bool:
+    # Codex chooses a complete registration from one layer, preferring system sources.
+    key = "mcp_enterprise_managed_auth"
+    for layer in layers:
+        if key not in layer:
+            continue
+        registration = layer[key]
+        if not _matches_policy_shape(registration, _NATIVE_STARTUP_TYPES[key]):
+            return False
+        idp = registration["idp"] if isinstance(registration, dict) else registration[0]
+        if isinstance(idp, list):
+            return len(idp) == 2 or bool(idp[2].strip(RUST_TRIM_CHARS))
+        if "client_secret" in idp:
+            return bool(idp["client_secret"].strip(RUST_TRIM_CHARS))
+        return "token_endpoint_auth_method" not in idp
+    return True
 
 
 def _catalog_struct(fields: dict[str, _PolicyShape]) -> _PolicyShape:
@@ -2564,7 +2912,10 @@ def _catalog_struct(fields: dict[str, _PolicyShape]) -> _PolicyShape:
 
 
 def _catalog_messages(
-    *text_fields: str, minimum_fields: int = 0, **fields: _PolicyShape
+    *text_fields: str,
+    minimum_fields: int = 0,
+    aliases: Mapping[str, str] | None = None,
+    **fields: _PolicyShape,
 ) -> _PolicyShape:
     # Serde treats missing optionals differently in named and positional records.
     return _native_struct(
@@ -2573,10 +2924,29 @@ def _catalog_messages(
             for name, shape in (dict.fromkeys(text_fields, str) | fields).items()
         },
         minimum_fields=minimum_fields,
+        aliases=aliases,
     )
 
 
-_catalog_enum = partial(_native_enum, empty_fields=_JSON_UNIT_FIELDS)
+def _catalog_enum(variants: set[str]) -> Callable[[object], bool]:
+    def matches(value: object) -> bool:
+        return (
+            not isinstance(value, _CatalogObject) or not value.repeated_members
+        ) and _matches_native_config_value(value, variants, empty_fields=_JSON_UNIT_FIELDS)
+
+    return matches
+
+
+def _catalog_open_enum(value: object) -> bool:
+    # Some catalog enums accept unknown variant names for forwards compatibility.
+    return isinstance(value, str) or (
+        isinstance(value, _CatalogObject)
+        and not value.repeated_members
+        and len(value) == 1
+        and next(iter(value.values())) in _JSON_UNIT_FIELDS
+    )
+
+
 _CATALOG_REASONING_EFFORT = _NATIVE_PROFILE_STARTUP_TYPES["model_reasoning_effort"]
 _CATALOG_APPROVAL_MESSAGES = _catalog_messages(
     "on_request",
@@ -2587,15 +2957,8 @@ _CATALOG_APPROVAL_MESSAGES = _catalog_messages(
     "auto_review_suffix",
     granular=_catalog_messages("intro", "prompted_categories", "rejected_categories"),
     minimum_fields=4,
+    aliases={"request_permissions_tool": "request_permissions"},
 )
-
-
-def _valid_catalog_approval_messages(value: object) -> bool:
-    if isinstance(value, dict) and "request_permissions_tool" in value:
-        if "request_permissions" in value:
-            return False
-        value = value | {"request_permissions": value["request_permissions_tool"]}
-    return _matches_policy_shape(value, _CATALOG_APPROVAL_MESSAGES)
 
 
 _CATALOG_TOOL_MESSAGE = _catalog_messages("description", "parameters")
@@ -2690,7 +3053,7 @@ _CATALOG_MESSAGE_FIELDS = {
         ),
     ),
     "instructions_template": str,
-    "approvals": _valid_catalog_approval_messages,
+    "approvals": _CATALOG_APPROVAL_MESSAGES,
     "collaboration_modes": _catalog_messages("default", "plan", minimum_fields=2),
     "auto_review": _catalog_messages(
         "policy",
@@ -2771,6 +3134,7 @@ _CATALOG_MODEL = _required_policy_fields(
             "include_plugin_usage_instructions",
             "include_apps_usage_instructions",
             "supports_image_detail_original",
+            "supports_reasoning_summary_parameter",
             "supports_search_tool",
             "supports_experimental_context",
             "use_responses_lite",
@@ -2783,6 +3147,7 @@ _CATALOG_MODEL = _required_policy_fields(
     | dict.fromkeys(
         (
             "base_instructions",
+            "auto_review_model_override",
             "description",
             "comp_hash",
             "default_service_tier",
@@ -2795,12 +3160,34 @@ _CATALOG_MODEL = _required_policy_fields(
     | {
         "additional_speed_tiers": _TEXT_LIST,
         "apply_patch_tool_type": (_catalog_enum({"freeform"}), type(None)),
+        "auto_compact_token_limit": (_I64, type(None)),
+        "available_access_programs": (
+            _native_struct(
+                {"cyber": _TEXT_LIST, "daybreak_availability": _catalog_open_enum},
+                required=("cyber",),
+                minimum_fields=1,
+            ),
+            type(None),
+        ),
         "availability_nux": (_catalog_struct({"message": str}), type(None)),
         "context_window": (_I64, type(None)),
         "default_reasoning_level": (_CATALOG_REASONING_EFFORT, type(None)),
         "default_reasoning_summary": _catalog_enum({"auto", "concise", "detailed", "none"}),
         "default_verbosity": (_catalog_enum({"low", "medium", "high"}), type(None)),
         "effective_context_window_percent": _I64,
+        "guardian": (
+            _native_struct(
+                dict.fromkeys(
+                    ("computer_use", "shell", "file_changes", "mcp", "network", "permissions"),
+                    (_catalog_open_enum, type(None)),
+                )
+                | dict.fromkeys(("other_tools", "unscored_action"), _catalog_open_enum)
+                | dict.fromkeys(
+                    ("initial_cua_call", "sandboxed_exec_commands"), (bool, type(None))
+                ),
+            ),
+            type(None),
+        ),
         "input_modalities": [_catalog_enum({"text", "image", "audio"})],
         "max_context_window": (_I64, type(None)),
         "model_messages": (
@@ -2808,8 +3195,17 @@ _CATALOG_MODEL = _required_policy_fields(
             type(None),
         ),
         "multi_agent_reasoning_effort": (_CATALOG_REASONING_EFFORT, type(None)),
+        "multi_agent_tools_in_code_mode": (bool, type(None)),
         "service_tiers": [_catalog_struct({"id": str, "name": str, "description": str})],
-        "upgrade": (_catalog_struct({"model": str, "migration_markdown": str}), type(None)),
+        "upgrade": (
+            _native_struct(
+                {"model": str, "migration_markdown": str, "retirement_at": lambda _: True},
+                required=("model", "migration_markdown"),
+                minimum_fields=2,
+            ),
+            type(None),
+        ),
+        "web_search_provider": (_catalog_enum({"standalone", "search_mcp"}), type(None)),
         "web_search_tool_type": _catalog_enum({"text", "text_and_image"}),
     },
     *_CATALOG_REQUIRED_MODEL_FIELDS,
@@ -2827,9 +3223,30 @@ def _valid_catalog_model(model: object) -> bool:
     return isinstance(messages, list) and isinstance(messages[_CATALOG_TEMPLATE_POSITION], str)
 
 
+_JSON_SURROGATE = re.compile(r"[\ud800-\udfff]")
+
+
+def _valid_catalog_json_values(value: object) -> bool:
+    # The standard decoder accepts unpaired surrogates and non-finite numbers.
+    if isinstance(value, _CatalogObject):
+        return all(
+            not _JSON_SURROGATE.search(key) and _valid_catalog_json_values(item)
+            for key, item in chain(value.items(), value.repeated_members)
+        )
+    if isinstance(value, list):
+        return all(map(_valid_catalog_json_values, value))
+    if isinstance(value, str):
+        return _JSON_SURROGATE.search(value) is None
+    return not isinstance(value, float) or math.isfinite(value)
+
+
 def _valid_model_catalog(data: bytes) -> bool:
-    catalog = _Parser(data.decode("utf-8")).parse().value
-    if isinstance(catalog, dict):
+    catalog = json.loads(data.decode("utf-8"), object_pairs_hook=_CatalogObject)
+    if not _valid_catalog_json_values(catalog):
+        return False
+    if isinstance(catalog, _CatalogObject):
+        if any(key == "models" for key, _ in catalog.repeated_members):
+            return False
         models = catalog.get("models")
     elif isinstance(catalog, list) and len(catalog) == 1:
         models = catalog[0]
@@ -2847,6 +3264,53 @@ _NATIVE_STARTUP_FILES = {
     "model_instructions_file": _nonempty_startup_text,
     "experimental_compact_prompt_file": _nonempty_startup_text,
 }
+
+
+def _startup_directory_is_private(dir_fd: int, owner: int, *, system_root: bool) -> bool:
+    info = os.fstat(dir_fd)
+    if info.st_mode & 0o022 or (info.st_uid != owner and not (system_root and info.st_uid == 0)):
+        raise PathError("unsafe Codex startup directory")
+    return info.st_uid == owner and not info.st_mode & 0o077
+
+
+def _read_native_startup_file(root: Path, directory: Path, relative: Path) -> bytes:
+    owner = os.geteuid()
+    system_root = root == Path(_SYSTEM_POLICY_DIR)
+    with _directory_fd(root) as root_fd:
+        dir_fd = root_fd
+        verified_dir = root
+        try:
+            private_root = _startup_directory_is_private(dir_fd, owner, system_root=system_root)
+            for part in relative.parts[:-1]:
+                child_fd = _open_child_directory(dir_fd, part, create=False, required_mode=None)
+                if dir_fd != root_fd:
+                    os.close(dir_fd)
+                dir_fd = child_fd
+                verified_dir /= part
+                private_dir = _startup_directory_is_private(dir_fd, owner, system_root=system_root)
+                # A trusted project's declaring .codex directory can also be private.
+                private_root |= verified_dir == directory and private_dir
+
+            info = os.stat(relative.name, dir_fd=dir_fd, follow_symlinks=False)
+            mode = stat.S_IMODE(info.st_mode)
+            system_owned = system_root and info.st_uid == 0 and not mode & stat.S_IWGRP
+            read_mask = 0o444 if system_owned else stat.S_IRUSR
+            if (
+                (info.st_uid != owner and not system_owned)
+                or mode & stat.S_IWOTH
+                or (mode & stat.S_IWGRP and not private_root)
+                or not mode & read_mask
+            ):
+                raise PathError("unsafe Codex startup file")
+            data, opened_info = safe_read_bytes_at(
+                dir_fd, relative.name, require_owner=not system_owned, required_mode=mode
+            )
+            if info.st_uid != opened_info.st_uid:
+                raise PathError("Codex startup file owner changed during open")
+            return data
+        finally:
+            if dir_fd != root_fd:
+                os.close(dir_fd)
 
 
 def _valid_native_startup_files(
@@ -2884,34 +3348,7 @@ def _valid_native_startup_files(
             reject_protected_path(root, relative.as_posix())
             if any(path.is_relative_to(denied) for denied in denied_paths):
                 return False
-            with _directory_fd(root, relative.parts[:-1]) as dir_fd:
-                info = os.stat(relative.name, dir_fd=dir_fd, follow_symlinks=False)
-            mode = stat.S_IMODE(info.st_mode)
-            root_mode = 0o700 if mode & stat.S_IWGRP else None
-            system_owned = (
-                root_mode is None and root == Path(_SYSTEM_POLICY_DIR) and info.st_uid == 0
-            )
-            read_mask = 0o444 if system_owned else stat.S_IRUSR
-            if mode & stat.S_IWOTH or not mode & read_mask:
-                return False
-            if root_mode is not None and directory != root and path.is_relative_to(directory):
-                # A project's independently admitted .codex directory may itself be private.
-                with _directory_fd(directory) as dir_fd:
-                    directory_info = os.fstat(dir_fd)
-                if (
-                    directory_info.st_uid == os.geteuid()
-                    and stat.S_IMODE(directory_info.st_mode) == root_mode
-                ):
-                    root = directory
-                    relative = path.relative_to(root)
-            data, opened_info = safe_read_bytes(
-                root,
-                relative.as_posix(),
-                require_owner=not system_owned,
-                required_mode=mode,
-                require_root_mode=root_mode,
-            )
-            if info.st_uid != opened_info.st_uid or not _NATIVE_STARTUP_FILES[key](data):
+            if not _NATIVE_STARTUP_FILES[key](_read_native_startup_file(root, directory, relative)):
                 return False
     except (
         ConflictOrDeniedError,
@@ -3102,7 +3539,7 @@ def _observe_binary(
         return "missing", None, ()
     except (InvalidInputError, ConflictOrDeniedError) as exc:
         return "unverified", None, (exc.code,)
-    if not version or not _VERSION.fullmatch(version) or redact_secret_label(version) != version:
+    if not version or not _VERSION.fullmatch(version):
         return "unverified", None, ()
     return "available", version, ()
 
@@ -3129,7 +3566,7 @@ def _valid_exec_option_value(option: str, value: str) -> bool:
     if (choices := _EXEC_VALUE_CHOICES.get(option)) is not None:
         return value in choices
     if option == "--profile":
-        return re.fullmatch(r"[A-Za-z0-9_-]+", value) is not None
+        return _V2_PROFILE_NAME.fullmatch(value) is not None
     return bool(value) or option not in _EXEC_PATH_OPTIONS
 
 
@@ -3151,6 +3588,45 @@ def _subcommand_path(positionals: list[str]) -> str | None:
     if command == "exec-server" and nested and nested[0] in {"forward", "help"}:
         return f"{command} {nested[0]}"
     return command
+
+
+def _validate_exec_positionals(
+    subcommand: str | None,
+    positionals: list[str],
+    trailing_args: Sequence[str],
+    seen_options: set[str],
+    displays_help: bool,
+) -> None:
+    if subcommand is None or positionals[0] not in {"exec", "e"}:
+        return
+    _, _, nested = subcommand.partition(" ")
+    start = positionals.index(nested, 1) + 1 if nested else 1
+    count = len(positionals) - start + len(trailing_args)
+    if nested == "help":
+        if (
+            trailing_args
+            or count > 1
+            or (count == 1 and positionals[start] not in _EXEC_SUBCOMMANDS)
+        ):
+            raise InvalidInputError("invalid Codex exec help target", code="invalid_arguments")
+        return
+    maximum = 2 if nested in {"resume", "fork"} else 1
+    if count > maximum:
+        raise InvalidInputError(
+            "too many Codex exec positional arguments", code="invalid_arguments"
+        )
+    if displays_help:
+        return
+    if nested == "fork" and not count:
+        raise InvalidInputError("Codex exec fork requires a session ID", code="invalid_arguments")
+    if nested == "review":
+        selectors = seen_options & {"--uncommitted", "--base", "--commit"}
+        if len(selectors) + count > 1:
+            raise InvalidInputError(
+                "Codex exec review selectors conflict", code="invalid_arguments"
+            )
+        if "--title" in seen_options and "--commit" not in selectors:
+            raise InvalidInputError("--title requires --commit", code="invalid_arguments")
 
 
 def _config_root(key: str) -> str:
@@ -3597,10 +4073,7 @@ def _check_public_config(
     projects = config.get("projects", {})
     if (
         not isinstance(projects, dict)
-        or any(
-            not isinstance(project, dict) or project.get("trust_level") != "untrusted"
-            for project in projects.values()
-        )
+        or any(_project_trust_level(project) != "untrusted" for project in projects.values())
         or any("projects" in profile for profile in profiles.values())
     ):
         raise ConflictOrDeniedError(
@@ -3844,8 +4317,7 @@ def _trusted_project_codex_configs(
     """Check project directories for denied roots and optionally read trusted layers."""
     projects = native_config.get("projects")
     has_trusted_project = isinstance(projects, dict) and any(
-        isinstance(project, dict) and project.get("trust_level") == "trusted"
-        for project in projects.values()
+        _project_trust_level(project) == "trusted" for project in projects.values()
     )
     if not denied_roots and not has_trusted_project:
         return []
@@ -3945,7 +4417,7 @@ def _active_native_defaults(
     )
     profile_config = {}
     if profile is not None:
-        if not isinstance(profile, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", profile):
+        if not isinstance(profile, str) or not _V2_PROFILE_NAME.fullmatch(profile):
             raise ValueError("invalid native Codex profile name")
         profile_config = _normalize_native_startup_layer(
             _read_optional_toml(codex_home, f"{profile}.config.toml")
@@ -4006,6 +4478,15 @@ def _active_native_defaults(
     )
     config_unverified = (
         not _valid_native_startup_settings(tuple(layer for layer, _, _ in startup_layers))
+        or not _valid_native_enterprise_registration(
+            (
+                *reversed(managed_layers[:-2]),
+                base_layers[0],
+                overrides,
+                profile_config,
+                base_layers[1],
+            )
+        )
         or (
             "model_providers" in active[0]
             and not _valid_model_providers_policy(
@@ -4029,7 +4510,7 @@ def _forwarded_profile_overlays(
     codex_home: str, config: dict[str, object], native_profile: str
 ) -> tuple[dict[str, object], ...]:
     overlay: dict[str, object] = {}
-    if re.fullmatch(r"[A-Za-z0-9_.-]+", native_profile):
+    if _V2_PROFILE_NAME.fullmatch(native_profile):
         overlay = _read_optional_toml(codex_home, f"{native_profile}.config.toml")
     profiles = config.get("profiles")
     legacy = profiles.get(native_profile) if isinstance(profiles, dict) else None
@@ -4286,6 +4767,17 @@ class CodexAdapter(HostAdapter):
         resolution: EffectiveResolution,
     ) -> NativeReadiness:
         """Verify active native config layers and their effective catalog routes."""
+        model = resolution.model
+        compat = model.native.get(self.host_id) if model is not None else None
+        native_profile = (
+            compat.native_profile if isinstance(compat, CodexModelNativeCompat) else None
+        )
+        if native_profile is not None and (
+            not isinstance(native_profile, str)
+            or not CODEX_NATIVE_PROFILE_RE.fullmatch(native_profile)
+        ):
+            return NativeReadiness(blockers=("native_config_unverified",))
+
         instances = loaded_config.instances.values() if loaded_config is not None else ()
         denied_roots = denied_private_instance_roots(
             instances, authorized_instance=resolution.instance
@@ -4322,11 +4814,6 @@ class CodexAdapter(HostAdapter):
         if config_blockers:
             return NativeReadiness(blockers=config_blockers)
 
-        model = resolution.model
-        compat = model.native.get(self.host_id) if model is not None else None
-        native_profile = (
-            compat.native_profile if isinstance(compat, CodexModelNativeCompat) else None
-        )
         overrides = _native_default_overrides(resolution)
         if isinstance(compat, CodexModelNativeCompat) and compat.reasoning_effort:
             overrides["model_reasoning_effort"] = compat.reasoning_effort
@@ -4578,6 +5065,8 @@ class CodexAdapter(HostAdapter):
         positionals: list[str] = []
         seen_options: set[str] = set()
         singleton_scopes: dict[str, set[str | None]] = {}
+        trailing_args: Sequence[str] = ()
+        displays_help = False
 
         index = 0
         while index < len(host_args):
@@ -4585,6 +5074,7 @@ class CodexAdapter(HostAdapter):
             arg = host_args[index]
             index += 1
             if arg == "--":
+                trailing_args = host_args[index:]
                 passthrough.extend(host_args[start:])
                 break
             if _is_positional(arg):
@@ -4593,6 +5083,8 @@ class CodexAdapter(HostAdapter):
                 continue
 
             scope = _subcommand_path(positionals)
+            if scope == "exec help":
+                raise InvalidInputError("invalid Codex exec help target", code="invalid_arguments")
             exec_options = _EXEC_OPTIONS.get(scope)
             option, attached = _split_option(arg, exec_scope=exec_options is not None)
             if option == "--full-auto":
@@ -4630,6 +5122,7 @@ class CodexAdapter(HostAdapter):
                 scopes.add(scope)
             seen_options.add(option)
             if exec_options is not None and option in {"--help", "--version"}:
+                displays_help = True
                 passthrough.extend(host_args[start:])
                 break
             if option not in value_options:
@@ -4696,6 +5189,11 @@ class CodexAdapter(HostAdapter):
                 continue
             passthrough.extend(host_args[start:index])
 
+        subcommand = _subcommand_path(positionals)
+        _validate_exec_positionals(
+            subcommand, positionals, trailing_args, seen_options, displays_help
+        )
+
         cwd = default_cwd
         if "--cd" in selections:
             directory = selections["--cd"]
@@ -4708,13 +5206,6 @@ class CodexAdapter(HostAdapter):
             if not directory or not os.path.isdir(cwd):
                 raise InvalidInputError("cwd must be an existing directory", code="invalid_cwd")
 
-        subcommand = _subcommand_path(positionals)
-        if (
-            subcommand == "exec review"
-            and "--title" in seen_options
-            and not seen_options & {"--commit", "--help"}
-        ):
-            raise InvalidInputError("--title requires --commit", code="invalid_arguments")
         if seen_options & _UNVERIFIED_BACKEND_OPTIONS or subcommand == "":
             kind = "fail_closed_unverified"
         elif is_probe:
@@ -4759,6 +5250,16 @@ class CodexAdapter(HostAdapter):
         loaded_config: LoadedConfig | None,
         real_binary: str,
     ) -> LaunchProjection:
+        provider, model, instance = resolution.provider, resolution.model, resolution.instance
+        compat = model.native.get(self.host_id) if model is not None else None
+        native_profile = (
+            compat.native_profile if isinstance(compat, CodexModelNativeCompat) else None
+        )
+        if native_profile is not None and (
+            not isinstance(native_profile, str)
+            or not CODEX_NATIVE_PROFILE_RE.fullmatch(native_profile)
+        ):
+            raise InvalidInputError("invalid native Codex profile name", code="invalid_profile")
         if parsed_args.has_oss_or_local_provider:
             raise InvalidInputError(
                 "--oss and --local-provider are disallowed by Sheba policy",
@@ -4783,11 +5284,6 @@ class CodexAdapter(HostAdapter):
                 code="unsupported_codex_backend",
             )
 
-        provider, model, instance = resolution.provider, resolution.model, resolution.instance
-        compat = model.native.get(self.host_id) if model is not None else None
-        native_profile = (
-            compat.native_profile if isinstance(compat, CodexModelNativeCompat) else None
-        )
         explicit_providers = (provider,) if provider is not None else ()
         native_defaults = []
         endpoint_views = []
