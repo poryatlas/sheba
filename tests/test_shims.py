@@ -461,6 +461,41 @@ def test_export_through_symlinked_sheba_entry_is_current(isolated_cli: HermeticE
     assert _snapshot(henv.root) == before
 
 
+def test_export_reports_io_error_resolving_path_sheba_symlink(
+    isolated_cli: HermeticEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    henv = isolated_cli
+    sheba = henv.root / "tools" / "sheba"
+    linked_bin = henv.root / "launcher links"
+    linked_bin.mkdir()
+    linked_sheba = linked_bin / "sheba"
+    linked_sheba.symlink_to(sheba)
+    henv.env["PATH"] = os.pathsep.join((str(linked_bin), henv.env["PATH"]))
+    realpath = os.path.realpath
+    failures = 0
+
+    def fail_linked_realpath(path: str | bytes | Path, *, strict: bool = False) -> str:
+        nonlocal failures
+        if strict and os.fsdecode(path) == str(linked_sheba):
+            failures += 1
+            raise OSError(errno.EIO, "injected Sheba symlink resolution failure")
+        return realpath(path, strict=strict)
+
+    with monkeypatch.context() as fault, pytest.raises(PathError) as error:
+        fault.setattr(sys, "argv", ["__main__.py"])
+        fault.setattr(os.path, "realpath", fail_linked_realpath)
+        shims.export_shims(henv.root, henv.env)
+
+    assert failures == 1
+    assert error.value.exit_code == ExitCode.IO_OR_CORRUPT_STATE
+    assert not henv.sheba_bin_dir.exists()
+    assert not _manifest_path(henv).exists()
+
+    _assert_exit(run_sheba_subprocess(["export-bin"], henv.env, henv.root), 0)
+    records = _manifest(henv)["directories"][str(henv.sheba_bin_dir)]
+    assert {record["sheba_bin"] for record in records.values()} == {str(sheba.resolve())}
+
+
 def test_export_and_inspection_propagate_io_error_reading_current_shim(
     isolated_cli: HermeticEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -2019,6 +2054,76 @@ def test_forced_export_completes_committed_backup_cleanup_after_interrupt(
     retry = _report(_export(henv, "--json"))
     assert {entry["action"] for entry in retry["entries"]} == {"unchanged"}
     assert set(bin_dir.iterdir()) == set(launchers)
+
+
+@pytest.mark.parametrize(
+    ("force", "exit_code", "error_code"),
+    [
+        pytest.param(False, ExitCode.CONFLICT_OR_DENIED, "shim_conflict", id="revalidation"),
+        pytest.param(True, ExitCode.IO_OR_CORRUPT_STATE, "unsafe_path", id="forced-stat-eio"),
+    ],
+)
+def test_export_prune_preserves_deletion_before_unlink(
+    isolated_cli: HermeticEnv,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    force: bool,
+    exit_code: ExitCode,
+    error_code: str,
+) -> None:
+    henv = isolated_cli
+    target = henv.sheba_bin_dir / "pi-retired"
+    manifest = _manifest_path(henv)
+    henv.write_host_toml(_CONFIG_V1 + _shim_profile("retired", target.name))
+    _assert_exit(_export(henv), 0)
+    if force:
+        target.write_bytes(target.read_bytes() + b"# local launcher edit\n")
+    target.chmod(0o750)
+    manifest_before = manifest.read_bytes()
+    henv.write_host_toml(_CONFIG_V1)
+    unlink_at = shims.unlink_at
+
+    def unlink_with_concurrent_deletion(
+        dir_fd: int, name: str, *, before_unlink: Callable[[], None] | None, **options: Any
+    ) -> bool:
+        assert name == target.name
+        assert os.path.samestat(os.fstat(dir_fd), target.parent.stat())
+        if force:
+
+            def fail_prune_stat(stat_fd: int, stat_name: str) -> None:
+                assert (stat_fd, stat_name) == (dir_fd, name)
+                target.unlink()
+                raise OSError(errno.EIO, "injected prune stat failure")
+
+            with patch.object(safeio, "_stat_file_at", fail_prune_stat):
+                return unlink_at(dir_fd, name, before_unlink=before_unlink, **options)
+
+        assert before_unlink is not None
+
+        def delete_before_revalidation() -> None:
+            target.unlink()
+            before_unlink()
+
+        return unlink_at(dir_fd, name, before_unlink=delete_before_revalidation, **options)
+
+    monkeypatch.chdir(henv.root)
+    args = ["export-bin", "--prune", "--json"] + (["--force"] if force else [])
+    with (
+        patch.dict(os.environ, henv.env, clear=True),
+        patch.object(shims, "unlink_at", unlink_with_concurrent_deletion),
+    ):
+        status = main(args)
+    captured = capsys.readouterr()
+
+    assert status == exit_code, captured
+    assert json.loads(captured.err)["error"]["code"] == error_code
+    assert not target.exists()
+    assert manifest.read_bytes() == manifest_before
+    assert not list(target.parent.glob(".sheba-bak-*"))
+
+    _assert_exit(_export(henv, "--prune"), 0)
+    assert target.name not in _manifest(henv)["directories"][str(target.parent)]
+    assert not target.exists()
 
 
 @pytest.mark.parametrize(
@@ -11263,6 +11368,44 @@ def test_codex_foreground_app_server_rejects_nonpublic_discovery_surface(
     result = _run_shim(henv, "sheba-codex", clone_a, "app-server", "--stdio")
     _assert_no_handoff(henv, codex_host, result, 4)
     assert b"public" in result.stderr
+
+
+def test_codex_launch_reports_io_error_creating_version_probe_directory(
+    isolated_cli: HermeticEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    henv = isolated_cli
+    codex = _configured_fake_host(henv, "codex")
+    assert not codex.binary.with_name("package.json").exists()
+    args = ("--no-daemon", "--version")
+    _assert_exit(_launch(henv, "codex", *args), 0)
+    codex.capture.unlink()
+
+    mkdir = os.mkdir
+    failures = 0
+
+    def fail_probe_mkdir(
+        path: str | bytes | Path, mode: int = 0o777, *, dir_fd: int | None = None
+    ) -> None:
+        nonlocal failures
+        directory = Path(os.fsdecode(path))
+        if directory.parent == henv.root and directory.name.startswith("sheba-codex-probe-"):
+            failures += 1
+            raise OSError(errno.EIO, "injected Codex version probe mkdir failure")
+        mkdir(path, mode, dir_fd=dir_fd)
+
+    monkeypatch.chdir(henv.root)
+    with (
+        patch.dict(os.environ, henv.env, clear=True),
+        patch.object(os, "mkdir", fail_probe_mkdir),
+        patch.object(cli, "_print_error", wraps=cli._print_error) as report_error,
+        patch.object(shims, "_exec_host", side_effect=AssertionError("unexpected native handoff")),
+    ):
+        status = main(["_launch", "--host", "codex", "--", *args])
+
+    assert failures == 1
+    assert status == ExitCode.IO_OR_CORRUPT_STATE
+    assert isinstance(report_error.call_args.args[0], PathError)
+    assert not codex.capture.exists()
 
 
 @pytest.mark.parametrize(

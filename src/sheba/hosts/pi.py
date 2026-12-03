@@ -49,6 +49,7 @@ from sheba.safeio import (
     defer_termination_signals,
     is_host_env_value_usable,
     is_protected_segment,
+    realpath_preserving_io,
     redact_secret_label,
     reject_protected_path,
     resolve_existing_dir,
@@ -1507,11 +1508,11 @@ def _observe_binary(
 
 
 def _has_trust_requiring_project_resources(cwd: str, home: str) -> bool:
-    current_dir = Path(os.path.realpath(os.path.abspath(cwd)))
+    current_dir = Path(realpath_preserving_io(os.path.abspath(cwd)))
     config_dir = current_dir / _PROJECT_DIR
     if any(os.path.exists(config_dir / entry) for entry in _TRUST_REQUIRING_PROJECT_RESOURCES):
         return True
-    user_agents_skills = Path(os.path.realpath(os.path.abspath(home))) / ".agents" / "skills"
+    user_agents_skills = Path(realpath_preserving_io(os.path.abspath(home))) / ".agents" / "skills"
     for directory in (current_dir, *current_dir.parents):
         agents_skills = directory / ".agents" / "skills"
         if agents_skills != user_agents_skills and os.path.exists(agents_skills):
@@ -1527,7 +1528,7 @@ def _observe_trust(
 
     source: str | None = "pi-agent/trust.json"
     try:
-        project = Path(os.path.realpath(cwd))
+        project = Path(realpath_preserving_io(cwd))
         trust, _ = _read_json_object(agent_dir, "trust.json", allow_duplicates=True)
     except FileNotFoundError:
         trust, source = {}, None
@@ -4314,7 +4315,7 @@ def _project_extensions(
         return _local_extension_path(ref, cwd, home) or Path(_local_path(ref, cwd, home)).absolute()
 
     def canonical_path(ref: str) -> Path:
-        return Path(os.path.realpath(reference_path(ref)))
+        return Path(realpath_preserving_io(reference_path(ref)))
 
     indexed = {
         (path := canonical_path(str(entry))).parent: path
@@ -4649,7 +4650,7 @@ class PiAdapter(HostAdapter):
         agent_data = read_settings(agent_dir, "settings.json")
         cwd_data = {}
         if trust_verdict != "untrusted":
-            if os.path.realpath(cwd) == os.path.realpath(worktree_root):
+            if realpath_preserving_io(cwd) == realpath_preserving_io(worktree_root):
                 cwd_data = worktree_native_data
                 selection_blockers.extend(target_blockers)
             else:
@@ -5353,7 +5354,7 @@ class PiAdapter(HostAdapter):
         seen_roots: set[str] = set()
         for root, is_agent in instance_roots:
             try:
-                resolved = os.path.realpath(root)
+                resolved = realpath_preserving_io(root)
                 if resolved in seen_roots:
                     continue
                 seen_roots.add(resolved)

@@ -37,6 +37,7 @@ from sheba.safeio import (
     _open_child_directory,
     is_protected_segment,
     parse_native_toml,
+    realpath_preserving_io,
     redact_secret_label,
     redact_secret_path,
     reject_path_interpolation,
@@ -3806,7 +3807,7 @@ def _valid_native_startup_files(
         denied_paths = {
             Path(path)
             for root in denied_roots
-            for path in (os.path.abspath(root), os.path.realpath(root))
+            for path in (os.path.abspath(root), realpath_preserving_io(root))
         }
         for key, (value, directory, root) in references.items():
             if root is None or not isinstance(value, str) or not value or value == "~":
@@ -4348,8 +4349,8 @@ def _codex_startup_env_updates(codex_home: str | None) -> dict[str, str]:
 
 
 def _directories_overlap(first: str, second: str) -> bool:
-    first_path = Path(os.path.realpath(first))
-    second_path = Path(os.path.realpath(second))
+    first_path = Path(realpath_preserving_io(first))
+    second_path = Path(realpath_preserving_io(second))
     if first_path.is_relative_to(second_path) or second_path.is_relative_to(first_path):
         return True
     try:
@@ -4844,7 +4845,7 @@ def _resolve_native_trust(
         effective_projects = effective_config.get("projects")
         if not isinstance(effective_projects, dict) or not effective_projects:
             return "unverified", None
-        directory = Path(os.path.realpath(cwd))
+        directory = Path(realpath_preserving_io(cwd))
         verdict, source = _trust_at(directory)
         if verdict != "unverified":
             return verdict, source
@@ -4872,7 +4873,7 @@ def _trusted_project_codex_configs(
     if not denied_roots and not has_trusted_project:
         return []
 
-    directory = Path(os.path.realpath(cwd))
+    directory = Path(realpath_preserving_io(cwd))
     project_root, repo_root, worktree_root = _codex_project_roots(directory, native_config)
     project_paths = [
         path

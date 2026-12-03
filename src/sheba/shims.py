@@ -356,6 +356,7 @@ def export_shims(
             in_flight_prune: (
                 tuple[str, tuple[int, int], tuple[bytes, int] | None, str | None] | None
             ) = None
+            in_flight_prune_attempted = False
             manifest_staged_identity: tuple[int, int] | None = None
             manifest_replace_attempted = False
             manifest_committed = False
@@ -403,10 +404,14 @@ def export_shims(
                 in_flight = None
                 in_flight_staged_identity = None
 
+            def _mark_prune_attempted() -> None:
+                nonlocal in_flight_prune_attempted
+                in_flight_prune_attempted = True
+
             def _record_unlinked(
                 target_name: str, snapshot: tuple[bytes, int] | None, backup_name: str | None
             ) -> None:
-                nonlocal in_flight_prune
+                nonlocal in_flight_prune, in_flight_prune_attempted
                 unlinked.append(
                     (
                         target_name,
@@ -416,6 +421,7 @@ def export_shims(
                     )
                 )
                 in_flight_prune = None
+                in_flight_prune_attempted = False
 
             def _record_manifest_staged(staged_info: os.stat_result) -> None:
                 nonlocal manifest_staged_identity
@@ -511,6 +517,7 @@ def export_shims(
                         snapshot = preflight_snapshots.get(name)
                         prune_backup = f".sheba-bak-{token_hex(8)}" if force else None
                         in_flight_prune = (name, identity, snapshot, prune_backup)
+                        in_flight_prune_attempted = False
                         if not unlink_at(
                             dir_fd,
                             name,
@@ -522,6 +529,7 @@ def export_shims(
                                 if prune_backup is None
                                 else partial(_record_backup, prune_backup)
                             ),
+                            on_unlink_attempted=_mark_prune_attempted,
                             on_committed=(
                                 None
                                 if snapshot is None and prune_backup is None
@@ -529,10 +537,12 @@ def export_shims(
                             ),
                         ):
                             in_flight_prune = None
+                            in_flight_prune_attempted = False
                             raise ConflictOrDeniedError(
                                 "retired shim changed during export", code="shim_conflict"
                             )
                         in_flight_prune = None
+                        in_flight_prune_attempted = False
                     atomic_write_bytes(
                         state_dir,
                         _MANIFEST_PATH,
@@ -604,7 +614,7 @@ def export_shims(
                                             temp_name,
                                         )
                                     )
-                        if in_flight_prune is not None:
+                        if in_flight_prune is not None and in_flight_prune_attempted:
                             (
                                 prune_name,
                                 _prune_identity,
@@ -812,7 +822,13 @@ def _probe_codex_version(binary: str, pinned_version: str, env: dict[str, str]) 
                 check=False,
                 timeout=5,
             )
-    except (OSError, subprocess.TimeoutExpired):
+    except OSError as exc:
+        if is_io_oserror(exc, non_io_errnos=_EXEC_NON_IO_ERRNOS):
+            raise PathError(
+                "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+            ) from None
+        return False
+    except subprocess.TimeoutExpired:
         return False
     return result.returncode == 0 and result.stdout.strip() in (expected, b"codex-cli " + expected)
 

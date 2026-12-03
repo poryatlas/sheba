@@ -20,6 +20,7 @@ from sheba.safeio import (
     is_io_oserror,
     is_protected_segment,
     open_publish_dir,
+    realpath_preserving_io,
     reject_path_interpolation,
     reject_protected_path,
     resolve_configured_binary,
@@ -237,12 +238,12 @@ def path_uses_denied_instance_root(
         denied_paths = tuple(
             denied
             for root in denied_roots
-            for denied in (Path(os.path.abspath(root)), Path(os.path.realpath(root)))
+            for denied in (Path(os.path.abspath(root)), Path(realpath_preserving_io(root)))
         )
         return any(
             candidate.is_relative_to(denied) or (check_overlap and denied.is_relative_to(candidate))
             for path in paths
-            for candidate in (Path(os.path.abspath(path)), Path(os.path.realpath(path)))
+            for candidate in (Path(os.path.abspath(path)), Path(realpath_preserving_io(path)))
             for denied in denied_paths
         )
     except (OSError, ValueError):
@@ -509,17 +510,30 @@ def resolve_trusted_host_binary(
     return str(binary)
 
 
+def _canonical_executable(path: Path | str) -> str | None:
+    try:
+        return "/" + realpath_preserving_io(path, strict=True).lstrip("/")
+    except OSError:
+        return None
+
+
 def resolve_sheba_bin(env: dict[str, str]) -> str:
     """Find the executable console entry point used by generated launchers."""
     invoked = Path(sys.argv[0])
     if invoked.name == "sheba" and is_executable_file(invoked):
-        return "/" + os.path.realpath(invoked).lstrip("/")
+        resolved = _canonical_executable(invoked)
+        if resolved is not None:
+            return resolved
     installed = find_executable_in_path("sheba", env.get("PATH", ""))
     if installed is not None:
-        return "/" + os.path.realpath(installed).lstrip("/")
+        resolved = _canonical_executable(installed)
+        if resolved is not None:
+            return resolved
     adjacent = Path(sys.executable).with_name("sheba")
     if is_executable_file(adjacent):
-        return "/" + os.path.realpath(adjacent).lstrip("/")
+        resolved = _canonical_executable(adjacent)
+        if resolved is not None:
+            return resolved
     raise HostUnavailableError(
         "Sheba console executable could not be found", code="missing_sheba_binary"
     )

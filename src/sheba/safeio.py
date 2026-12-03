@@ -164,6 +164,20 @@ def is_executable_file(path: str | Path) -> bool:
     return stat.S_ISREG(info.st_mode) and check_executable_access(path)
 
 
+def realpath_preserving_io(path: str | Path, *, strict: bool = False) -> str:
+    """Resolve symlinks while surfacing kernel I/O errors as ExitCode.IO_OR_CORRUPT_STATE."""
+    try:
+        return os.path.realpath(path, strict=True)
+    except OSError as exc:
+        if is_io_oserror(exc):
+            raise PathError(
+                "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+            ) from None
+        if strict:
+            raise
+        return os.path.realpath(path)
+
+
 def resolve_existing_dir(path: str | Path) -> str:
     """Resolve an existing directory while surfacing filesystem I/O errors as exit 6."""
     try:
@@ -904,6 +918,7 @@ def _unlink_regular_at(
     before_unlink: Callable[[], None] | None = None,
     backup_name: str | None = None,
     on_backup_created: Callable[[tuple[int, int]], None] | None = None,
+    on_unlink_attempted: Callable[[], None] | None = None,
 ) -> bool:
     info = _stat_file_at(dir_fd, name)
     if info is None or (expected is not None and _identity(info) != expected):
@@ -924,6 +939,8 @@ def _unlink_regular_at(
                 dst_dir_fd=dir_fd,
                 follow_symlinks=False,
             )
+        if on_unlink_attempted is not None:
+            on_unlink_attempted()
         try:
             os.unlink(name, dir_fd=dir_fd)
         except FileNotFoundError:
@@ -1551,6 +1568,7 @@ def unlink_at(
     before_unlink: Callable[[], None] | None = None,
     backup_name: str | None = None,
     on_backup_created: Callable[[tuple[int, int]], None] | None = None,
+    on_unlink_attempted: Callable[[], None] | None = None,
     on_committed: Callable[[], None] | None = None,
 ) -> bool:
     """Unlink and synchronize a verified file within an already authorized directory."""
@@ -1563,6 +1581,7 @@ def unlink_at(
             before_unlink=before_unlink,
             backup_name=backup_name,
             on_backup_created=on_backup_created,
+            on_unlink_attempted=on_unlink_attempted,
         ):
             return False
         if on_committed is not None:

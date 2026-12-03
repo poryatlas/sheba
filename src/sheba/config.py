@@ -15,6 +15,7 @@ from urllib.parse import unquote, urlsplit
 from sheba.safeio import (
     contains_secret_component,
     is_io_oserror,
+    realpath_preserving_io,
     reject_path_interpolation,
     safe_read_bytes,
     safe_read_text,
@@ -742,11 +743,15 @@ def _parse_global(data: TomlTable, *, validate_references: bool = True) -> Globa
 
 def _same_codex_root(public_home: str, private_home: str) -> bool:
     try:
-        same_path = os.path.realpath(public_home) == os.path.realpath(private_home)
+        same_path = realpath_preserving_io(public_home) == realpath_preserving_io(private_home)
         return same_path or os.path.samefile(public_home, private_home)
     except (FileNotFoundError, NotADirectoryError):
         return False
-    except OSError:
+    except OSError as exc:
+        if is_io_oserror(exc):
+            raise PathError(
+                "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+            ) from None
         raise PathError("cannot inspect Codex directory identity") from None
 
 
@@ -952,7 +957,11 @@ def _has_link(path: Path) -> bool:
         return any(part.is_symlink() for part in (*reversed(path.parents), path)) or (
             path.is_file() and path.lstat().st_nlink > 1
         )
-    except OSError:
+    except OSError as exc:
+        if is_io_oserror(exc):
+            raise PathError(
+                "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+            ) from None
         return False
 
 
@@ -1169,7 +1178,7 @@ def load_config(
     )
 
     try:
-        project_path = Path(worktree_root or os.path.realpath(cwd)).absolute() / "sheba.toml"
+        project_path = Path(worktree_root or realpath_preserving_io(cwd)).absolute() / "sheba.toml"
     except OSError as exc:
         if is_io_oserror(exc):
             raise PathError(

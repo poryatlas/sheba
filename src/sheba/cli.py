@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import sys
 
@@ -189,10 +190,12 @@ def _read_evidence(source: str | None) -> dict | None:
         raise InvalidInputError("unsupported evidence source", code="invalid_evidence")
     import json
 
-    from sheba.safeio import is_io_oserror
+    from sheba.safeio import is_io_oserror, realpath_preserving_io
 
     raw_bytes: bytes | None = None
     raw_text: str | None = None
+    if sys.stdin is None:
+        raise PathError("failed to read evidence stream", exit_code=ExitCode.IO_OR_CORRUPT_STATE)
     try:
         stdin_buffer = getattr(sys.stdin, "buffer", None)
         if stdin_buffer is not None:
@@ -201,10 +204,13 @@ def _read_evidence(source: str | None) -> dict | None:
             raw_text = sys.stdin.read()
     except UnicodeDecodeError:
         raise InvalidInputError("invalid evidence UTF-8", code="invalid_evidence") from None
-    except OSError:
+    except (OSError, ValueError):
         raise PathError(
             "failed to read evidence stream", exit_code=ExitCode.IO_OR_CORRUPT_STATE
         ) from None
+
+    if raw_bytes is None and raw_text is None:
+        raise PathError("failed to read evidence stream", exit_code=ExitCode.IO_OR_CORRUPT_STATE)
 
     if raw_bytes is not None:
         try:
@@ -261,7 +267,7 @@ def _read_evidence(source: str | None) -> dict | None:
         raise InvalidInputError("invalid evidence fields", code="invalid_evidence")
 
     try:
-        evidence["cwd"] = os.path.realpath(cwd)
+        evidence["cwd"] = realpath_preserving_io(cwd)
     except OSError as exc:
         if is_io_oserror(exc):
             raise PathError(
@@ -760,6 +766,43 @@ def _grant(args) -> dict[str, object]:
     }
 
 
+def _discard_broken_stream(stream: object) -> None:
+    """Detach a failed real stdio fd so Python shutdown cannot override exit 6 to 120."""
+    if stream is None or (stream is not sys.__stdout__ and stream is not sys.__stderr__):
+        return
+    try:
+        fd = stream.fileno()  # type: ignore[attr-defined]
+    except (AttributeError, OSError, ValueError):
+        return
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+    except OSError:
+        return
+    try:
+        os.dup2(devnull, fd)
+    except OSError:
+        pass
+    finally:
+        os.close(devnull)
+
+
+def _flush_stdout() -> None:
+    if sys.stdout is None:
+        raise OSError(errno.EBADF, "stdout is unavailable")
+    sys.stdout.flush()
+
+
+def _emit_stdout(emit) -> None:
+    try:
+        if sys.stdout is None:
+            raise OSError(errno.EBADF, "stdout is unavailable")
+        emit()
+        _flush_stdout()
+    except (OSError, ValueError):
+        _discard_broken_stream(sys.stdout)
+        raise StateIOError("failed to write output stream", code="output_io_error") from None
+
+
 def _native_target(args) -> int:
     from sheba.state import claim_target, recover_target, release_target, sync_target
 
@@ -773,28 +816,31 @@ def _native_target(args) -> int:
     else:
         result = recover_target(cwd, env, host=host)
 
-    if args.json:
-        import json
-        from dataclasses import asdict
+    def _emit() -> None:
+        if args.json:
+            import json
+            from dataclasses import asdict
 
-        print(json.dumps({"schema_version": 1, **asdict(result)}))
-    elif result.status == "preview":
-        print("Native settings are read-only for this host version and target.")
-        print(*result.diff_lines, sep="\n")
-        if result.guidance is not None:
-            print(result.guidance)
-    else:
-        print(
-            {
-                "claimed": "Recorded native settings baselines.",
-                "released": "Released orphaned native settings baselines.",
-                "noop": "No native settings changes to apply."
-                if args.command == "sync"
-                else "No pending native settings transaction.",
-                "committed": "Committed native settings transaction.",
-                "rolled_back": "Rolled back the pending native settings transaction.",
-            }[result.status]
-        )
+            print(json.dumps({"schema_version": 1, **asdict(result)}))
+        elif result.status == "preview":
+            print("Native settings are read-only for this host version and target.")
+            print(*result.diff_lines, sep="\n")
+            if result.guidance is not None:
+                print(result.guidance)
+        else:
+            print(
+                {
+                    "claimed": "Recorded native settings baselines.",
+                    "released": "Released orphaned native settings baselines.",
+                    "noop": "No native settings changes to apply."
+                    if args.command == "sync"
+                    else "No pending native settings transaction.",
+                    "committed": "Committed native settings transaction.",
+                    "rolled_back": "Rolled back the pending native settings transaction.",
+                }[result.status]
+            )
+
+    _emit_stdout(_emit)
     return int(result.exit_code)
 
 
@@ -807,12 +853,19 @@ def _print_error(exc: ShebaError, as_json: bool) -> int:
         )
     elif exc.hint is not None:
         message = f"{message}. {exc.hint}"
-    if as_json:
-        import json
+    try:
+        if sys.stderr is None:
+            raise OSError(errno.EBADF, "stderr is unavailable")
+        if as_json:
+            import json
 
-        print(json.dumps({"error": {"code": exc.code, "message": message}}), file=sys.stderr)
-    else:
-        print(f"sheba: {message}", file=sys.stderr)
+            print(json.dumps({"error": {"code": exc.code, "message": message}}), file=sys.stderr)
+        else:
+            print(f"sheba: {message}", file=sys.stderr)
+        sys.stderr.flush()
+    except (OSError, ValueError):
+        _discard_broken_stream(sys.stderr)
+        return int(ExitCode.IO_OR_CORRUPT_STATE)
     return int(exc.exit_code)
 
 
@@ -855,26 +908,40 @@ def main(argv: list[str] | None = None) -> int:
             report = _grant(args)
         else:
             report = _check(args)
+
+        def _emit_report() -> None:
+            if args.json:
+                import json
+
+                print(json.dumps(report))
+            elif args.command == "export-bin":
+                for entry in report["entries"]:
+                    print(entry["path"])
+            elif args.command == "init":
+                print(f"{report['status'].capitalize()} {report['path']!r}")
+            elif args.command == "grant":
+                status = report["status"].replace("_", " ")
+                print(f"Grant for {report['common_dir_realpath']!r} is {status}.")
+            else:
+                _print_check(report)
+
+        _emit_stdout(_emit_report)
     except ShebaError as exc:
         return _print_error(exc, errors_as_json)
     except OSError:
         exc = StateIOError("filesystem operation failed", code="filesystem_error")
         return _print_error(exc, errors_as_json)
     except SystemExit as exc:
-        return int(exc.code)
+        code = 0 if exc.code is None else int(exc.code)
+        if code == 0:
+            try:
+                _flush_stdout()
+            except (OSError, ValueError):
+                _discard_broken_stream(sys.stdout)
+                return _print_error(
+                    StateIOError("failed to write output stream", code="output_io_error"),
+                    errors_as_json,
+                )
+        return code
 
-    if args.json:
-        import json
-
-        print(json.dumps(report))
-    elif args.command == "export-bin":
-        for entry in report["entries"]:
-            print(entry["path"])
-    elif args.command == "init":
-        print(f"{report['status'].capitalize()} {report['path']!r}")
-    elif args.command == "grant":
-        status = report["status"].replace("_", " ")
-        print(f"Grant for {report['common_dir_realpath']!r} is {status}.")
-    else:
-        _print_check(report)
     return int(ExitCode.SUCCESS)
