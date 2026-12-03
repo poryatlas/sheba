@@ -39,6 +39,7 @@ _PI_DEFAULTS = {"defaultProvider": "public_default", "defaultModel": "fast-v2"}
 _PI_ALPHA_DEFAULT = {"defaultProvider": "alpha", "defaultModel": "alpha-model"}
 _PI_ALPHA_SCOPE = {"enabledModels": ["alpha/alpha-model"]}
 _PI_ALPHA_GLOB_SCOPE = {"enabledModels": ["alpha/*"]}
+_PI_OBSOLETE_SCOPE = {"enabledModels": ["gone/missing"]}
 _SESSION_ID = "synthetic-session-us1-401"
 _LEDGER_CANARY = "-".join(("sk", "secret", "ledger", "6666"))
 _EVIDENCE_JSON_CANARY = "-".join(("sk", "secret", "evidence", "leak", "9999"))
@@ -1551,40 +1552,75 @@ def _check_evidence(henv: HermeticEnv, repo: Path, payload: str) -> CompletedPro
 
 @pytest.mark.parametrize("readme", ["README.md", "README.zh-CN.md"])
 def test_day_one_readme_pi_example_matches_check_and_accepts_readout(
-    hermetic_env: HermeticEnv, repo: Path, public_catalog: None, readme: str
+    hermetic_env: HermeticEnv, repo: Path, readme: str
 ) -> None:
     henv = hermetic_env
     text = (Path(__file__).resolve().parents[1] / readme).read_text(encoding="utf-8")
     check_argv = ["sheba", "check", *_PI_ARGS, "--json"]
-    _, command, workflow = text.partition(shlex.join(check_argv) + "\n")
-    assert command
+    setup, command, workflow = text.partition(shlex.join(check_argv) + "\n")
+    _, fence, setup = setup.rpartition("```sh\n")
+    assert command and fence and workflow.startswith("```\n")
+    commands = [
+        argv
+        for line in (setup + command).splitlines()
+        if (argv := shlex.split(line, comments=True))
+    ]
+    assert commands == [
+        ["sheba", "check", "--json"],
+        ["sheba", "init"],
+        ["sheba", "export-bin", "--dry-run"],
+        ["sheba", "export-bin"],
+        check_argv,
+    ]
     example = re.search(r"^```json\n(.*?)^```$", workflow, re.MULTILINE | re.DOTALL)
     assert example is not None
     documented = json.loads(example[1])
 
-    _write_project(repo, 'default_model = "public-fast"\n')
     _install_pi_package(henv)
-    _assert_exit(run_sheba_subprocess(["export-bin"], henv.env, cwd=repo), 0)
-    report = _report(_diagnose(henv, repo, "check", *_PI_ARGS))
-    assert report["entry"] == documented["entry"] == _PI_ENTRY
+    (henv.root / "bin" / "sheba").symlink_to(Path(sys.executable).with_name("sheba"))
+    results = []
+    for argv in commands:
+        result = run(argv, cwd=repo, env=henv.env, capture_output=True, text=True, timeout=20)
+        _assert_exit(result, 0)
+        results.append(result)
+    initial, _, _, _, final = results
+    assert _report(initial)["declared"] is None
+    report = _report(final)
     declared = report["declared"]
-    provenance = declared["provenance"]["model"]
-    documented_provenance = documented["declared"]["provenance"]["model"]
-    assert provenance["source_layer"] == documented_provenance["source_layer"] == "project"
-    assert report["runtime_observed"]["status"] == documented["runtime_observed"]["status"]
-    assert report["next_action"] == documented["next_action"]
-    action = _next_action_argv(report)
-    assert (
-        action == _next_action_argv(documented) == ["sheba", "check", *_PI_ARGS, "--evidence", "-"]
-    )
+    assert documented == {
+        **{
+            key: report[key]
+            for key in ("schema_version", "host", "profile", "entry", "next_action")
+        },
+        "declared": {
+            **{key: declared[key] for key in ("provider", "model", "visibility")},
+            "provenance": {"host": declared["provenance"]["host"]},
+        },
+        "on_disk": {key: report["on_disk"][key] for key in ("provider", "model", "source")},
+        "shim": {key: report["shim"][key] for key in ("name", "status")},
+        "runtime_observed": {
+            key: report["runtime_observed"][key]
+            for key in ("status", "missing", "candidate_causes")
+        },
+    }
+    action = _next_action_argv(documented)
+    assert action == ["sheba", "check", *_PI_ARGS, "--evidence", "-"]
 
-    evidence = _evidence(repo) | {"provider": declared["provider"], "model": declared["model"]}
-    with_readout = _report(_diagnose(henv, repo, *action[1:], stdin_text=json.dumps(evidence)))
+    # Verify a complete readout on the zero-config path with the exported shims still present.
+    project_config = repo / "sheba.toml"
+    assert tomllib.loads(project_config.read_text(encoding="utf-8")) == {"schema_version": 1}
+    project_config.unlink()
+    with_readout = _report(
+        _diagnose(henv, repo, *action[1:], stdin_text=json.dumps(_evidence(repo)))
+    )
+    assert with_readout["declared"] is None
+    assert with_readout["shim"]["status"] == "current"
     assert with_readout["runtime_observed"]["status"] == "passed"
 
 
+@pytest.mark.parametrize("global_override", ["SHEBA_GLOBAL_CONFIG", "SHEBA_GLOBAL_DIR"])
 def test_day_one_quickstart_walkthrough_isolates_exports_from_caller_repo(
-    hermetic_env: HermeticEnv, repo: Path
+    hermetic_env: HermeticEnv, repo: Path, global_override: str
 ) -> None:
     henv = hermetic_env
     quickstart = Path(__file__).resolve().parents[1] / "specs/001-v01-core-launch/quickstart.md"
@@ -1596,6 +1632,37 @@ def test_day_one_quickstart_walkthrough_isolates_exports_from_caller_repo(
     assert script is not None
     caller_config = _write_project(repo, 'default_model = "elsewhere"\n')
     caller_bytes = caller_config.read_bytes()
+    caller_bin = henv.root / "caller-bin"
+    caller_bin.mkdir(mode=0o700)
+    caller_bin_before = _snapshot(caller_bin)
+    caller_host = henv.root / "caller-config" / "host.toml"
+    _write_private_text(
+        caller_host, _CONFIG_V1 + f"\n[export]\nbin_dir = {json.dumps(str(caller_bin))}\n"
+    )
+    caller_global = henv.root / "caller-global" / "config.toml"
+    _write_private_text(
+        caller_global,
+        _CONFIG_V1
+        + """
+[defaults]
+model = "elsewhere"
+
+[providers.caller]
+protocol = "openai-compatible"
+auth_kind = "none"
+base_url = "https://caller.example.invalid/v1"
+visibility = "public"
+
+[models.elsewhere]
+provider = "caller"
+remote_id = "caller-model"
+visibility = "public"
+""",
+    )
+    henv.env["SHEBA_HOST_CONFIG"] = str(caller_host)
+    henv.env[global_override] = str(
+        caller_global if global_override == "SHEBA_GLOBAL_CONFIG" else caller_global.parent
+    )
     bin_dir = henv.root / "bin"
     (bin_dir / "sheba").symlink_to(Path(sys.executable).with_name("sheba"))
     for utility in ("mktemp", "mkdir", "cp", "cmp"):
@@ -1605,18 +1672,12 @@ def test_day_one_quickstart_walkthrough_isolates_exports_from_caller_repo(
     _install_pi_package(henv)
     workspace = henv.root / "walkthrough"
     workspace.mkdir()
+    caller_preview = _report(_diagnose(henv, repo, "export-bin", "--dry-run"))
+    assert caller_preview["bin_dir"] == str(caller_bin)
 
-    trace_export_cwd = """\
-sheba() {
-    if [ "$1" = export-bin ]; then
-        printf '%s\\n' "$PWD" >&2
-    fi
-    command sheba "$@"
-}
-"""
     result = run(
         ["/bin/sh", "-e"],
-        input=trace_export_cwd + script[1],
+        input=script[1],
         cwd=repo,
         env=henv.env | {"TMPDIR": str(workspace)},
         text=True,
@@ -1625,19 +1686,31 @@ sheba() {
     )
     _assert_exit(result, 0)
     (tmp,) = workspace.iterdir()
-    target = str(tmp / "repo")
-    assert result.stderr.splitlines() == [target, target]
-    _, _, preview, exported, final = [
+    initial, doctor, preview, exported, final = [
         json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")
     ]
+    assert initial["declared"] is doctor["declared"] is None
     assert preview["dry_run"] is True
     assert exported["dry_run"] is False
-    assert preview["bin_dir"] == exported["bin_dir"] == str(tmp / "data" / "sheba" / "bin")
-    assert final["effective_cwd"] == target
+    shim_dir = tmp / "data" / "sheba" / "bin"
+    assert preview["bin_dir"] == exported["bin_dir"] == str(shim_dir)
+    shims = list(shim_dir.iterdir())
+    assert {shim.name for shim in shims} == {"sheba-pi", "sheba-codex"}
+    for shim in shims:
+        assert shim.is_file() and shim.resolve() == shim and os.access(shim, os.X_OK)
+    manifest = tmp / "state" / "sheba" / "v1" / "shims.json"
+    assert manifest.is_file() and manifest.resolve() == manifest
+    directories = json.loads(manifest.read_bytes())["directories"]
+    assert set(directories) == {str(shim_dir)}
+    assert set(directories[str(shim_dir)]) == {shim.name for shim in shims}
+    assert final["effective_cwd"] == str(tmp / "repo")
     assert final["entry"] == _PI_ENTRY
     assert final["shim"]["status"] == "current"
     assert final["blockers"] == []
     assert caller_config.read_bytes() == caller_bytes
+    assert not list(caller_bin.iterdir())
+    assert _snapshot(caller_bin) == caller_bin_before
+    assert not henv.sheba_state_dir.exists()
 
 
 @pytest.mark.parametrize("next_command", ["init", "export-bin", "check"])
@@ -4561,12 +4634,24 @@ _PI_REMOVED_ALPHA_DEFAULT = _PI_ALPHA_DEFAULT | {"defaultModel": "removed-model"
             False,
             id="deleted-inherited-enabled-model",
         ),
+        pytest.param({"defaultProvider": "alpha"}, "verified", False, id="provider-only"),
+        pytest.param({"defaultModel": "alpha-model"}, "verified", False, id="model-only"),
+        pytest.param(_PI_ALPHA_DEFAULT | {"defaultModel": ""}, "verified", False, id="empty-model"),
+        pytest.param(
+            _PI_ALPHA_DEFAULT | {"defaultProvider": ""}, "verified", False, id="empty-provider"
+        ),
         pytest.param(_PI_ALPHA_DEFAULT, "verified", True, id="existing-saved-model"),
         pytest.param(_PI_REMOVED_ALPHA_DEFAULT, "extension", True, id="active-extension"),
         pytest.param(_PI_REMOVED_ALPHA_DEFAULT, "unverified", True, id="unverified-catalog"),
+        pytest.param(
+            {"defaultProvider": "alpha"}, "extension", True, id="provider-only-active-extension"
+        ),
+        pytest.param(
+            {"defaultModel": "alpha-model"}, "unverified", True, id="model-only-unverified-pin"
+        ),
     ],
 )
-def test_pi_diagnostics_exclude_deleted_models_from_verified_static_catalog(
+def test_pi_diagnostics_exclude_unselectable_models_from_verified_static_catalog(
     hermetic_env: HermeticEnv,
     repo: Path,
     settings: dict[str, object],
@@ -4574,7 +4659,16 @@ def test_pi_diagnostics_exclude_deleted_models_from_verified_static_catalog(
     check_alpha_binding: bool,
 ) -> None:
     henv = hermetic_env
-    henv.write_host_toml(_PI_ALPHA_HOST_CONFIG)
+    # A model-only selector could be matched to this Sheba binding.
+    henv.write_host_toml(
+        _PI_ALPHA_HOST_CONFIG
+        + """
+[models.alpha-fixture]
+provider = "alpha"
+remote_id = "alpha-model"
+visibility = "public"
+"""
+    )
     # Both native keys work. Beta is first in the registry for the fallback path.
     providers = {
         "beta": _pi_fixture_provider("beta", apiKey="$BETA_KEY"),
@@ -4862,7 +4956,60 @@ def test_pi_diagnostics_report_missing_key_for_unambiguous_unavailable_model(
         assert report["blockers"] == []
 
 
-@pytest.mark.parametrize("scoped", [False, True], ids=["sole-provider", "enabled-models"])
+@pytest.mark.parametrize(
+    ("key_value", "with_alpha", "expected_env"),
+    [
+        pytest.param(None, False, {"BETA_KEY": False}, id="unset"),
+        pytest.param(" ", False, {"BETA_KEY": False}, id="space"),
+        pytest.param("\ufeff", False, {"BETA_KEY": False}, id="bom"),
+        pytest.param(
+            "synthetic-beta-key", False, {"BETA_KEY": True, "BETA_MODEL_HEADER": True}, id="usable"
+        ),
+        pytest.param(None, True, {}, id="ambiguous-providers"),
+    ],
+)
+def test_pi_diagnostics_fall_back_when_enabled_models_scope_matches_nothing(
+    hermetic_env: HermeticEnv,
+    repo: Path,
+    key_value: str | None,
+    with_alpha: bool,
+    expected_env: dict[str, bool],
+) -> None:
+    henv = hermetic_env
+    providers = {
+        "beta": _pi_fixture_provider(
+            "beta",
+            apiKey="$BETA_KEY",
+            modelOverrides={"beta-model": {"headers": {"X-Fixture": "$BETA_MODEL_HEADER"}}},
+        ),
+    }
+    if with_alpha:
+        providers["alpha"] = _pi_fixture_provider("alpha", apiKey="$ALPHA_KEY")
+    _write_private_text(henv.pi_agent_dir / "models.json", json.dumps({"providers": providers}))
+    _write_private_text(henv.pi_agent_dir / "settings.json", json.dumps(_PI_OBSOLETE_SCOPE))
+    if key_value is not None:
+        henv.env["BETA_KEY"] = key_value
+    henv.env["BETA_MODEL_HEADER"] = "synthetic-beta-header"
+    _install_pi_package(henv)
+
+    for command in ("check", "doctor"):
+        report = _report(_diagnose(henv, repo, command, "--host", "pi"))
+        assert report["readiness"]["env_vars"] == [
+            {"name": name, "present": present} for name, present in expected_env.items()
+        ]
+        assert report["blockers"] == [
+            f"missing_env_var:{name}" for name, present in expected_env.items() if not present
+        ]
+
+
+@pytest.mark.parametrize(
+    ("settings", "with_beta"),
+    [
+        pytest.param({}, False, id="sole-provider"),
+        pytest.param(_PI_ALPHA_SCOPE, True, id="enabled-models"),
+        pytest.param(_PI_OBSOLETE_SCOPE, False, id="obsolete-enabled-models"),
+    ],
+)
 @pytest.mark.parametrize(
     "api_key",
     ["${KEY_A}${KEY_B}", "${KEY_A}${KEY_B}${KEY_A}"],
@@ -4881,7 +5028,8 @@ def test_pi_diagnostics_report_missing_key_for_unambiguous_unavailable_model(
 def test_pi_diagnostics_report_all_missing_composite_keys_for_unavailable_model(
     hermetic_env: HermeticEnv,
     repo: Path,
-    scoped: bool,
+    settings: dict[str, object],
+    with_beta: bool,
     api_key: str,
     key_a: str | None,
     key_b: str | None,
@@ -4895,14 +5043,12 @@ def test_pi_diagnostics_report_all_missing_composite_keys_for_unavailable_model(
             modelOverrides={"alpha-model": {"headers": {"X-Fixture": "$ALPHA_MODEL_HEADER"}}},
         ),
     }
-    if scoped:
+    if with_beta:
         providers["beta"] = _pi_fixture_provider(
             "beta", apiKey="$BETA_KEY", headers={"X-Fixture": "$BETA_HEADER"}
         )
     _write_private_text(henv.pi_agent_dir / "models.json", json.dumps({"providers": providers}))
-    _write_private_text(
-        henv.pi_agent_dir / "settings.json", json.dumps(_PI_ALPHA_SCOPE if scoped else {})
-    )
+    _write_private_text(henv.pi_agent_dir / "settings.json", json.dumps(settings))
     _install_pi_package(henv)
     for name, value in (("KEY_A", key_a), ("KEY_B", key_b)):
         if value is not None:

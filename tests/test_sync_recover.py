@@ -3167,29 +3167,52 @@ def test_sync_leaves_no_pending_write_if_pi_lease_expires_before_intent(
 
 
 @pytest.mark.parametrize("existing", [False, True], ids=["new-target", "existing-target"])
+@pytest.mark.parametrize("boundary", ["stage-return", "staged-digest"])
 def test_sync_cleans_staged_file_on_interrupt_before_intent(
-    work: _Workspace, production_pi_cli: CLI, monkeypatch: pytest.MonkeyPatch, existing: bool
+    work: _Workspace,
+    production_pi_cli: CLI,
+    monkeypatch: pytest.MonkeyPatch,
+    existing: bool,
+    boundary: str,
 ) -> None:
     if existing:
         work.seed_owned()
     native_before = _fingerprint(work.target)
     ledger_before = _fingerprint(work.ledger)
     digest = state.sha256_bytes
+    stage_temp = state.stage_temp_file
+    interrupt_message = "interrupted before publishing intent"
+    digest_interrupted = False
+
+    def interrupt_after_stage(parent: Path, temp_name: str, data: bytes, **kwargs: object) -> None:
+        _, staged_info = stage_temp(parent, temp_name, data, **kwargs)
+        staged = parent / temp_name
+        assert os.path.samestat(staged.stat(), staged_info)
+        assert staged.read_bytes() == data
+        assert _fingerprint(work.ledger) == ledger_before
+        raise KeyboardInterrupt(interrupt_message)
 
     def interrupt_staged_digest(data: bytes) -> str:
+        nonlocal digest_interrupted
+        if digest_interrupted:
+            return digest(data)
         staged = list(work.target.parent.glob(".sheba-tmp-*"))
         if not staged:
             return digest(data)
         (temp,) = staged
         assert temp.read_bytes() == data
         assert _fingerprint(work.ledger) == ledger_before
-        raise KeyboardInterrupt("interrupted while hashing staged settings")
+        digest_interrupted = True
+        raise KeyboardInterrupt(interrupt_message)
 
     with (
         monkeypatch.context() as scoped,
-        pytest.raises(KeyboardInterrupt, match="interrupted while hashing staged settings"),
+        pytest.raises(KeyboardInterrupt, match=interrupt_message),
     ):
-        scoped.setattr(state, "sha256_bytes", interrupt_staged_digest)
+        if boundary == "stage-return":
+            scoped.setattr(state, "stage_temp_file", interrupt_after_stage)
+        else:
+            scoped.setattr(state, "sha256_bytes", interrupt_staged_digest)
         production_pi_cli("sync", "--yes", "--json")
 
     assert _fingerprint(work.target) == native_before
@@ -3209,10 +3232,11 @@ def test_sync_cleans_staged_file_on_interrupt_before_intent(
     _assert_committed(work, _settings(_NEW))
 
 
-@pytest.mark.parametrize("published", [False, True], ids=["ledger-replace", "ledger-fsync"])
-def test_sync_handles_eio_during_initial_intent_publication(
-    work: _Workspace, production_pi_cli: CLI, monkeypatch: pytest.MonkeyPatch, published: bool
+@pytest.mark.parametrize("boundary", ["ledger-replace", "ledger-fsync", "after-ledger-replace"])
+def test_sync_reconciles_initial_intent_publication_failure(
+    work: _Workspace, production_pi_cli: CLI, monkeypatch: pytest.MonkeyPatch, boundary: str
 ) -> None:
+    published = boundary != "ledger-replace"
     old = work.seed_owned()
     native_before = _fingerprint(work.target)
     ledger_before = _fingerprint(work.ledger)
@@ -3220,6 +3244,7 @@ def test_sync_handles_eio_during_initial_intent_publication(
     staged_at_failure: list[tuple[Path, tuple[object, ...]]] = []
     replace_file = os.replace
     fsync_directory = safeio._fsync_directory
+    interrupt_message = "interrupted after publishing initial ledger"
 
     def record_staged_file() -> None:
         (staged,) = work.target.parent.glob(".sheba-tmp-*")
@@ -3228,12 +3253,17 @@ def test_sync_handles_eio_during_initial_intent_publication(
         staged_at_failure.append((staged, fingerprint))
 
     def fail_ledger_replace(source: str | Path, destination: str | Path, **dir_fds: int) -> None:
-        if Path(destination).name == work.ledger.name:
-            assert os.path.samestat(os.fstat(dir_fds["dst_dir_fd"]), ledger_parent)
-            assert _fingerprint(work.ledger) == ledger_before
-            record_staged_file()
+        if Path(destination).name != work.ledger.name:
+            replace_file(source, destination, **dir_fds)
+            return
+        assert os.path.samestat(os.fstat(dir_fds["dst_dir_fd"]), ledger_parent)
+        assert _fingerprint(work.ledger) == ledger_before
+        record_staged_file()
+        if not published:
             raise OSError(errno.EIO, "injected initial ledger rename failure")
         replace_file(source, destination, **dir_fds)
+        assert work.read()[old.target_key].pending is not None
+        raise KeyboardInterrupt(interrupt_message)
 
     def fail_ledger_fsync(dir_fd: int) -> None:
         if os.path.samestat(os.fstat(dir_fd), ledger_parent):
@@ -3243,13 +3273,16 @@ def test_sync_handles_eio_during_initial_intent_publication(
         fsync_directory(dir_fd)
 
     with monkeypatch.context() as scoped:
-        if published:
+        if boundary == "ledger-fsync":
             scoped.setattr(safeio, "_fsync_directory", fail_ledger_fsync)
         else:
             scoped.setattr(os, "replace", fail_ledger_replace)
-        failed = production_pi_cli("sync", "--yes", "--json")
+        if boundary == "after-ledger-replace":
+            with pytest.raises(KeyboardInterrupt, match=interrupt_message):
+                production_pi_cli("sync", "--yes", "--json")
+        else:
+            _assert_exit(production_pi_cli("sync", "--yes", "--json"), 6)
 
-    _assert_exit(failed, 6)
     [(staged, staged_before)] = staged_at_failure
     assert _fingerprint(work.target) == native_before
     assert not list(work.ledger.parent.glob(".sheba-tmp-*"))
@@ -3876,6 +3909,75 @@ def test_recover_with_production_pi_lock(
         assert _fingerprint(work.target) == before[work.target]
         assert not native_lock.exists()
         assert not _temp_path(work.target, entry, _TXID).exists()
+
+
+@pytest.mark.parametrize("replaced", [False, True], ids=["original-lock", "replaced-lock"])
+def test_sync_reconciles_new_pi_lock_after_open_eio(
+    work: _Workspace,
+    production_pi_cli: CLI,
+    monkeypatch: pytest.MonkeyPatch,
+    replaced: bool,
+) -> None:
+    work.seed_owned()
+    native_before = _fingerprint(work.target)
+    ledger_before = _fingerprint(work.ledger)
+    native_parent = work.target.parent.stat()
+    native_lock = work.target.with_name("settings.json.lock")
+    assert not native_lock.exists()
+    open_file = os.open
+    original_lock: os.stat_result | None = None
+    replacement_before = None
+
+    def fail_new_lock_open(
+        path: str | Path, flags: int, mode: int = 0o777, *, dir_fd: int | None = None
+    ) -> int:
+        nonlocal original_lock, replacement_before
+        if (
+            original_lock is None
+            and path == native_lock.name
+            and flags & os.O_DIRECTORY
+            and dir_fd is not None
+            and os.path.samestat(os.fstat(dir_fd), native_parent)
+        ):
+            original_lock = native_lock.stat()
+            assert stat.S_ISDIR(original_lock.st_mode)
+            if replaced:
+                native_lock.rename(native_lock.with_name("displaced-lock"))
+                native_lock.mkdir(mode=0o700)
+                # Match the lease timestamp so cleanup must distinguish the inodes.
+                os.utime(native_lock, ns=(original_lock.st_atime_ns, original_lock.st_mtime_ns))
+                assert not os.path.samestat(native_lock.stat(), original_lock)
+                replacement_before = _fingerprint(native_lock)
+            raise OSError(errno.EIO, "injected new Pi lock open failure")
+        return open_file(path, flags, mode, dir_fd=dir_fd)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(os, "open", fail_new_lock_open)
+        denied = production_pi_cli("sync", "--yes", "--json")
+
+    assert original_lock is not None
+    _assert_exit(denied, 4)
+    assert json.loads(denied.stderr)["error"]["code"] == "write_window_unavailable"
+    assert _fingerprint(work.target) == native_before
+    assert _fingerprint(work.ledger) == ledger_before
+    assert _fingerprint(native_lock) == replacement_before
+
+    recovered = production_pi_cli("recover", "--json")
+
+    _assert_exit(recovered, 0)
+    assert json.loads(recovered.stdout)["status"] == "noop"
+    assert _fingerprint(native_lock) == replacement_before
+    if replaced:
+        assert native_lock.is_dir()
+        return
+
+    retried = production_pi_cli("sync", "--yes", "--json")
+
+    _assert_exit(retried, 0)
+    assert json.loads(retried.stdout)["status"] == "committed"
+    assert json.loads(work.target.read_bytes()) == _settings(_NEW)
+    _assert_committed(work, _settings(_NEW))
+    assert not native_lock.exists()
 
 
 def test_confirmed_sync_reclaims_stale_pi_lock_after_noop_recover(

@@ -1564,6 +1564,19 @@ def _committed_target(target: LedgerTarget, pending: PendingIntent) -> LedgerTar
     )
 
 
+def _ledger_has_pending_txid(state_dir: Path, target_key: str, txid: str) -> bool:
+    try:
+        raw = _read_ledger_bytes(state_dir)
+        if raw is None:
+            return False
+        disk_ledger = _parse_ledger_bytes(raw)
+    except (OSError, ShebaError):
+        # Fail safe: preserve the staged file if ledger absence cannot be confirmed.
+        return True
+    entry = disk_ledger.get(target_key)
+    return entry is not None and entry.pending is not None and entry.pending.txid == txid
+
+
 def _commit_sync(
     state_dir: Path,
     ledger: dict[str, LedgerTarget],
@@ -1583,21 +1596,31 @@ def _commit_sync(
     temp_name = f".sheba-tmp-{target.target_key[:8]}-{txid}"
     if check_window is not None:
         check_window()
-    try:
-        parent, staged = stage_temp_file(
-            path.parent, temp_name, edited, mode=0o600, before_create=check_window
-        )
-    except FileNotFoundError:
-        raise ConflictOrDeniedError(
-            "native target directory is unavailable", code="unsafe_native_target"
-        ) from None
+    staged_info: os.stat_result | None = None
     ledger_committed = False
+
+    def _record_staged(info: os.stat_result) -> None:
+        nonlocal staged_info
+        staged_info = info
 
     def _mark_ledger_committed(_info: os.stat_result) -> None:
         nonlocal ledger_committed
         ledger_committed = True
 
     try:
+        try:
+            parent, staged = stage_temp_file(
+                path.parent,
+                temp_name,
+                edited,
+                mode=0o600,
+                before_create=check_window,
+                on_staged=_record_staged,
+            )
+        except FileNotFoundError:
+            raise ConflictOrDeniedError(
+                "native target directory is unavailable", code="unsafe_native_target"
+            ) from None
         pre_dev, pre_ino, pre_digest = native if native is not None else (None, None, None)
         pending = PendingIntent(
             txid=txid,
@@ -1621,15 +1644,19 @@ def _commit_sync(
             on_committed=_mark_ledger_committed,
         )
     except BaseException:
-        if not ledger_committed:
+        if (
+            staged_info is not None
+            and not ledger_committed
+            and not _ledger_has_pending_txid(state_dir, target.target_key, txid)
+        ):
             # Confirmed pre-publication failure: discard only our verified staged inode.
             for attempt in range(2):
                 try:
                     unlink_matching_file(
                         path.parent,
                         temp_name,
-                        expected_dev=staged.st_dev,
-                        expected_ino=staged.st_ino,
+                        expected_dev=staged_info.st_dev,
+                        expected_ino=staged_info.st_ino,
                     )
                     break
                 except (OSError, ShebaError):

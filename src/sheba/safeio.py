@@ -1027,20 +1027,22 @@ def _publish_staged_at(
         if before_replace is not None:
             before_replace()
         backed_up_identity: tuple[int, int] | None = None
-        if backup_name is not None:
-            _check_filename(backup_name)
-            original = _stat_file_at(dir_fd, target_name)
-            if original is not None:
-                original_identity = _identity(original)
-                os.link(
-                    target_name,
-                    backup_name,
-                    src_dir_fd=dir_fd,
-                    dst_dir_fd=dir_fd,
-                    follow_symlinks=False,
-                )
-                backed_up_identity = original_identity
         try:
+            if backup_name is not None:
+                _check_filename(backup_name)
+                original = _stat_file_at(dir_fd, target_name)
+                if original is not None:
+                    original_identity = _identity(original)
+                    os.link(
+                        target_name,
+                        backup_name,
+                        src_dir_fd=dir_fd,
+                        dst_dir_fd=dir_fd,
+                        follow_symlinks=False,
+                    )
+                    backed_up_identity = original_identity
+                    if on_backup_created is not None:
+                        on_backup_created(backed_up_identity)
             os.replace(temp_name, target_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         except BaseException:
             if backed_up_identity is not None and backup_name is not None:
@@ -1055,8 +1057,6 @@ def _publish_staged_at(
                         if attempt == 0:
                             continue
             raise
-        if backed_up_identity is not None and on_backup_created is not None:
-            on_backup_created(backed_up_identity)
     else:
         try:
             if not _rename_noreplace_at(
@@ -1095,6 +1095,7 @@ def atomic_write_at(
     expected_identity: tuple[int, int] | None = None,
     before_replace: Callable[[], None] | None = None,
     backup_name: str | None = None,
+    on_staged: Callable[[os.stat_result], None] | None = None,
     on_backup_created: Callable[[tuple[int, int]], None] | None = None,
     on_committed: Callable[[os.stat_result], None] | None = None,
     temp_name: str | None = None,
@@ -1113,6 +1114,8 @@ def atomic_write_at(
             dir_fd, name, allow_existing=allow_existing, expected_identity=expected_identity
         )
         with _staged_file(dir_fd, temp_name, data, mode, linked_target=name) as info:
+            if on_staged is not None:
+                on_staged(info)
             _publish_staged_at(
                 dir_fd,
                 temp_name,
@@ -1197,6 +1200,7 @@ def stage_temp_file(
     *,
     mode: int = _PRIVATE_FILE_MODE,
     before_create: Callable[[], None] | None = None,
+    on_staged: Callable[[os.stat_result], None] | None = None,
 ) -> tuple[os.stat_result, os.stat_result]:
     """Synchronize a named temp file and return its parent and file metadata."""
     reject_protected_path(parent_dir, temp_name)
@@ -1204,6 +1208,8 @@ def stage_temp_file(
     with _redact_os_errors(), _directory_fd(parent_dir) as dir_fd:
         parent_info = os.fstat(dir_fd)
         with _staged_file(dir_fd, temp_name, data, mode, before_create=before_create) as info:
+            if on_staged is not None:
+                on_staged(info)
             _fsync_directory(dir_fd)
             return parent_info, info
 

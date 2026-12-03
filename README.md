@@ -74,18 +74,18 @@ sheba check --host pi --entry t3:sheba-pi --json
   "profile": null,
   "entry": "t3:sheba-pi",
   "declared": {
-    "provider": "public-default",
-    "model": "fast-v2",
-    "visibility": "public",
+    "provider": null,
+    "model": null,
+    "visibility": null,
     "provenance": {
-      "model": {
-        "value": "fast-v2",
-        "source_layer": "project",
-        "source_label": "project:sheba.toml"
+      "host": {
+        "value": "pi",
+        "source_layer": "cli",
+        "source_label": "cli"
       }
     }
   },
-  "on_disk": { "provider": "public-default", "model": "fast-v2", "source": ".pi/settings.json" },
+  "on_disk": { "provider": null, "model": null, "source": null },
   "shim": { "name": "sheba-pi", "status": "current" },
   "runtime_observed": {
     "status": "unverified",

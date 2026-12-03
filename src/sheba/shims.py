@@ -29,6 +29,7 @@ from sheba.safeio import (
     reject_secret_persisted_paths,
     resolve_state_dir,
     restore_backup_at,
+    safe_stat_at,
     sha256_bytes,
     unlink_at,
     unlink_matching_file,
@@ -314,7 +315,13 @@ def export_shims(
             created_backups: list[tuple[str, tuple[int, int]]] = []
             backup_identities: dict[str, tuple[int, int]] = {}
             retained_backups: set[str] = set()
+            in_flight: tuple[str, bytes, tuple[bytes, int] | None, str | None, str] | None = None
+            in_flight_staged_identity: tuple[int, int] | None = None
             manifest_committed = False
+
+            def _record_staged(staged_info: os.stat_result) -> None:
+                nonlocal in_flight_staged_identity
+                in_flight_staged_identity = _file_identity(staged_info)
 
             def _record_backup(backup_name: str, original_identity: tuple[int, int]) -> None:
                 created_backups.append((backup_name, original_identity))
@@ -341,6 +348,9 @@ def export_shims(
                 temp_name: str,
                 written_info: os.stat_result,
             ) -> None:
+                nonlocal in_flight, in_flight_staged_identity
+                in_flight = None
+                in_flight_staged_identity = None
                 published.append(
                     (
                         target_name,
@@ -376,6 +386,8 @@ def export_shims(
                             if force or identity is None
                             else partial(_revalidate_existing, name, existing.get(name), identity)
                         )
+                        in_flight = (name, scripts[name], previous, backup_name, temp_name)
+                        in_flight_staged_identity = None
                         atomic_write_at(
                             dir_fd,
                             name,
@@ -385,6 +397,7 @@ def export_shims(
                             expected_identity=None if force else identity,
                             before_replace=before_replace,
                             backup_name=backup_name,
+                            on_staged=_record_staged,
                             on_backup_created=(
                                 None
                                 if backup_name is None
@@ -400,6 +413,8 @@ def export_shims(
                             ),
                             temp_name=temp_name,
                         )
+                        in_flight = None
+                        in_flight_staged_identity = None
                 for name, identity in pruned.items():
                     before_unlink = (
                         None
@@ -429,6 +444,28 @@ def export_shims(
                 )
             except BaseException:
                 if not manifest_committed:
+                    if in_flight is not None and in_flight_staged_identity is not None:
+                        target_name, written_bytes, previous, backup_name, temp_name = in_flight
+                        try:
+                            current_info = safe_stat_at(dir_fd, target_name)
+                        except (OSError, ShebaError):
+                            if backup_name is not None:
+                                retained_backups.add(backup_name)
+                        else:
+                            if (
+                                current_info is not None
+                                and _file_identity(current_info) == in_flight_staged_identity
+                            ):
+                                published.append(
+                                    (
+                                        target_name,
+                                        in_flight_staged_identity,
+                                        written_bytes,
+                                        previous,
+                                        backup_name,
+                                        temp_name,
+                                    )
+                                )
                     for name, old_contents, old_mode in reversed(unlinked):
                         with suppress(OSError, ShebaError):
                             atomic_write_at(

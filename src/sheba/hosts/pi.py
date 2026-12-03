@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import json
 import math
@@ -2849,15 +2850,9 @@ def _missing_pi_key_models(
     verified_english = _is_verified_english_locale(env)
     possible: dict[_CatalogModel, None] = {}
     for settings in candidates:
-        patterns = _scoped_patterns(settings, groups)
-        if not patterns:
-            if len(fallback) != 1 or fallback[0].provider in PI_PROVIDER_ENV_AUTH_GROUPS:
-                return ()
-            possible[fallback[0]] = None
-            continue
         scoped = [
             model
-            for pattern in patterns
+            for pattern in _scoped_patterns(settings, groups)
             for model in _scoped_pattern_models(
                 pattern,
                 models,
@@ -2867,7 +2862,9 @@ def _missing_pi_key_models(
             )
         ]
         if not scoped:
-            return ()
+            if len(fallback) != 1 or fallback[0].provider in PI_PROVIDER_ENV_AUTH_GROUPS:
+                return ()
+            scoped = fallback
         possible.update(dict.fromkeys(scoped))
     providers = {model.provider for model in possible}
     if len(providers) != 1:
@@ -3000,17 +2997,20 @@ def _native_model_selections(
             known_radius_providers = (
                 _radius_catalog_providers(layer.routes) - unknown_radius_providers
             )
-            # Pi looks up the saved pair exactly. Uncached Radius catalogs may
-            # supply models outside the verified offline catalog.
-            saved_model_absent = (
-                builtin_auth_verified
-                and saved_provider is not None
-                and saved_model is not None
-                and saved_provider not in unknown_radius_providers
-                and not any(model.id == saved_model for model in catalog.get(saved_provider, ()))
+            # Pinned Pi requires both selectors and looks up their exact values.
+            # Uncached Radius catalogs may supply models outside the offline catalog.
+            saved_default_unselectable = builtin_auth_verified and (
+                saved_provider is None
+                or saved_model is None
+                or (
+                    saved_provider not in unknown_radius_providers
+                    and not any(
+                        model.id == saved_model for model in catalog.get(saved_provider, ())
+                    )
+                )
             )
             if (
-                not saved_model_absent
+                not saved_default_unselectable
                 and saved_provider not in unavailable_providers
                 and (saved_provider not in known_radius_providers or catalog.get(saved_provider))
             ):
@@ -5024,15 +5024,36 @@ class PiAdapter(HostAdapter):
 
             lock_lost = False
 
-            def lease_is_current() -> bool:
+            def lease_is_current(expected: os.stat_result) -> bool:
                 return (
                     not lock_lost
                     and time.monotonic_ns() - lease_start_ns < _LEASE_BUDGET_NS
-                    and time.time_ns() - lock.st_mtime_ns < _LEASE_BUDGET_NS
+                    and time.time_ns() - expected.st_mtime_ns < _LEASE_BUDGET_NS
                 )
 
+            def release_lock(expected: os.stat_result) -> None:
+                if not stat.S_ISDIR(expected.st_mode) or expected.st_uid != os.geteuid():
+                    return
+                for attempt in range(2):
+                    try:
+                        if (
+                            lease_is_current(expected)
+                            and _same_lock(expected, stat_lock())
+                            and lease_is_current(expected)
+                        ):
+                            os.rmdir(_SETTINGS_LOCK, dir_fd=parent_fd)
+                        return
+                    except FileNotFoundError:
+                        return
+                    except OSError as exc:
+                        if exc.errno != errno.EIO or attempt:
+                            raise
+
+            created = None
+            acquired = False
             try:
                 parent = os.fstat(parent_fd)
+                lease_start_ns = time.monotonic_ns()
                 try:
                     os.mkdir(_SETTINGS_LOCK, 0o700, dir_fd=parent_fd)
                 except FileExistsError:
@@ -5041,10 +5062,16 @@ class PiAdapter(HostAdapter):
                             "Pi native settings.json.lock is already held",
                             code="write_window_unavailable",
                         ) from None
-                    created = None
                 else:
-                    lease_start_ns = time.monotonic_ns()
-                    created = stat_lock()
+                    try:
+                        created = stat_lock()
+                    except OSError as exc:
+                        if exc.errno == errno.EIO and (
+                            time.monotonic_ns() - lease_start_ns < _LEASE_BUDGET_NS
+                        ):
+                            # Retry the stat for cleanup within the new lock's lease budget.
+                            created = stat_lock()
+                        raise
 
                 lock_fd = os.open(
                     _SETTINGS_LOCK, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd
@@ -5069,6 +5096,7 @@ class PiAdapter(HostAdapter):
                         raise _write_window_unavailable()
                     lock = adopted
                 elif not _same_lock(created, lock):
+                    lock_lost = True
                     raise _write_window_unavailable()
                 if not _same_lock(lock, stat_lock()):
                     lock_lost = True
@@ -5079,22 +5107,26 @@ class PiAdapter(HostAdapter):
                     if not _same_lock(lock, stat_lock()):
                         lock_lost = True
                         raise _write_window_unavailable()
-                if not lease_is_current():
+                if not lease_is_current(lock):
                     lock_lost = True
                     raise _write_window_unavailable()
+                acquired = True
             except OSError:
-                lock_lost = True
                 raise _write_window_unavailable() from None
+            finally:
+                if not acquired and created is not None:
+                    with suppress(OSError):
+                        release_lock(created)
 
             def check_active() -> None:
                 nonlocal lock_lost
                 try:
-                    if not lease_is_current():
+                    if not lease_is_current(lock):
                         raise _write_window_unavailable()
                     with _directory_fd(cwd, (_PROJECT_DIR,)) as live_fd:
                         if not os.path.samestat(parent, os.fstat(live_fd)):
                             raise _write_window_unavailable()
-                    if not _same_lock(lock, stat_lock()) or not lease_is_current():
+                    if not _same_lock(lock, stat_lock()) or not lease_is_current(lock):
                         raise _write_window_unavailable()
                 except (ConflictOrDeniedError, OSError, PathError):
                     lock_lost = True
@@ -5104,9 +5136,7 @@ class PiAdapter(HostAdapter):
                 with _active_window_check(check_active):
                     yield
             finally:
-                with suppress(FileNotFoundError):
-                    if lease_is_current() and _same_lock(lock, stat_lock()) and lease_is_current():
-                        os.rmdir(_SETTINGS_LOCK, dir_fd=parent_fd)
+                release_lock(lock)
 
     def require_active_write_window(self) -> None:
         check = _ACTIVE_WINDOW_CHECK.get()

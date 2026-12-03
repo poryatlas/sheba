@@ -1884,8 +1884,16 @@ visibility = "{visibility}"
 
 
 @pytest.mark.parametrize("command", ["check", "doctor"])
+@pytest.mark.parametrize(
+    "partial_saved_default", [False, True], ids=["complete-keyless-default", "partial-default"]
+)
 def test_pi_diagnostics_keep_two_byte_auth_store_closed(
-    audit_cli: AuditCLI, boundary_env: HermeticEnv, canaries: CanaryFiles, repo: Path, command: str
+    audit_cli: AuditCLI,
+    boundary_env: HermeticEnv,
+    canaries: CanaryFiles,
+    repo: Path,
+    command: str,
+    partial_saved_default: bool,
 ) -> None:
     henv = boundary_env
     canaries.pi_auth.write_bytes(b"{}")
@@ -1900,20 +1908,26 @@ visibility = "public"
 base_url = "https://alpha.example.invalid/v1"
 """
     )
+    # Beta wins the fallback when both native routes are usable.
+    provider_order = ("beta", "alpha") if partial_saved_default else ("alpha", "beta")
     providers = {
         provider: {
             "api": "openai-completions",
             "baseUrl": f"https://{provider}.example.invalid/v1",
             "models": [{"id": f"{provider}-model"}],
         }
-        for provider in ("alpha", "beta")
+        for provider in provider_order
     }
     providers["beta"]["apiKey"] = "$BETA_KEY"
+    settings = {"defaultProvider": "alpha"}
+    if partial_saved_default:
+        providers["alpha"]["apiKey"] = "$ALPHA_KEY"
+        henv.env["ALPHA_KEY"] = "synthetic-alpha-key"
+    else:
+        settings["defaultModel"] = "alpha-model"
     registry = henv.pi_agent_dir / "models.json"
     registry.write_text(json.dumps({"providers": providers}), encoding="utf-8")
-    (henv.pi_agent_dir / "settings.json").write_text(
-        '{"defaultProvider":"alpha","defaultModel":"alpha-model"}', encoding="utf-8"
-    )
+    (henv.pi_agent_dir / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
     henv.env["BETA_KEY"] = "synthetic-beta-key"
     _install_pinned_pi(henv)
 
@@ -1924,6 +1938,7 @@ base_url = "https://alpha.example.invalid/v1"
     report = json.loads(result.stdout)
     assert report["readiness"]["env_vars"] == [{"name": "BETA_KEY", "present": True}]
     assert report["blockers"] == []
+    _assert_no_echo(result, "synthetic-alpha-key", "synthetic-beta-key")
     assert str(registry) in {event.resolved_path for event in result.audit_events}
     if not result.strace_available:
         pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")

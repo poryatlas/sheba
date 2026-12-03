@@ -64,6 +64,7 @@ uv run --frozen --offline pytest -q \
 
 ```sh
 tmp=$(mktemp -d)
+unset SHEBA_HOST_CONFIG SHEBA_GLOBAL_CONFIG SHEBA_GLOBAL_DIR SHEBA_SHIM_DEPTH PI_CODING_AGENT_DIR CODEX_HOME
 export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/cfg" XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state"
 mkdir -p "$HOME" "$tmp/repo" && git -C "$tmp/repo" init -q
 

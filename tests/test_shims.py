@@ -759,6 +759,51 @@ def test_export_rolls_back_shims_when_manifest_publication_fails(
     assert set(_manifest(henv)["directories"][str(bin_dir)]) == expected_names
 
 
+def test_forced_export_restores_original_after_interrupted_replace(
+    isolated_cli: HermeticEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    henv = isolated_cli
+    bin_dir = henv.sheba_bin_dir
+    bin_dir.mkdir(parents=True, mode=0o700)
+    target = bin_dir / "sheba-pi"
+    original = b"#!/bin/sh\n# original user launcher\nexit 7\n"
+    target.write_bytes(original)
+    target.chmod(0o755)
+    original_info = target.stat()
+    replace_file = os.replace
+
+    def interrupt_after_replace(
+        source: str | Path, destination: str | Path, **dir_fds: int
+    ) -> None:
+        replace_file(source, destination, **dir_fds)
+        if destination == target.name and Path(source).name.startswith(".sheba-tmp-"):
+            assert os.path.samestat(os.fstat(dir_fds["dst_dir_fd"]), bin_dir.stat())
+            (backup,) = bin_dir.glob(".sheba-bak-*")
+            assert os.path.samestat(backup.stat(), original_info)
+            assert not os.path.samestat(target.stat(), original_info)
+            assert _MARKER.encode() in target.read_bytes()
+            raise KeyboardInterrupt("interrupted after replacing forced shim")
+
+    with (
+        monkeypatch.context() as fault,
+        pytest.raises(KeyboardInterrupt, match="interrupted after replacing forced shim"),
+    ):
+        fault.setattr(safeio.os, "replace", interrupt_after_replace)
+        shims.export_shims(henv.root, henv.env, force=True)
+
+    restored_info = target.stat()
+    assert os.path.samestat(restored_info, original_info)
+    assert stat.S_IMODE(restored_info.st_mode) == 0o755
+    assert target.read_bytes() == original
+    assert set(bin_dir.iterdir()) == {target}
+    assert not _manifest_path(henv).exists()
+
+    _assert_exit(_export(henv, "--force"), 0)
+    assert _MARKER.encode() in target.read_bytes()
+    assert set(bin_dir.iterdir()) == {bin_dir / name for name in _DEFAULT_SHIMS}
+    assert set(_manifest(henv)["directories"][str(bin_dir)]) == set(_DEFAULT_SHIMS)
+
+
 @pytest.mark.parametrize("edit", [False, True], ids=["restore-original", "preserve-user-edit"])
 def test_forced_export_preserves_unrecorded_shim_on_manifest_failure(
     isolated_cli: HermeticEnv, edit: bool
@@ -3357,6 +3402,41 @@ def test_codex_launch_rejects_empty_feature_names_before_handoff(
 
 
 @pytest.mark.parametrize(
+    "command",
+    [(), ("exec",), ("review",), ("app-server", "--stdio"), ("--remote", "ws://127.0.0.1:1234")],
+    ids=["root", "exec", "review", "app-server-stdio", "remote"],
+)
+@pytest.mark.parametrize(
+    "options",
+    [
+        pytest.param(("--enable", "no_such_p27_feature"), id="enable-unknown"),
+        pytest.param(("--disable", "no_such_p27_feature"), id="disable-unknown"),
+        pytest.param(("--enable", "foo"), id="enable-foo"),
+        pytest.param(("--disable", "bar"), id="disable-bar"),
+        pytest.param(("--enable", "hooks", "--enable", "no_such_p27_feature"), id="repeat-enable"),
+    ],
+)
+def test_codex_launch_rejects_unknown_feature_names_before_handoff(
+    isolated_cli: HermeticEnv,
+    clone_a: Path,
+    codex_host: FakeHost,
+    command: tuple[str, ...],
+    options: tuple[str, ...],
+) -> None:
+    henv = isolated_cli
+    args = (*command, *options)
+    result = _run(
+        henv.root / "tools" / "sheba", henv, "_launch", "--host", "codex", "--", *args, cwd=clone_a
+    )
+
+    _assert_no_handoff(henv, codex_host, result, 2)
+    error = _launch_error(henv, "codex", clone_a, args)
+    assert error.code == "invalid_arguments"
+    assert error.message.encode() in result.stderr
+    assert options[-1].encode() not in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
     ("args", "exit_code"),
     [
         pytest.param(("--remote-auth-token-env", "EXAMPLE"), 2, id="auth-without-remote"),
@@ -3379,7 +3459,15 @@ def test_codex_launch_rejects_empty_feature_names_before_handoff(
         ),
         pytest.param(("--enable", "hooks"), 0, id="enable-named-feature"),
         pytest.param(("--disable", "shell_snapshot"), 0, id="disable-named-feature"),
+        pytest.param(("--enable", "web_search_request"), 0, id="legacy-feature-alias"),
+        pytest.param(("--enable", "guardianv2.thread_context"), 0, id="dotted-feature"),
         pytest.param(("--enable=", "--help"), 0, id="help-with-empty-feature"),
+        pytest.param(
+            ("--enable", "no_such_p27_feature", "--help"), 0, id="help-with-unknown-feature"
+        ),
+        pytest.param(
+            ("--enable", "no_such_p27_feature", "--version"), 0, id="version-with-unknown-feature"
+        ),
         pytest.param(
             ("--remote-auth-token-env", "EXAMPLE", "--help"), 0, id="help-with-incomplete-remote"
         ),
@@ -7191,23 +7279,40 @@ _PI_FALLBACK_PREFERENCES = [
     pytest.param(_PI_ALPHA_SCOPE, id="enabled-models"),
     pytest.param({}, id="empty-settings"),
 ]
+_PI_REMOVED_DEFAULT = {
+    "defaultProvider": "alpha",
+    "defaultModel": "removed-model",
+    "enabledModels": ["alpha/removed-model"],
+}
 
 
 @pytest.mark.parametrize(
-    ("case", "exit_code"),
+    ("settings", "launch_mode", "exit_code"),
     [
-        ("removed-model", 0),
-        ("existing-model", 3),
-        ("active-extension", 3),
-        ("unverified-pin", 3),
-        ("explicit-scope", 3),
+        pytest.param(_PI_REMOVED_DEFAULT, "static", 0, id="removed-model"),
+        pytest.param(_PI_REMOVED_DEFAULT | _PI_ALPHA_DEFAULT, "static", 3, id="existing-model"),
+        pytest.param(_PI_REMOVED_DEFAULT, "active-extension", 3, id="active-extension"),
+        pytest.param(_PI_REMOVED_DEFAULT, "unverified-pin", 3, id="unverified-pin"),
+        pytest.param(_PI_REMOVED_DEFAULT, "explicit-scope", 3, id="explicit-scope"),
+        pytest.param({"defaultProvider": "alpha"}, "static", 0, id="provider-only"),
+        pytest.param({"defaultModel": "alpha-model"}, "static", 0, id="model-only"),
+        pytest.param(_PI_ALPHA_DEFAULT | {"defaultProvider": ""}, "static", 0, id="empty-provider"),
+        pytest.param(_PI_ALPHA_DEFAULT | {"defaultModel": ""}, "static", 0, id="empty-model"),
+        pytest.param(_PI_ALPHA_DEFAULT, "static", 3, id="complete-pair"),
+        pytest.param(
+            {"defaultProvider": "alpha"}, "unverified-pin", 3, id="provider-only-unverified-pin"
+        ),
+        pytest.param(
+            {"defaultModel": "alpha-model"}, "active-extension", 3, id="model-only-active-extension"
+        ),
     ],
 )
-def test_pi_launch_skips_removed_saved_model_with_verified_static_catalog(
+def test_pi_launch_skips_unselectable_saved_default_with_verified_static_catalog(
     isolated_cli: HermeticEnv,
     clone_a: Path,
     pinned_pi_host: FakeHost,
-    case: str,
+    settings: dict[str, object],
+    launch_mode: str,
     exit_code: int,
 ) -> None:
     henv = isolated_cli
@@ -7226,6 +7331,11 @@ protocol = "openai-compatible"
 auth_kind = "api-key"
 env_var = "BETA_NATIVE_KEY"
 visibility = "public"
+
+[models.alpha-model]
+provider = "alpha"
+remote_id = "alpha-model"
+visibility = "public"
 """
     )
     # Registry order makes beta the fallback even when alpha also has native auth.
@@ -7241,19 +7351,14 @@ visibility = "public"
     (henv.pi_agent_dir / "models.json").write_text(
         json.dumps({"providers": providers}), encoding="utf-8"
     )
-    settings = {
-        "defaultProvider": "alpha",
-        "defaultModel": "alpha-model" if case == "existing-model" else "removed-model",
-        "enabledModels": ["alpha/removed-model"],
-    }
     (henv.pi_agent_dir / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
     args = _PI_FALLBACK_ARGS
-    if case == "active-extension":
+    if launch_mode == "active-extension":
         extension = create_pi_fixture_extension(henv.root / "caller-extension")
         args += ("-e", str(extension))
-    elif case == "unverified-pin":
+    elif launch_mode == "unverified-pin":
         pinned_pi_host.binary.with_name("package.json").unlink()
-    elif case == "explicit-scope":
+    elif launch_mode == "explicit-scope":
         args += ("--models", "alpha/removed-model")
 
     result = _run(
