@@ -810,16 +810,51 @@ def _unlink_regular_at(
     expected: tuple[int, int] | None,
     *,
     before_unlink: Callable[[], None] | None = None,
+    backup_name: str | None = None,
+    on_backup_created: Callable[[tuple[int, int]], None] | None = None,
 ) -> bool:
     info = _stat_file_at(dir_fd, name)
     if info is None or (expected is not None and _identity(info) != expected):
         return False
     if before_unlink is not None:
         before_unlink()
+    backed_up_identity: tuple[int, int] | None = None
     try:
-        os.unlink(name, dir_fd=dir_fd)
-    except FileNotFoundError:
-        return False
+        if backup_name is not None:
+            _check_filename(backup_name)
+            backed_up_identity = _identity(info)
+            if on_backup_created is not None:
+                on_backup_created(backed_up_identity)
+            os.link(
+                name,
+                backup_name,
+                src_dir_fd=dir_fd,
+                dst_dir_fd=dir_fd,
+                follow_symlinks=False,
+            )
+        try:
+            os.unlink(name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            if backed_up_identity is not None and backup_name is not None:
+                with suppress(OSError, PathError):
+                    unlink_matching_file(
+                        dir_fd,
+                        backup_name,
+                        expected_dev=backed_up_identity[0],
+                        expected_ino=backed_up_identity[1],
+                    )
+            return False
+    except BaseException:
+        if backed_up_identity is not None and backup_name is not None:
+            for attempt in range(2):
+                try:
+                    if _matches_staged_links_at(dir_fd, name, backup_name, backed_up_identity):
+                        os.unlink(backup_name, dir_fd=dir_fd)
+                    break
+                except (OSError, PathError):
+                    if attempt == 0:
+                        continue
+        raise
     return True
 
 
@@ -929,6 +964,8 @@ def exclusive_create_bytes(
         try:
             existing = _stat_file_at(dir_fd, name)
         except PathError as exc:
+            if exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
+                raise
             raise PathError(exc.message, exit_code=ExitCode.CONFLICT_OR_DENIED) from None
         if existing is not None:
             return None
@@ -949,6 +986,8 @@ def exclusive_create_bytes(
             try:
                 existing = _stat_file_at(dir_fd, name)
             except PathError as stat_exc:
+                if stat_exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
+                    raise
                 raise PathError(stat_exc.message, exit_code=ExitCode.CONFLICT_OR_DENIED) from None
             if existing is not None:
                 return None
@@ -1041,8 +1080,8 @@ def _publish_staged_at(
     if allow_existing:
         try:
             _check_target_at(dir_fd, target_name, expected_identity=expected_identity)
-        except PathError:
-            if target_conflict_message is None:
+        except PathError as exc:
+            if exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE or target_conflict_message is None:
                 raise
             raise PathError(
                 target_conflict_message, exit_code=ExitCode.CONFLICT_OR_DENIED
@@ -1176,6 +1215,35 @@ def restore_backup_at(
         _fsync_directory(dir_fd)
 
 
+def restore_unlinked_backup_at(
+    dir_fd: int,
+    backup_name: str,
+    target_name: str,
+    *,
+    expected_backup_identity: tuple[int, int],
+) -> None:
+    """Restore a retained backup link to an absent target without overwriting concurrent files."""
+    _check_filename(backup_name)
+    _check_filename(target_name)
+    with _redact_os_errors():
+        _check_target_at(dir_fd, backup_name, expected_identity=expected_backup_identity)
+        try:
+            if not _rename_noreplace_at(dir_fd, backup_name, target_name):
+                os.link(
+                    backup_name,
+                    target_name,
+                    src_dir_fd=dir_fd,
+                    dst_dir_fd=dir_fd,
+                    follow_symlinks=False,
+                )
+                os.unlink(backup_name, dir_fd=dir_fd)
+        except FileExistsError:
+            raise PathError(
+                "unexpected file exists at target", exit_code=ExitCode.CONFLICT_OR_DENIED
+            ) from None
+        _fsync_directory(dir_fd)
+
+
 def atomic_write_bytes(
     root: str | Path,
     relpath: str,
@@ -1252,7 +1320,9 @@ def _verify_target_pre_state_at(
     conflict = PathError(conflict_message, exit_code=ExitCode.CONFLICT_OR_DENIED)
     try:
         target = _stat_file_at(dir_fd, name)
-    except PathError:
+    except PathError as exc:
+        if exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
+            raise
         raise conflict from None
     if not pre_exists and target is None:
         return None
@@ -1344,12 +1414,21 @@ def unlink_at(
     *,
     expected_identity: tuple[int, int] | None = None,
     before_unlink: Callable[[], None] | None = None,
+    backup_name: str | None = None,
+    on_backup_created: Callable[[tuple[int, int]], None] | None = None,
     on_committed: Callable[[], None] | None = None,
 ) -> bool:
     """Unlink and synchronize a verified file within an already authorized directory."""
     _check_filename(name)
     with _redact_os_errors():
-        if not _unlink_regular_at(dir_fd, name, expected_identity, before_unlink=before_unlink):
+        if not _unlink_regular_at(
+            dir_fd,
+            name,
+            expected_identity,
+            before_unlink=before_unlink,
+            backup_name=backup_name,
+            on_backup_created=on_backup_created,
+        ):
             return False
         if on_committed is not None:
             on_committed()

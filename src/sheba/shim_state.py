@@ -31,6 +31,7 @@ from sheba.types import (
     ID_RE,
     SHIM_MARKER,
     ConflictOrDeniedError,
+    ExitCode,
     HostId,
     HostInstance,
     HostUnavailableError,
@@ -575,7 +576,10 @@ def inspect_shim_status_readonly(
             contents, info = _read_existing_shim(dir_fd, name, record)
     except FileNotFoundError:
         status = "missing"
-    except (PathError, InvalidInputError):
+    except PathError as exc:
+        if exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
+            raise
+    except InvalidInputError:
         pass
     else:
         if info is None:

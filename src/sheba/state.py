@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
 import sys
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import asdict, dataclass, replace
 from inspect import Parameter, signature
 from pathlib import Path, PureWindowsPath
@@ -1469,7 +1470,11 @@ def _locked_snapshot(
                 ledger_digest,
                 allow_interrupted_staged_link=preflight.pending_txid is not None,
             )
-        except (ShebaError, OSError, ValueError):
+        except ShebaError as exc:
+            if exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
+                raise
+            raise _snapshot_changed() from None
+        except (OSError, ValueError):
             raise _snapshot_changed() from None
         if verified != preflight:
             raise _snapshot_changed()
@@ -1795,13 +1800,31 @@ def _recovery_conflict() -> ConflictOrDeniedError:
 
 @contextmanager
 def _verified_recovery_parent(parent: Path, pending: PendingIntent) -> Iterator[int]:
-    try:
-        with _directory_fd(parent) as fd:
+    with ExitStack() as stack:
+        try:
+            fd = stack.enter_context(_directory_fd(parent))
             if _identity(os.fstat(fd)) != (pending.parent_dev, pending.parent_ino):
                 raise _recovery_conflict()
-            yield fd
-    except (OSError, PathError):
-        raise _recovery_conflict() from None
+        except PathError as exc:
+            if exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
+                raise
+            raise _recovery_conflict() from None
+        except OSError as exc:
+            if exc.errno not in {
+                errno.ENOENT,
+                errno.EACCES,
+                errno.EISDIR,
+                errno.ELOOP,
+                errno.EMLINK,
+                errno.ENAMETOOLONG,
+                errno.ENOTDIR,
+                errno.EPERM,
+            }:
+                raise PathError(
+                    "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+                ) from None
+            raise _recovery_conflict() from None
+        yield fd
 
 
 def _recover_pending(
@@ -1820,17 +1843,34 @@ def _recover_pending(
     with _verified_recovery_parent(path.parent, pending) as fd:
         if native == pre_state:
             # A different entry at the recorded name is outside this transaction.
-            with suppress(FileNotFoundError):
+            staged: os.stat_result | None = None
+            try:
                 staged = os.stat(pending.temp_name, dir_fd=fd, follow_symlinks=False)
-                if _identity(staged) == (pending.staged_dev, pending.staged_ino):
-                    if check_window is not None:
-                        check_window()
-                    unlink_matching_file(
-                        fd,
-                        pending.temp_name,
-                        expected_dev=pending.staged_dev,
-                        expected_ino=pending.staged_ino,
-                    )
+            except FileNotFoundError:
+                staged = None
+            except OSError as exc:
+                if exc.errno not in {
+                    errno.EACCES,
+                    errno.EISDIR,
+                    errno.ELOOP,
+                    errno.EMLINK,
+                    errno.ENAMETOOLONG,
+                    errno.ENOTDIR,
+                    errno.EPERM,
+                }:
+                    raise PathError(
+                        "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+                    ) from None
+                raise _recovery_conflict() from None
+            if staged is not None and _identity(staged) == (pending.staged_dev, pending.staged_ino):
+                if check_window is not None:
+                    check_window()
+                unlink_matching_file(
+                    fd,
+                    pending.temp_name,
+                    expected_dev=pending.staged_dev,
+                    expected_ino=pending.staged_ino,
+                )
             return replace(target, pending=None), TargetOperationResult("rolled_back")
         if native == ("interrupted_staged_link", pending.staged_dev, pending.staged_ino):
             if check_window is not None:
@@ -1854,11 +1894,18 @@ def _recover_pending(
                 raise _recovery_conflict() from None
             native = (info.st_dev, info.st_ino, sha256_bytes(raw))
         if native == post_state:
-            if not pending.pre_exists and _identity(safe_stat_at(fd, path.name)) != (
-                pending.staged_dev,
-                pending.staged_ino,
-            ):
-                raise _recovery_conflict()
+            if not pending.pre_exists:
+                try:
+                    post_info = safe_stat_at(fd, path.name)
+                except PathError as exc:
+                    if exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
+                        raise
+                    raise _recovery_conflict() from None
+                if post_info is None or _identity(post_info) != (
+                    pending.staged_dev,
+                    pending.staged_ino,
+                ):
+                    raise _recovery_conflict()
             return _committed_target(target, pending), TargetOperationResult("committed")
     raise _recovery_conflict()
 

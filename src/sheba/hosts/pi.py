@@ -265,18 +265,17 @@ _LAUNCH_VALUE_OPTIONS = {
     "-e": "--extension",
     "--thinking": "--thinking",
 }
+_SESSION_VALUE_OPTIONS = ("--session", "--session-id", "--session-dir", "--fork")
+_SESSION_ID = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?")
 # Pi consumes the next token for these options even when it looks like a flag.
 _NATIVE_VALUE_OPTIONS = frozenset(
     {
+        *_SESSION_VALUE_OPTIONS,
         "--api-key",
         "--system-prompt",
         "--append-system-prompt",
         "--name",
         "-n",
-        "--session",
-        "--session-id",
-        "--session-dir",
-        "--fork",
         "--models",
         "--tools",
         "-t",
@@ -293,7 +292,8 @@ _CONDITIONAL_VALUE_OPTIONS = ("--list-models", "--tui-mode", "--use-theme")
 _NATIVE_SHORT_SWITCHES = frozenset(
     {"-h", "-v", "-c", "-r", "-nt", "-nbt", "-p", "-ne", "-ns", "-np", "-nc", "-a", "-na"}
 )
-_LOCAL_PACKAGE_COMMANDS = frozenset({"install", "remove", "uninstall", "config"})
+# Pi 0.85.1 dispatches these before parsing assistant options.
+_PACKAGE_COMMANDS = frozenset({"install", "remove", "uninstall", "update", "list", "config"})
 _NONINTERACTIVE_MODES = ("rpc", "json")
 _VALID_MODES = ("text", *_NONINTERACTIVE_MODES)
 _NO_EXTENSIONS = ("--no-extensions", "-ne")
@@ -1582,6 +1582,150 @@ def _arg_groups(args: Sequence[str]) -> Iterator[_ArgGroup]:
                 "--tui-mode requires regular or fullscreen", code="invalid_arguments"
             )
         yield option, value, tuple(args[start:index])
+
+
+def _validate_package_command_args(subcommand: str, rest: Sequence[str]) -> None:
+    """Validate pinned Pi 0.85.1 package and config subcommand arguments."""
+    if subcommand == "config":
+        if "-h" in rest or "--help" in rest:
+            return
+        for arg in rest:
+            if arg in ("-l", "--local", "-a", "--approve", "-na", "--no-approve"):
+                continue
+            raise InvalidInputError("invalid Pi config command arguments", code="invalid_arguments")
+        return
+
+    command = "remove" if subcommand == "uninstall" else subcommand
+    help_requested = False
+    invalid = False
+    self_flag = False
+    extensions_flag = False
+    models_flag = False
+    all_flag = False
+    extension_source: str | None = None
+    source: str | None = None
+    index = 0
+    while index < len(rest):
+        arg = rest[index]
+        index += 1
+        if arg in ("-h", "--help"):
+            help_requested = True
+            continue
+        if arg in ("-l", "--local"):
+            if command not in ("install", "remove"):
+                invalid = True
+            continue
+        if arg == "--self":
+            if command == "update":
+                self_flag = True
+            else:
+                invalid = True
+            continue
+        if arg == "--extensions":
+            if command == "update":
+                extensions_flag = True
+            else:
+                invalid = True
+            continue
+        if arg == "--models":
+            if command == "update":
+                models_flag = True
+            else:
+                invalid = True
+            continue
+        if arg == "--all":
+            if command == "update":
+                all_flag = True
+            else:
+                invalid = True
+            continue
+        if arg in ("-a", "--approve", "-na", "--no-approve"):
+            continue
+        if arg == "--force":
+            if command != "update":
+                invalid = True
+            continue
+        if arg == "--extension":
+            if command != "update":
+                invalid = True
+                continue
+            value = rest[index] if index < len(rest) else ""
+            if not value or value.startswith("-"):
+                invalid = True
+            elif extension_source is not None:
+                invalid = True
+                index += 1
+            else:
+                extension_source = value
+                index += 1
+            continue
+        if arg.startswith("-"):
+            invalid = True
+            continue
+        if source is None:
+            source = arg
+        else:
+            invalid = True
+
+    if help_requested:
+        return
+    if invalid:
+        raise InvalidInputError("invalid Pi package command arguments", code="invalid_arguments")
+    if command == "update" and (
+        (all_flag and (self_flag or extensions_flag or models_flag or extension_source or source))
+        or (
+            models_flag and (self_flag or extensions_flag or all_flag or extension_source or source)
+        )
+        or (extension_source and (self_flag or extensions_flag or all_flag or source))
+        or (source and source not in ("self", "pi") and (extensions_flag or self_flag or all_flag))
+    ):
+        raise InvalidInputError("conflicting Pi update command options", code="invalid_arguments")
+    if command in ("install", "remove") and not source:
+        raise InvalidInputError(
+            "Pi package command requires a package source", code="invalid_arguments"
+        )
+
+
+def _validate_session_args(groups: Sequence[_ArgGroup]) -> None:
+    options = {"--name" if flag == "-n" else flag: value for flag, value, _ in groups}
+    # Pi exits for version and export before running its session validators.
+    if "--version" in options or "-v" in options or options.get("--export"):
+        return
+
+    for flag in _SESSION_VALUE_OPTIONS:
+        if flag in options and options[flag] is None:
+            raise InvalidInputError(f"{flag} requires a value", code="invalid_arguments")
+
+    restore_flags = tuple(
+        flag
+        for flag, present in (
+            ("--session", bool(options.get("--session"))),
+            ("--continue", "--continue" in options or "-c" in options),
+            ("--resume", "--resume" in options or "-r" in options),
+        )
+        if present
+    )
+    fork_conflicts = (
+        (*restore_flags, "--no-session") if "--no-session" in options else restore_flags
+    )
+    if options.get("--fork") and fork_conflicts:
+        raise InvalidInputError(
+            f"--fork cannot be combined with {', '.join(fork_conflicts)}", code="invalid_arguments"
+        )
+    if (session_id := options.get("--session-id")) is not None:
+        if restore_flags:
+            raise InvalidInputError(
+                f"--session-id cannot be combined with {', '.join(restore_flags)}",
+                code="invalid_arguments",
+            )
+        if _SESSION_ID.fullmatch(session_id) is None:
+            raise InvalidInputError(
+                "--session-id requires an alphanumeric start and end and only ASCII letters, "
+                "digits, dots, underscores, or hyphens",
+                code="invalid_arguments",
+            )
+    if (name := options.get("--name")) is not None and not _js_trim(name):
+        raise InvalidInputError("--name requires a non-empty value", code="invalid_arguments")
 
 
 def _project_trust_override(
@@ -4569,6 +4713,8 @@ class PiAdapter(HostAdapter):
 
     def parse_args(self, host_args: list[str], default_cwd: str) -> ParsedHostArgs:
         selections: dict[str, str] = {}
+        selection_tokens = 0
+        subcommand = None
         passthrough = []
         extensions = []
         groups: list[_ArgGroup] = []
@@ -4576,15 +4722,27 @@ class PiAdapter(HostAdapter):
         session_workspace_unverified = False
         has_no_session = False
         for option, value, raw in _arg_groups(host_args):
+            if (
+                option in _PACKAGE_COMMANDS
+                and not groups
+                and selections.keys().isdisjoint(("--model", "--provider"))
+            ):
+                # Leading Sheba-only cwd/profile options are consumed before native dispatch.
+                # The package parser owns every token from the command onward.
+                subcommand = option
+                package_args = host_args[selection_tokens:]
+                _validate_package_command_args(subcommand, package_args[1:])
+                passthrough.extend(package_args)
+                break
             if value is not None and option in {"--cwd", "--model", "--provider", "--profile"}:
                 selections[option] = value
+                selection_tokens += len(raw)
                 continue
             if (
                 value is None
                 and option.startswith("-")
                 and not option.startswith("--")
                 and option not in _NATIVE_SHORT_SWITCHES
-                and (option != "-l" or not groups or groups[0][0] not in _LOCAL_PACKAGE_COMMANDS)
             ):
                 raise InvalidInputError("unknown Pi short option", code="invalid_arguments")
             if option == "--mode" and value in _VALID_MODES:
@@ -4604,6 +4762,8 @@ class PiAdapter(HostAdapter):
             passthrough.extend(raw)
             groups.append((option, value, raw))
 
+        _validate_session_args(groups)
+
         cwd = default_cwd
         if "--cwd" in selections:
             try:
@@ -4616,7 +4776,7 @@ class PiAdapter(HostAdapter):
                 raise InvalidInputError("cwd must be an existing directory", code="invalid_cwd")
 
         return ParsedHostArgs(
-            subcommand=None,
+            subcommand=subcommand,
             subcommand_kind=_STANDALONE_KIND,
             is_standalone_probe=len(host_args) == 1
             and host_args[0] in ("--version", "-V", "--help", "-h"),
@@ -4679,6 +4839,49 @@ class PiAdapter(HostAdapter):
             raise ConflictOrDeniedError(
                 "native root overlaps an unauthorized private instance",
                 code="private_instance_denied",
+            )
+        if parsed_args.subcommand in _PACKAGE_COMMANDS:
+            args = parsed_args.passthrough_args
+            options = args[1:]
+            help_requested = not {"--help", "-h"}.isdisjoint(options)
+            trust_override = next(
+                (
+                    _PROJECT_TRUST_FLAGS[option]
+                    for option in reversed(options)
+                    if option in _PROJECT_TRUST_FLAGS
+                ),
+                None,
+            )
+            refresh_models = parsed_args.subcommand == "update" and "--models" in options
+            # Pi reads global settings before dispatch, even when serving help.
+            global_settings_only = help_requested or refresh_models or trust_override is False
+            trust = "untrusted" if global_settings_only else "unresolved"
+            agent_settings, _ = _native_settings_candidates(cwd, effective_agent_dir, trust)
+            if refresh_models and not help_requested:
+                _native_model_catalogs(cwd, effective_agent_dir)
+            # These commands can load global extensions to resolve project trust. They
+            # do not accept --no-extensions, but explicit trust and help skip that loading.
+            if (
+                loaded_config is not None
+                and parsed_args.subcommand != "update"
+                and not help_requested
+                and trust_override is None
+                and any(
+                    plugin.host is self.host_id and plugin not in resolution.plugins_enabled
+                    for plugin in loaded_config.plugins.values()
+                )
+                and _has_trust_requiring_project_resources(cwd, home)
+                and _has_active_extensions(
+                    cwd, effective_agent_dir, (), "untrusted", (agent_settings,)
+                )
+            ):
+                raise ConflictOrDeniedError(
+                    "Pi package command may load a disabled or unauthorized extension. "
+                    "Pass --approve or --no-approve to skip extension-based trust",
+                    code="unauthorized_plugin_override",
+                )
+            return LaunchProjection(
+                argv=(real_binary, *args), env_updates=env_updates, effective_cwd=cwd
             )
         route = resolution.provider
         model = resolution.model
@@ -5124,7 +5327,24 @@ class PiAdapter(HostAdapter):
 
             cleanup_lock: tuple[os.stat_result, int] | None = None
             acquired = False
-            # Arm cleanup before creation or renewal and keep it through the active window.
+            released = False
+
+            def finalize_lock() -> None:
+                nonlocal released
+                if released or cleanup_lock is None:
+                    return
+                with defer_termination_signals():
+                    try:
+                        release_lock(*cleanup_lock)
+                    except OSError:
+                        if acquired:
+                            raise
+                    finally:
+                        released = True
+
+            # Keep both descriptors open if a signal interrupts the first cleanup call.
+            lock_stack = stack.enter_context(ExitStack())
+            stack.callback(finalize_lock)
             try:
                 with defer_termination_signals():
                     parent = os.fstat(parent_fd)
@@ -5155,7 +5375,7 @@ class PiAdapter(HostAdapter):
                         os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
                         dir_fd=parent_fd,
                     )
-                    stack.callback(os.close, lock_fd)
+                    lock_stack.callback(os.close, lock_fd)
                     fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     lock = os.fstat(lock_fd)
                     if not stat.S_ISDIR(lock.st_mode) or lock.st_uid != os.geteuid():
@@ -5201,13 +5421,7 @@ class PiAdapter(HostAdapter):
                     raise
                 raise _write_window_unavailable() from None
             finally:
-                if cleanup_lock is not None:
-                    with defer_termination_signals():
-                        try:
-                            release_lock(*cleanup_lock)
-                        except OSError:
-                            if acquired:
-                                raise
+                finalize_lock()
 
     def require_active_write_window(self) -> None:
         check = _ACTIVE_WINDOW_CHECK.get()

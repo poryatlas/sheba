@@ -18,6 +18,7 @@ import sys
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass, replace
+from dis import get_instructions
 from pathlib import Path
 from types import FrameType, SimpleNamespace
 from unittest.mock import patch
@@ -49,6 +50,7 @@ from sheba.state import json_value_type, load_ledger_readonly
 from sheba.types import (
     CapabilityState,
     ConflictOrDeniedError,
+    ExitCode,
     FieldBaseline,
     HostAdapterCapability,
     LedgerTarget,
@@ -3634,6 +3636,72 @@ def test_recover_boundary_2_cleans_only_matching_staged_file(
     assert remaining == {entry.target_key: replace(entry, pending=None)}
 
 
+@pytest.mark.parametrize("operation", ["unlink", "stat"])
+def test_recover_rule_1_propagates_staged_file_io_error(
+    work: _Workspace, production_pi_cli: CLI, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    original = work.seed_owned()
+    native_before = _fingerprint(work.target)
+
+    def interrupt_before_native_replace(*_args: object, **_options: object) -> None:
+        raise KeyboardInterrupt("interrupted after pending intent publication")
+
+    with (
+        monkeypatch.context() as scoped,
+        pytest.raises(KeyboardInterrupt, match="after pending intent publication"),
+    ):
+        scoped.setattr(state, "replace_staged_file", interrupt_before_native_replace)
+        production_pi_cli("sync", "--yes", "--json")
+
+    entry = work.read()[original.target_key]
+    assert replace(entry, pending=None) == original
+    assert _fingerprint(work.target) == native_before
+    pending = _intent(entry)
+    staged = work.target.with_name(pending.temp_name)
+    assert _identity(staged.stat()) == (pending.staged_dev, pending.staged_ino)
+    assert _sha256(staged.read_bytes()) == pending.expected_digest
+    ledger_before = _fingerprint(work.ledger)
+    staged_before = _fingerprint(staged)
+    native_parent = work.target.parent.stat()
+    native_lock = work.target.with_name("settings.json.lock")
+    original_operation = getattr(os, operation)
+    failures = 0
+
+    def fail_staged_operation(path: str | Path | int, **options: object) -> object:
+        nonlocal failures
+        dir_fd = options.get("dir_fd")
+        if path == pending.temp_name and isinstance(dir_fd, int):
+            assert os.path.samestat(os.fstat(dir_fd), native_parent)
+            if operation == "stat":
+                assert options["follow_symlinks"] is False
+            failures += 1
+            raise OSError(errno.EIO, "injected recovery staging operation failure")
+        return original_operation(path, **options)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(os, operation, fail_staged_operation)
+        failed = production_pi_cli("recover", "--json")
+
+    _assert_exit(failed, ExitCode.IO_OR_CORRUPT_STATE)
+    assert not failed.stdout
+    assert json.loads(failed.stderr)["error"]["code"] == "unsafe_path"
+    assert failures == 1
+    assert _fingerprint(work.target) == native_before
+    assert _fingerprint(work.ledger) == ledger_before
+    assert _fingerprint(staged) == staged_before
+    assert work.read() == {original.target_key: entry}
+    assert not native_lock.exists()
+
+    retried = production_pi_cli("recover", "--json")
+
+    _assert_exit(retried, 0)
+    assert json.loads(retried.stdout)["status"] == "rolled_back"
+    assert work.read() == {original.target_key: original}
+    assert _fingerprint(work.target) == native_before
+    assert not staged.exists()
+    assert not native_lock.exists()
+
+
 def test_recover_boundary_3_commits_baseline_and_staged_identity(
     work: _Workspace, cli: CLI
 ) -> None:
@@ -4243,6 +4311,94 @@ def test_sync_cleans_pi_lock_on_sigint_at_acquisition_handoff(
     assert json.loads(retried.stdout)["status"] == "committed"
     assert json.loads(work.target.read_bytes()) == _settings(_NEW)
     _assert_committed(work, _settings(_NEW))
+    assert not native_lock.exists()
+
+
+@pytest.mark.parametrize("lock_state", ["fresh", "stale", "replaced"])
+@pytest.mark.parametrize("boundary", ["finally", "finalize_lock"])
+def test_sync_releases_pi_lock_on_sigint_at_cleanup_entry(
+    work: _Workspace, production_pi_cli: CLI, lock_state: str, boundary: str
+) -> None:
+    work.seed_owned()
+    native_lock = work.target.with_name("settings.json.lock")
+    stale_info = None
+    if lock_state == "stale":
+        native_lock.mkdir(mode=0o700)
+        stale_ns = time.time_ns() - 30_000_000_000
+        os.utime(native_lock, ns=(stale_ns, stale_ns))
+        stale_info = native_lock.stat()
+
+    window_code = PiAdapter.acquire_write_window.__wrapped__.__code__
+    # The last load of finalize_lock is the call at the start of the inner finally.
+    cleanup_line = max(
+        instruction.positions.lineno
+        for instruction in get_instructions(window_code)
+        if instruction.opname.startswith("LOAD_")
+        and instruction.argval == "finalize_lock"
+        and instruction.positions.lineno is not None
+    )
+    interrupted = False
+    replacement_before = None
+
+    def interrupt_cleanup(frame: FrameType, event: str, _arg: object) -> object:
+        nonlocal interrupted, replacement_before
+        in_finalize = (
+            frame.f_code.co_name == "finalize_lock"
+            and frame.f_back is not None
+            and frame.f_back.f_code is window_code
+        )
+        if frame.f_code is not window_code and not in_finalize:
+            return None
+        at_boundary = (
+            in_finalize
+            if boundary == "finalize_lock"
+            else frame.f_code is window_code and frame.f_lineno == cleanup_line
+        )
+        if event == "line" and at_boundary and not interrupted:
+            info = native_lock.stat()
+            assert stat.S_ISDIR(info.st_mode)
+            if stale_info is not None:
+                assert os.path.samestat(info, stale_info)
+                assert info.st_mtime_ns > stale_info.st_mtime_ns
+            if lock_state == "replaced":
+                native_lock.rename(native_lock.with_name("displaced-lock"))
+                native_lock.mkdir(mode=0o700)
+                os.utime(native_lock, ns=(info.st_atime_ns, info.st_mtime_ns))
+                replacement = native_lock.stat()
+                assert replacement.st_mtime_ns == info.st_mtime_ns
+                assert not os.path.samestat(replacement, info)
+                replacement_before = _fingerprint(native_lock)
+            interrupted = True
+            os.kill(os.getpid(), signal.SIGINT)
+        return interrupt_cleanup
+
+    previous_trace = sys.gettrace()
+    try:
+        sys.settrace(interrupt_cleanup)
+        with pytest.raises(KeyboardInterrupt):
+            production_pi_cli("sync", "--yes", "--json")
+    finally:
+        sys.settrace(previous_trace)
+
+    assert interrupted
+    assert json.loads(work.target.read_bytes()) == _settings(_NEW)
+    _assert_committed(work, _settings(_NEW))
+    assert (replacement_before is not None) is (lock_state == "replaced")
+    assert _fingerprint(native_lock) == replacement_before
+
+    recovered = production_pi_cli("recover", "--json")
+    _assert_exit(recovered, 0)
+    assert json.loads(recovered.stdout)["status"] == "noop"
+    assert _fingerprint(native_lock) == replacement_before
+    if lock_state == "replaced":
+        return
+
+    work.select(_OLD)
+    retried = production_pi_cli("sync", "--yes", "--json")
+    _assert_exit(retried, 0)
+    assert json.loads(retried.stdout)["status"] == "committed"
+    assert json.loads(work.target.read_bytes()) == _settings(_OLD)
+    _assert_committed(work, _settings(_OLD))
     assert not native_lock.exists()
 
 

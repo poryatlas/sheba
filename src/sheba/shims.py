@@ -30,6 +30,7 @@ from sheba.safeio import (
     reject_secret_persisted_paths,
     resolve_state_dir,
     restore_backup_at,
+    restore_unlinked_backup_at,
     safe_read_bytes,
     safe_stat_at,
     sha256_bytes,
@@ -148,7 +149,14 @@ def _check_existing_shim(
 ) -> tuple[bytes | None, os.stat_result | None]:
     try:
         contents, info = _read_existing_shim(dir_fd, name, record)
-    except (PathError, InvalidInputError):
+    except PathError as exc:
+        if exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
+            raise
+        raise ConflictOrDeniedError(
+            "existing shim file is unmanaged, wrong owner, or unsafe; pass --force to overwrite",
+            code="shim_conflict",
+        ) from None
+    except InvalidInputError:
         raise ConflictOrDeniedError(
             "existing shim file is unmanaged, wrong owner, or unsafe; pass --force to overwrite",
             code="shim_conflict",
@@ -314,13 +322,15 @@ def export_shims(
             published: list[
                 tuple[str, tuple[int, int], bytes, tuple[bytes, int] | None, str | None, str]
             ] = []
-            unlinked: list[tuple[str, bytes, int]] = []
+            unlinked: list[tuple[str, bytes | None, int | None, str | None]] = []
             created_backups: list[tuple[str, tuple[int, int]]] = []
             backup_identities: dict[str, tuple[int, int]] = {}
             retained_backups: set[str] = set()
             in_flight: tuple[str, bytes, tuple[bytes, int] | None, str | None, str] | None = None
             in_flight_staged_identity: tuple[int, int] | None = None
-            in_flight_prune: tuple[str, tuple[int, int], tuple[bytes, int] | None] | None = None
+            in_flight_prune: (
+                tuple[str, tuple[int, int], tuple[bytes, int] | None, str | None] | None
+            ) = None
             manifest_staged_identity: tuple[int, int] | None = None
             manifest_replace_attempted = False
             manifest_committed = False
@@ -368,18 +378,23 @@ def export_shims(
                 in_flight = None
                 in_flight_staged_identity = None
 
-            def _record_unlinked(target_name: str, snapshot: tuple[bytes, int]) -> None:
+            def _record_unlinked(
+                target_name: str, snapshot: tuple[bytes, int] | None, backup_name: str | None
+            ) -> None:
                 nonlocal in_flight_prune
-                unlinked.append((target_name, snapshot[0], snapshot[1]))
+                unlinked.append(
+                    (
+                        target_name,
+                        None if snapshot is None else snapshot[0],
+                        None if snapshot is None else snapshot[1],
+                        backup_name,
+                    )
+                )
                 in_flight_prune = None
 
             def _record_manifest_staged(staged_info: os.stat_result) -> None:
                 nonlocal manifest_staged_identity
                 manifest_staged_identity = _file_identity(staged_info)
-
-            def _mark_manifest_replace_attempted() -> None:
-                nonlocal manifest_replace_attempted
-                manifest_replace_attempted = True
 
             def _mark_manifest_committed(_info: os.stat_result) -> None:
                 nonlocal manifest_committed
@@ -406,124 +421,151 @@ def export_shims(
                     return "committed"
                 return "uncommitted"
 
-            try:
-                for entry in entries:
-                    if entry["action"] != "unchanged":
-                        name = entry["name"]
-                        identity = preflight_identities[name]
-                        previous = preflight_snapshots.get(name)
-                        temp_name = f".sheba-tmp-{token_hex(8)}"
-                        backup_name = (
-                            f".sheba-bak-{token_hex(8)}"
-                            if identity is not None and previous is None
-                            else None
-                        )
-                        before_replace = (
-                            None
-                            if force or identity is None
-                            else partial(_revalidate_existing, name, existing.get(name), identity)
-                        )
-                        in_flight = (name, scripts[name], previous, backup_name, temp_name)
-                        in_flight_staged_identity = None
-                        atomic_write_at(
-                            dir_fd,
-                            name,
-                            scripts[name],
-                            mode=0o700,
-                            allow_existing=force or identity is not None,
-                            expected_identity=None if force else identity,
-                            before_replace=before_replace,
-                            backup_name=backup_name,
-                            on_staged=_record_staged,
-                            on_backup_created=(
+            with ExitStack() as commit_stack:
+
+                def _mark_manifest_replace_attempted() -> None:
+                    nonlocal manifest_replace_attempted
+                    manifest_replace_attempted = True
+                    # Hold termination signals across manifest rename and backup cleanup.
+                    commit_stack.enter_context(defer_termination_signals())
+
+                try:
+                    for entry in entries:
+                        if entry["action"] != "unchanged":
+                            name = entry["name"]
+                            identity = preflight_identities[name]
+                            previous = preflight_snapshots.get(name)
+                            temp_name = f".sheba-tmp-{token_hex(8)}"
+                            backup_name = (
+                                f".sheba-bak-{token_hex(8)}"
+                                if identity is not None and (previous is None or force)
+                                else None
+                            )
+                            before_replace = (
                                 None
-                                if backup_name is None
-                                else partial(_record_backup, backup_name)
-                            ),
-                            on_committed=partial(
-                                _record_published,
+                                if force or identity is None
+                                else partial(
+                                    _revalidate_existing, name, existing.get(name), identity
+                                )
+                            )
+                            in_flight = (name, scripts[name], previous, backup_name, temp_name)
+                            in_flight_staged_identity = None
+                            atomic_write_at(
+                                dir_fd,
                                 name,
                                 scripts[name],
-                                previous,
-                                backup_name,
-                                temp_name,
+                                mode=0o700,
+                                allow_existing=force or identity is not None,
+                                expected_identity=None if force else identity,
+                                before_replace=before_replace,
+                                backup_name=backup_name,
+                                on_staged=_record_staged,
+                                on_backup_created=(
+                                    None
+                                    if backup_name is None
+                                    else partial(_record_backup, backup_name)
+                                ),
+                                on_committed=partial(
+                                    _record_published,
+                                    name,
+                                    scripts[name],
+                                    previous,
+                                    backup_name,
+                                    temp_name,
+                                ),
+                                temp_name=temp_name,
+                            )
+                            in_flight = None
+                            in_flight_staged_identity = None
+                    for name, identity in pruned.items():
+                        before_unlink = (
+                            None
+                            if force
+                            else partial(_revalidate_existing, name, existing[name], identity)
+                        )
+                        snapshot = preflight_snapshots.get(name)
+                        prune_backup = f".sheba-bak-{token_hex(8)}" if force else None
+                        in_flight_prune = (name, identity, snapshot, prune_backup)
+                        if not unlink_at(
+                            dir_fd,
+                            name,
+                            expected_identity=identity,
+                            before_unlink=before_unlink,
+                            backup_name=prune_backup,
+                            on_backup_created=(
+                                None
+                                if prune_backup is None
+                                else partial(_record_backup, prune_backup)
                             ),
-                            temp_name=temp_name,
-                        )
-                        in_flight = None
-                        in_flight_staged_identity = None
-                for name, identity in pruned.items():
-                    before_unlink = (
-                        None
-                        if force
-                        else partial(_revalidate_existing, name, existing[name], identity)
-                    )
-                    snapshot = preflight_snapshots.get(name)
-                    in_flight_prune = (name, identity, snapshot)
-                    if not unlink_at(
-                        dir_fd,
-                        name,
-                        expected_identity=identity,
-                        before_unlink=before_unlink,
-                        on_committed=(
-                            None if snapshot is None else partial(_record_unlinked, name, snapshot)
-                        ),
-                    ):
-                        in_flight_prune = None
-                        raise ConflictOrDeniedError(
-                            "retired shim changed during export", code="shim_conflict"
-                        )
-                    in_flight_prune = None
-                atomic_write_bytes(
-                    state_dir,
-                    _MANIFEST_PATH,
-                    payload,
-                    mode=0o600,
-                    create_parents=True,
-                    before_replace=_mark_manifest_replace_attempted,
-                    on_staged=_record_manifest_staged,
-                    on_committed=_mark_manifest_committed,
-                )
-                with defer_termination_signals():
-                    cleanup_failed = False
-                    cleanup_interrupted: KeyboardInterrupt | None = None
-                    for backup_name, original_identity in reversed(created_backups):
-                        if backup_name in retained_backups:
-                            continue
-                        try:
-                            if not _cleanup_backup(backup_name, original_identity):
-                                cleanup_failed = True
-                        except KeyboardInterrupt as exc:
-                            cleanup_interrupted = exc
-                            if not _cleanup_backup(backup_name, original_identity):
-                                cleanup_failed = True
-                    created_backups.clear()
-                    if cleanup_interrupted is not None:
-                        raise cleanup_interrupted
-                    if cleanup_failed:
-                        raise StateIOError(
-                            "failed to clean up forced-export backup after shim export",
-                            code="shim_backup_cleanup_failed",
-                        )
-            except BaseException:
-                commit_state = _manifest_commit_state()
-                if commit_state == "unknown":
-                    # Retain displaced originals whenever manifest commit state cannot be confirmed.
-                    retained_backups.update(name for name, _ in created_backups)
-                elif commit_state == "uncommitted":
-                    if in_flight is not None and in_flight_staged_identity is not None:
-                        target_name, written_bytes, previous, backup_name, temp_name = in_flight
-                        if not any(
-                            item[0] == target_name and item[1] == in_flight_staged_identity
-                            for item in published
+                            on_committed=(
+                                None
+                                if snapshot is None and prune_backup is None
+                                else partial(_record_unlinked, name, snapshot, prune_backup)
+                            ),
                         ):
+                            in_flight_prune = None
+                            raise ConflictOrDeniedError(
+                                "retired shim changed during export", code="shim_conflict"
+                            )
+                        in_flight_prune = None
+                    atomic_write_bytes(
+                        state_dir,
+                        _MANIFEST_PATH,
+                        payload,
+                        mode=0o600,
+                        create_parents=True,
+                        before_replace=_mark_manifest_replace_attempted,
+                        on_staged=_record_manifest_staged,
+                        on_committed=_mark_manifest_committed,
+                    )
+                    with defer_termination_signals():
+                        cleanup_failed = False
+                        cleanup_interrupted: KeyboardInterrupt | None = None
+                        for backup_name, original_identity in reversed(created_backups):
+                            if backup_name in retained_backups:
+                                continue
                             try:
-                                current_info = safe_stat_at(dir_fd, target_name)
-                            except (OSError, ShebaError):
-                                if backup_name is not None:
-                                    retained_backups.add(backup_name)
-                            else:
-                                if (
+                                if not _cleanup_backup(backup_name, original_identity):
+                                    cleanup_failed = True
+                            except KeyboardInterrupt as exc:
+                                cleanup_interrupted = exc
+                                if not _cleanup_backup(backup_name, original_identity):
+                                    cleanup_failed = True
+                        created_backups.clear()
+                        if cleanup_interrupted is not None:
+                            raise cleanup_interrupted
+                        if cleanup_failed:
+                            raise StateIOError(
+                                "failed to clean up forced-export backup after shim export",
+                                code="shim_backup_cleanup_failed",
+                            )
+                except BaseException:
+                    commit_state = _manifest_commit_state()
+                    if commit_state == "unknown":
+                        # Retain backups when manifest commit state is unknown.
+                        retained_backups.update(name for name, _ in created_backups)
+                    elif commit_state == "uncommitted":
+                        if in_flight is not None and in_flight_staged_identity is not None:
+                            target_name, written_bytes, previous, backup_name, temp_name = in_flight
+                            if not any(
+                                item[0] == target_name and item[1] == in_flight_staged_identity
+                                for item in published
+                            ):
+                                current_info: os.stat_result | None = None
+                                stat_failed = False
+                                for attempt in range(2):
+                                    try:
+                                        current_info = safe_stat_at(dir_fd, target_name)
+                                        stat_failed = False
+                                        break
+                                    except (OSError, ShebaError):
+                                        stat_failed = True
+                                        if attempt == 0:
+                                            continue
+                                if stat_failed:
+                                    if backup_name is not None:
+                                        retained_backups.add(backup_name)
+                                elif (
                                     current_info is not None
                                     and _file_identity(current_info) == in_flight_staged_identity
                                 ):
@@ -537,92 +579,153 @@ def export_shims(
                                             temp_name,
                                         )
                                     )
-                    if in_flight_prune is not None:
-                        prune_name, _prune_identity, prune_snapshot = in_flight_prune
-                        if prune_snapshot is not None and not any(
-                            item[0] == prune_name for item in unlinked
-                        ):
-                            unlinked.append((prune_name, prune_snapshot[0], prune_snapshot[1]))
-                    for name, old_contents, old_mode in reversed(unlinked):
-                        for attempt in range(2):
-                            try:
-                                atomic_write_at(
-                                    dir_fd,
-                                    name,
-                                    old_contents,
-                                    mode=old_mode,
-                                    allow_existing=False,
+                        if in_flight_prune is not None:
+                            (
+                                prune_name,
+                                _prune_identity,
+                                prune_snapshot,
+                                prune_backup,
+                            ) = in_flight_prune
+                            if (prune_snapshot is not None or prune_backup is not None) and not any(
+                                item[0] == prune_name for item in unlinked
+                            ):
+                                unlinked.append(
+                                    (
+                                        prune_name,
+                                        None if prune_snapshot is None else prune_snapshot[0],
+                                        None if prune_snapshot is None else prune_snapshot[1],
+                                        prune_backup,
+                                    )
                                 )
-                                break
-                            except PathError as exc:
-                                if exc.exit_code == ExitCode.CONFLICT_OR_DENIED or attempt == 1:
-                                    break
-                            except (OSError, ShebaError):
-                                if attempt == 1:
-                                    break
-                    for (
-                        name,
-                        new_identity,
-                        written_bytes,
-                        previous,
-                        backup_name,
-                        temp_name,
-                    ) in reversed(published):
-                        with suppress(OSError, ShebaError):
-                            unlink_matching_file(
-                                dir_fd,
-                                temp_name,
-                                expected_dev=new_identity[0],
-                                expected_ino=new_identity[1],
-                                linked_target=name,
+                        for name, old_contents, old_mode, prune_backup in reversed(unlinked):
+                            prune_backup_identity = (
+                                None
+                                if prune_backup is None
+                                else backup_identities.get(prune_backup)
                             )
-                        verify = partial(
-                            _verify_published, name, records[name], new_identity, written_bytes
-                        )
-                        backup_identity = (
-                            None if backup_name is None else backup_identities.get(backup_name)
-                        )
-                        if backup_name is not None and backup_identity is not None:
-                            try:
-                                restore_backup_at(
-                                    dir_fd,
-                                    backup_name,
-                                    name,
-                                    expected_identity=new_identity,
-                                    expected_backup_identity=backup_identity,
-                                    before_replace=verify,
-                                )
-                            except ConflictOrDeniedError:
-                                pass
-                            except (OSError, ShebaError):
-                                # Retain the only copy of the displaced launcher if restore fails.
-                                retained_backups.add(backup_name)
-                        else:
+                            if prune_backup is not None and prune_backup_identity is not None:
+                                for attempt in range(2):
+                                    try:
+                                        restore_unlinked_backup_at(
+                                            dir_fd,
+                                            prune_backup,
+                                            name,
+                                            expected_backup_identity=prune_backup_identity,
+                                        )
+                                        break
+                                    except PathError as exc:
+                                        if exc.exit_code == ExitCode.CONFLICT_OR_DENIED:
+                                            break
+                                        if attempt == 1:
+                                            retained_backups.add(prune_backup)
+                                    except (OSError, ShebaError):
+                                        if attempt == 1:
+                                            retained_backups.add(prune_backup)
+                            elif old_contents is not None and old_mode is not None:
+                                for attempt in range(2):
+                                    try:
+                                        atomic_write_at(
+                                            dir_fd,
+                                            name,
+                                            old_contents,
+                                            mode=old_mode,
+                                            allow_existing=False,
+                                        )
+                                        break
+                                    except PathError as exc:
+                                        if (
+                                            exc.exit_code == ExitCode.CONFLICT_OR_DENIED
+                                            or attempt == 1
+                                        ):
+                                            break
+                                    except (OSError, ShebaError):
+                                        if attempt == 1:
+                                            break
+                        for (
+                            name,
+                            new_identity,
+                            written_bytes,
+                            previous,
+                            backup_name,
+                            temp_name,
+                        ) in reversed(published):
                             with suppress(OSError, ShebaError):
-                                if previous is None:
-                                    unlink_at(
-                                        dir_fd,
-                                        name,
-                                        expected_identity=new_identity,
-                                        before_unlink=verify,
-                                    )
-                                else:
-                                    old_contents, old_mode = previous
-                                    atomic_write_at(
-                                        dir_fd,
-                                        name,
-                                        old_contents,
-                                        mode=old_mode,
-                                        allow_existing=True,
-                                        expected_identity=new_identity,
-                                        before_replace=verify,
-                                    )
-                with defer_termination_signals():
-                    for backup_name, original_identity in reversed(created_backups):
-                        if backup_name in retained_backups:
-                            continue
-                        _cleanup_backup(backup_name, original_identity)
-                raise
+                                unlink_matching_file(
+                                    dir_fd,
+                                    temp_name,
+                                    expected_dev=new_identity[0],
+                                    expected_ino=new_identity[1],
+                                    linked_target=name,
+                                )
+                            verify = partial(
+                                _verify_published, name, records[name], new_identity, written_bytes
+                            )
+                            backup_identity = (
+                                None if backup_name is None else backup_identities.get(backup_name)
+                            )
+                            if backup_name is not None and backup_identity is not None:
+                                for attempt in range(2):
+                                    try:
+                                        restore_backup_at(
+                                            dir_fd,
+                                            backup_name,
+                                            name,
+                                            expected_identity=new_identity,
+                                            expected_backup_identity=backup_identity,
+                                            before_replace=verify,
+                                        )
+                                        break
+                                    except ConflictOrDeniedError:
+                                        break
+                                    except PathError as exc:
+                                        if exc.exit_code == ExitCode.CONFLICT_OR_DENIED:
+                                            break
+                                        if attempt == 1:
+                                            # Retain backup if restore fails.
+                                            retained_backups.add(backup_name)
+                                    except (OSError, ShebaError):
+                                        if attempt == 1:
+                                            # Retain backup if restore fails.
+                                            retained_backups.add(backup_name)
+                            else:
+                                for attempt in range(2):
+                                    try:
+                                        if previous is None:
+                                            unlink_at(
+                                                dir_fd,
+                                                name,
+                                                expected_identity=new_identity,
+                                                before_unlink=verify,
+                                            )
+                                        else:
+                                            old_contents, old_mode = previous
+                                            atomic_write_at(
+                                                dir_fd,
+                                                name,
+                                                old_contents,
+                                                mode=old_mode,
+                                                allow_existing=True,
+                                                expected_identity=new_identity,
+                                                before_replace=verify,
+                                            )
+                                        break
+                                    except ConflictOrDeniedError:
+                                        break
+                                    except PathError as exc:
+                                        if (
+                                            exc.exit_code == ExitCode.CONFLICT_OR_DENIED
+                                            or attempt == 1
+                                        ):
+                                            break
+                                    except (OSError, ShebaError):
+                                        if attempt == 1:
+                                            break
+                    with defer_termination_signals():
+                        for backup_name, original_identity in reversed(created_backups):
+                            if backup_name in retained_backups:
+                                continue
+                            _cleanup_backup(backup_name, original_identity)
+                    raise
 
     if prune:
         return _PrunedExportResult(
@@ -818,7 +921,13 @@ def launch_host(
             "launch environment still contains scrubbed bindings", code="env_scrub_violation"
         )
     providers = dict.fromkeys(
-        (resolution.provider, projection.effective_provider, *projection.effective_providers)
+        (
+            None
+            if adapter.host_id is HostId.PI and parsed.subcommand is not None
+            else resolution.provider,
+            projection.effective_provider,
+            *projection.effective_providers,
+        )
     )
     for provider in providers:
         if (

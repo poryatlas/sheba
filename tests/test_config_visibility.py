@@ -8298,6 +8298,49 @@ def test_zero_config_ready_shim_prompts_for_runtime_evidence(
         )
 
 
+@pytest.mark.parametrize("command", ["check", "doctor"])
+def test_diagnostics_propagate_shim_read_eio(
+    hermetic_env: HermeticEnv, repo: Path, capsys: pytest.CaptureFixture[str], command: str
+) -> None:
+    from sheba.cli import main
+    from sheba.types import ExitCode
+
+    henv = hermetic_env
+    _assert_exit(run_sheba_subprocess(["export-bin"], henv.env, cwd=repo), 0)
+    args = (command, "--host", "pi")
+    assert _report(_diagnose(henv, repo, *args))["shim"]["status"] == "current"
+
+    shim = henv.sheba_bin_dir / "sheba-pi"
+    shim_info = shim.stat()
+    read = os.read
+    injected = False
+
+    def read_with_shim_fault(fd: int, size: int) -> bytes:
+        nonlocal injected
+        if os.path.samestat(os.fstat(fd), shim_info):
+            injected = True
+            raise OSError(errno.EIO, "injected shim read failure")
+        return read(fd, size)
+
+    before = _snapshot(henv.root)
+    with (
+        patch.dict(os.environ, henv.env, clear=True),
+        patch.object(os, "read", side_effect=read_with_shim_fault),
+    ):
+        status = main([*args, "--cwd", str(repo), "--json"])
+    output = capsys.readouterr()
+    assert injected, "expected diagnostics to read the exported shim"
+    assert status == ExitCode.IO_OR_CORRUPT_STATE, output
+    assert not output.out
+    assert _snapshot(henv.root) == before
+
+    with shim.open("ab") as launcher:
+        launcher.write(b"# local edit\n")
+    report = _report(_diagnose(henv, repo, *args))
+    assert report["shim"]["status"] == "conflict"
+    assert "shim_conflict" in report["blockers"]
+
+
 _SELECTOR_TOKEN = "a1b2c3d4" * 5
 
 
