@@ -49,6 +49,7 @@ from sheba.safeio import (
     defer_termination_signals,
     is_host_env_value_usable,
     is_protected_segment,
+    path_exists_preserving_io,
     realpath_preserving_io,
     redact_secret_label,
     reject_protected_path,
@@ -68,6 +69,7 @@ from sheba.types import (
     CapabilityState,
     ConflictOrDeniedError,
     EffectiveResolution,
+    ExitCode,
     HostAdapterCapability,
     HostId,
     HostInstance,
@@ -1510,12 +1512,15 @@ def _observe_binary(
 def _has_trust_requiring_project_resources(cwd: str, home: str) -> bool:
     current_dir = Path(realpath_preserving_io(os.path.abspath(cwd)))
     config_dir = current_dir / _PROJECT_DIR
-    if any(os.path.exists(config_dir / entry) for entry in _TRUST_REQUIRING_PROJECT_RESOURCES):
+    if any(
+        path_exists_preserving_io(config_dir / entry)
+        for entry in _TRUST_REQUIRING_PROJECT_RESOURCES
+    ):
         return True
     user_agents_skills = Path(realpath_preserving_io(os.path.abspath(home))) / ".agents" / "skills"
     for directory in (current_dir, *current_dir.parents):
         agents_skills = directory / ".agents" / "skills"
-        if agents_skills != user_agents_skills and os.path.exists(agents_skills):
+        if agents_skills != user_agents_skills and path_exists_preserving_io(agents_skills):
             return True
     return False
 
@@ -1532,7 +1537,11 @@ def _observe_trust(
         trust, _ = _read_json_object(agent_dir, "trust.json", allow_duplicates=True)
     except FileNotFoundError:
         trust, source = {}, None
-    except (PathError, ValueError, RecursionError):
+    except PathError as exc:
+        if exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
+            raise
+        return "unverified", None
+    except (ValueError, RecursionError):
         return "unverified", None
     if any(value is not None and not isinstance(value, bool) for value in trust.values()):
         return "unverified", None
@@ -1549,7 +1558,12 @@ def _observe_trust(
         )
     except FileNotFoundError:
         pass
-    except (PathError, ValueError, RecursionError):
+    except PathError as exc:
+        if exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
+            raise
+        if for_diagnostics:
+            return "unverified", None
+    except (ValueError, RecursionError):
         if for_diagnostics:
             return "unverified", None
     else:

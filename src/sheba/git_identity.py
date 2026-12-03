@@ -108,7 +108,7 @@ def resolve_worktree_details(cwd: str | Path) -> tuple[WorktreeIdentity, str] | 
     """Return the worktree identity and canonical Git directory without invoking Git."""
     try:
         cwd_real = Path(os.path.realpath(cwd, strict=True))
-        if not cwd or not cwd_real.is_dir():
+        if not cwd or not stat.S_ISDIR(os.stat(cwd_real).st_mode):
             raise InvalidInputError("cwd must be an existing directory", code="invalid_cwd")
     except OSError as exc:
         if exc.errno not in _NON_IO_ERRNOS:

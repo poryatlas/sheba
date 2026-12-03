@@ -54,6 +54,11 @@ def _parse_args(argv: list[str]):
             # Argparse's default messages can include arbitrary argv values.
             raise _invalid_arguments()
 
+        def _print_message(self, message: str, file=None) -> None:
+            if not message:
+                return
+            _write_text_checked(sys.stderr if file is None else file, message)
+
     parser = _ArgumentParser(prog="sheba", allow_abbrev=False)
     commands = parser.add_subparsers(dest="command", required=True)
     check = commands.add_parser(
@@ -183,6 +188,19 @@ def _valid_evidence_label(value: object) -> bool:
     return isinstance(value, str) and "\0" not in value and _is_valid_utf8_str(value)
 
 
+def _is_nonblocking_stream(stream: object) -> bool:
+    try:
+        fd = stream.fileno()  # type: ignore[attr-defined]
+    except (AttributeError, OSError, ValueError):
+        return False
+    if not isinstance(fd, int):
+        return False
+    try:
+        return not os.get_blocking(fd)
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
 def _read_evidence(source: str | None) -> dict | None:
     if source is None:
         return None
@@ -199,7 +217,34 @@ def _read_evidence(source: str | None) -> dict | None:
     try:
         stdin_buffer = getattr(sys.stdin, "buffer", None)
         if stdin_buffer is not None:
-            raw_bytes = stdin_buffer.read()
+            if _is_nonblocking_stream(stdin_buffer):
+                byte_chunks: list[bytes] = []
+                while True:
+                    chunk = stdin_buffer.read()
+                    if chunk is None:
+                        raise PathError(
+                            "failed to read evidence stream",
+                            exit_code=ExitCode.IO_OR_CORRUPT_STATE,
+                        )
+                    if not chunk:
+                        break
+                    byte_chunks.append(chunk)
+                raw_bytes = b"".join(byte_chunks)
+            else:
+                raw_bytes = stdin_buffer.read()
+        elif _is_nonblocking_stream(sys.stdin):
+            text_chunks: list[str] = []
+            while True:
+                text_chunk = sys.stdin.read()
+                if text_chunk is None:
+                    raise PathError(
+                        "failed to read evidence stream",
+                        exit_code=ExitCode.IO_OR_CORRUPT_STATE,
+                    )
+                if not text_chunk:
+                    break
+                text_chunks.append(text_chunk)
+            raw_text = "".join(text_chunks)
         else:
             raw_text = sys.stdin.read()
     except UnicodeDecodeError:
@@ -786,6 +831,29 @@ def _discard_broken_stream(stream: object) -> None:
         os.close(devnull)
 
 
+def _write_text_checked(stream: object, text: str) -> None:
+    try:
+        if stream is None:
+            raise OSError(errno.EBADF, "output stream is unavailable")
+        buf = getattr(stream, "buffer", None)
+        if buf is not None:
+            stream.flush()  # type: ignore[attr-defined]
+            data = text.encode("utf-8")
+            view = memoryview(data)
+            while view:
+                written = buf.write(view)
+                if written is None or written <= 0:
+                    raise OSError(errno.EAGAIN, "output stream write made no progress")
+                view = view[written:]
+            buf.flush()
+        else:
+            stream.write(text)  # type: ignore[attr-defined]
+            stream.flush()  # type: ignore[attr-defined]
+    except (OSError, ValueError):
+        _discard_broken_stream(stream)
+        raise StateIOError("failed to write output stream", code="output_io_error") from None
+
+
 def _flush_stdout() -> None:
     if sys.stdout is None:
         raise OSError(errno.EBADF, "stdout is unavailable")
@@ -793,14 +861,13 @@ def _flush_stdout() -> None:
 
 
 def _emit_stdout(emit) -> None:
-    try:
-        if sys.stdout is None:
-            raise OSError(errno.EBADF, "stdout is unavailable")
+    from contextlib import redirect_stdout
+    from io import StringIO
+
+    captured = StringIO()
+    with redirect_stdout(captured):
         emit()
-        _flush_stdout()
-    except (OSError, ValueError):
-        _discard_broken_stream(sys.stdout)
-        raise StateIOError("failed to write output stream", code="output_io_error") from None
+    _write_text_checked(sys.stdout, captured.getvalue())
 
 
 def _native_target(args) -> int:
@@ -853,18 +920,15 @@ def _print_error(exc: ShebaError, as_json: bool) -> int:
         )
     elif exc.hint is not None:
         message = f"{message}. {exc.hint}"
-    try:
-        if sys.stderr is None:
-            raise OSError(errno.EBADF, "stderr is unavailable")
-        if as_json:
-            import json
+    if as_json:
+        import json
 
-            print(json.dumps({"error": {"code": exc.code, "message": message}}), file=sys.stderr)
-        else:
-            print(f"sheba: {message}", file=sys.stderr)
-        sys.stderr.flush()
-    except (OSError, ValueError):
-        _discard_broken_stream(sys.stderr)
+        payload = json.dumps({"error": {"code": exc.code, "message": message}})
+    else:
+        payload = f"sheba: {message}"
+    try:
+        _write_text_checked(sys.stderr, payload + "\n")
+    except StateIOError:
         return int(ExitCode.IO_OR_CORRUPT_STATE)
     return int(exc.exit_code)
 

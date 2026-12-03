@@ -164,6 +164,80 @@ def is_executable_file(path: str | Path) -> bool:
     return stat.S_ISREG(info.st_mode) and check_executable_access(path)
 
 
+def path_exists_preserving_io(path: str | Path, *, follow_symlinks: bool = True) -> bool:
+    """Check whether path exists while propagating filesystem I/O errors as exit 6."""
+    try:
+        os.stat(path, follow_symlinks=follow_symlinks)
+    except OSError as exc:
+        if is_io_oserror(exc):
+            raise PathError(
+                "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+            ) from None
+        return False
+    except ValueError:
+        return False
+    return True
+
+
+def _join_realpath_preserving_io(
+    base: str, rest: str, seen: dict[str, str | None]
+) -> tuple[str, bool]:
+    path = base
+    parts = [part for part in rest.split("/") if part]
+    index = 0
+    while index < len(parts):
+        name = parts[index]
+        index += 1
+        if name == ".":
+            continue
+        if name == "..":
+            path = os.path.dirname(path) or "/"
+            continue
+        newpath = f"/{name}" if path == "/" else f"{path}/{name}"
+        try:
+            info = os.lstat(newpath)
+        except OSError as exc:
+            if is_io_oserror(exc):
+                raise PathError(
+                    "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+                ) from None
+            path = newpath
+            continue
+        if not stat.S_ISLNK(info.st_mode):
+            path = newpath
+            continue
+        if newpath in seen:
+            cached = seen[newpath]
+            if cached is not None:
+                path = cached
+                continue
+            return (
+                os.path.join(newpath, *parts[index:]) if index < len(parts) else newpath,
+                False,
+            )
+        seen[newpath] = None
+        try:
+            target = os.readlink(newpath)
+        except OSError as exc:
+            if is_io_oserror(exc):
+                raise PathError(
+                    "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+                ) from None
+            seen[newpath] = newpath
+            path = newpath
+            continue
+        target_base = "/" if target.startswith("/") else path
+        resolved, ok = _join_realpath_preserving_io(target_base, target, seen)
+        if not ok:
+            return (
+                os.path.join(resolved, *parts[index:]) if index < len(parts) else resolved,
+                False,
+            )
+        seen[newpath] = resolved
+        path = resolved
+    return path, True
+
+
 def realpath_preserving_io(path: str | Path, *, strict: bool = False) -> str:
     """Resolve symlinks while surfacing kernel I/O errors as ExitCode.IO_OR_CORRUPT_STATE."""
     try:
@@ -175,7 +249,24 @@ def realpath_preserving_io(path: str | Path, *, strict: bool = False) -> str:
             ) from None
         if strict:
             raise
-        return os.path.realpath(path)
+    raw = os.fspath(path)
+    if "\0" in raw:
+        raise ValueError("embedded null byte")
+    seen: dict[str, str | None] = {}
+    if raw.startswith("/"):
+        base = "/"
+    else:
+        try:
+            cwd = os.getcwd()
+        except OSError as exc:
+            if is_io_oserror(exc):
+                raise PathError(
+                    "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+                ) from None
+            raise
+        base, _ = _join_realpath_preserving_io("/", cwd, seen)
+    resolved, _ = _join_realpath_preserving_io(base, raw, seen)
+    return os.path.normpath(resolved)
 
 
 def resolve_existing_dir(path: str | Path) -> str:

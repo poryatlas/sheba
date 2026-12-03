@@ -35,8 +35,10 @@ from sheba.safeio import (
     RUST_TRIM_CHARS,
     _directory_fd,
     _open_child_directory,
+    is_io_oserror,
     is_protected_segment,
     parse_native_toml,
+    path_exists_preserving_io,
     realpath_preserving_io,
     redact_secret_label,
     redact_secret_path,
@@ -58,6 +60,7 @@ from sheba.types import (
     CodexModelNativeCompat,
     ConflictOrDeniedError,
     EffectiveResolution,
+    ExitCode,
     HostAdapterCapability,
     HostId,
     HostInstance,
@@ -4357,6 +4360,12 @@ def _directories_overlap(first: str, second: str) -> bool:
         return os.path.samefile(first, second)
     except FileNotFoundError:
         return False
+    except OSError as exc:
+        if is_io_oserror(exc):
+            raise PathError(
+                "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+            ) from None
+        raise
 
 
 def _validate_public_codex_home(
@@ -4380,7 +4389,15 @@ def _validate_public_codex_home(
         overlaps = any(
             _directories_overlap(codex_home, os.path.join(cwd, root)) for root in private_roots
         )
-    except (OSError, ValueError):
+    except OSError as exc:
+        if is_io_oserror(exc):
+            raise PathError(
+                "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+            ) from None
+        raise ConflictOrDeniedError(
+            "Codex public discovery root could not be verified", code="codex_public_root_unverified"
+        ) from None
+    except ValueError:
         raise ConflictOrDeniedError(
             "Codex public discovery root could not be verified", code="codex_public_root_unverified"
         ) from None
@@ -4400,7 +4417,23 @@ def _validate_public_codex_home(
                 code="native_default_denied",
             )
         config = _merge_codex_config(system_config, public_config)
-    except (PathError, ValueError, RecursionError, OSError):
+    except PathError as exc:
+        if exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
+            raise
+        raise ConflictOrDeniedError(
+            "Codex public discovery config could not be verified",
+            code="codex_public_config_unverified",
+        ) from None
+    except OSError as exc:
+        if is_io_oserror(exc):
+            raise PathError(
+                "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+            ) from None
+        raise ConflictOrDeniedError(
+            "Codex public discovery config could not be verified",
+            code="codex_public_config_unverified",
+        ) from None
+    except (ValueError, RecursionError):
         raise ConflictOrDeniedError(
             "Codex public discovery config could not be verified",
             code="codex_public_config_unverified",
@@ -4758,7 +4791,23 @@ def _check_public_plugin_dirs(
                             directories.append((*parts, entry.name))
             except FileNotFoundError:
                 continue
-    except (OSError, PathError, ValueError, RecursionError):
+    except PathError as exc:
+        if exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
+            raise
+        raise ConflictOrDeniedError(
+            "Codex public plugin discovery could not be verified",
+            code="codex_public_config_unverified",
+        ) from None
+    except OSError as exc:
+        if is_io_oserror(exc):
+            raise PathError(
+                "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+            ) from None
+        raise ConflictOrDeniedError(
+            "Codex public plugin discovery could not be verified",
+            code="codex_public_config_unverified",
+        ) from None
+    except (ValueError, RecursionError):
         raise ConflictOrDeniedError(
             "Codex public plugin discovery could not be verified",
             code="codex_public_config_unverified",
@@ -4818,7 +4867,7 @@ def _codex_project_roots(
             (
                 path
                 for path in (directory, *directory.parents)
-                if any((path / mark).exists() for mark in markers)
+                if any(path_exists_preserving_io(path / mark) for mark in markers)
             ),
             directory,
         )
@@ -4850,7 +4899,17 @@ def _resolve_native_trust(
         if verdict != "unverified":
             return verdict, source
         project_root, repo_root, _ = _codex_project_roots(directory, effective_config)
-    except (InvalidInputError, PathError, OSError, ValueError, RecursionError):
+    except PathError as exc:
+        if exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
+            raise
+        return "unverified", None
+    except OSError as exc:
+        if is_io_oserror(exc):
+            raise PathError(
+                "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+            ) from None
+        return "unverified", None
+    except (InvalidInputError, ValueError, RecursionError):
         return "unverified", None
     verdict, source = _trust_at(project_root)
     if verdict == "unverified" and repo_root != project_root:
@@ -5586,7 +5645,19 @@ class CodexAdapter(HostAdapter):
             except ConflictOrDeniedError as exc:
                 status = CapabilityState.FAILED
                 blockers += (exc.code,)
-            except (InvalidInputError, PathError, ValueError, RecursionError, OSError):
+            except PathError as exc:
+                if exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
+                    raise
+                status = CapabilityState.FAILED
+                blockers = (f"{_PROJECT_CONFIG_PATH} could not be verified safely",)
+            except OSError as exc:
+                if is_io_oserror(exc):
+                    raise PathError(
+                        "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+                    ) from None
+                status = CapabilityState.FAILED
+                blockers = (f"{_PROJECT_CONFIG_PATH} could not be verified safely",)
+            except (InvalidInputError, ValueError, RecursionError):
                 status = CapabilityState.FAILED
                 blockers = (f"{_PROJECT_CONFIG_PATH} could not be verified safely",)
             else:

@@ -953,16 +953,28 @@ def resolve_config_dir(env: Mapping[str, str]) -> Path:
 
 def _has_link(path: Path) -> bool:
     """Identify link violations after the descriptor-relative reader rejects a path."""
+    import stat
+
+    for part in (*reversed(path.parents), path):
+        try:
+            info = os.lstat(part)
+        except OSError as exc:
+            if is_io_oserror(exc):
+                raise PathError(
+                    "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+                ) from None
+            continue
+        if stat.S_ISLNK(info.st_mode):
+            return True
     try:
-        return any(part.is_symlink() for part in (*reversed(path.parents), path)) or (
-            path.is_file() and path.lstat().st_nlink > 1
-        )
+        leaf = os.lstat(path)
     except OSError as exc:
         if is_io_oserror(exc):
             raise PathError(
                 "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
             ) from None
         return False
+    return stat.S_ISREG(leaf.st_mode) and leaf.st_nlink > 1
 
 
 def _read_config(path: Path, layer: SourceLayer, *, required: bool = False) -> TomlTable | None:

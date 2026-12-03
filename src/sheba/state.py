@@ -29,6 +29,7 @@ from sheba.safeio import (
     is_protected_segment,
     normalize_json_sha256,
     parse_native_toml,
+    path_exists_preserving_io,
     redact_secret_component,
     replace_staged_file,
     resolve_state_dir,
@@ -622,7 +623,7 @@ def _fallback_target_path(
     ledger: dict[str, LedgerTarget] | None,
 ) -> str:
     root = Path(identity.worktree_root)
-    if os.path.lexists(root / primary):
+    if path_exists_preserving_io(root / primary, follow_symlinks=False):
         return primary
     if ledger:
         entry = ledger.get(compute_target_key(identity.worktree_root, identity.git_dir, primary))
@@ -630,7 +631,12 @@ def _fallback_target_path(
             return primary
     # Count unsafe entries as present so the normal safe reader can reject them.
     return next(
-        (path for path in targets if path != primary and os.path.lexists(root / path)), primary
+        (
+            path
+            for path in targets
+            if path != primary and path_exists_preserving_io(root / path, follow_symlinks=False)
+        ),
+        primary,
     )
 
 
@@ -686,7 +692,21 @@ def _select_target(
             observed = adapter.observe_readonly(
                 root, env, config, authorized_instance=authorized_instance
             )
-        except (OSError, ValueError, RecursionError, PathError):
+        except PathError as exc:
+            if exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
+                raise
+            raise ConflictOrDeniedError(
+                "native target cannot be observed safely", code="unsafe_native_target"
+            ) from None
+        except OSError as exc:
+            if is_io_oserror(exc):
+                raise PathError(
+                    "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+                ) from None
+            raise ConflictOrDeniedError(
+                "native target cannot be observed safely", code="unsafe_native_target"
+            ) from None
+        except (ValueError, RecursionError):
             raise ConflictOrDeniedError(
                 "native target cannot be observed safely", code="unsafe_native_target"
             ) from None
@@ -1530,8 +1550,8 @@ def _redacted_diff(
 
 def _confirm_sync(diff_lines: tuple[str, ...]) -> None:
     try:
-        interactive = sys.stdin.isatty() and os.isatty(sys.stdin.fileno())
-    except (OSError, ValueError):
+        interactive = sys.stdin is not None and sys.stdin.isatty() and os.isatty(sys.stdin.fileno())
+    except (AttributeError, OSError, ValueError):
         interactive = False
     if not interactive:
         raise ConflictOrDeniedError(

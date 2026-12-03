@@ -11370,6 +11370,72 @@ def test_codex_foreground_app_server_rejects_nonpublic_discovery_surface(
     assert b"public" in result.stderr
 
 
+@pytest.mark.parametrize("operation", ["samefile", "read"])
+def test_codex_app_server_reports_public_discovery_io_error(
+    isolated_cli: HermeticEnv,
+    codex_host: FakeHost,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    operation: str,
+) -> None:
+    from sheba.hosts import codex
+
+    henv = isolated_cli
+    monkeypatch.chdir(henv.root)
+    monkeypatch.setattr(codex, "_SYSTEM_POLICY_DIR", str(henv.root / "system-codex"))
+    # The ambient CODEX_HOME supplies the private root during launch validation.
+    henv.write_host_toml(
+        _CONFIG_V1
+        + f"""
+[hosts.codex]
+binary = {json.dumps(str(codex_host.binary))}
+
+[hosts.codex.public]
+codex_home = {json.dumps(str(henv.codex_public_home))}
+"""
+    )
+    public_config = henv.codex_public_home / "config.toml"
+    public_config.write_text('model_reasoning_effort = "low"\n', encoding="utf-8")
+    public_info = public_config.stat()
+    root_pair = (str(henv.codex_public_home), str(henv.codex_home))
+    samefile, read = os.path.samefile, os.read
+    failures = 0
+
+    def samefile_with_fault(first: str, second: str) -> bool:
+        nonlocal failures
+        if (first, second) == root_pair:
+            failures += 1
+            raise OSError(errno.EIO, "I/O error")
+        return samefile(first, second)
+
+    def read_with_fault(fd: int, size: int) -> bytes:
+        nonlocal failures
+        if os.path.samestat(os.fstat(fd), public_info):
+            failures += 1
+            raise OSError(errno.EIO, "I/O error")
+        return read(fd, size)
+
+    args = ["_launch", "--host", "codex", "--", "app-server", "--help"]
+    with patch.dict(os.environ, henv.env, clear=True), patch.object(shims, "_exec_host") as handoff:
+        assert main(args) == ExitCode.SUCCESS, capsys.readouterr()
+        handoff.assert_called_once()
+        argv, env, _ = handoff.call_args.args
+        assert argv == [str(codex_host.binary), "app-server", "--help"]
+        assert env["CODEX_HOME"] == str(henv.codex_public_home)
+        handoff.reset_mock()
+
+        with monkeypatch.context() as fault:
+            if operation == "samefile":
+                fault.setattr(os.path, "samefile", samefile_with_fault)
+            else:
+                fault.setattr(os, "read", read_with_fault)
+            status = main(args)
+
+        assert failures == 1
+        assert status == ExitCode.IO_OR_CORRUPT_STATE, capsys.readouterr()
+        handoff.assert_not_called()
+
+
 def test_codex_launch_reports_io_error_creating_version_probe_directory(
     isolated_cli: HermeticEnv, monkeypatch: pytest.MonkeyPatch
 ) -> None:

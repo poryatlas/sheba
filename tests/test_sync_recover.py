@@ -398,9 +398,8 @@ def cli(work: _Workspace, capsys: pytest.CaptureFixture[str]) -> Iterator[CLI]:
 
 
 @pytest.fixture
-def production_pi_cli(work: _Workspace, cli: CLI) -> CLI:
-    adapter = PiAdapter()
-    version = adapter.capability().pinned_version
+def pinned_pi_binary(work: _Workspace) -> Path:
+    version = PiAdapter().capability().pinned_version
     assert version is not None
     package = work.env.root / "pi-package"
     executable = make_fake_host_binary(package, "cli.js", version_text=f"pi {version}")
@@ -414,7 +413,12 @@ def production_pi_cli(work: _Workspace, cli: CLI) -> CLI:
         )
     )
     (work.env.root / "tools" / "pi").symlink_to(executable)
-    register_adapter(adapter)
+    return executable
+
+
+@pytest.fixture
+def production_pi_cli(cli: CLI, pinned_pi_binary: Path) -> CLI:
+    register_adapter(PiAdapter())
     return cli
 
 
@@ -1068,6 +1072,57 @@ def test_unadmitted_pi_registry_checks_auth_before_redacted_preview(
     assert not work.lock.exists()
     assert not get_adapter("pi").capability().write_targets[relative_path].admitted
     assert work.snapshot(work.env.xdg_state, work.env.pi_agent_dir) == before
+
+
+def test_sync_reports_pi_fallback_target_stat_io_error(
+    work: _Workspace, production_pi_cli: CLI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    models = work.repo / ".pi" / "models.json"
+    models.write_text("{}", encoding="utf-8")
+    work.select(None)  # Falling back to absent settings without a binding would be a no-op.
+    assert not work.target.exists()
+    before = work.snapshot(work.env.xdg_state)
+
+    control = production_pi_cli("sync", "--yes", "--json")
+
+    _assert_exit(control, ExitCode.CONFLICT_OR_DENIED)
+    assert json.loads(control.stdout)["status"] == "preview"
+    assert work.snapshot(work.env.xdg_state) == before
+
+    stat_file = os.stat
+    failures = 0
+
+    def stat_with_fault(
+        path: str | bytes | Path | int,
+        *,
+        dir_fd: int | None = None,
+        follow_symlinks: bool = True,
+    ) -> os.stat_result:
+        nonlocal failures
+        if (
+            dir_fd is None
+            and not follow_symlinks
+            and not isinstance(path, int)
+            and os.fsdecode(path) == str(models)
+        ):
+            failures += 1
+            raise OSError(errno.EIO, "I/O error")
+        return stat_file(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+
+    def lstat_with_fault(path: str | bytes | Path, *, dir_fd: int | None = None) -> os.stat_result:
+        return stat_with_fault(path, dir_fd=dir_fd, follow_symlinks=False)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(os, "stat", stat_with_fault)
+        # Python can also probe existence without following symlinks through os.lstat.
+        fault.setattr(os, "lstat", lstat_with_fault)
+        result = production_pi_cli("sync", "--yes", "--json")
+
+    assert failures == 1
+    assert result.returncode == ExitCode.IO_OR_CORRUPT_STATE, result
+    assert not result.stdout
+    assert not work.target.exists()
+    assert work.snapshot(work.env.xdg_state) == before
 
 
 @pytest.mark.parametrize("command", ["claim", "sync"])
@@ -2764,6 +2819,34 @@ def test_non_tty_planned_writes_require_yes(work: _Workspace, cli: CLI, plan: st
     _assert_committed(work, _settings(_NEW))
 
 
+@pytest.mark.usefixtures("pinned_pi_binary")
+@pytest.mark.parametrize("close_stdin", [False, True], ids=["devnull", "closed-fd"])
+def test_sync_requires_confirmation_with_unavailable_interactive_stdin(
+    work: _Workspace, close_stdin: bool
+) -> None:
+    before = work.snapshot(work.env.xdg_state)
+    args = ["sync", "--host", "pi", "--cwd", str(work.repo), "--json"]
+
+    result = subprocess.run(
+        [sys.executable, "-m", "sheba", *args],
+        cwd=work.repo,
+        env=work.env.env,
+        stdin=subprocess.DEVNULL,
+        # Close fd 0 in the child after subprocess has connected /dev/null.
+        preexec_fn=(lambda: os.close(0)) if close_stdin else None,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+
+    assert result.returncode == ExitCode.CONFLICT_OR_DENIED, result
+    assert json.loads(result.stderr)["error"]["code"] == "confirmation_required"
+    assert not result.stdout
+    assert not work.target.exists()
+    assert work.snapshot(work.env.xdg_state) == before
+
+
 @pytest.mark.parametrize("same_content", [True, False], ids=["same-content", "missing-owned-model"])
 def test_inode_replacement_invalidates_claim_and_check(
     work: _Workspace, cli: CLI, same_content: bool
@@ -2836,6 +2919,44 @@ def test_claim_rejects_unverified_pi_version_before_state_lock(
     assert json.loads(result.stderr)["error"]["code"] == "target_not_admitted"
     assert not work.lock.exists()
     assert work.snapshot(work.env.xdg_state) == before
+
+
+def test_sync_reports_configured_pi_binary_lstat_io_error(
+    work: _Workspace,
+    production_pi_cli: CLI,
+    pinned_pi_binary: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    work.env.write_host_toml(
+        _MACHINE_CONFIG + f"\n[hosts.pi]\nbinary = {json.dumps(str(pinned_pi_binary))}\n"
+    )
+    before = work.snapshot(work.env.xdg_state)
+    lstat = os.lstat
+    failures = 0
+
+    def lstat_with_fault(path: str | bytes | Path, *, dir_fd: int | None = None) -> os.stat_result:
+        nonlocal failures
+        if dir_fd is None and os.fsdecode(path) == str(pinned_pi_binary):
+            failures += 1
+            raise OSError(errno.EIO, "I/O error")
+        return lstat(path, dir_fd=dir_fd)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(os, "lstat", lstat_with_fault)
+        result = production_pi_cli("sync", "--yes", "--json")
+
+    assert failures == 1
+    assert result.returncode == ExitCode.IO_OR_CORRUPT_STATE, result
+    assert not result.stdout
+    assert not work.target.exists()
+    assert work.snapshot(work.env.xdg_state) == before
+
+    control = production_pi_cli("sync", "--yes", "--json")
+
+    _assert_exit(control, ExitCode.SUCCESS)
+    assert json.loads(control.stdout)["status"] == "committed"
+    assert json.loads(work.target.read_bytes()) == _settings(_NEW)
+    _assert_committed(work, _settings(_NEW))
 
 
 @pytest.mark.parametrize(
