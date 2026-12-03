@@ -37,6 +37,7 @@ _PI_SETTINGS = ".pi/settings.json"
 _PI_DEFAULTS = {"defaultProvider": "public_default", "defaultModel": "fast-v2"}
 _PI_ALPHA_DEFAULT = {"defaultProvider": "alpha", "defaultModel": "alpha-model"}
 _PI_ALPHA_SCOPE = {"enabledModels": ["alpha/alpha-model"]}
+_PI_ALPHA_GLOB_SCOPE = {"enabledModels": ["alpha/*"]}
 _SESSION_ID = "synthetic-session-us1-401"
 _LEDGER_CANARY = "-".join(("sk", "secret", "ledger", "6666"))
 _EVIDENCE_JSON_CANARY = "-".join(("sk", "secret", "evidence", "leak", "9999"))
@@ -2965,17 +2966,60 @@ def test_codex_diagnostics_validate_referenced_model_catalog(
 
 
 @pytest.mark.parametrize(
-    ("root_access", "blockers"),
+    ("child", "access", "valid"),
     [
-        pytest.param('{ relative = "read" }', ["native_config_unverified"], id="relative"),
-        pytest.param('"read"', [], id="scalar"),
+        pytest.param("../shared", "read", False, id="parent-traversal"),
+        pytest.param("./sub", "read", False, id="dot-prefixed-child"),
+        pytest.param("/etc", "read", False, id="absolute-child"),
+        pytest.param("docs/*.md", "read", False, id="read-glob"),
+        pytest.param("docs/*.md", "write", False, id="write-glob"),
+        pytest.param("docs/**/sub", "read", False, id="intermediate-glob"),
+        pytest.param("docs/*.md", "deny", True, id="deny-glob"),
+        pytest.param("docs/*.md", "none", True, id="none-glob"),
+        pytest.param("docs/**", "read", True, id="recursive-read"),
+        pytest.param("docs/**", "write", True, id="recursive-write"),
     ],
 )
-def test_codex_diagnostics_validate_selected_root_permission(
+def test_codex_diagnostics_validate_selected_workspace_permissions(
     hermetic_env: HermeticEnv,
     repo: Path,
     codex_startup_layer: Path,
-    root_access: str,
+    child: str,
+    access: str,
+    valid: bool,
+) -> None:
+    _append_toml(
+        codex_startup_layer,
+        'default_permissions = "fixture"\n'
+        '[permissions.fixture]\nextends = ":read-only"\n'
+        f'filesystem.":workspace_roots"."{child}" = "{access}"\n',
+    )
+
+    for command in ("check", "doctor"):
+        report = _report(
+            _diagnose(hermetic_env, repo, command, "--host", "codex", "--model", "public-fast")
+        )
+        assert report["on_disk"]["config_observe_status"] == "passed"
+        assert report["blockers"] == ([] if valid else ["native_config_unverified"])
+
+
+@pytest.mark.parametrize("filesystem_key", [":root", ":minimal", ":tmpdir", ":slash_tmp"])
+@pytest.mark.parametrize(
+    ("access", "blockers"),
+    [
+        pytest.param('{ relative = "read" }', ["native_config_unverified"], id="relative"),
+        pytest.param('"read"', [], id="scalar"),
+        pytest.param('{ "." = "read" }', [], id="whole-path"),
+        pytest.param('{ "./**" = "read" }', [], id="whole-subtree"),
+        pytest.param("{}", [], id="empty-table"),
+    ],
+)
+def test_codex_diagnostics_validate_selected_whole_path_permission(
+    hermetic_env: HermeticEnv,
+    repo: Path,
+    codex_startup_layer: Path,
+    filesystem_key: str,
+    access: str,
     blockers: list[str],
 ) -> None:
     henv = hermetic_env
@@ -2983,7 +3027,7 @@ def test_codex_diagnostics_validate_selected_root_permission(
         codex_startup_layer,
         'default_permissions = "fixture"\n'
         '[permissions.fixture]\nextends = ":read-only"\n'
-        f'filesystem.":root" = {root_access}\n',
+        f'filesystem."{filesystem_key}" = {access}\n',
     )
 
     for command in ("check", "doctor"):
@@ -4262,6 +4306,122 @@ def _pi_fixture_provider(provider: str, **settings: object) -> dict[str, object]
         "models": [{"id": f"{provider}-model"}],
         **settings,
     }
+
+
+@pytest.mark.parametrize(
+    ("settings", "auth_source"),
+    [
+        pytest.param(json.dumps(_PI_ALPHA_DEFAULT), "absent", id="saved-default"),
+        pytest.param(json.dumps(_PI_ALPHA_SCOPE), "absent", id="enabled-exact"),
+        pytest.param(json.dumps(_PI_ALPHA_GLOB_SCOPE), "absent", id="enabled-glob"),
+        pytest.param("{}", "absent", id="empty-settings-object"),
+        pytest.param("", "absent", id="empty-settings-file"),
+        pytest.param(None, "absent", id="absent-settings"),
+        pytest.param(None, "opaque-store", id="opaque-store"),
+        pytest.param(None, "active-extension", id="active-extension"),
+    ],
+)
+def test_pi_diagnostics_skip_keyless_custom_provider_with_working_fallback(
+    hermetic_env: HermeticEnv, repo: Path, settings: str | None, auth_source: str
+) -> None:
+    henv = hermetic_env
+    henv.write_host_toml(
+        _CONFIG_V1
+        + """
+[providers.alpha]
+protocol = "openai-compatible"
+auth_kind = "api-key"
+env_var = "ALPHA_BINDING"
+visibility = "public"
+base_url = "https://alpha.example.invalid/v1"
+"""
+    )
+    providers = {
+        "alpha": _pi_fixture_provider("alpha", headers={"X-Fixture": "$ALPHA_HEADER"}),
+        "beta": _pi_fixture_provider(
+            "beta", apiKey="synthetic-beta-key", headers={"X-Fixture": "$BETA_HEADER"}
+        ),
+    }
+    _write_private_text(henv.pi_agent_dir / "models.json", json.dumps({"providers": providers}))
+    if settings is not None:
+        _write_private_text(henv.pi_agent_dir / "settings.json", settings)
+    auth = henv.pi_agent_dir / "auth.json"
+    if auth_source == "opaque-store":
+        _write_private_text(auth, '{"alpha":{"type":"api_key","key":"synthetic-stored-key"}}')
+    if auth_source == "active-extension":
+        _write_private_text(
+            henv.pi_agent_dir / "extensions" / "fixture.ts", "export default function () {}\n"
+        )
+    henv.env["BETA_HEADER"] = "synthetic-beta-header"
+    _install_pi_package(henv)
+
+    missing = [] if auth_source == "absent" else ["ALPHA_BINDING", "ALPHA_HEADER"]
+    for command in ("check", "doctor"):
+        result = _diagnose(henv, repo, command, "--host", "pi", unreadable=auth)
+        report = _report(result)
+        assert report["on_disk"]["config_observe_status"] == "passed"
+        assert {
+            item["name"]: item["present"] for item in report["readiness"]["env_vars"]
+        } == dict.fromkeys(missing, False) | {"BETA_HEADER": True}
+        assert report["blockers"] == [f"missing_env_var:{name}" for name in missing]
+        if auth_source == "absent":
+            _assert_no_echo(result, "ALPHA_BINDING", "ALPHA_HEADER")
+
+
+@pytest.mark.parametrize(
+    ("settings", "with_beta", "expect_missing_key"),
+    [
+        pytest.param(None, False, True, id="sole-provider-absent-settings"),
+        pytest.param("{}", False, True, id="sole-provider-empty-settings-object"),
+        pytest.param("", False, True, id="sole-provider-empty-settings-file"),
+        pytest.param(json.dumps(_PI_ALPHA_SCOPE), False, True, id="sole-provider-exact"),
+        pytest.param(json.dumps(_PI_ALPHA_GLOB_SCOPE), False, True, id="sole-provider-glob"),
+        pytest.param(json.dumps(_PI_ALPHA_SCOPE), True, True, id="multi-provider-exact"),
+        pytest.param(json.dumps(_PI_ALPHA_GLOB_SCOPE), True, True, id="multi-provider-glob"),
+        pytest.param("{}", True, False, id="ambiguous-providers"),
+    ],
+)
+def test_pi_diagnostics_report_missing_key_for_unambiguous_unavailable_model(
+    hermetic_env: HermeticEnv,
+    repo: Path,
+    settings: str | None,
+    with_beta: bool,
+    expect_missing_key: bool,
+) -> None:
+    henv = hermetic_env
+    providers = {
+        "alpha": _pi_fixture_provider(
+            "alpha",
+            apiKey="$ALPHA_BINDING",
+            modelOverrides={"alpha-model": {"headers": {"X-Fixture": "$ALPHA_MODEL_HEADER"}}},
+        ),
+    }
+    if with_beta:
+        providers["beta"] = _pi_fixture_provider("beta", apiKey="$BETA_BINDING")
+    _write_private_text(henv.pi_agent_dir / "models.json", json.dumps({"providers": providers}))
+    if settings is not None:
+        _write_private_text(henv.pi_agent_dir / "settings.json", settings)
+    henv.env["ALPHA_MODEL_HEADER"] = "synthetic-model-header"
+    _install_pi_package(henv)
+
+    for command in ("check", "doctor"):
+        report = _report(_diagnose(henv, repo, command, "--host", "pi"))
+        assert report["readiness"]["env_vars"] == (
+            [{"name": "ALPHA_BINDING", "present": False}] if expect_missing_key else []
+        )
+        assert report["blockers"] == (
+            ["missing_env_var:ALPHA_BINDING"] if expect_missing_key else []
+        )
+
+    henv.env["ALPHA_BINDING"] = "synthetic-alpha-key"
+    for command in ("check", "doctor"):
+        report = _report(_diagnose(henv, repo, command, "--host", "pi"))
+        # The header belongs to alpha/alpha-model, so it identifies the reachable model.
+        assert {item["name"]: item["present"] for item in report["readiness"]["env_vars"]} == {
+            "ALPHA_BINDING": True,
+            "ALPHA_MODEL_HEADER": True,
+        }
+        assert report["blockers"] == []
 
 
 @pytest.mark.parametrize(

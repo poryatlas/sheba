@@ -756,11 +756,13 @@ def _unavailable_pi_auth_providers(
         for provider_id, route in catalog.routes.items()
         if "apiKey" in route or "oauth" in route
     }
+    checked_providers = set(PI_PROVIDER_ENV_AUTH_GROUPS)
+    if catalog.auth_store_state == "absent":
+        # Pi's availability check only considers credential sources. A custom
+        # provider's headers and request options cannot supply startup auth.
+        checked_providers.update(catalog.routes)
     return unresolved_keys | (
-        PI_PROVIDER_ENV_AUTH_GROUPS.keys()
-        - possible_external_auth
-        - configured_auth
-        - registry_auth
+        checked_providers - possible_external_auth - configured_auth - registry_auth
     )
 
 
@@ -800,6 +802,7 @@ class _CatalogModel:
 
 
 type _ModelCatalog = dict[str, list[_CatalogModel]]
+type _AuthStoreState = Literal["absent", "too_small", "opaque"]
 
 
 @dataclass(frozen=True)
@@ -807,7 +810,11 @@ class _NativeModelCatalog:
     routes: _ModelRegistry
     models: _ModelCatalog
     unknown_radius_providers: frozenset[str]
-    auth_store_may_override: bool
+    auth_store_state: _AuthStoreState
+
+    @property
+    def auth_store_may_override(self) -> bool:
+        return self.auth_store_state == "opaque"
 
 
 def _bundled_models(provider_id: str) -> list[_CatalogModel]:
@@ -1750,7 +1757,7 @@ type _NativeDefault = tuple[str | None, str | None]
 type _ScopedSelection = tuple[str, str | None, str | None]
 
 
-def _auth_store_may_override(agent_dir: str) -> bool:
+def _auth_store_state(agent_dir: str) -> _AuthStoreState:
     try:
         with _directory_fd(agent_dir) as dir_fd:
             try:
@@ -1758,14 +1765,16 @@ def _auth_store_may_override(agent_dir: str) -> bool:
             except FileNotFoundError:
                 # Pi can migrate legacy OAuth credentials on startup.
                 os.stat("oauth.json", dir_fd=dir_fd, follow_symlinks=False)
-                return True
+                return "opaque"
     except FileNotFoundError:
-        return False
+        return "absent"
     except (PathError, OSError):
-        return True
+        return "opaque"
     # Stored credentials can displace configured keys. A regular file smaller
     # than the shortest credential object cannot contain one.
-    return not stat.S_ISREG(info.st_mode) or info.st_size >= len('{"type":"oauth"}')
+    if stat.S_ISREG(info.st_mode) and info.st_size < len('{"type":"oauth"}'):
+        return "too_small"
+    return "opaque"
 
 
 def _include_legacy_pi_api_keys(
@@ -1774,7 +1783,7 @@ def _include_legacy_pi_api_keys(
     # Pi can also migrate keys from agent settings before model selection.
     api_keys = agent_settings.get("apiKeys")
     if isinstance(api_keys, dict) and any(isinstance(key, str) for key in api_keys.values()):
-        return tuple(replace(catalog, auth_store_may_override=True) for catalog in catalogs)
+        return tuple(replace(catalog, auth_store_state="opaque") for catalog in catalogs)
     return catalogs
 
 
@@ -1823,10 +1832,10 @@ def _native_model_catalogs(cwd: str, agent_dir: str) -> tuple[_NativeModelCatalo
         ) from None
 
     # Pi loads the agent registry. A project override cannot mask what the agent can select.
-    auth_store_may_override = _auth_store_may_override(agent_dir)
+    auth_store_state = _auth_store_state(agent_dir)
     catalogs = (
         _NativeModelCatalog(
-            agent, agent_catalog, radius_providers - stored_providers, auth_store_may_override
+            agent, agent_catalog, radius_providers - stored_providers, auth_store_state
         ),
     )
     if project_models:
@@ -1839,7 +1848,7 @@ def _native_model_catalogs(cwd: str, agent_dir: str) -> tuple[_NativeModelCatalo
                 merged,
                 agent_catalog | project_models,
                 _radius_catalog_providers(merged) - stored_providers,
-                auth_store_may_override,
+                auth_store_state,
             ),
         )
     return catalogs
@@ -2813,6 +2822,59 @@ def _native_readiness_selections(
         yield from ((model.provider, model.id) for model in fallback)
         if can_cut_off_fallback and entries and provider_id in available_auth:
             return
+
+
+def _missing_pi_key_models(
+    candidates: Sequence[dict[str, object]],
+    catalog: _NativeModelCatalog,
+    env: Mapping[str, str],
+    groups: tuple[_ArgGroup, ...],
+) -> tuple[_CatalogModel, ...]:
+    models = [model for entries in catalog.models.values() for model in entries]
+    fallback = [
+        entries[0]
+        for provider_id, entries in catalog.models.items()
+        if entries and provider_id in catalog.routes
+    ]
+    verified_english = _is_verified_english_locale(env)
+    possible: dict[_CatalogModel, None] = {}
+    for settings in candidates:
+        patterns = _scoped_patterns(settings, groups)
+        if not patterns:
+            if len(fallback) != 1 or fallback[0].provider in PI_PROVIDER_ENV_AUTH_GROUPS:
+                return ()
+            possible[fallback[0]] = None
+            continue
+        scoped = [
+            model
+            for pattern in patterns
+            for model in _scoped_pattern_models(
+                pattern,
+                models,
+                frozenset(),
+                glob=any(char in pattern for char in "*?["),
+                verified_english=verified_english,
+            )
+        ]
+        if not scoped:
+            return ()
+        possible.update(dict.fromkeys(scoped))
+    providers = {model.provider for model in possible}
+    if len(providers) != 1:
+        return ()
+    provider_id = next(iter(providers))
+    key = catalog.routes.get(provider_id, {}).get("apiKey")
+    if not isinstance(key, str):
+        return ()
+    unusable = {
+        name
+        for name in _pi_config_value_env_names(key)
+        if not is_host_env_value_usable(HostId.PI, env.get(name))
+    }
+    # Supply guidance when one unset or empty variable can enable the provider.
+    if len(unusable) == 1 and not env.get(next(iter(unusable))):
+        return tuple(possible)
+    return ()
 
 
 def _restorable_session_selectors(
@@ -4353,11 +4415,23 @@ class PiAdapter(HostAdapter):
                         # make a known model available.
                         for settings in candidates:
                             provider_id, saved_model = _native_default_selectors(settings)
-                            if provider_id is not None and any(
-                                model.id == saved_model
-                                for model in catalogs[0].models.get(provider_id, ())
+                            if provider_id is None:
+                                continue
+                            key = catalogs[0].routes.get(provider_id, {}).get("apiKey")
+                            if (
+                                isinstance(key, str)
+                                and any(_pi_config_value_env_names(key))
+                                and any(
+                                    model.id == saved_model
+                                    for model in catalogs[0].models.get(provider_id, ())
+                                )
                             ):
                                 native_selections[provider_id, saved_model] = False
+                        if builtin_auth_verified and not native_selections:
+                            for model in _missing_pi_key_models(
+                                candidates, catalogs[0], startup_env, groups
+                            ):
+                                native_selections[model.provider, model.id] = False
         except (ShebaError, ValueError, RecursionError, OSError):
             blockers["native_config_unverified"] = None
 

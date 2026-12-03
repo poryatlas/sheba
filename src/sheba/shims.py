@@ -66,6 +66,7 @@ from sheba.types import (
     ShebaError,
     ShimManifest,
     ShimRecord,
+    StateIOError,
 )
 
 _PROBES = frozenset({"--version", "-V", "--help", "-h"})
@@ -311,11 +312,26 @@ def export_shims(
             ] = []
             unlinked: list[tuple[str, bytes, int]] = []
             created_backups: list[tuple[str, tuple[int, int]]] = []
+            backup_identities: dict[str, tuple[int, int]] = {}
             retained_backups: set[str] = set()
             manifest_committed = False
 
             def _record_backup(backup_name: str, original_identity: tuple[int, int]) -> None:
                 created_backups.append((backup_name, original_identity))
+                backup_identities[backup_name] = original_identity
+
+            def _cleanup_backup(backup_name: str, original_identity: tuple[int, int]) -> bool:
+                for attempt in range(2):
+                    try:
+                        unlink_at(dir_fd, backup_name, expected_identity=original_identity)
+                        return True
+                    except FileNotFoundError:
+                        return True
+                    except (OSError, ShebaError):
+                        if attempt == 0:
+                            continue
+                        return False
+                return False
 
             def _record_published(
                 target_name: str,
@@ -437,13 +453,17 @@ def export_shims(
                         verify = partial(
                             _verify_published, name, records[name], new_identity, written_bytes
                         )
-                        if backup_name is not None:
+                        backup_identity = (
+                            None if backup_name is None else backup_identities.get(backup_name)
+                        )
+                        if backup_name is not None and backup_identity is not None:
                             try:
                                 restore_backup_at(
                                     dir_fd,
                                     backup_name,
                                     name,
                                     expected_identity=new_identity,
+                                    expected_backup_identity=backup_identity,
                                     before_replace=verify,
                                 )
                             except ConflictOrDeniedError:
@@ -471,13 +491,23 @@ def export_shims(
                                         expected_identity=new_identity,
                                         before_replace=verify,
                                     )
-                raise
-            finally:
                 for backup_name, original_identity in reversed(created_backups):
                     if backup_name in retained_backups:
                         continue
-                    with suppress(FileNotFoundError, OSError, ShebaError):
-                        unlink_at(dir_fd, backup_name, expected_identity=original_identity)
+                    _cleanup_backup(backup_name, original_identity)
+                raise
+            else:
+                cleanup_failed = False
+                for backup_name, original_identity in reversed(created_backups):
+                    if backup_name in retained_backups:
+                        continue
+                    if not _cleanup_backup(backup_name, original_identity):
+                        cleanup_failed = True
+                if cleanup_failed:
+                    raise StateIOError(
+                        "failed to clean up forced-export backup after shim export",
+                        code="shim_backup_cleanup_failed",
+                    )
 
     if prune:
         return _PrunedExportResult(

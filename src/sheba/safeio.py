@@ -1116,6 +1116,7 @@ def restore_backup_at(
     target_name: str,
     *,
     expected_identity: tuple[int, int],
+    expected_backup_identity: tuple[int, int],
     before_replace: Callable[[], None] | None = None,
 ) -> None:
     """Restore a retained backup link over a verified replacement without reading it."""
@@ -1123,8 +1124,11 @@ def restore_backup_at(
     _check_filename(target_name)
     with _redact_os_errors():
         _check_target_at(dir_fd, target_name, expected_identity=expected_identity)
+        _check_target_at(dir_fd, backup_name, expected_identity=expected_backup_identity)
         if before_replace is not None:
             before_replace()
+        _check_target_at(dir_fd, target_name, expected_identity=expected_identity)
+        _check_target_at(dir_fd, backup_name, expected_identity=expected_backup_identity)
         os.replace(backup_name, target_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         _fsync_directory(dir_fd)
 

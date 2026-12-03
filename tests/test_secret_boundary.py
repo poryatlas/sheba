@@ -934,7 +934,15 @@ def test_pi_diagnostics_keep_auth_json_closed_during_native_fallback(
 
 
 @pytest.mark.parametrize("command", ["check", "doctor"])
-@pytest.mark.parametrize("stored", [False, True], ids=["no-store", "opaque-store"])
+@pytest.mark.parametrize(
+    ("stored", "declare_binding", "missing"),
+    [
+        pytest.param(False, False, (), id="no-store"),
+        pytest.param(True, False, ("ALPHA_HEADER",), id="opaque-store"),
+        pytest.param(False, True, (), id="binding-no-store"),
+        pytest.param(True, True, ("ALPHA_BINDING", "ALPHA_HEADER"), id="binding-opaque-store"),
+    ],
+)
 def test_pi_fallback_headers_keep_auth_json_closed(
     audit_cli: AuditCLI,
     boundary_env: HermeticEnv,
@@ -942,8 +950,29 @@ def test_pi_fallback_headers_keep_auth_json_closed(
     repo: Path,
     command: str,
     stored: bool,
+    declare_binding: bool,
+    missing: tuple[str, ...],
 ) -> None:
     henv = boundary_env
+    registry = henv.pi_agent_dir / "models.json"
+    expected_reads = {str(registry)}
+    if declare_binding:
+        henv.write_host_toml(
+            _CONFIG_V1
+            + """
+[providers.alpha]
+protocol = "openai-compatible"
+auth_kind = "api-key"
+env_var = "ALPHA_BINDING"
+visibility = "public"
+base_url = "https://alpha.example.invalid/v1"
+"""
+        )
+        settings = henv.pi_agent_dir / "settings.json"
+        settings.write_text(
+            '{"defaultProvider":"alpha","defaultModel":"alpha-model"}', encoding="utf-8"
+        )
+        expected_reads.add(str(settings))
     providers = {
         provider: {
             "api": "openai-completions",
@@ -954,7 +983,6 @@ def test_pi_fallback_headers_keep_auth_json_closed(
         for provider in ("alpha", "beta")
     }
     providers["beta"]["apiKey"] = "synthetic-beta-key"
-    registry = henv.pi_agent_dir / "models.json"
     registry.write_text(json.dumps({"providers": providers}), encoding="utf-8")
     if stored:
         canaries.pi_auth.write_text(
@@ -971,19 +999,18 @@ def test_pi_fallback_headers_keep_auth_json_closed(
 
     assert result.returncode == 0, result.stderr
     report = json.loads(result.stdout)
-    expected_env = {"ALPHA_HEADER": False, "BETA_HEADER": True} if stored else {"BETA_HEADER": True}
     assert {
         item["name"]: item["present"] for item in report["readiness"]["env_vars"]
-    } == expected_env
-    assert report["blockers"] == (["missing_env_var:ALPHA_HEADER"] if stored else [])
+    } == dict.fromkeys(missing, False) | {"BETA_HEADER": True}
+    assert report["blockers"] == [f"missing_env_var:{name}" for name in missing]
     _assert_no_echo(result, "synthetic-beta-key", "synthetic-beta-header")
     _assert_no_write_opens(result)
     _assert_snapshot_preserved(henv, before)
     assert all(Path(path).name != "auth.json" for path in result.audit_opens + result.strace_opens)
-    assert str(registry) in {event.resolved_path for event in result.audit_events}
+    assert expected_reads <= {event.resolved_path for event in result.audit_events}
     if not result.strace_available:
         pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
-    assert str(registry) in result.strace_opens
+    assert expected_reads <= set(result.strace_opens)
 
 
 @pytest.mark.parametrize("command", ["check", "doctor"])

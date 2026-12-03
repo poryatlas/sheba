@@ -132,98 +132,158 @@ _SHORT_VALUE_OPTIONS = {
 _MANAGED_VALUE_OPTIONS = {"--profile", "--model", "--config", "--cd"}
 _ENDPOINT_OVERRIDE_ROOTS = {"model_providers", "openai_base_url"}
 _UNVERIFIED_BACKEND_OPTIONS = {"--remote", "--code-mode-host", "--worktree"}
-_BLOCKED_VALUE_OPTIONS = {"--remote", "--code-mode-host", "--local-provider"}
-# Pinned options whose values must not be mistaken for subcommand tokens.
-_VALUE_OPTIONS = (
-    _MANAGED_VALUE_OPTIONS
-    | _BLOCKED_VALUE_OPTIONS
+_GLOBAL_VALUE_OPTIONS = {"--config", "--disable", "--enable"}
+_REMOTE_VALUE_OPTIONS = {"--remote", "--remote-auth-token-env"}
+_HELP_VERSION_OPTIONS = {"--help", "--version"}
+_ROOT_VALUE_OPTIONS = (
+    _GLOBAL_VALUE_OPTIONS
+    | _MANAGED_VALUE_OPTIONS
+    | _REMOTE_VALUE_OPTIONS
     | {
         "--add-dir",
         "--ask-for-approval",
-        "--aws-profile",
-        "--aws-region",
-        "--aws-service",
-        "--chatgpt-account-id",
-        "--cloud-skills-snapshot",
-        "--concurrent-requests",
-        "--disable",
-        "--enable",
-        "--environment-id",
         "--image",
-        "--linux-sandbox-pid-namespace",
-        "--listen",
-        "--name",
-        "--remote-auth-token-env",
-        "--remote-transport",
+        "--local-provider",
         "--sandbox",
-        "--startup-client-info",
-        "--tcp-upstream-proxy",
-        "--ws-audience",
-        "--ws-auth",
-        "--ws-issuer",
-        "--ws-max-clock-skew-seconds",
-        "--ws-shared-secret-file",
-        "--ws-token-file",
-        "--ws-token-sha256",
     }
 )
-_UNIT_OPTIONS = {
-    "--analytics-default-enabled",
+_ROOT_UNIT_OPTIONS = _HELP_VERSION_OPTIONS | {
     "--approve-for-me",
-    "--aws-sigv4",
-    "--chatgpt-token-stdin",
     "--dangerously-bypass-approvals-and-sandbox",
     "--dangerously-bypass-hook-trust",
-    "--executor-credential-stdin",
-    "--exit-on-stdin-close",
-    "--linux-sandbox-transparent-tcp",
     "--no-alt-screen",
     "--no-daemon",
     "--oss",
-    "--print-startup-config",
+    "--search",
+    "--strict-config",
+    "--worktree",
+}
+_WEBSOCKET_AUTH_VALUE_OPTIONS = {
+    "--ws-audience",
+    "--ws-auth",
+    "--ws-issuer",
+    "--ws-max-clock-skew-seconds",
+    "--ws-shared-secret-file",
+    "--ws-token-file",
+    "--ws-token-sha256",
+}
+_SERVER_GLOBAL_VALUE_OPTIONS = _GLOBAL_VALUE_OPTIONS | {
+    "--aws-profile",
+    "--aws-region",
+    "--aws-service",
+    "--environment-id",
+    "--linux-sandbox-pid-namespace",
+    "--name",
+    "--remote",
+    "--remote-transport",
+    "--tcp-upstream-proxy",
+}
+_SERVER_GLOBAL_UNIT_OPTIONS = {
+    "--aws-sigv4",
+    "--executor-credential-stdin",
+    "--exit-on-stdin-close",
+    "--help",
+    "--linux-sandbox-transparent-tcp",
     "--proxy-private-ips-via-upstream",
     "--registration-bearer-stdin",
-    "--search",
+    "--strict-config",
+    "--use-agent-identity-auth",
+}
+_APP_SERVER_VALUE_OPTIONS = (
+    _GLOBAL_VALUE_OPTIONS
+    | _WEBSOCKET_AUTH_VALUE_OPTIONS
+    | {
+        "--cloud-skills-snapshot",
+        "--code-mode-host",
+        "--listen",
+        "--startup-client-info",
+    }
+)
+_APP_SERVER_UNIT_OPTIONS = {
+    "--analytics-default-enabled",
+    "--help",
+    "--managed-daemon",
+    "--print-startup-config",
+    "--remote-control",
     "--startup-sign-out",
     "--stdio",
     "--strict-config",
-    "--use-agent-identity-auth",
-    "--worktree",
 }
 _REPEATABLE_OPTIONS = {"--add-dir", "--config", "--disable", "--enable", "--image"}
-_SINGLETON_OPTIONS = _UNIT_OPTIONS | (_VALUE_OPTIONS - _REPEATABLE_OPTIONS)
-_INTERACTIVE_SINGLETON_OPTIONS = {
-    "--approve-for-me",
-    "--ask-for-approval",
-    "--cd",
-    "--dangerously-bypass-approvals-and-sandbox",
-    "--dangerously-bypass-hook-trust",
-    "--local-provider",
-    "--model",
-    "--no-alt-screen",
-    "--no-daemon",
-    "--oss",
-    "--profile",
-    "--remote",
-    "--remote-auth-token-env",
-    "--sandbox",
-    "--search",
-    "--worktree",
+_CODEX_SUBCOMMANDS = {
+    None: {
+        "a",
+        "agents",
+        "app",
+        "app-server",
+        "apply",
+        "archive",
+        "cloud",
+        "cloud-tasks",
+        "completion",
+        "debug",
+        "delete",
+        "doctor",
+        "e",
+        "exec",
+        "exec-server",
+        "execpolicy",
+        "features",
+        "fork",
+        "git-credential",
+        "help",
+        "login",
+        "logout",
+        "mcp",
+        "migrate-nfs-db",
+        "migrate-rollouts",
+        "plugin",
+        "queue",
+        "remote-control",
+        "responses-api-proxy",
+        "resume",
+        "review",
+        "sandbox",
+        "tcp-tunnel",
+        "unarchive",
+        "update",
+    },
+    "exec": {"resume", "fork", "review", "help"},
+    "app-server": {
+        "daemon",
+        "generate-ts",
+        "generate-json-schema",
+        "generate-internal-json-schema",
+        "help",
+        "proxy",
+    },
+    "app-server daemon": {
+        "bootstrap",
+        "disable-remote-control",
+        "enable-remote-control",
+        "help",
+        "restart",
+        "start",
+        "stop",
+        "update",
+        "version",
+    },
+    "debug": {"app-server", "help", "models", "prompt-input"},
+    "exec-server": {"forward", "help"},
+    "remote-control": {"help", "pair", "start", "stop"},
 }
-_EXEC_SUBCOMMANDS = {"resume", "fork", "review", "help"}
 # Clap accepts globals on each side of a subcommand, counting each scope separately.
-_EXEC_GLOBAL_VALUE_OPTIONS = {
-    "--config",
-    "--cyber-access-program",
-    "--disable",
-    "--enable",
-    "--model",
-    "--output-last-message",
-    "--output-schema",
-    "--remote",
-    "--remote-auth-token-env",
-    "--thread-source",
-}
+_EXEC_GLOBAL_VALUE_OPTIONS = (
+    _GLOBAL_VALUE_OPTIONS
+    | _REMOTE_VALUE_OPTIONS
+    | {
+        "--cyber-access-program",
+        "--model",
+        "--output-last-message",
+        "--output-schema",
+        "--thread-source",
+    }
+)
 _EXEC_GLOBAL_UNIT_OPTIONS = {
     "--dangerously-bypass-approvals-and-sandbox",
     "--dangerously-bypass-hook-trust",
@@ -240,6 +300,30 @@ _EXEC_GLOBAL_UNIT_OPTIONS = {
 _REVIEW_VALUE_OPTIONS = {"--base", "--commit", "--title"}
 _REVIEW_UNIT_OPTIONS = {"--uncommitted"}
 _SCOPED_OPTIONS = {
+    None: (_ROOT_VALUE_OPTIONS, _ROOT_UNIT_OPTIONS),
+    "agents": (
+        _GLOBAL_VALUE_OPTIONS | _REMOTE_VALUE_OPTIONS | {"--cd"},
+        {"--help", "--no-alt-screen", "--no-daemon"},
+    ),
+    "app-server": (_APP_SERVER_VALUE_OPTIONS, _APP_SERVER_UNIT_OPTIONS),
+    "app-server daemon": (_GLOBAL_VALUE_OPTIONS, {"--help"}),
+    "app-server proxy": (_GLOBAL_VALUE_OPTIONS | {"--sock"}, {"--help"}),
+    "debug": (_GLOBAL_VALUE_OPTIONS, {"--help"}),
+    "debug prompt-input": (_GLOBAL_VALUE_OPTIONS | {"--image"}, {"--help"}),
+    "exec-server": (
+        _SERVER_GLOBAL_VALUE_OPTIONS
+        | _WEBSOCKET_AUTH_VALUE_OPTIONS
+        | {
+            "--chatgpt-account-id",
+            "--concurrent-requests",
+            "--listen",
+        },
+        _SERVER_GLOBAL_UNIT_OPTIONS | {"--chatgpt-token-stdin"},
+    ),
+    "exec-server forward": (
+        _SERVER_GLOBAL_VALUE_OPTIONS | {"--connect"},
+        _SERVER_GLOBAL_UNIT_OPTIONS,
+    ),
     "exec": (
         _EXEC_GLOBAL_VALUE_OPTIONS
         | {"--add-dir", "--cd", "--color", "--image", "--local-provider", "--profile", "--sandbox"},
@@ -254,17 +338,30 @@ _SCOPED_OPTIONS = {
         _EXEC_GLOBAL_VALUE_OPTIONS | _REVIEW_VALUE_OPTIONS,
         _EXEC_GLOBAL_UNIT_OPTIONS | _REVIEW_UNIT_OPTIONS,
     ),
+    "fork": (_ROOT_VALUE_OPTIONS, _ROOT_UNIT_OPTIONS | {"--all", "--last"}),
+    "remote-control": (_GLOBAL_VALUE_OPTIONS, {"--help", "--json", "--no-daemon"}),
+    "resume": (
+        _ROOT_VALUE_OPTIONS,
+        _ROOT_UNIT_OPTIONS | {"--all", "--last", "--include-non-interactive"},
+    ),
     "review": (
-        {"--config", "--enable", "--disable"} | _REVIEW_VALUE_OPTIONS,
+        _GLOBAL_VALUE_OPTIONS | _REVIEW_VALUE_OPTIONS,
         {"--help", "--strict-config", "--trust"} | _REVIEW_UNIT_OPTIONS,
     ),
 }
-_SCOPED_ONLY_OPTIONS = (
-    set().union(*(values | units for values, units in _SCOPED_OPTIONS.values()))
-    - _VALUE_OPTIONS
-    - _UNIT_OPTIONS
-    - {"--help", "--version"}
-)
+# For unmodeled, denied commands, consume values without promoting them to subcommands.
+_VALUE_OPTIONS = set().union(*(values for values, _ in _SCOPED_OPTIONS.values()))
+_POSITIONAL_LIMIT = {
+    None: 1,
+    "debug prompt-input": 1,
+    "exec": 1,
+    "exec fork": 2,
+    "exec resume": 2,
+    "exec review": 1,
+    "fork": 2,
+    "resume": 2,
+    "review": 1,
+}
 _APPROVAL_OPTION_CONFLICTS = (
     {"--approve-for-me", "--sandbox"},
     {"--approve-for-me", "--dangerously-bypass-approvals-and-sandbox"},
@@ -548,12 +645,24 @@ def _catalog_endpoint_origin(url: str) -> str:
 
 
 _SANDBOX_MODES = {"read-only", "workspace-write", "danger-full-access"}
-_EXEC_VALUE_CHOICES = {
+_CLI_VALUE_CHOICES = {
+    "--ask-for-approval": {"on-request", "never"},
     "--color": {"always", "never", "auto"},
     "--cyber-access-program": {"standard", "daybreak_blue", "daybreak_red"},
+    "--linux-sandbox-pid-namespace": {"inherit", "isolate"},
+    "--remote-transport": {"direct", "noise"},
     "--sandbox": _SANDBOX_MODES,
+    "--ws-auth": {"capability-token", "signed-bearer-token"},
 }
-_EXEC_PATH_OPTIONS = {"--add-dir", "--cd", "--output-last-message", "--output-schema"}
+_CLI_PATH_OPTIONS = {
+    "--add-dir",
+    "--cd",
+    "--cloud-skills-snapshot",
+    "--output-last-message",
+    "--output-schema",
+    "--ws-shared-secret-file",
+    "--ws-token-file",
+}
 _REQUIREMENT_SANDBOX_MODES = _SANDBOX_MODES | {"external-sandbox"}
 _WEB_SEARCH_MODES = {"disabled", "cached", "indexed", "live"}
 _LOGIN_METHODS = {"chatgpt", "api"}
@@ -691,7 +800,12 @@ _PROFILE_NETWORK_POLICY = {
     "mitm": _valid_network_mitm,
 }
 _FILESYSTEM_ACCESS = {"deny", "none", "read", "write"}
+_FILESYSTEM_DENY = {"deny", "none"}
+_FILESYSTEM_GLOB = set("*?[]")
+_PERMISSION_PATH_GLOB = _FILESYSTEM_GLOB | set("{}")
+_PERMISSION_GLOB_BASE = _PERMISSION_PATH_GLOB | ({"\\"} if os.name != "nt" else set())
 _WHOLE_PATH_FILESYSTEM_KEYS = {":root", ":minimal", ":tmpdir", ":slash_tmp"}
+_WORKSPACE_FILESYSTEM_KEYS = {":workspace_roots", ":project_roots"}
 _PERMISSION_PROFILE = {
     "description": str,
     "extends": str,
@@ -2849,6 +2963,79 @@ def _normalize_native_startup_layer(config: dict[str, object]) -> dict[str, obje
     return config
 
 
+def _is_home_relative_permission_path(path: str) -> bool:
+    return path == "~" or path.startswith("~/") or (os.name == "nt" and path.startswith("~\\"))
+
+
+def _is_absolute_permission_path(path: str) -> bool:
+    if "\x00" in path:
+        return False
+    if _is_home_relative_permission_path(path):
+        return True
+    # Codex interprets a drive-shaped first URI segment as a Windows drive.
+    return os.path.isabs(path) and (
+        os.name == "nt" or not re.match(r"/+[A-Za-z]:(?:/|$)", os.path.normpath(path))
+    )
+
+
+def _valid_scoped_permission(path: str, subpath: str, access: str) -> bool:
+    special = path.startswith(":")
+    workspace = path in _WORKSPACE_FILESYSTEM_KEYS
+    home_relative = _is_home_relative_permission_path(subpath)
+    deny_glob = (
+        access in _FILESYSTEM_DENY
+        and (workspace or not special)
+        and bool(_FILESYSTEM_GLOB.intersection(subpath))
+    )
+    # Codex retains deny patterns for ordinary paths and workspace roots. In
+    # other modes it first compiles a trailing /** into an exact subtree root.
+    if not deny_glob:
+        subpath = subpath.removesuffix("/**")
+        if _FILESYSTEM_GLOB.intersection(subpath):
+            return False
+        if subpath == ".":
+            return special or _is_absolute_permission_path(path)
+
+    components = (subpath.replace("\\", "/") if os.name == "nt" else subpath).split("/")
+    if (
+        components[0] in {"", ".", ".."}
+        or ".." in components
+        or (os.name == "nt" and re.match(r"[A-Za-z]:", subpath))
+    ):
+        return False
+    if special:
+        return path not in _WHOLE_PATH_FILESYSTEM_KEYS and (
+            not workspace or not home_relative or _is_absolute_permission_path(subpath)
+        )
+    if not _is_absolute_permission_path(path) or "\x00" in subpath:
+        return False
+    # On POSIX the resolver rejects foreign absolute path spellings. It also
+    # requires a literal base directory for glob syntax, including braces.
+    if os.name != "nt" and re.match(r"(?:[A-Za-z]:[/\\]|[/\\]{2})", subpath):
+        return False
+    if not home_relative and not _is_absolute_permission_path(os.path.join(path, subpath)):
+        return False
+    return not (
+        not home_relative
+        and _PERMISSION_PATH_GLOB.intersection(subpath)
+        and _PERMISSION_GLOB_BASE.intersection(os.path.normpath(path))
+    )
+
+
+def _valid_filesystem_permission(path: str, permission: str | Mapping[str, str]) -> bool:
+    if isinstance(permission, str):
+        if _FILESYSTEM_GLOB.intersection(path):
+            if permission in _FILESYSTEM_DENY:
+                return _is_absolute_permission_path(path)
+            path = path.removesuffix("/**")
+            if _FILESYSTEM_GLOB.intersection(path):
+                return False
+        return path.startswith(":") or _is_absolute_permission_path(path)
+    return all(
+        _valid_scoped_permission(path, subpath, access) for subpath, access in permission.items()
+    )
+
+
 def _valid_native_permissions(config: Mapping[str, object]) -> bool:
     profiles = config.get("permissions", {})
     if any(name.startswith(":") for name in profiles):
@@ -2859,32 +3046,20 @@ def _valid_native_permissions(config: Mapping[str, object]) -> bool:
     if selected.startswith(":"):
         return selected in _BUILTIN_PERMISSIONS
     visited = set()
-    replaced_whole_paths = set()
-    max_depth = None
+    filesystems = []
     while selected in profiles and selected not in visited:
         visited.add(selected)
         profile = profiles[selected]
-        filesystem = profile.get("filesystem", {})
-        if any(
-            path not in {"glob_scan_max_depth", "~"}
-            and not path.startswith(("~/", ":"))
-            and not os.path.isabs(path)
-            for path in filesystem
-        ):
-            return False
-        # A scalar replaces inherited entries. Scoped "." and "./**" still
-        # refer to the whole path, and an empty scoped table adds no entries.
-        for path in _WHOLE_PATH_FILESYSTEM_KEYS & (filesystem.keys() - replaced_whole_paths):
-            permission = filesystem[path]
-            if isinstance(permission, str):
-                replaced_whole_paths.add(path)
-            elif permission.keys() - {".", "./**"}:
-                return False
-        if max_depth is None:
-            max_depth = filesystem.get("glob_scan_max_depth")
+        filesystems.append(profile.get("filesystem", {}))
         selected = profile.get("extends")
         if selected is None or selected in {":read-only", ":workspace"}:
-            return max_depth != 0
+            # Codex compiles the merged profile. Child scalars replace tables,
+            # and child table entries can change an inherited rule's access.
+            filesystem = _merge_codex_config({}, *reversed(filesystems))
+            return filesystem.pop("glob_scan_max_depth", None) != 0 and all(
+                _valid_filesystem_permission(path, permission)
+                for path, permission in filesystem.items()
+            )
     return False
 
 
@@ -3585,7 +3760,7 @@ def _observe_binary(
     return "available", version, ()
 
 
-def _split_option(arg: str, *, command_scoped: bool) -> tuple[str, str | None]:
+def _split_option(arg: str) -> tuple[str, str | None]:
     # Clap handles a short help/version action before reading the rest of its cluster.
     if (help_option := {"-h": "--help", "-V": "--version"}.get(arg[:2])) is not None:
         return help_option, None
@@ -3594,8 +3769,6 @@ def _split_option(arg: str, *, command_scoped: bool) -> tuple[str, str | None]:
         tail = arg[2:]
         return short, tail.removeprefix("=") if tail else None
     name, equals, value = arg.partition("=")
-    if not command_scoped and name == "--cwd":
-        name = "--cd"
     name = {
         "--experimental-json": "--json",
         "--not-so-yolo": "--approve-for-me",
@@ -3604,62 +3777,105 @@ def _split_option(arg: str, *, command_scoped: bool) -> tuple[str, str | None]:
     return name, value if equals else None
 
 
-def _valid_scoped_option_value(option: str, value: str) -> bool:
-    if (choices := _EXEC_VALUE_CHOICES.get(option)) is not None:
+def _valid_cli_option_value(scope: str | None, option: str, value: str) -> bool:
+    if (choices := _CLI_VALUE_CHOICES.get(option)) is not None:
         return value in choices
     if option == "--profile":
         return _V2_PROFILE_NAME.fullmatch(value) is not None
     if option == "--image":
         return all(value.split(","))
-    return bool(value) or option not in _EXEC_PATH_OPTIONS
+    if option == "--listen" and scope == "app-server":
+        if value in {"stdio://", "off"} or value.startswith("unix://"):
+            return True
+        match = re.fullmatch(r"ws://(\[[^\[\]]+\]|[0-9.]+):([0-9]+)", value)
+        if match is None:
+            return False
+        address, zone_separator, zone = match[1].strip("[]").partition("%")
+        try:
+            return (
+                int(match[2].lstrip("0") or "0") <= 65535
+                and (ip_address(address).version == 6) == match[1].startswith("[")
+                and (
+                    not zone_separator
+                    or (
+                        re.fullmatch(r"[0-9]+", zone) is not None
+                        and int(zone.lstrip("0") or "0") <= 2**32 - 1
+                    )
+                )
+            )
+        except ValueError:
+            return False
+    if option in {"--concurrent-requests", "--ws-max-clock-skew-seconds"}:
+        try:
+            count = int(value) if re.fullmatch(r"\+?[0-9]+", value) else -1
+        except ValueError:
+            return False
+        return (_NONZERO_U64 if option == "--concurrent-requests" else _U64)(count)
+    return bool(value) or option not in _CLI_PATH_OPTIONS
 
 
 def _is_positional(arg: str) -> bool:
     return arg == "-" or not arg.startswith("-")
 
 
-def _subcommand_path(positionals: list[str]) -> str | None:
-    if not positionals:
-        return None
-    command, *nested = positionals
-    if command in {"exec", "e"}:
-        # Clap can recognize a subcommand after the optional exec prompt.
-        subcommand = next((item for item in nested[:2] if item in _EXEC_SUBCOMMANDS), None)
-        return f"exec {subcommand}" if subcommand else "exec"
-    if command == "app-server" and nested:
-        depth = 2 if nested[0] == "daemon" else 1
-        return " ".join((command, *nested[:depth]))
-    if command == "exec-server" and nested and nested[0] in {"forward", "help"}:
-        return f"{command} {nested[0]}"
-    return command
+def _codex_subcommand(scope: str | None, arg: str) -> str | None:
+    if arg in _CODEX_SUBCOMMANDS.get(scope, ()):
+        return f"{scope} {arg}" if scope is not None else {"a": "apply", "e": "exec"}.get(arg, arg)
+    return None
 
 
-def _validate_scoped_positionals(
-    subcommand: str | None,
-    positionals: list[str],
-    trailing_args: Sequence[str],
-    seen_options: set[str],
-    displays_help: bool,
+def _validate_codex_help_target(scope: str | None, args: Sequence[str]) -> None:
+    for arg in args:
+        child = _codex_subcommand(scope, arg)
+        if child is not None:
+            scope = child
+        elif (
+            scope is not None
+            and scope not in _CODEX_SUBCOMMANDS
+            and scope not in _SCOPED_OPTIONS
+            and scope.rsplit(" ", 1)[-1] != "help"
+        ):
+            return  # The target's own command tree is outside Sheba's model.
+        else:
+            raise InvalidInputError("invalid Codex help target", code="invalid_arguments")
+
+
+def _mixed_help_subcommand(scope: str | None, args: Sequence[str]) -> str | None:
+    """Find a command for isolation policy without interpreting options after help."""
+    operands = iter(args)
+    arg = next(operands, None)
+    root_prompt = None
+    while arg is not None and arg != "--" and scope in {None, "app-server"}:
+        if _is_positional(arg):
+            scope = _codex_subcommand(scope, arg) or scope
+            if scope is None and root_prompt is None:
+                root_prompt = arg
+        else:
+            option, attached = _split_option(arg)
+            if option in _VALUE_OPTIONS and attached is None:
+                arg = next(operands, None)
+                if option == "--image":
+                    while arg is not None and _is_positional(arg):
+                        arg = next(operands, None)
+                    continue
+                if arg is None or not _is_positional(arg):
+                    continue
+        arg = next(operands, None)
+    return scope if scope is not None else root_prompt
+
+
+def _validate_codex_positionals(scope: str | None, count: int) -> None:
+    if scope in _SCOPED_OPTIONS and count > _POSITIONAL_LIMIT.get(scope, 0):
+        raise InvalidInputError("too many Codex positional arguments", code="invalid_arguments")
+
+
+def _validate_codex_requirements(
+    scope: str | None, count: int, options_by_scope: Mapping[str | None, set[str]]
 ) -> None:
-    if subcommand not in _SCOPED_OPTIONS and subcommand != "exec help":
-        return
-    _, _, nested = subcommand.partition(" ")
-    start = positionals.index(nested, 1) + 1 if nested else 1
-    count = len(positionals) - start + len(trailing_args)
-    if nested == "help":
-        if count > 1 or (count == 1 and positionals[start] not in _EXEC_SUBCOMMANDS):
-            raise InvalidInputError("invalid Codex exec help target", code="invalid_arguments")
-        return
-    maximum = 2 if nested in {"resume", "fork"} else 1
-    if count > maximum:
-        raise InvalidInputError(
-            f"too many Codex {subcommand} positional arguments", code="invalid_arguments"
-        )
-    if displays_help:
-        return
-    if nested == "fork" and not count:
+    seen_options = options_by_scope.get(scope, set())
+    if scope == "exec fork" and not count:
         raise InvalidInputError("Codex exec fork requires a session ID", code="invalid_arguments")
-    if subcommand in {"review", "exec review"}:
+    if scope in {"review", "exec review"}:
         targets = len(seen_options & {"--uncommitted", "--base", "--commit"}) + count
         if targets > 1:
             raise InvalidInputError("Codex review selectors conflict", code="invalid_arguments")
@@ -3667,6 +3883,14 @@ def _validate_scoped_positionals(
             raise InvalidInputError(
                 "--title requires a review target or prompt", code="invalid_arguments"
             )
+    if scope in {"resume", "fork"} and count == 2 and "--last" in seen_options:
+        raise InvalidInputError("--last conflicts with a session ID", code="invalid_arguments")
+    if {"--stdio", "--listen"} <= options_by_scope.get("app-server", set()):
+        raise InvalidInputError("Codex app-server transports conflict", code="invalid_arguments")
+    for name in (None, "exec", "resume", "fork"):
+        options = options_by_scope.get(name, set())
+        if any(conflict <= options for conflict in _APPROVAL_OPTION_CONFLICTS):
+            raise InvalidInputError("Codex approval options conflict", code="invalid_arguments")
 
 
 def _config_root(key: str) -> str:
@@ -5102,10 +5326,13 @@ class CodexAdapter(HostAdapter):
         overrides: dict[str, str] = {}
         conflicting_endpoint_overrides = False
         passthrough: list[str] = []
-        positionals: list[str] = []
+        scope = None
+        positional_count = 0
+        root_prompt = None
+        help_subcommand = None
         options_by_scope: dict[str | None, set[str]] = {}
-        singleton_scopes: dict[str, set[str | None]] = {}
-        trailing_args: Sequence[str] = ()
+        deferred_value_error: InvalidInputError | None = None
+        config_error: InvalidInputError | None = None
         displays_help = False
 
         index = 0
@@ -5114,141 +5341,159 @@ class CodexAdapter(HostAdapter):
             arg = host_args[index]
             index += 1
             if _is_positional(arg):
-                positionals.append(arg)
+                child = _codex_subcommand(scope, arg)
+                if child is None:
+                    positional_count += 1
+                    _validate_codex_positionals(scope, positional_count)
+                    if scope is None:
+                        root_prompt = arg
+                elif arg == "help":
+                    _validate_codex_help_target(scope, host_args[index:])
+                    scope = child
+                    displays_help = True
+                    passthrough.extend(host_args[start:])
+                    break
+                else:
+                    scope = child
+                    positional_count = 0
                 passthrough.append(arg)
                 continue
 
-            scope = _subcommand_path(positionals)
-            if scope == "exec help":
-                raise InvalidInputError("invalid Codex exec help target", code="invalid_arguments")
             if arg == "--":
-                trailing_args = host_args[index:]
+                positional_count += len(host_args) - index
+                _validate_codex_positionals(scope, positional_count)
                 passthrough.extend(host_args[start:])
                 break
-            scoped_options = _SCOPED_OPTIONS.get(scope)
+            value_options, unit_options = _SCOPED_OPTIONS.get(scope, (_VALUE_OPTIONS, {"--help"}))
             scope_options_seen = options_by_scope.setdefault(scope, set())
-            option, attached = _split_option(arg, command_scoped=scoped_options is not None)
+            option, attached = _split_option(arg)
             if option == "--full-auto":
                 raise InvalidInputError(
                     "Codex no longer accepts --full-auto", code="invalid_arguments"
                 )
-            if scope is None and option in _SCOPED_ONLY_OPTIONS:
+            # Retain the existing fail-closed classification for an explicit bare
+            # backend request. Native code-mode-host belongs to app-server.
+            bare_backend_request = (
+                scope is None
+                and start == 0
+                and option == "--code-mode-host"
+                and len(host_args) == (2 if attached is None else 1)
+            )
+            takes_value = option in value_options or bare_backend_request
+            if (
+                not takes_value
+                and option not in unit_options
+                and (scope in _SCOPED_OPTIONS or option == "--version")
+            ):
                 raise InvalidInputError(
-                    "invalid Codex option before a subcommand", code="invalid_arguments"
+                    "invalid option for Codex command", code="invalid_arguments"
                 )
-            if scoped_options is None:
-                value_options = _VALUE_OPTIONS
-                unit_options = _UNIT_OPTIONS | {"--help", "--version"}
-                singleton = option in _SINGLETON_OPTIONS
-                if option != "--strict-config" and (
-                    scope not in {"resume", "fork"} or option not in _INTERACTIVE_SINGLETON_OPTIONS
+
+            values = ()
+            value = attached
+            if takes_value:
+                if value is None and index < len(host_args) and _is_positional(host_args[index]):
+                    value = host_args[index]
+                    index += 1
+                if value is None:
+                    raise InvalidInputError(f"{option} requires a value", code="invalid_arguments")
+                values = (value,)
+                if (
+                    option == "--image"
+                    and attached is None
+                    and scope not in {"exec resume", "exec fork"}
                 ):
-                    scope = None
-            else:
-                value_options, unit_options = scoped_options
-                if option not in value_options and option not in unit_options:
-                    raise InvalidInputError(
-                        f"invalid option for Codex {scope}", code="invalid_arguments"
-                    )
-                singleton = option not in _REPEATABLE_OPTIONS
+                    # Prevent stripped options from changing which tokens Codex consumes as images.
+                    while index < len(host_args) and _is_positional(host_args[index]):
+                        index += 1
+                    values = host_args[start + 1 : index]
+
+            error = None
             if attached is not None and option in unit_options:
-                raise InvalidInputError(f"{option} does not take a value", code="invalid_arguments")
-            if singleton:
-                scopes = singleton_scopes.setdefault(option, set())
-                # A repeated option still conflicts if the subcommand has no declaration.
-                if scope in scopes or (scope is None and scopes):
-                    raise InvalidInputError(
-                        f"{option} cannot be used multiple times", code="invalid_arguments"
-                    )
-                scopes.add(scope)
-            scope_options_seen.add(option)
-            if scoped_options is not None and option in {"--help", "--version"}:
-                displays_help = True
-                passthrough.extend(host_args[start:])
-                break
-            if option not in value_options:
-                passthrough.append(arg)
+                error = f"{option} does not take a value"
+            elif (
+                (takes_value or option in unit_options)
+                and option in scope_options_seen
+                and option not in _REPEATABLE_OPTIONS
+            ):
+                error = f"{option} cannot be used multiple times"
+            elif scope in _SCOPED_OPTIONS and any(
+                not _valid_cli_option_value(scope, option, item) for item in values
+            ):
+                error = f"{option} has an invalid value"
+            if error is not None:
+                invalid = InvalidInputError(error, code="invalid_arguments")
+                if not (
+                    takes_value
+                    and attached is None
+                    and index < len(host_args)
+                    and _codex_subcommand(scope, host_args[index]) is not None
+                ):
+                    raise invalid
+                # Clap parses a child command before finalizing a parent option
+                # with a separate value. Help in the child can still win.
+                deferred_value_error = deferred_value_error or invalid
+                passthrough.extend(host_args[start:index])
                 continue
 
-            value = attached
-            if value is None and index < len(host_args) and _is_positional(host_args[index]):
-                value = host_args[index]
-                index += 1
-            if value is None:
-                if scoped_options is not None:
-                    raise InvalidInputError(f"{option} requires a value", code="invalid_arguments")
-                if option in _BLOCKED_VALUE_OPTIONS:
-                    passthrough.append(arg)
-                    continue
-                raise InvalidInputError(f"{option} requires a value", code="invalid_codex_args")
-            if scoped_options is not None and not _valid_scoped_option_value(option, value):
-                raise InvalidInputError(f"{option} has an invalid value", code="invalid_arguments")
+            scope_options_seen.add(option)
+            if option in _HELP_VERSION_OPTIONS and option in unit_options:
+                displays_help = True
+                help_subcommand = _mixed_help_subcommand(scope, host_args[index:])
+                passthrough.extend(host_args[start:])
+                break
+            if not takes_value:
+                passthrough.append(arg)
+                continue
 
             if option == "--config":
                 key, equals, config_value = value.partition("=")
                 # Codex trims the full key, then splits on each dot literally.
                 key, config_value = key.strip(RUST_TRIM_CHARS), config_value.strip(RUST_TRIM_CHARS)
                 if not key or not equals:
-                    raise InvalidInputError("Codex config override must use key=value")
+                    config_error = config_error or InvalidInputError(
+                        "Codex config override must use key=value"
+                    )
+                    passthrough.extend(host_args[start:index])
+                    continue
                 root = _config_root(key)
                 if root in _ENDPOINT_OVERRIDE_ROOTS and key in overrides:
                     conflicting_endpoint_overrides |= _config_value(
                         overrides[key]
                     ) != _config_value(config_value)
-                overrides[key] = config_value
                 if root in {"model", "model_provider"}:
                     selection = _config_value(config_value)
                     if "." in key or not isinstance(selection, str) or not selection.strip():
-                        raise InvalidInputError(
+                        config_error = config_error or InvalidInputError(
                             "Codex model and provider overrides require strings"
                         )
+                        passthrough.extend(host_args[start:index])
+                        continue
+                    overrides[key] = config_value
                     if root == "model":
                         config_model = selection
                     else:
                         selections["model_provider"] = selection
                     continue
+                overrides[key] = config_value
                 if root in _ENDPOINT_OVERRIDE_ROOTS or root == "plugins":
                     # These overrides are checked according to the subcommand and provider.
                     continue
             elif option in _MANAGED_VALUE_OPTIONS:
                 selections[option] = value
                 continue
-            elif (
-                option == "--image"
-                and attached is None
-                and (scoped_options is None or scope == "exec")
-            ):
-                # Prevent stripped options from changing which tokens Codex consumes as images.
-                while index < len(host_args) and _is_positional(host_args[index]):
-                    index += 1
-                images = host_args[start + 1 : index]
-                if scoped_options is not None and any(
-                    not _valid_scoped_option_value(option, image) for image in images
-                ):
-                    raise InvalidInputError(
-                        "--image has an invalid value", code="invalid_arguments"
-                    )
-                passthrough.extend(f"{arg}={image}" for image in images)
+            elif option == "--image" and attached is None:
+                passthrough.extend(f"{arg}={image}" for image in values)
                 continue
             passthrough.extend(host_args[start:index])
 
-        subcommand = _subcommand_path(positionals)
-        _validate_scoped_positionals(
-            subcommand,
-            positionals,
-            trailing_args,
-            options_by_scope.get(subcommand, set()),
-            displays_help,
-        )
-        if not displays_help and subcommand != "exec help":
-            for scope in (None, "exec"):
-                options = options_by_scope.get(scope, set())
-                if not options & {"--help", "--version"} and any(
-                    conflict <= options for conflict in _APPROVAL_OPTION_CONFLICTS
-                ):
-                    raise InvalidInputError(
-                        "Codex approval options conflict", code="invalid_arguments"
-                    )
+        if not displays_help:
+            if deferred_value_error is not None:
+                raise deferred_value_error
+            _validate_codex_requirements(scope, positional_count, options_by_scope)
+            if config_error is not None:
+                raise config_error
+        subcommand = help_subcommand if help_subcommand is not None else scope or root_prompt
         seen_options = set().union(*options_by_scope.values())
 
         cwd = default_cwd
