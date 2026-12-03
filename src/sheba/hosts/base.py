@@ -123,6 +123,7 @@ class NativeReadiness:
     providers: tuple[ProviderRoute, ...] = ()
     blockers: tuple[str, ...] = ()
     native_env_vars: tuple[tuple[str, bool], ...] = ()
+    startup_env_updates: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)

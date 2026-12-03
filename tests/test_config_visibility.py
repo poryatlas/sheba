@@ -35,6 +35,8 @@ _PI_ENTRY = "t3:sheba-pi"
 _PI_ARGS = ("--host", "pi", "--entry", _PI_ENTRY)
 _PI_SETTINGS = ".pi/settings.json"
 _PI_DEFAULTS = {"defaultProvider": "public_default", "defaultModel": "fast-v2"}
+_PI_ALPHA_DEFAULT = {"defaultProvider": "alpha", "defaultModel": "alpha-model"}
+_PI_ALPHA_SCOPE = {"enabledModels": ["alpha/alpha-model"]}
 _SESSION_ID = "synthetic-session-us1-401"
 _LEDGER_CANARY = "-".join(("sk", "secret", "ledger", "6666"))
 _EVIDENCE_JSON_CANARY = "-".join(("sk", "secret", "evidence", "leak", "9999"))
@@ -2913,6 +2915,24 @@ def codex_startup_layer(
         ),
         pytest.param("[[]]", False, id="empty-positional-models"),
         pytest.param("[]", False, id="empty-positional-record"),
+        pytest.param(
+            r'{"metadata": {"ignored": "\uD800"}, '
+            + _CODEX_MODEL_CATALOG[1:].replace(
+                '"priority": 0', '"priority": 0, "comment": 1e400, "comment": 0'
+            ),
+            True,
+            id="ignored-metadata",
+        ),
+        pytest.param(
+            _CODEX_MODEL_CATALOG.replace('"priority": 0', '"priority": 1e400'),
+            False,
+            id="overflowing-priority",
+        ),
+        pytest.param(
+            _CODEX_MODEL_CATALOG.replace('"priority": 0', '"priority": "0"'),
+            False,
+            id="string-priority",
+        ),
         *(
             pytest.param(
                 _codex_catalog_with_duplicate_model_field(field, positional),
@@ -2942,6 +2962,36 @@ def test_codex_diagnostics_validate_referenced_model_catalog(
         report = _report(result)
         assert report["on_disk"]["config_observe_status"] == "passed"
         assert report["blockers"] == ([] if valid else ["native_config_unverified"])
+
+
+@pytest.mark.parametrize(
+    ("root_access", "blockers"),
+    [
+        pytest.param('{ relative = "read" }', ["native_config_unverified"], id="relative"),
+        pytest.param('"read"', [], id="scalar"),
+    ],
+)
+def test_codex_diagnostics_validate_selected_root_permission(
+    hermetic_env: HermeticEnv,
+    repo: Path,
+    codex_startup_layer: Path,
+    root_access: str,
+    blockers: list[str],
+) -> None:
+    henv = hermetic_env
+    _append_toml(
+        codex_startup_layer,
+        'default_permissions = "fixture"\n'
+        '[permissions.fixture]\nextends = ":read-only"\n'
+        f'filesystem.":root" = {root_access}\n',
+    )
+
+    for command in ("check", "doctor"):
+        report = _report(
+            _diagnose(henv, repo, command, "--host", "codex", "--model", "public-fast")
+        )
+        assert report["on_disk"]["config_observe_status"] == "passed"
+        assert report["blockers"] == blockers
 
 
 @pytest.mark.parametrize(
@@ -4119,12 +4169,25 @@ base_url = "https://beta.example.invalid/v1"
 
 
 @pytest.mark.parametrize(
-    ("auth_state", "expected_env"),
+    ("auth_state", "settings", "expected_env"),
     [
-        pytest.param("unset", {"BETA_HEADER": True}, id="falls-back-to-beta"),
-        pytest.param("set", {"ALPHA_BINDING": True, "ALPHA_HEADER": True}, id="selects-alpha"),
+        pytest.param("unset", {}, {"BETA_HEADER": True}, id="falls-back-to-beta"),
+        pytest.param(
+            "unset", _PI_ALPHA_DEFAULT, {"BETA_HEADER": True}, id="unavailable-saved-default"
+        ),
+        pytest.param(
+            "unset", _PI_ALPHA_SCOPE, {"BETA_HEADER": True}, id="unavailable-enabled-models"
+        ),
+        pytest.param(
+            "unset",
+            _PI_ALPHA_DEFAULT | _PI_ALPHA_SCOPE,
+            {"BETA_HEADER": True},
+            id="unavailable-saved-and-enabled",
+        ),
+        pytest.param("set", {}, {"ALPHA_BINDING": True, "ALPHA_HEADER": True}, id="selects-alpha"),
         pytest.param(
             "stored",
+            {},
             {"ALPHA_BINDING": False, "ALPHA_HEADER": False, "BETA_HEADER": True},
             id="uncertain-stored-auth",
         ),
@@ -4135,6 +4198,7 @@ def test_pi_diagnostics_skip_fallback_with_provably_unavailable_auth(
     repo: Path,
     capsys: pytest.CaptureFixture[str],
     auth_state: str,
+    settings: dict[str, object],
     expected_env: dict[str, bool],
 ) -> None:
     henv = hermetic_env
@@ -4166,6 +4230,8 @@ base_url = "https://beta.example.invalid/v1"
     providers["alpha"].update(apiKey="$ALPHA_BINDING", headers={"X-Fixture": "$ALPHA_HEADER"})
     providers["beta"].update(apiKey="synthetic-beta-key", headers={"X-Fixture": "$BETA_HEADER"})
     _write_private_text(henv.pi_agent_dir / "models.json", json.dumps({"providers": providers}))
+    if settings:
+        _write_private_text(henv.pi_agent_dir / "settings.json", json.dumps(settings))
     auth = henv.pi_agent_dir / "auth.json"
     if auth_state == "stored":
         _write_private_text(auth, '{"alpha":{"type":"api_key","key":"synthetic-stored-key"}}')
@@ -4187,6 +4253,124 @@ base_url = "https://beta.example.invalid/v1"
             if auth_state == "stored"
             else []
         )
+
+
+def _pi_fixture_provider(provider: str, **settings: object) -> dict[str, object]:
+    return {
+        "api": "openai-completions",
+        "baseUrl": f"https://{provider}.example.invalid/v1",
+        "models": [{"id": f"{provider}-model"}],
+        **settings,
+    }
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        pytest.param(_PI_ALPHA_DEFAULT, id="saved-default"),
+        pytest.param(_PI_ALPHA_SCOPE, id="enabled-models"),
+        pytest.param(_PI_ALPHA_DEFAULT | _PI_ALPHA_SCOPE, id="saved-and-enabled"),
+    ],
+)
+def test_pi_diagnostics_check_fallback_bindings_with_opaque_auth_store(
+    hermetic_env: HermeticEnv, repo: Path, settings: dict[str, object]
+) -> None:
+    henv = hermetic_env
+    henv.write_host_toml(
+        _CONFIG_V1
+        + """
+[providers.alpha]
+protocol = "openai-compatible"
+auth_kind = "none"
+visibility = "public"
+base_url = "https://alpha.example.invalid/v1"
+
+[providers.beta]
+protocol = "openai-compatible"
+auth_kind = "api-key"
+env_var = "BETA_BINDING"
+visibility = "public"
+base_url = "https://beta.example.invalid/v1"
+"""
+    )
+    providers = {
+        provider: _pi_fixture_provider(provider, apiKey=f"synthetic-{provider}-key")
+        for provider in ("alpha", "beta")
+    }
+    _write_private_text(henv.pi_agent_dir / "models.json", json.dumps({"providers": providers}))
+    _write_private_text(henv.pi_agent_dir / "settings.json", json.dumps(settings))
+    auth = henv.pi_agent_dir / "auth.json"
+    _write_private_text(auth, '{"alpha":{"type":"api_key","key":"synthetic-stored-key"}}')
+    _install_pi_package(henv)
+
+    for command in ("check", "doctor"):
+        report = _report(_diagnose(henv, repo, command, "--host", "pi", unreadable=auth))
+        assert report["readiness"]["env_vars"] == [{"name": "BETA_BINDING", "present": False}]
+        assert report["blockers"] == ["missing_env_var:BETA_BINDING"]
+
+
+@pytest.mark.parametrize("startup_key", ["AI_AGENT", "PI_OFFLINE"])
+def test_pi_diagnostics_use_startup_environment_for_registry_auth_and_headers(
+    hermetic_env: HermeticEnv, repo: Path, startup_key: str
+) -> None:
+    henv = hermetic_env
+    assert "PI_OFFLINE" not in henv.env and "AI_AGENT" not in henv.env
+    providers = {
+        "alpha": _pi_fixture_provider(
+            "alpha",
+            apiKey=f"${startup_key}",
+            headers={"X-Fixture": "$ALPHA_HEADER", "X-Agent": "$AI_AGENT"},
+        ),
+        "beta": _pi_fixture_provider(
+            "beta", apiKey="synthetic-beta-key", headers={"X-Fixture": "$BETA_HEADER"}
+        ),
+    }
+    _write_private_text(henv.pi_agent_dir / "models.json", json.dumps({"providers": providers}))
+    _install_pi_package(henv)
+
+    for command in ("check", "doctor"):
+        report = _report(_diagnose(henv, repo, command, "--host", "pi"))
+        assert {entry["name"]: entry["present"] for entry in report["readiness"]["env_vars"]} == {
+            startup_key: True,
+            "AI_AGENT": True,
+            "ALPHA_HEADER": False,
+        }
+        assert report["blockers"] == ["missing_env_var:ALPHA_HEADER"]
+
+
+def test_pi_diagnostics_check_vertex_headers_when_adc_path_exists(
+    hermetic_env: HermeticEnv, repo: Path
+) -> None:
+    henv = hermetic_env
+    adc = henv.home / "adc.json"
+    henv.env.update(
+        GOOGLE_APPLICATION_CREDENTIALS=str(adc),
+        GOOGLE_CLOUD_PROJECT="fixture-project",
+        GOOGLE_CLOUD_LOCATION="us-central1",
+        BETA_HEADER="synthetic-beta-header",
+    )
+    providers = {
+        "google-vertex": {"headers": {"X-Fixture": "$VERTEX_HEADER"}},
+        "beta": _pi_fixture_provider(
+            "beta", apiKey="synthetic-beta-key", headers={"X-Fixture": "$BETA_HEADER"}
+        ),
+    }
+    _write_private_text(henv.pi_agent_dir / "models.json", json.dumps({"providers": providers}))
+    _install_pi_package(henv)
+
+    for adc_exists in (False, True):
+        env_vars = {"BETA_HEADER": True}
+        blockers = []
+        if adc_exists:
+            _write_private_text(adc, "")
+            env_vars["VERTEX_HEADER"] = False
+            blockers.append("missing_env_var:VERTEX_HEADER")
+        for command in ("check", "doctor"):
+            report = _report(_diagnose(henv, repo, command, "--host", "pi", unreadable=adc))
+            assert {
+                entry["name"]: entry["present"] for entry in report["readiness"]["env_vars"]
+            } == env_vars
+            assert report["blockers"] == blockers
 
 
 @pytest.mark.parametrize(
@@ -5431,6 +5615,45 @@ def test_codex_validates_native_profile_names_in_config_and_readiness(
             assert report["readiness"]["env_vars"] == [{"name": "PROFILE_KEY", "present": True}]
         else:
             _assert_exit(result, 2)
+
+
+@pytest.mark.parametrize(
+    "native_profile",
+    [
+        pytest.param("UPPER", id="uppercase"),
+        pytest.param("_demo", id="leading-underscore"),
+        pytest.param("a" * 65, id="65-characters"),
+    ],
+)
+def test_codex_native_overlay_names_are_broader_than_sheba_model_bindings(
+    hermetic_env: HermeticEnv, repo: Path, public_catalog: None, native_profile: str
+) -> None:
+    from sheba.config import load_config
+    from sheba.hosts.codex import _active_native_defaults
+    from sheba.types import CODEX_NATIVE_PROFILE_RE, InvalidInputError
+
+    henv = hermetic_env
+    _write_private_text(
+        henv.codex_home / f"{native_profile}.config.toml", 'model = "overlay-model"\n'
+    )
+    # An explicit native --profile selects an overlay in the startup-config reader.
+    (effective,), config_unverified = _active_native_defaults(
+        str(henv.codex_home),
+        str(repo),
+        ({}, {"model": "base-model"}),
+        native_profile,
+        readiness_env=henv.env,
+    )
+    assert not config_unverified
+    assert effective["model"] == "overlay-model"
+
+    assert CODEX_NATIVE_PROFILE_RE.fullmatch(native_profile) is None
+    _append_toml(
+        henv.sheba_global_dir / "config.toml",
+        f'\n[models.public-fast.native.codex]\nnative_profile = "{native_profile}"\n',
+    )
+    with pytest.raises(InvalidInputError, match="invalid Codex native_profile"):
+        load_config(repo, henv.env)
 
 
 @pytest.mark.parametrize(

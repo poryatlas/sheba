@@ -835,18 +835,24 @@ def test_codex_sync_guards_declared_mcp_env_before_preview(
 @pytest.mark.parametrize(
     "host_args", [(), ("--host", "codex")], ids=["implicit-host", "explicit-host"]
 )
+@pytest.mark.parametrize(
+    "missing_provider", [False, True], ids=["undeclared-model", "missing-provider"]
+)
 def test_codex_native_auth_preflight_with_missing_model_binding(
     work: _Workspace,
     pinned_codex_target: Path,
     command: str,
     private: bool,
     host_args: tuple[str, ...],
+    missing_provider: bool,
 ) -> None:
     henv = work.env
     work.select("missing-model")
     with work.project.open("a", encoding="utf-8") as project:
         project.write('default_host = "codex"\n')
     host_config = _MACHINE_CONFIG + '\n[mcp_env.demo]\nenv_var = "DEMO_API_KEY"\n'
+    if missing_provider:
+        host_config += '\n[models.missing-model]\nremote_id = "native-model"\n'
     native_config = '[mcp_servers.demo.env]\nDEMO_API_KEY = ""\n'
     pinned_codex_target.write_text(native_config, encoding="utf-8")
     private_root = henv.root / "private-codex"
@@ -881,7 +887,10 @@ instance_id = "private"
     assert work.snapshot(henv.xdg_state, henv.codex_home, private_root) == before
     assert any(event.resolved_path == str(host_toml) for event in result.audit_events)
     if private:
-        assert report["error"]["message"] == "missing model binding"
+        expected_error = (
+            "model requires a provider binding" if missing_provider else "missing model binding"
+        )
+        assert report["error"]["message"] == expected_error
         private_opens = [
             event.path
             for event in (*result.audit_events, *result.strace_events)

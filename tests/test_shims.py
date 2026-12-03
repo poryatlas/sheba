@@ -655,6 +655,49 @@ def test_export_rolls_back_first_shim_when_second_publication_fails(
     assert {path.name for path in henv.sheba_bin_dir.iterdir()} == set(_DEFAULT_SHIMS)
 
 
+def test_export_rolls_back_hardlink_publication_when_temp_unlink_fails(
+    isolated_cli: HermeticEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    henv = isolated_cli
+    bin_dir = henv.sheba_bin_dir
+    target = bin_dir / "sheba-pi"
+    unlink = os.unlink
+    injected = False
+
+    def fail_linked_temp_unlink(name: str, *, dir_fd: int | None = None) -> None:
+        nonlocal injected
+        if (
+            not injected
+            and isinstance(name, str)
+            and name.startswith(".sheba-tmp-")
+            and target.exists()
+        ):
+            staged = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+            assert staged.st_nlink == 2 and os.path.samestat(staged, target.stat())
+            injected = True
+            raise OSError(errno.EIO, "injected temporary link unlink failure")
+        unlink(name, dir_fd=dir_fd)
+
+    monkeypatch.chdir(henv.root)
+    with monkeypatch.context() as fault, patch.dict(os.environ, henv.env, clear=True):
+        fault.setattr(safeio, "_rename_noreplace_at", lambda *args, **kwargs: False)
+        fault.setattr(safeio.os, "unlink", fail_linked_temp_unlink)
+        status = main(["export-bin", "--json"])
+    captured = capsys.readouterr()
+
+    assert injected
+    assert status == 6, captured
+    assert not captured.out
+    assert not list(bin_dir.iterdir())
+    assert not _manifest_path(henv).exists()
+
+    retry = _report(_export(henv, "--json"))
+    assert {entry["name"]: entry["action"] for entry in retry["entries"]} == dict.fromkeys(
+        _DEFAULT_SHIMS, "create"
+    )
+    assert {path.name for path in bin_dir.iterdir()} == set(_DEFAULT_SHIMS)
+
+
 @pytest.mark.parametrize("prune", [False, True], ids=["fresh", "update-and-prune"])
 def test_export_rolls_back_shims_when_manifest_publication_fails(
     isolated_cli: HermeticEnv, monkeypatch: pytest.MonkeyPatch, prune: bool
@@ -778,6 +821,66 @@ shims.atomic_write_bytes = fail_manifest
         assert (final.st_dev, final.st_ino) == identity
 
 
+def test_forced_export_retains_original_backup_when_restore_fails(
+    isolated_cli: HermeticEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    henv = isolated_cli
+    bin_dir = henv.sheba_bin_dir
+    bin_dir.mkdir(parents=True, mode=0o700)
+    target = bin_dir / "sheba-pi"
+    original = b"#!/bin/sh\n# original user launcher\nexit 7\n"
+    target.write_bytes(original)
+    target.chmod(0o755)
+    initial = target.stat()
+    manifest = _manifest_path(henv)
+
+    def fail_manifest(root: Path, relpath: str, *args: Any, **kwargs: Any) -> None:
+        assert root / relpath == manifest
+        assert not os.path.samestat(target.stat(), initial)
+        raise OSError(errno.EIO, "injected manifest publication failure")
+
+    monkeypatch.setattr(shims, "atomic_write_bytes", fail_manifest)
+    with (
+        patch.object(
+            shims, "restore_backup_at", side_effect=OSError(errno.EIO, "injected restore failure")
+        ) as restore,
+        pytest.raises(ShebaError) as error,
+    ):
+        shims.export_shims(henv.root, henv.env, force=True)
+
+    assert error.value.exit_code == 6
+    restore.assert_called_once()
+    (backup,) = bin_dir.glob(".sheba-bak-*")
+    assert restore.call_args.args[1:] == (backup.name, target.name)
+    assert os.path.samestat(backup.stat(), initial)
+    assert backup.read_bytes() == original
+    assert list(bin_dir.glob(".sheba-tmp-*")) == []
+    assert not manifest.exists()
+
+
+def test_forced_export_preserves_preexisting_backup_name_collision(
+    isolated_cli: HermeticEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    henv = isolated_cli
+    bin_dir = henv.sheba_bin_dir
+    bin_dir.mkdir(parents=True, mode=0o700)
+    target = bin_dir / "sheba-pi"
+    target.write_bytes(b"#!/bin/sh\n# original user launcher\nexit 7\n")
+    suffix = "1" * 16
+    collision = bin_dir / f".sheba-bak-{suffix}"
+    collision.write_bytes(b"unrelated file\n")
+    before = _snapshot(bin_dir)
+
+    monkeypatch.setattr("secrets.token_hex", lambda size: suffix)
+    with pytest.raises(ShebaError):
+        shims.export_shims(henv.root, henv.env, force=True)
+
+    after = _snapshot(bin_dir)
+    del before[bin_dir], after[bin_dir]  # Staging can change the directory timestamps.
+    assert after == before
+    assert not _manifest_path(henv).exists()
+
+
 @pytest.mark.parametrize("operation", ["create", "update", "prune", "manifest"])
 def test_export_reconciles_post_mutation_fsync_failure(
     isolated_cli: HermeticEnv, monkeypatch: pytest.MonkeyPatch, operation: str
@@ -886,6 +989,43 @@ def test_export_rollback_preserves_user_changes_to_published_shim(
     assert list(henv.sheba_bin_dir.iterdir()) == [target]
     assert [(target.stat().st_ino, target.read_bytes())] == edited
     assert not _manifest_path(henv).exists()
+
+
+@pytest.mark.parametrize("force", [False, True], ids=["create", "forced-replacement"])
+def test_export_rollback_preserves_published_shim_mode_edit(
+    isolated_cli: HermeticEnv, monkeypatch: pytest.MonkeyPatch, force: bool
+) -> None:
+    henv = isolated_cli
+    bin_dir = henv.sheba_bin_dir
+    target = bin_dir / "sheba-pi"
+    if force:
+        bin_dir.mkdir(parents=True, mode=0o700)
+        target.write_bytes(b"#!/bin/sh\n# original user launcher\nexit 7\n")
+    manifest = _manifest_path(henv)
+    published: list[tuple[os.stat_result, bytes]] = []
+
+    def chmod_then_fail(root: Path, relpath: str, *args: Any, **kwargs: Any) -> None:
+        assert root / relpath == manifest
+        info = target.stat()
+        assert stat.S_IMODE(info.st_mode) == 0o700
+        contents = target.read_bytes()
+        assert _MARKER.encode() in contents
+        published.append((info, contents))
+        target.chmod(0o600)
+        raise OSError(errno.EIO, "injected manifest publication failure")
+
+    monkeypatch.setattr(shims, "atomic_write_bytes", chmod_then_fail)
+    with pytest.raises(ShebaError) as error:
+        shims.export_shims(henv.root, henv.env, force=force)
+
+    assert error.value.exit_code == 6
+    ((info, contents),) = published
+    assert list(bin_dir.iterdir()) == [target]
+    final = target.stat()
+    assert os.path.samestat(final, info)
+    assert stat.S_IMODE(final.st_mode) == 0o600
+    assert target.read_bytes() == contents
+    assert not manifest.exists()
 
 
 def test_export_merges_directories_and_refresh_prunes_only_its_own_directory(
@@ -2886,6 +3026,14 @@ visibility = "{winner}"
         pytest.param(
             ("exec", "review", "--uncommitted", "--base", "main"), id="exec-review-conflict"
         ),
+        pytest.param(("exec", "review", "--title", "review"), id="exec-review-title-only"),
+        pytest.param(("review", "--title", "review"), id="review-title-only"),
+        pytest.param(("review", "--uncommitted", "--base", "main"), id="review-conflict"),
+        pytest.param(("review", "one", "two"), id="review-extra-positional"),
+        pytest.param(
+            ("exec", "--approve-for-me", "--sandbox", "read-only"), id="exec-approval-conflict"
+        ),
+        pytest.param(("exec", "--profile", "with.dot"), id="exec-profile-dot"),
         pytest.param(("exec", "one", "two"), id="exec-extra-positional"),
     ],
 )
@@ -2913,9 +3061,14 @@ def test_codex_rejects_invalid_option_counts_and_arity_before_projection(
         pytest.param(
             ("exec", "--color", "never", "-m", "a", "resume", "-m", "b"), id="exec-resume"
         ),
+        pytest.param(("exec", "review", "--base", "main", "--title", "review"), id="review-base"),
+        pytest.param(("exec", "-hV"), id="exec-help-cluster"),
+        pytest.param(("exec", "--profile", "UPPER"), id="exec-profile-uppercase"),
+        pytest.param(("exec", "--profile", "_demo"), id="exec-profile-leading-underscore"),
+        pytest.param(("exec", "--profile", "a" * 65), id="exec-profile-long"),
     ],
 )
-def test_codex_exec_accepts_singleton_options_in_both_scopes(
+def test_codex_valid_exec_arguments_reach_backend_policy(
     isolated_cli: HermeticEnv, clone_a: Path, codex_host: FakeHost, args: tuple[str, ...]
 ) -> None:
     henv = isolated_cli
@@ -4208,9 +4361,23 @@ def test_codex_standalone_accepts_native_toml_boundary_values(
     _assert_handoff(henv, codex_host, _run_shim(henv, "sheba-codex", clone_a))
 
 
-@pytest.mark.parametrize("selection", ["unused", "config", "native-compat"])
+@pytest.mark.parametrize(
+    ("selection", "native_profile"),
+    [
+        pytest.param("unused", "private_native", id="unused"),
+        pytest.param("config", "private_native", id="config"),
+        pytest.param("config", "UPPER", id="config-uppercase"),
+        pytest.param("config", "_demo", id="config-leading-underscore"),
+        pytest.param("config", "a" * 65, id="config-long"),
+        pytest.param("native-compat", "private_native", id="native-compat"),
+    ],
+)
 def test_codex_standalone_checks_only_selected_native_profile(
-    native_defaults_catalog: HermeticEnv, clone_a: Path, codex_host: FakeHost, selection: str
+    native_defaults_catalog: HermeticEnv,
+    clone_a: Path,
+    codex_host: FakeHost,
+    selection: str,
+    native_profile: str,
 ) -> None:
     # Codex 0.172.0 rejects legacy `profile = ...` in config.toml.
     # This offline test covers Sheba's defensive guard for that syntax.
@@ -4219,7 +4386,7 @@ def test_codex_standalone_checks_only_selected_native_profile(
     profile = _shim_profile("private_native", "codex-fixture", "codex")
     native = f'model_provider = "public_default"\nmodel = "{_PUBLIC_REMOTE}"\n'
     if selection == "config":
-        native += 'profile = "private_native"\n'
+        native += f'profile = "{native_profile}"\n'
     elif selection == "native-compat":
         profile += f"""default_model = "profile-fast"
 
@@ -4229,11 +4396,11 @@ remote_id = "{_PUBLIC_REMOTE}"
 visibility = "public"
 
 [models.profile-fast.native.codex]
-native_profile = "private_native"
+native_profile = "{native_profile}"
 """
     _append_host_toml(henv, profile)
     (henv.codex_home / "config.toml").write_text(native, encoding="utf-8")
-    (henv.codex_home / "private_native.config.toml").write_text(
+    (henv.codex_home / f"{native_profile}.config.toml").write_text(
         f'model_provider = "corp"\nmodel = "{_CORP_REMOTE}"\n', encoding="utf-8"
     )
     _assert_exit(_export(henv), 0)
@@ -4245,6 +4412,7 @@ native_profile = "private_native"
         assert not _option_values(capture["argv"], "-p", "--profile")
     else:
         _assert_no_handoff(henv, codex_host, result, 4)
+        assert b"native default provider requires authorization" in result.stderr
 
 
 @pytest.mark.parametrize(("native_profile", "valid"), [("with.dot", False), ("work-profile", True)])
@@ -6496,6 +6664,129 @@ visibility = "public"
     assert not result.stderr
     assert capture["cwd"] == str(clone_a)
     assert capture["env"].get("ALPHA_BINDING") == alpha_binding
+    assert not _option_values(capture["argv"], "--model", "--provider")
+
+
+def _write_pi_fallback_catalog(
+    henv: HermeticEnv,
+    alpha_key: str,
+    *,
+    alpha_binding: str | None = None,
+    beta_binding: str | None = None,
+) -> None:
+    config = _CONFIG_V1
+    for provider, binding in (("alpha", alpha_binding), ("beta", beta_binding)):
+        config += f"""
+[providers.{provider}]
+protocol = "openai-compatible"
+visibility = "public"
+"""
+        if binding is None:
+            config += 'auth_kind = "none"\n'
+        else:
+            config += f'auth_kind = "api-key"\nenv_var = "{binding}"\n'
+    henv.write_host_toml(config)
+    providers = {
+        provider: {
+            "api": "openai-completions",
+            "baseUrl": _PUBLIC_URL,
+            "apiKey": key,
+            "models": [{"id": f"{provider}-model"}],
+        }
+        for provider, key in (("alpha", alpha_key), ("beta", "fixture-beta-key"))
+    }
+    (henv.pi_agent_dir / "models.json").write_text(
+        json.dumps({"providers": providers}), encoding="utf-8"
+    )
+
+
+_PI_ALPHA_DEFAULT = {"defaultProvider": "alpha", "defaultModel": "alpha-model"}
+_PI_ALPHA_SCOPE = {"enabledModels": ["alpha/alpha-model"]}
+_PI_FALLBACK_ARGS = ("--mode", "rpc", "--no-session", "--no-extensions")
+
+
+@pytest.mark.parametrize("opaque_auth", [True, False], ids=["opaque-auth", "unavailable-alpha"])
+@pytest.mark.parametrize(
+    "preferences",
+    [
+        pytest.param(_PI_ALPHA_DEFAULT, id="saved-default"),
+        pytest.param(_PI_ALPHA_SCOPE, id="enabled-models"),
+        pytest.param(_PI_ALPHA_DEFAULT | _PI_ALPHA_SCOPE, id="both"),
+    ],
+)
+def test_pi_launch_checks_native_fallback_with_saved_preferences(
+    isolated_cli: HermeticEnv,
+    clone_a: Path,
+    opaque_auth: bool,
+    preferences: dict[str, object],
+) -> None:
+    henv = isolated_cli
+    pi = _fake_host(henv, "pi", "pi 0.85.1")
+    _write_pi_fallback_catalog(
+        henv,
+        "$ALPHA_BINDING",
+        alpha_binding="ALPHA_BINDING",
+        beta_binding="BETA_BINDING" if opaque_auth else None,
+    )
+    settings = henv.pi_agent_dir / "settings.json"
+    settings.write_text(json.dumps(preferences), encoding="utf-8")
+    if opaque_auth:
+        henv.env["ALPHA_BINDING"] = "fixture-alpha-key"
+        auth = henv.pi_agent_dir / "auth.json"
+        auth.write_text(
+            '{"alpha":{"type":"api_key","key":"fixture-stored-key"}}\n', encoding="utf-8"
+        )
+        auth.chmod(0o600)
+
+    sheba = henv.root / "tools" / "sheba"
+    args = ("_launch", "--host", "pi", "--", *_PI_FALLBACK_ARGS)
+    result = _run(sheba, henv, *args, cwd=clone_a)
+
+    if opaque_auth:
+        _assert_no_handoff(henv, pi, result, 3)
+        assert not result.stdout
+        error = _launch_error(henv, "pi", clone_a, _PI_FALLBACK_ARGS)
+        assert error.code == "missing_env_var"
+        assert error.message.encode() in result.stderr
+    else:
+        capture = _assert_handoff(henv, pi, result)
+        assert not result.stderr
+        assert "ALPHA_BINDING" not in capture["env"]
+        assert not _option_values(capture["argv"], "--model", "--provider")
+
+        settings.write_text("{}", encoding="utf-8")
+        _exec_log(henv).unlink()
+        pi.capture.unlink()
+        control = _run(sheba, henv, *args, cwd=clone_a)
+        assert _assert_handoff(henv, pi, control) == capture
+        assert not control.stderr
+
+
+@pytest.mark.parametrize("startup_var", ["AI_AGENT", "PI_OFFLINE"])
+def test_pi_launch_uses_effective_startup_env_for_native_fallback(
+    isolated_cli: HermeticEnv, clone_a: Path, startup_var: str
+) -> None:
+    henv = isolated_cli
+    pi = _fake_host(henv, "pi", "pi 0.85.1")
+    assert startup_var not in henv.env
+    # Falling back to beta would require its unset Sheba binding.
+    _write_pi_fallback_catalog(henv, f"${startup_var}", beta_binding="BETA_BINDING")
+
+    result = _run(
+        henv.root / "tools" / "sheba",
+        henv,
+        "_launch",
+        "--host",
+        "pi",
+        "--",
+        *_PI_FALLBACK_ARGS,
+        cwd=clone_a,
+    )
+
+    capture = _assert_handoff(henv, pi, result)
+    assert not result.stderr
+    assert capture["env"]["PI_OFFLINE"] == "1"
+    assert "BETA_BINDING" not in capture["env"]
     assert not _option_values(capture["argv"], "--model", "--provider")
 
 

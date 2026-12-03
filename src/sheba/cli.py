@@ -424,11 +424,13 @@ def _check(args) -> dict:
     effective_providers = {provider.id: provider} if provider is not None else {}
     native_providers = ()
     native_env_vars: tuple[tuple[str, bool], ...] = ()
+    native_startup_env: tuple[tuple[str, str], ...] = ()
     native_blockers = observation.blockers
     if (readiness_fn := getattr(adapter, "effective_native_readiness_readonly", None)) is not None:
         native_readiness = readiness_fn(cwd, env, loaded_config, resolution)
         native_providers = native_readiness.providers
         native_env_vars = native_readiness.native_env_vars
+        native_startup_env = native_readiness.startup_env_updates
         native_blockers += native_readiness.blockers
     elif (
         effective_fn := getattr(adapter, "effective_native_providers_readonly", None)
@@ -471,10 +473,14 @@ def _check(args) -> dict:
     if provider_url_missing:
         blockers.append("missing_provider_url")
 
+    effective_env = dict(env)
+    for key, value in native_startup_env:
+        effective_env[key] = value
+
     def _env_present(name: str) -> bool:
         if not name or name in resolution.env_vars_to_scrub:
             return False
-        return is_host_env_value_usable(host, env.get(name))
+        return is_host_env_value_usable(host, effective_env.get(name))
 
     env_vars: dict[str, bool] = {}
     for route in effective_providers.values():

@@ -987,6 +987,59 @@ def test_pi_fallback_headers_keep_auth_json_closed(
 
 
 @pytest.mark.parametrize("command", ["check", "doctor"])
+def test_pi_vertex_fallback_keeps_adc_and_auth_json_closed(
+    audit_cli: AuditCLI,
+    boundary_env: HermeticEnv,
+    canaries: CanaryFiles,
+    repo: Path,
+    command: str,
+) -> None:
+    henv = boundary_env
+    canaries.pi_auth.unlink()
+    adc = henv.home / "adc.json"
+    henv.env.update(
+        GOOGLE_APPLICATION_CREDENTIALS=str(adc),
+        GOOGLE_CLOUD_PROJECT="fixture-project",
+        GOOGLE_CLOUD_LOCATION="us-central1",
+        BETA_HEADER="synthetic-beta-header",
+    )
+    providers = {
+        "google-vertex": {"headers": {"X-Fixture": "$VERTEX_HEADER"}},
+        "beta": {
+            "api": "openai-completions",
+            "baseUrl": f"{_BOUNDARY_ORIGIN}/v1",
+            "models": [{"id": "beta-model"}],
+            "apiKey": "synthetic-beta-key",
+            "headers": {"X-Fixture": "$BETA_HEADER"},
+        },
+    }
+    registry = henv.pi_agent_dir / "models.json"
+    registry.write_text(json.dumps({"providers": providers}), encoding="utf-8")
+    _install_pinned_pi(henv)
+
+    for adc_exists in (False, True):
+        env_vars = {"BETA_HEADER": True}
+        blockers = []
+        if adc_exists:
+            adc.touch(mode=0o600)
+            env_vars["VERTEX_HEADER"] = False
+            blockers.append("missing_env_var:VERTEX_HEADER")
+        result = audit_cli(command, "--host", "pi", "--json", cwd=repo, forbidden_paths=(adc,))
+
+        assert result.returncode == 0, result.stderr
+        report = json.loads(result.stdout)
+        assert {
+            entry["name"]: entry["present"] for entry in report["readiness"]["env_vars"]
+        } == env_vars
+        assert report["blockers"] == blockers
+        _assert_no_write_opens(result)
+        assert str(registry) in {event.resolved_path for event in result.audit_events}
+        if not result.strace_available:
+            pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
+        assert str(registry) in result.strace_opens
+
+
+@pytest.mark.parametrize("command", ["check", "doctor"])
 @pytest.mark.parametrize("api_key", [" ", "\ufeff"], ids=["space", "bom"])
 def test_pi_diagnostics_keep_auth_json_closed_with_literal_whitespace_keys(
     audit_cli: AuditCLI, boundary_env: HermeticEnv, repo: Path, command: str, api_key: str
@@ -1740,6 +1793,70 @@ visibility = "{visibility}"
 
 
 @pytest.mark.parametrize(
+    "settings",
+    [
+        pytest.param({"defaultProvider": "alpha", "defaultModel": "alpha-model"}, id="saved"),
+        pytest.param({"enabledModels": ["alpha/alpha-model"]}, id="enabled-models"),
+        pytest.param(
+            {
+                "defaultProvider": "alpha",
+                "defaultModel": "alpha-model",
+                "enabledModels": ["alpha/alpha-model"],
+            },
+            id="saved-and-enabled",
+        ),
+    ],
+)
+def test_pi_launch_checks_fallback_binding_with_opaque_auth_store(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, repo: Path, settings: dict[str, object]
+) -> None:
+    henv = boundary_env
+    henv.write_host_toml(
+        _CONFIG_V1
+        + """
+[providers.alpha]
+protocol = "openai-compatible"
+auth_kind = "none"
+visibility = "public"
+base_url = "https://alpha.example.invalid/v1"
+
+[providers.beta]
+protocol = "openai-compatible"
+auth_kind = "api-key"
+env_var = "BETA_BINDING"
+visibility = "public"
+base_url = "https://beta.example.invalid/v1"
+"""
+    )
+    providers = {
+        provider: {
+            "api": "openai-completions",
+            "baseUrl": f"https://{provider}.example.invalid/v1",
+            "models": [{"id": f"{provider}-model"}],
+            "apiKey": f"synthetic-{provider}-key",
+        }
+        for provider in ("alpha", "beta")
+    }
+    registry = henv.pi_agent_dir / "models.json"
+    registry.write_text(json.dumps({"providers": providers}), encoding="utf-8")
+    (henv.pi_agent_dir / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
+    make_fake_host_binary(
+        henv.root / "tools", "pi", henv.root / "pi-launch.json", version_text="pi 0.85.1"
+    )
+
+    result = _launch_boundary_host(audit_cli, henv, repo, "pi")
+
+    assert result.returncode == 3, result.stderr
+    assert "required provider environment variable is missing after sanitization" in result.stderr
+    assert not result.stdout
+    _assert_host_not_executed(result, henv, "pi")
+    assert str(registry) in {event.resolved_path for event in result.audit_events}
+    if not result.strace_available:
+        pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
+    assert str(registry) in result.strace_opens
+
+
+@pytest.mark.parametrize(
     ("provider", "model", "cloudflare_ids"),
     [
         pytest.param(
@@ -1760,6 +1877,7 @@ visibility = "{visibility}"
 def test_pi_native_env_auth_and_fallback_keep_auth_json_closed(
     audit_cli: AuditCLI,
     boundary_env: HermeticEnv,
+    canaries: CanaryFiles,
     repo: Path,
     provider: str,
     model: str,
@@ -1788,6 +1906,20 @@ visibility = "granted-projects"
     if cloudflare_ids:
         henv.env["CLOUDFLARE_API_KEY"] = "synthetic-cloudflare-key"
         henv.env.update(dict.fromkeys(cloudflare_ids, "fixture-cloudflare-id"))
+    else:
+        henv.env["AWS_PROFILE"] = "dev"
+    henv.write_host_toml(config)
+
+    denied = _launch_boundary_host(audit_cli, henv, repo, "pi")
+    assert denied.returncode == 4, denied.stderr
+    assert "native default provider requires authorization" in denied.stderr
+    assert not denied.stdout
+    _assert_host_not_executed(denied, henv, "pi")
+    if not denied.strace_available:
+        pytest.skip(f"BLOCKED/unverified: {denied.strace_blocked_reason}")
+
+    canaries.pi_auth.write_text("{}", encoding="utf-8")
+    if cloudflare_ids:
         henv.write_host_toml(
             config + f'\n[mcp_env.shadow]\nenv_var = "{cloudflare_ids[-1]}"\n'
             'visibility = "granted-projects"\n'
@@ -1798,9 +1930,7 @@ visibility = "granted-projects"
         _assert_host_not_executed(denied, henv, "pi")
         if not denied.strace_available:
             pytest.skip(f"BLOCKED/unverified: {denied.strace_blocked_reason}")
-    else:
-        henv.env["AWS_PROFILE"] = "dev"
-    henv.write_host_toml(config)
+        henv.write_host_toml(config)
 
     result = _launch_boundary_host(audit_cli, henv, repo, "pi")
 
@@ -1811,7 +1941,7 @@ visibility = "granted-projects"
 
 
 def test_pi_command_backed_key_keeps_shell_and_auth_json_unused(
-    audit_cli: AuditCLI, boundary_env: HermeticEnv, repo: Path
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, canaries: CanaryFiles, repo: Path
 ) -> None:
     henv = boundary_env
     marker = repo / "key-command-ran"
@@ -1851,23 +1981,40 @@ visibility = "public"
 """
     )
     make_fake_host_binary(
-        henv.root / "tools", "pi", version_text="pi 0.85.1", extra_stdout="pi handoff\n"
+        henv.root / "tools",
+        "pi",
+        henv.root / "pi-launch.json",
+        version_text="pi 0.85.1",
+        extra_stdout="pi handoff\n",
     )
 
-    result = _launch_boundary_host(
-        audit_cli, henv, repo, "pi", "--models", "boundary/boundary-model"
-    )
+    for opaque_store in (True, False):
+        if not opaque_store:
+            canaries.pi_auth.write_text("{}", encoding="utf-8")
+        result = _launch_boundary_host(
+            audit_cli, henv, repo, "pi", "--models", "boundary/boundary-model"
+        )
 
-    assert result.returncode == 0, result.stderr
-    assert result.stdout == "pi handoff\n"
-    assert not marker.exists()
-    assert str(registry) in {event.resolved_path for event in result.audit_events}
-    assert all(Path(path).name != "auth.json" for path in result.audit_opens + result.strace_opens)
-    if not result.strace_available:
-        pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
-    assert str(registry) in result.strace_opens
-    trace = henv.root / "audit-logs" / ".sheba-test-strace.log"
-    assert command not in trace.read_text(encoding="utf-8", errors="replace")
+        if opaque_store:
+            assert result.returncode == 3, result.stderr
+            assert "required provider environment variable is missing after sanitization" in (
+                result.stderr
+            )
+            assert not result.stdout
+            _assert_host_not_executed(result, henv, "pi")
+        else:
+            assert result.returncode == 0, result.stderr
+            assert result.stdout == "pi handoff\n"
+        assert not marker.exists()
+        assert str(registry) in {event.resolved_path for event in result.audit_events}
+        assert all(
+            Path(path).name != "auth.json" for path in result.audit_opens + result.strace_opens
+        )
+        if not result.strace_available:
+            pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
+        assert str(registry) in result.strace_opens
+        trace = henv.root / "audit-logs" / ".sheba-test-strace.log"
+        assert command not in trace.read_text(encoding="utf-8", errors="replace")
 
 
 @pytest.mark.parametrize("flag", ["--session", "--resume", "--fork"])

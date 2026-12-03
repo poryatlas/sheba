@@ -4,7 +4,7 @@
 
 ---
 
-> **Delivery Policy**: Ship usable vertical slices milestone by milestone without letting unverified shared-file write windows stall launch-time value. **`v0.1`** sets its required release gate on **safe launching and honest explanation for Pi & Codex**, while admitting shared native-file writes independently per `host@version x target`. Every milestone defines **planned acceptance commands** to ship with its implementation (no product code or tests exist on this docs branch yet). Missing host binaries, OS tracers, multiplexers, headless Neovim, or skipped tests keep the corresponding capability strictly `unverified` (logging `BLOCKED`, never `PASS`).
+> **Delivery Policy**: Ship usable vertical slices milestone by milestone without letting unverified shared-file write windows stall launch-time value. **`v0.1`** sets its required release gate on **safe launching and honest explanation for Pi & Codex**, while admitting shared native-file writes independently per `host@version x target`. Every milestone defines **planned acceptance commands** to ship with its implementation. Missing host binaries, OS tracers, multiplexers, headless Neovim, or skipped tests keep the corresponding capability strictly `unverified` (logging `BLOCKED`, never `PASS`).
 
 ## Horizon Overview
 

@@ -595,7 +595,9 @@ def _native_compat(table: TomlTable) -> dict[HostId, PiModelNativeCompat | Codex
     return result
 
 
-def _models(data: TomlTable, layer: SourceLayer) -> dict[str, ModelBinding]:
+def _models(
+    data: TomlTable, layer: SourceLayer, *, validate_references: bool = True
+) -> dict[str, ModelBinding]:
     models = {}
     keys = {"template", "remote_id", "provider", "visibility", "hosts", "native"}
     for name, table in _entries(data, "models", keys):
@@ -604,6 +606,8 @@ def _models(data: TomlTable, layer: SourceLayer) -> dict[str, ModelBinding]:
         if template is None and remote_id is None:
             raise InvalidInputError("model requires a template or remote_id")
         if "provider" not in table:
+            if not validate_references:
+                continue
             raise MissingBindingError("model requires a provider binding")
         models[name] = ModelBinding(
             id=name,
@@ -719,7 +723,7 @@ def _parse_project(data: TomlTable) -> ProjectConfig:
     )
 
 
-def _parse_global(data: TomlTable) -> GlobalConfig:
+def _parse_global(data: TomlTable, *, validate_references: bool = True) -> GlobalConfig:
     _table(data, "global config", _CATALOG_KEYS | {"model_templates"})
     host, model = _defaults(data)
     return GlobalConfig(
@@ -728,7 +732,7 @@ def _parse_global(data: TomlTable) -> GlobalConfig:
         default_model=model,
         model_templates=_model_templates(data),
         providers=_providers(data, SourceLayer.GLOBAL),
-        models=_models(data, SourceLayer.GLOBAL),
+        models=_models(data, SourceLayer.GLOBAL, validate_references=validate_references),
         plugins=_plugins(data, SourceLayer.GLOBAL),
         profiles=_profiles(data, SourceLayer.GLOBAL),
     )
@@ -873,7 +877,7 @@ def _parse_machine_host_settings(data: TomlTable) -> MachineConfig:
     )
 
 
-def _parse_machine(data: TomlTable) -> MachineConfig:
+def _parse_machine(data: TomlTable, *, validate_references: bool = True) -> MachineConfig:
     keys = {"global", "export", "hosts", "mcp_env", "clone_identities", "grants", "clone_overrides"}
     _table(data, "host.toml", _CATALOG_KEYS | keys)
     global_settings = _table(data.get("global", {}), "global", {"dir"})
@@ -893,7 +897,7 @@ def _parse_machine(data: TomlTable) -> MachineConfig:
             )
             for name, table in _entries(data, "mcp_env", {"env_var", "visibility", "hosts"})
         },
-        models=_models(data, SourceLayer.MACHINE),
+        models=_models(data, SourceLayer.MACHINE, validate_references=validate_references),
         plugins=_plugins(data, SourceLayer.MACHINE),
         profiles=_profiles(data, SourceLayer.MACHINE),
         clone_identities={
@@ -1001,10 +1005,14 @@ def _read_machine_config(env: Mapping[str, str]) -> tuple[TomlTable | None, Path
     return _read_config(path, SourceLayer.MACHINE, required=explicit), path
 
 
-def load_machine_config(env: Mapping[str, str]) -> tuple[MachineConfig | None, Path]:
+def load_machine_config(
+    env: Mapping[str, str], *, validate_references: bool = True
+) -> tuple[MachineConfig | None, Path]:
     """Read only the machine layer, returning its target path even when absent."""
     data, path = _read_machine_config(env)
-    return (_parse_machine(data) if data is not None else None), path
+    return (
+        _parse_machine(data, validate_references=validate_references) if data is not None else None
+    ), path
 
 
 def load_machine_host_settings(env: Mapping[str, str]) -> tuple[MachineConfig | None, Path]:
@@ -1133,7 +1141,7 @@ def load_config(
     validate_references: bool = True,
 ) -> LoadedConfig | None:
     """Load the three layers and resolve references against the merged catalogs."""
-    machine, machine_path = load_machine_config(env)
+    machine, machine_path = load_machine_config(env, validate_references=validate_references)
     if "SHEBA_GLOBAL_CONFIG" in env:
         global_path = Path(_path(env["SHEBA_GLOBAL_CONFIG"], "SHEBA_GLOBAL_CONFIG"))
         explicit_global = True
@@ -1148,7 +1156,11 @@ def load_config(
         explicit_global = False
     global_path = global_path.absolute()
     global_data = _read_config(global_path, SourceLayer.GLOBAL, required=explicit_global)
-    global_config = _parse_global(global_data) if global_data is not None else None
+    global_config = (
+        _parse_global(global_data, validate_references=validate_references)
+        if global_data is not None
+        else None
+    )
 
     try:
         project_path = Path(worktree_root or os.path.realpath(cwd)).absolute() / "sheba.toml"

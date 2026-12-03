@@ -839,7 +839,9 @@ def _check_write_size(data: bytes) -> None:
 
 
 @contextmanager
-def _staged_file(dir_fd: int, name: str, data: bytes, mode: int) -> Iterator[os.stat_result]:
+def _staged_file(
+    dir_fd: int, name: str, data: bytes, mode: int, *, linked_target: str | None = None
+) -> Iterator[os.stat_result]:
     _check_write_size(data)
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW_FLAGS
     fd = os.open(name, flags, mode, dir_fd=dir_fd)
@@ -861,7 +863,13 @@ def _staged_file(dir_fd: int, name: str, data: bytes, mode: int) -> Iterator[os.
             if initial_info is None:
                 os.unlink(name, dir_fd=dir_fd)
             else:
-                _unlink_regular_at(dir_fd, name, _identity(initial_info))
+                expected = _identity(initial_info)
+                if linked_target is not None and _matches_staged_links_at(
+                    dir_fd, linked_target, name, expected
+                ):
+                    os.unlink(name, dir_fd=dir_fd)
+                else:
+                    _unlink_regular_at(dir_fd, name, expected)
         raise
 
 
@@ -987,11 +995,13 @@ def _publish_staged_at(
     target_conflict_message: str | None = None,
     before_replace: Callable[[], None] | None = None,
     backup_name: str | None = None,
+    on_backup_created: Callable[[tuple[int, int]], None] | None = None,
     on_committed: Callable[[], None] | None = None,
 ) -> None:
     info = _stat_file_at(dir_fd, temp_name)
     if info is None or _identity(info) != expected_staged:
         raise PathError("staged file changed", exit_code=ExitCode.CONFLICT_OR_DENIED)
+    committed = False
     if allow_existing:
         try:
             _check_target_at(dir_fd, target_name, expected_identity=expected_identity)
@@ -1003,10 +1013,12 @@ def _publish_staged_at(
             ) from None
         if before_replace is not None:
             before_replace()
-        backed_up = False
+        backed_up_identity: tuple[int, int] | None = None
         if backup_name is not None:
             _check_filename(backup_name)
-            with suppress(FileNotFoundError):
+            original = _stat_file_at(dir_fd, target_name)
+            if original is not None:
+                original_identity = _identity(original)
                 os.link(
                     target_name,
                     backup_name,
@@ -1014,14 +1026,19 @@ def _publish_staged_at(
                     dst_dir_fd=dir_fd,
                     follow_symlinks=False,
                 )
-                backed_up = True
+                backed_up_identity = original_identity
         try:
             os.replace(temp_name, target_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         except BaseException:
-            if backed_up and backup_name is not None:
-                with suppress(OSError):
-                    os.unlink(backup_name, dir_fd=dir_fd)
+            if backed_up_identity is not None and backup_name is not None:
+                with suppress(OSError, PathError):
+                    if _matches_staged_links_at(
+                        dir_fd, target_name, backup_name, backed_up_identity
+                    ):
+                        os.unlink(backup_name, dir_fd=dir_fd)
             raise
+        if backed_up_identity is not None and on_backup_created is not None:
+            on_backup_created(backed_up_identity)
     else:
         try:
             if not _rename_noreplace_at(
@@ -1036,13 +1053,16 @@ def _publish_staged_at(
                     dst_dir_fd=dir_fd,
                     follow_symlinks=False,
                 )
+                committed = True
+                if on_committed is not None:
+                    on_committed()
                 os.unlink(temp_name, dir_fd=dir_fd)
         except FileExistsError:
             raise PathError(
                 target_conflict_message or "unexpected file exists at target",
                 exit_code=ExitCode.CONFLICT_OR_DENIED,
             ) from None
-    if on_committed is not None:
+    if not committed and on_committed is not None:
         on_committed()
     _fsync_directory(dir_fd)
 
@@ -1057,20 +1077,24 @@ def atomic_write_at(
     expected_identity: tuple[int, int] | None = None,
     before_replace: Callable[[], None] | None = None,
     backup_name: str | None = None,
+    on_backup_created: Callable[[tuple[int, int]], None] | None = None,
     on_committed: Callable[[os.stat_result], None] | None = None,
+    temp_name: str | None = None,
 ) -> os.stat_result:
     """Publish synchronized file contents within an already authorized directory."""
-    from secrets import token_hex
+    if temp_name is None:
+        from secrets import token_hex
 
+        temp_name = f".sheba-tmp-{token_hex(8)}"
     _check_filename(name)
-    temp_name = f".sheba-tmp-{token_hex(8)}"
+    _check_filename(temp_name)
     if temp_name == name:
         raise PathError("temporary name must differ from the target name")
     with _redact_os_errors():
         _check_target_at(
             dir_fd, name, allow_existing=allow_existing, expected_identity=expected_identity
         )
-        with _staged_file(dir_fd, temp_name, data, mode) as info:
+        with _staged_file(dir_fd, temp_name, data, mode, linked_target=name) as info:
             _publish_staged_at(
                 dir_fd,
                 temp_name,
@@ -1080,6 +1104,7 @@ def atomic_write_at(
                 expected_identity=expected_identity,
                 before_replace=before_replace,
                 backup_name=backup_name,
+                on_backup_created=on_backup_created,
                 on_committed=(None if on_committed is None else lambda: on_committed(info)),
             )
             return info

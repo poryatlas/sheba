@@ -87,8 +87,6 @@ from sheba.types import (
 
 _PINNED_VERSION = "0.85.1"
 _CREDENTIAL_FILTERED_PROVIDERS = frozenset({"github-copilot"})
-# Environment groups alone do not describe AWS credential chains or Vertex ADC.
-_EXTERNAL_PI_AUTH_PROVIDERS = frozenset({"amazon-bedrock", "google-vertex"})
 # defaultModelPerProvider in the pinned model resolver.
 _DEFAULT_MODEL_PER_PROVIDER = {
     "amazon-bedrock": "us.anthropic.claude-opus-4-6-v1",
@@ -641,6 +639,23 @@ def _post_scrub_env(env: Mapping[str, str], resolution: EffectiveResolution) -> 
     return {name: value for name, value in env.items() if name not in resolution.env_vars_to_scrub}
 
 
+def _effective_pi_startup_env(
+    env: dict[str, str],
+    resolution: EffectiveResolution,
+    agent_dir: str | None,
+) -> tuple[dict[str, str], dict[str, str]]:
+    shim_updates = {"PI_OFFLINE": "1", "SHEBA_SHIM_DEPTH": "1"}
+    if agent_dir is not None:
+        shim_updates["PI_CODING_AGENT_DIR"] = agent_dir
+    handoff_env = _post_scrub_env(env | shim_updates, resolution)
+    # Pi overwrites these names at startup, including after the shim's scrub.
+    native_updates = {"AI_AGENT": "pi", "PI_CODING_AGENT": "true"}
+    if "PI_OFFLINE" in handoff_env:
+        native_updates["PI_SKIP_VERSION_CHECK"] = "1"
+    # Forward the same constants for the shim's provider binding checks.
+    return shim_updates | native_updates, handoff_env | native_updates
+
+
 def _pi_config_value_env_names(value: str) -> Iterator[str]:
     if value.startswith("!"):
         return
@@ -653,13 +668,17 @@ def _pi_config_value_env_names(value: str) -> Iterator[str]:
 
 
 def _guaranteed_pi_auth_providers(
-    agent_models_registry: _ModelRegistry, env: Mapping[str, str]
+    catalog: _NativeModelCatalog, env: Mapping[str, str], *, has_active_extensions: bool
 ) -> frozenset[str]:
+    # Stored credentials and extensions can displace registry or ambient auth.
+    if catalog.auth_store_may_override or has_active_extensions:
+        return frozenset()
+
     def has_env(name: str) -> bool:
         return is_host_env_value_usable(HostId.PI, env.get(name))
 
     def has_auth(provider_id: str) -> bool:
-        route = agent_models_registry.get(provider_id, {})
+        route = catalog.routes.get(provider_id, {})
         if "apiKey" in route:
             # Without stored credentials, a registry key replaces built-in auth.
             key = route["apiKey"]
@@ -675,33 +694,56 @@ def _guaranteed_pi_auth_providers(
 
     return frozenset(
         provider_id
-        for provider_id in PI_PROVIDER_ENV_AUTH_GROUPS.keys() | agent_models_registry.keys()
+        for provider_id in PI_PROVIDER_ENV_AUTH_GROUPS.keys() | catalog.routes.keys()
         if has_auth(provider_id)
     )
 
 
-def _unavailable_pi_fallback_providers(
-    registry: _ModelRegistry,
+def _possible_external_pi_auth(env: Mapping[str, str], cwd: str, home: str) -> frozenset[str]:
+    def has_env(name: str) -> bool:
+        return is_host_env_value_usable(HostId.PI, env.get(name))
+
+    # Bedrock startup availability is fully covered by the env groups. Vertex
+    # also checks for an ADC path with a project and location configured.
+    if not (
+        has_env("GOOGLE_CLOUD_LOCATION")
+        and (has_env("GOOGLE_CLOUD_PROJECT") or has_env("GCLOUD_PROJECT"))
+    ):
+        return frozenset()
+    path = (
+        env["GOOGLE_APPLICATION_CREDENTIALS"]
+        if has_env("GOOGLE_APPLICATION_CREDENTIALS")
+        else "~/.config/gcloud/application_default_credentials.json"
+    )
+    if path.startswith("~"):
+        path = home + path[1:]
+    try:
+        os.stat(os.path.join(cwd, path))
+    except (FileNotFoundError, NotADirectoryError):
+        return frozenset()
+    except OSError:
+        # An inconclusive metadata lookup leaves ADC reachable.
+        pass
+    return frozenset({"google-vertex"})
+
+
+def _unavailable_pi_auth_providers(
+    catalog: _NativeModelCatalog,
     env: Mapping[str, str],
     configured_auth: frozenset[str],
+    possible_external_auth: frozenset[str],
     *,
     builtin_auth_verified: bool,
+    has_active_extensions: bool,
 ) -> frozenset[str]:
-    # Pi and the shim can populate these before the startup auth check.
-    startup_env_vars = {
-        "AI_AGENT",
-        "PI_CODING_AGENT",
-        "PI_CODING_AGENT_DIR",
-        "PI_OFFLINE",
-        "PI_SKIP_VERSION_CHECK",
-        "SHEBA_SHIM_DEPTH",
-    }
+    if catalog.auth_store_may_override or has_active_extensions:
+        return frozenset()
     unresolved_keys = frozenset(
         provider_id
-        for provider_id, route in registry.items()
+        for provider_id, route in catalog.routes.items()
         if isinstance(key := route.get("apiKey"), str)
         and any(
-            name not in startup_env_vars and not is_host_env_value_usable(HostId.PI, env.get(name))
+            not is_host_env_value_usable(HostId.PI, env.get(name))
             for name in _pi_config_value_env_names(key)
         )
     )
@@ -711,12 +753,12 @@ def _unavailable_pi_fallback_providers(
     # built-in's default env groups.
     registry_auth = {
         provider_id
-        for provider_id, route in registry.items()
+        for provider_id, route in catalog.routes.items()
         if "apiKey" in route or "oauth" in route
     }
     return unresolved_keys | (
         PI_PROVIDER_ENV_AUTH_GROUPS.keys()
-        - _EXTERNAL_PI_AUTH_PROVIDERS
+        - possible_external_auth
         - configured_auth
         - registry_auth
     )
@@ -784,9 +826,13 @@ def _registry_text(entry: dict[str, object], key: str) -> str | None:
     return value
 
 
-def _pi_route_env_names(route: dict[str, object], model_id: str | None) -> Iterator[str]:
+def _pi_route_env_names(
+    route: dict[str, object], model_id: str | None, *, include_headers: bool
+) -> Iterator[str]:
     if isinstance(api_key := route.get("apiKey"), str):
         yield from _pi_config_value_env_names(api_key)
+    if not include_headers:
+        return
     if isinstance(headers := route.get("headers"), dict):
         for value in headers.values():
             yield from _pi_config_value_env_names(value)
@@ -2541,6 +2587,7 @@ def _scoped_model_selectors(
     patterns: tuple[str, ...],
     guaranteed_providers: frozenset[str],
     *,
+    unavailable_providers: frozenset[str],
     verified_english: bool,
     has_active_extensions: bool = False,
 ) -> tuple[tuple[_ScopedSelection, ...], bool]:
@@ -2548,13 +2595,22 @@ def _scoped_model_selectors(
     if not patterns:
         return (), False
 
-    available = [model for models in layer.models.values() for model in models]
+    available = [
+        model
+        for provider_id, models in layer.models.items()
+        if provider_id not in unavailable_providers
+        for model in models
+    ]
     native_ids = {(model.provider, model.id) for model in available}
     radius_providers = _radius_catalog_providers(layer.routes)
     known_radius_providers = radius_providers - layer.unknown_radius_providers
     bindings = {}
     for binding in _pi_model_bindings(config):
-        if binding.provider in bundled_provider_ids() or binding.provider in known_radius_providers:
+        if (
+            binding.provider in unavailable_providers
+            or binding.provider in bundled_provider_ids()
+            or binding.provider in known_radius_providers
+        ):
             continue
         endpoint_model = binding.remote_id or binding.id
         for model_id in (binding.id, endpoint_model):
@@ -2570,6 +2626,7 @@ def _scoped_model_selectors(
         provider_id
         for provider_id in config.providers
         if provider_id in layer.unknown_radius_providers
+        and provider_id not in unavailable_providers
     ]
     unknown_radius_lower = {
         _node_lower(provider_id) for provider_id in layer.unknown_radius_providers
@@ -2604,6 +2661,7 @@ def _scoped_model_selectors(
         if (
             slash
             and (provider_id := route_ids.get(prefix)) is not None
+            and provider_id not in unavailable_providers
             and provider_id not in radius_providers
             and not any(model.provider == provider_id for model in matches)
         ):
@@ -2667,18 +2725,30 @@ def _native_readiness_selections(
     env: Mapping[str, str],
     groups: tuple[_ArgGroup, ...],
     *,
+    possible_external_auth: frozenset[str],
+    builtin_auth_verified: bool,
     has_active_extensions: bool,
 ) -> Iterator[tuple[str, str | None]]:
-    # A stored entry can also displace auth for a saved or scoped model.
-    guaranteed_auth = (
-        frozenset()
-        if catalog.auth_store_may_override
-        else _guaranteed_pi_auth_providers(catalog.routes, env)
+    guaranteed_auth = _guaranteed_pi_auth_providers(
+        catalog, env, has_active_extensions=has_active_extensions
+    )
+    unavailable_providers = _unavailable_pi_auth_providers(
+        catalog,
+        env,
+        guaranteed_auth,
+        possible_external_auth,
+        builtin_auth_verified=builtin_auth_verified,
+        has_active_extensions=has_active_extensions,
     )
     available_auth = guaranteed_auth - (
         _CREDENTIAL_FILTERED_PROVIDERS | catalog.unknown_radius_providers
     )
-    models = [model for entries in catalog.models.values() for model in entries]
+    models = [
+        model
+        for provider_id, entries in catalog.models.items()
+        if provider_id not in unavailable_providers
+        for model in entries
+    ]
     verified_english = _is_verified_english_locale(env)
     fallback_reachable = False
     for settings in candidates:
@@ -2698,6 +2768,7 @@ def _native_readiness_selections(
         provider_id, model_id = _native_default_selectors(settings)
         if (
             provider_id is not None
+            and provider_id not in unavailable_providers
             and model_id is not None
             and (
                 has_active_extensions
@@ -2707,15 +2778,20 @@ def _native_readiness_selections(
         ):
             yield provider_id, model_id
         fallback_reachable |= not _usable_saved_default(
-            catalog.models, guaranteed_auth, provider_id, model_id
+            catalog.models,
+            guaranteed_auth - catalog.unknown_radius_providers,
+            provider_id,
+            model_id,
         )
 
     if not fallback_reachable:
         return
     can_cut_off_fallback = not (has_active_extensions or catalog.auth_store_may_override)
-    # An opaque auth store can provide or replace credentials for any provider.
+    # An opaque store or active extension can provide auth for any provider.
     fallback_auth = (
-        frozenset(catalog.models) if catalog.auth_store_may_override else guaranteed_auth
+        frozenset(catalog.models)
+        if not can_cut_off_fallback
+        else (guaranteed_auth | possible_external_auth) - unavailable_providers
     )
     # Pi tries predefined defaults before the first available model in catalog order.
     providers_with_defaults = set()
@@ -2782,14 +2858,19 @@ def _native_model_selections(
     *,
     groups: tuple[_ArgGroup, ...],
     inherit_defaults: bool,
+    possible_external_auth: frozenset[str],
     builtin_auth_verified: bool,
     can_restore_session: bool = False,
     has_active_extensions: bool = False,
 ) -> tuple[tuple[_NativeDefault, ...], tuple[_ScopedSelection, ...]]:
     # Stored OAuth can filter Copilot models even with a models.json API key or
     # an ambient token. Those keys only guarantee auth, not catalog membership.
-    guaranteed_provider_auth = _guaranteed_pi_auth_providers(catalogs[0].routes, env)
+    guaranteed_provider_auth = _guaranteed_pi_auth_providers(
+        catalogs[0], env, has_active_extensions=has_active_extensions
+    )
     guaranteed_available_auth = guaranteed_provider_auth - _CREDENTIAL_FILTERED_PROVIDERS
+    # Explicit scopes still require policy checks on the caller's requested models.
+    has_cli_scope = any(option == "--models" and value is not None for option, value, _ in groups)
     verified_english = _is_verified_english_locale(env)
     defaults: dict[_NativeDefault, None] = {}
     selections: dict[_ScopedSelection, None] = {}
@@ -2816,11 +2897,20 @@ def _native_model_selections(
             catalog = layer.models
             unknown_radius_providers = layer.unknown_radius_providers
             guaranteed_available = guaranteed_available_auth - unknown_radius_providers
+            unavailable_providers = _unavailable_pi_auth_providers(
+                layer,
+                env,
+                guaranteed_provider_auth,
+                possible_external_auth,
+                builtin_auth_verified=builtin_auth_verified,
+                has_active_extensions=has_active_extensions,
+            )
             scoped, guaranteed_match = _scoped_model_selectors(
                 config,
                 layer,
                 patterns,
                 guaranteed_available,
+                unavailable_providers=frozenset() if has_cli_scope else unavailable_providers,
                 verified_english=verified_english,
                 has_active_extensions=has_active_extensions,
             )
@@ -2832,23 +2922,16 @@ def _native_model_selections(
             known_radius_providers = (
                 _radius_catalog_providers(layer.routes) - unknown_radius_providers
             )
-            if saved_provider not in known_radius_providers or catalog.get(saved_provider):
+            if saved_provider not in unavailable_providers and (
+                saved_provider not in known_radius_providers or catalog.get(saved_provider)
+            ):
                 defaults[saved] = None
-            guaranteed_saved = guaranteed_provider_auth - unknown_radius_providers
+            guaranteed_saved = guaranteed_provider_auth - (
+                unknown_radius_providers | unavailable_providers
+            )
             if _usable_saved_default(catalog, guaranteed_saved, *saved):
                 continue
             can_cut_off_fallback = not (has_active_extensions or layer.auth_store_may_override)
-            # Stored credentials and extensions can supply fallback authentication.
-            unavailable_providers = (
-                _unavailable_pi_fallback_providers(
-                    layer.routes,
-                    env,
-                    guaranteed_provider_auth,
-                    builtin_auth_verified=builtin_auth_verified,
-                )
-                if can_cut_off_fallback
-                else frozenset()
-            )
             # Pi tries its known default models in order before any other model.
             providers_with_defaults = set()
             for provider_id, model_id in _DEFAULT_MODEL_PER_PROVIDER.items():
@@ -4145,10 +4228,13 @@ class PiAdapter(HostAdapter):
         instance = resolution.instance if resolution.authorization_verdict == "allowed" else None
         machine = loaded_config.machine_config if loaded_config is not None else None
         instances = loaded_config.instances.values() if loaded_config is not None else ()
+        startup_updates, startup_env = _effective_pi_startup_env(
+            env, resolution, _agent_dir_override(env, machine, instance)
+        )
         home = env.get("HOME") or os.path.expanduser("~")
         default_agent_dir = os.path.join(home, ".pi", "agent")
         agent_dir = _local_path(
-            _agent_dir_override(env, machine, instance) or default_agent_dir, cwd, home
+            startup_env.get("PI_CODING_AGENT_DIR") or default_agent_dir, cwd, home
         )
         ambient = _local_path(env.get("PI_CODING_AGENT_DIR") or default_agent_dir, cwd, home)
         denied_roots = denied_private_instance_roots(instances, authorized_instance=instance)
@@ -4165,10 +4251,9 @@ class PiAdapter(HostAdapter):
             return NativeReadiness(providers=(), blockers=("private_instance_denied",))
 
         model_id = _selected_model_id(resolution)
-        post_scrub_env = _post_scrub_env(env, resolution)
         providers: dict[ProviderRoute, None] = {}
         blockers: dict[str, None] = {}
-        native_selections: dict[tuple[str, str | None], None] = {}
+        native_selections: dict[tuple[str, str | None], bool] = {}
         catalogs = None
         has_active_extensions = False
         try:
@@ -4195,7 +4280,7 @@ class PiAdapter(HostAdapter):
                     _check_pi_endpoint_lock(
                         effective,
                         catalogs,
-                        post_scrub_env,
+                        startup_env,
                         inherited_model=inherited_model,
                         scoped_models=scoped_models,
                         has_active_extensions=has_active_extensions,
@@ -4221,20 +4306,22 @@ class PiAdapter(HostAdapter):
             if catalogs is not None:
                 catalogs = _include_legacy_pi_api_keys(catalogs, agent_settings)
                 builtin_auth_verified = (
-                    loaded_config is not None
+                    (loaded_config is not None or bool(catalogs[0].routes))
                     and model_id is None
                     and not has_active_extensions
                     and not catalogs[0].auth_store_may_override
                     and _observe_binary(cwd, env, machine, authorized_instance=instance)[1]
                     == _PINNED_VERSION
                 )
+                possible_external_auth = _possible_external_pi_auth(startup_env, cwd, home)
                 defaults, selections = _native_model_selections(
                     loaded_config,
                     candidates,
                     catalogs,
-                    post_scrub_env,
+                    startup_env,
                     groups=groups,
                     inherit_defaults=model_id is None,
+                    possible_external_auth=possible_external_auth,
                     builtin_auth_verified=builtin_auth_verified,
                     has_active_extensions=has_active_extensions,
                 )
@@ -4252,12 +4339,25 @@ class PiAdapter(HostAdapter):
                             _native_readiness_selections(
                                 candidates,
                                 catalogs[0],
-                                post_scrub_env,
+                                startup_env,
                                 groups,
+                                possible_external_auth=possible_external_auth,
+                                builtin_auth_verified=builtin_auth_verified,
                                 has_active_extensions=has_active_extensions,
-                            )
+                            ),
+                            True,
                         )
                     )
+                    if not native_selections:
+                        # If no model can start, report the saved key that could
+                        # make a known model available.
+                        for settings in candidates:
+                            provider_id, saved_model = _native_default_selectors(settings)
+                            if provider_id is not None and any(
+                                model.id == saved_model
+                                for model in catalogs[0].models.get(provider_id, ())
+                            ):
+                                native_selections[provider_id, saved_model] = False
         except (ShebaError, ValueError, RecursionError, OSError):
             blockers["native_config_unverified"] = None
 
@@ -4268,7 +4368,7 @@ class PiAdapter(HostAdapter):
                 resolution,
                 model_id,
                 catalogs,
-                post_scrub_env,
+                startup_env,
                 has_active_extensions=has_active_extensions,
                 blockers=blockers,
             )
@@ -4286,11 +4386,11 @@ class PiAdapter(HostAdapter):
                         route.id,
                         model_id,
                         agent_catalog,
-                        verified_english=_is_verified_english_locale(post_scrub_env),
+                        verified_english=_is_verified_english_locale(startup_env),
                     )
                 for selected_model in [winner.id for winner in winners] or [model_id]:
-                    native_selections[route.id, selected_model] = None
-            for provider_id, selected_model in native_selections:
+                    native_selections[route.id, selected_model] = True
+            for (provider_id, selected_model), include_headers in native_selections.items():
                 if (native_route := agent_catalog.routes.get(provider_id)) is None:
                     continue
                 try:
@@ -4304,7 +4404,11 @@ class PiAdapter(HostAdapter):
                 except (ConflictOrDeniedError, MissingBindingError):
                     continue
                 native_env_names.update(
-                    dict.fromkeys(_pi_route_env_names(native_route, selected_model))
+                    dict.fromkeys(
+                        _pi_route_env_names(
+                            native_route, selected_model, include_headers=include_headers
+                        )
+                    )
                 )
         if model_id is not None or resolution.provider not in inherited_providers:
             check_route(resolution, inherited_model=model_id is None)
@@ -4312,6 +4416,7 @@ class PiAdapter(HostAdapter):
             providers=tuple(providers),
             blockers=tuple(blockers),
             native_env_vars=tuple((name, True) for name in native_env_names),
+            startup_env_updates=tuple(startup_updates.items()),
         )
 
     def parse_args(self, host_args: list[str], default_cwd: str) -> ParsedHostArgs:
@@ -4382,15 +4487,15 @@ class PiAdapter(HostAdapter):
         machine = loaded_config.machine_config if loaded_config is not None else None
         instances = loaded_config.instances.values() if loaded_config is not None else ()
         instance = resolution.instance if resolution.authorization_verdict == "allowed" else None
-        env_updates = {"PI_OFFLINE": "1"}
-        agent_dir = _agent_dir_override(env, machine, instance)
-        if agent_dir is not None:
-            env_updates["PI_CODING_AGENT_DIR"] = agent_dir
-
+        env_updates, startup_env = _effective_pi_startup_env(
+            env, resolution, _agent_dir_override(env, machine, instance)
+        )
         cwd = parsed_args.effective_cwd
         home = env.get("HOME") or os.path.expanduser("~")
         default_agent_dir = os.path.join(home, ".pi", "agent")
-        effective_agent_dir = _local_path(agent_dir or default_agent_dir, cwd, home)
+        effective_agent_dir = _local_path(
+            startup_env.get("PI_CODING_AGENT_DIR") or default_agent_dir, cwd, home
+        )
         public_only = loaded_config is not None and (
             parsed_args.has_unverifiable_session_workspace or parsed_args.can_restore_session_model
         )
@@ -4447,7 +4552,6 @@ class PiAdapter(HostAdapter):
             if route is not None and route.allowed_origins:
                 raise _pi_endpoint_lock_violation() from None
             raise
-        post_scrub_env = _post_scrub_env(env, resolution)
         builtin_auth_verified = False
         if (
             loaded_config is not None
@@ -4470,9 +4574,10 @@ class PiAdapter(HostAdapter):
             loaded_config,
             candidates,
             catalogs,
-            post_scrub_env,
+            startup_env,
             groups=groups,
             inherit_defaults=model_id is None,
+            possible_external_auth=_possible_external_pi_auth(startup_env, cwd, home),
             builtin_auth_verified=builtin_auth_verified,
             can_restore_session=parsed_args.can_restore_session_model,
             has_active_extensions=has_active_extensions,
@@ -4485,7 +4590,7 @@ class PiAdapter(HostAdapter):
             _check_pi_endpoint_lock(
                 effective,
                 catalogs,
-                post_scrub_env,
+                startup_env,
                 inherited_model=model_ids is None,
                 scoped_models=model_ids or (),
                 has_active_extensions=has_active_extensions,
@@ -4500,7 +4605,7 @@ class PiAdapter(HostAdapter):
             _check_pi_endpoint_lock(
                 resolution,
                 catalogs,
-                post_scrub_env,
+                startup_env,
                 inherited_model=model_id is None,
                 has_active_extensions=has_active_extensions,
                 extension_endpoint_unverifiable=extension_endpoint_unverifiable,
@@ -4536,7 +4641,7 @@ class PiAdapter(HostAdapter):
             resolution,
             model_id,
             catalogs,
-            post_scrub_env,
+            startup_env,
             public_only=public_only,
             has_explicit_thinking=has_explicit_thinking,
             has_active_extensions=has_active_extensions,
