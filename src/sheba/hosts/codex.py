@@ -349,7 +349,7 @@ _SCOPED_OPTIONS = {
         {"--help", "--strict-config", "--trust"} | _REVIEW_UNIT_OPTIONS,
     ),
 }
-# For unmodeled, denied commands, consume values without promoting them to subcommands.
+# Consume known option values in unmodeled commands and after metadata.
 _VALUE_OPTIONS = set().union(*(values for values, _ in _SCOPED_OPTIONS.values()))
 _POSITIONAL_LIMIT = {
     None: 1,
@@ -3840,30 +3840,6 @@ def _validate_codex_help_target(scope: str | None, args: Sequence[str]) -> None:
             raise InvalidInputError("invalid Codex help target", code="invalid_arguments")
 
 
-def _mixed_help_subcommand(scope: str | None, args: Sequence[str]) -> str | None:
-    """Find a command for isolation policy without interpreting options after help."""
-    operands = iter(args)
-    arg = next(operands, None)
-    root_prompt = None
-    while arg is not None and arg != "--" and scope in {None, "app-server"}:
-        if _is_positional(arg):
-            scope = _codex_subcommand(scope, arg) or scope
-            if scope is None and root_prompt is None:
-                root_prompt = arg
-        else:
-            option, attached = _split_option(arg)
-            if option in _VALUE_OPTIONS and attached is None:
-                arg = next(operands, None)
-                if option == "--image":
-                    while arg is not None and _is_positional(arg):
-                        arg = next(operands, None)
-                    continue
-                if arg is None or not _is_positional(arg):
-                    continue
-        arg = next(operands, None)
-    return scope if scope is not None else root_prompt
-
-
 def _validate_codex_positionals(scope: str | None, count: int) -> None:
     if scope in _SCOPED_OPTIONS and count > _POSITIONAL_LIMIT.get(scope, 0):
         raise InvalidInputError("too many Codex positional arguments", code="invalid_arguments")
@@ -4716,6 +4692,8 @@ def _active_native_defaults(
             active.append(_merge_managed_policy(legacy_view | overrides, managed_layers))
     provider_id = _effective_native_provider_id(active[0])
     providers = active[0].get("model_providers")
+    # The pinned host cannot start a thread with an explicitly blank model.
+    model = active[0].get("model")
     # Codex type-checks merged config and resolves the provider after applying requirements.
     system_dir, home_dir = Path(_SYSTEM_POLICY_DIR), Path(codex_home)
     startup_layers = (
@@ -4741,7 +4719,8 @@ def _active_native_defaults(
         ),
     )
     config_unverified = (
-        not _valid_native_startup_settings(tuple(layer for layer, _, _ in startup_layers))
+        (isinstance(model, str) and not model.strip(RUST_TRIM_CHARS))
+        or not _valid_native_startup_settings(tuple(layer for layer, _, _ in startup_layers))
         or not _valid_native_enterprise_registration(
             (
                 *reversed(managed_layers[:-2]),
@@ -5329,11 +5308,10 @@ class CodexAdapter(HostAdapter):
         scope = None
         positional_count = 0
         root_prompt = None
-        help_subcommand = None
         options_by_scope: dict[str | None, set[str]] = {}
         deferred_value_error: InvalidInputError | None = None
         config_error: InvalidInputError | None = None
-        displays_help = False
+        displays_metadata = False
 
         index = 0
         while index < len(host_args):
@@ -5344,13 +5322,14 @@ class CodexAdapter(HostAdapter):
                 child = _codex_subcommand(scope, arg)
                 if child is None:
                     positional_count += 1
-                    _validate_codex_positionals(scope, positional_count)
-                    if scope is None:
+                    if not displays_metadata:
+                        _validate_codex_positionals(scope, positional_count)
+                    if scope is None and root_prompt is None:
                         root_prompt = arg
-                elif arg == "help":
+                elif arg == "help" and not displays_metadata:
                     _validate_codex_help_target(scope, host_args[index:])
                     scope = child
-                    displays_help = True
+                    displays_metadata = True
                     passthrough.extend(host_args[start:])
                     break
                 else:
@@ -5360,14 +5339,15 @@ class CodexAdapter(HostAdapter):
                 continue
 
             if arg == "--":
-                positional_count += len(host_args) - index
-                _validate_codex_positionals(scope, positional_count)
+                if not displays_metadata:
+                    positional_count += len(host_args) - index
+                    _validate_codex_positionals(scope, positional_count)
                 passthrough.extend(host_args[start:])
                 break
             value_options, unit_options = _SCOPED_OPTIONS.get(scope, (_VALUE_OPTIONS, {"--help"}))
             scope_options_seen = options_by_scope.setdefault(scope, set())
             option, attached = _split_option(arg)
-            if option == "--full-auto":
+            if option == "--full-auto" and not displays_metadata:
                 raise InvalidInputError(
                     "Codex no longer accepts --full-auto", code="invalid_arguments"
                 )
@@ -5379,9 +5359,15 @@ class CodexAdapter(HostAdapter):
                 and option == "--code-mode-host"
                 and len(host_args) == (2 if attached is None else 1)
             )
-            takes_value = option in value_options or bare_backend_request
+            # Metadata ends Clap's syntax checks, but Sheba still resolves selectors
+            # and checks the requested backend in the rest of a mixed invocation.
+            takes_value = (
+                option in (_VALUE_OPTIONS if displays_metadata else value_options)
+                or bare_backend_request
+            )
             if (
-                not takes_value
+                not displays_metadata
+                and not takes_value
                 and option not in unit_options
                 and (scope in _SCOPED_OPTIONS or option == "--version")
             ):
@@ -5396,6 +5382,9 @@ class CodexAdapter(HostAdapter):
                     value = host_args[index]
                     index += 1
                 if value is None:
+                    if displays_metadata:
+                        passthrough.append(arg)
+                        continue
                     raise InvalidInputError(f"{option} requires a value", code="invalid_arguments")
                 values = (value,)
                 if (
@@ -5417,11 +5406,16 @@ class CodexAdapter(HostAdapter):
                 and option not in _REPEATABLE_OPTIONS
             ):
                 error = f"{option} cannot be used multiple times"
-            elif scope in _SCOPED_OPTIONS and any(
-                not _valid_cli_option_value(scope, option, item) for item in values
+            elif (
+                scope in _SCOPED_OPTIONS
+                and any(not _valid_cli_option_value(scope, option, item) for item in values)
+                or (displays_metadata and option == "--model" and not _nonblank_policy_text(value))
             ):
                 error = f"{option} has an invalid value"
             if error is not None:
+                if displays_metadata:
+                    passthrough.extend(host_args[start:index])
+                    continue
                 invalid = InvalidInputError(error, code="invalid_arguments")
                 if not (
                     takes_value
@@ -5438,10 +5432,7 @@ class CodexAdapter(HostAdapter):
 
             scope_options_seen.add(option)
             if option in _HELP_VERSION_OPTIONS and option in unit_options:
-                displays_help = True
-                help_subcommand = _mixed_help_subcommand(scope, host_args[index:])
-                passthrough.extend(host_args[start:])
-                break
+                displays_metadata = True
             if not takes_value:
                 passthrough.append(arg)
                 continue
@@ -5482,18 +5473,18 @@ class CodexAdapter(HostAdapter):
             elif option in _MANAGED_VALUE_OPTIONS:
                 selections[option] = value
                 continue
-            elif option == "--image" and attached is None:
+            elif option == "--image" and attached is None and not displays_metadata:
                 passthrough.extend(f"{arg}={image}" for image in values)
                 continue
             passthrough.extend(host_args[start:index])
 
-        if not displays_help:
+        if not displays_metadata:
             if deferred_value_error is not None:
                 raise deferred_value_error
             _validate_codex_requirements(scope, positional_count, options_by_scope)
             if config_error is not None:
                 raise config_error
-        subcommand = help_subcommand if help_subcommand is not None else scope or root_prompt
+        subcommand = scope or root_prompt
         seen_options = set().union(*options_by_scope.values())
 
         cwd = default_cwd

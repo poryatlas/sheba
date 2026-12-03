@@ -840,9 +840,17 @@ def _check_write_size(data: bytes) -> None:
 
 @contextmanager
 def _staged_file(
-    dir_fd: int, name: str, data: bytes, mode: int, *, linked_target: str | None = None
+    dir_fd: int,
+    name: str,
+    data: bytes,
+    mode: int,
+    *,
+    linked_target: str | None = None,
+    before_create: Callable[[], None] | None = None,
 ) -> Iterator[os.stat_result]:
     _check_write_size(data)
+    if before_create is not None:
+        before_create()
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW_FLAGS
     fd = os.open(name, flags, mode, dir_fd=dir_fd)
     initial_info = None
@@ -859,17 +867,22 @@ def _staged_file(
             os.close(fd)
         yield info
     except BaseException:
-        with suppress(OSError, PathError):
-            if initial_info is None:
-                os.unlink(name, dir_fd=dir_fd)
-            else:
-                expected = _identity(initial_info)
-                if linked_target is not None and _matches_staged_links_at(
-                    dir_fd, linked_target, name, expected
-                ):
+        for attempt in range(2):
+            try:
+                if initial_info is None:
                     os.unlink(name, dir_fd=dir_fd)
                 else:
-                    _unlink_regular_at(dir_fd, name, expected)
+                    expected = _identity(initial_info)
+                    if linked_target is not None and _matches_staged_links_at(
+                        dir_fd, linked_target, name, expected
+                    ):
+                        os.unlink(name, dir_fd=dir_fd)
+                    else:
+                        _unlink_regular_at(dir_fd, name, expected)
+                break
+            except (OSError, PathError):
+                if attempt == 0:
+                    continue
         raise
 
 
@@ -1031,11 +1044,16 @@ def _publish_staged_at(
             os.replace(temp_name, target_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         except BaseException:
             if backed_up_identity is not None and backup_name is not None:
-                with suppress(OSError, PathError):
-                    if _matches_staged_links_at(
-                        dir_fd, target_name, backup_name, backed_up_identity
-                    ):
-                        os.unlink(backup_name, dir_fd=dir_fd)
+                for attempt in range(2):
+                    try:
+                        if _matches_staged_links_at(
+                            dir_fd, target_name, backup_name, backed_up_identity
+                        ):
+                            os.unlink(backup_name, dir_fd=dir_fd)
+                        break
+                    except (OSError, PathError):
+                        if attempt == 0:
+                            continue
             raise
         if backed_up_identity is not None and on_backup_created is not None:
             on_backup_created(backed_up_identity)
@@ -1173,14 +1191,19 @@ def atomic_write_bytes(
 
 
 def stage_temp_file(
-    parent_dir: str | Path, temp_name: str, data: bytes, *, mode: int = _PRIVATE_FILE_MODE
+    parent_dir: str | Path,
+    temp_name: str,
+    data: bytes,
+    *,
+    mode: int = _PRIVATE_FILE_MODE,
+    before_create: Callable[[], None] | None = None,
 ) -> tuple[os.stat_result, os.stat_result]:
     """Synchronize a named temp file and return its parent and file metadata."""
     reject_protected_path(parent_dir, temp_name)
     _check_filename(temp_name)
     with _redact_os_errors(), _directory_fd(parent_dir) as dir_fd:
         parent_info = os.fstat(dir_fd)
-        with _staged_file(dir_fd, temp_name, data, mode) as info:
+        with _staged_file(dir_fd, temp_name, data, mode, before_create=before_create) as info:
             _fsync_directory(dir_fd)
             return parent_info, info
 

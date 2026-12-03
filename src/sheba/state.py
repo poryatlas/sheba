@@ -452,6 +452,7 @@ def save_ledger_locked(
     ledger: dict[str, LedgerTarget],
     *,
     before_replace: Callable[[], None] | None = None,
+    on_committed: Callable[[os.stat_result], None] | None = None,
 ) -> None:
     """Validate and atomically save the v1 ledger while state.lock is held."""
     _validate_ledger_persisted_paths(ledger)
@@ -470,6 +471,7 @@ def save_ledger_locked(
         mode=0o600,
         create_parents=True,
         before_replace=before_replace,
+        on_committed=on_committed,
     )
 
 
@@ -1579,8 +1581,12 @@ def _commit_sync(
     path = Path(root) / target.relative_path
     txid = token_hex(8)
     temp_name = f".sheba-tmp-{target.target_key[:8]}-{txid}"
+    if check_window is not None:
+        check_window()
     try:
-        parent, staged = stage_temp_file(path.parent, temp_name, edited, mode=0o600)
+        parent, staged = stage_temp_file(
+            path.parent, temp_name, edited, mode=0o600, before_create=check_window
+        )
     except FileNotFoundError:
         raise ConflictOrDeniedError(
             "native target directory is unavailable", code="unsafe_native_target"
@@ -1601,11 +1607,22 @@ def _commit_sync(
         next_fields=fields,
     )
     ledger[target.target_key] = replace(target, pending=pending)
+    ledger_committed = False
+
+    def _mark_ledger_committed(_info: os.stat_result) -> None:
+        nonlocal ledger_committed
+        ledger_committed = True
+
     try:
-        save_ledger_locked(state_dir, ledger)
+        save_ledger_locked(
+            state_dir,
+            ledger,
+            before_replace=check_window,
+            on_committed=_mark_ledger_committed,
+        )
     except ConflictOrDeniedError as exc:
-        if exc.code == "file_too_large":
-            # The oversized intent was rejected before saving. Discard only our staged file.
+        if not ledger_committed and exc.code in {"file_too_large", "write_window_unavailable"}:
+            # Rejected before publishing pending intent; discard only our verified staged inode.
             with suppress(OSError, PathError):
                 unlink_matching_file(
                     path.parent,

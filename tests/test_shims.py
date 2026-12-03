@@ -1002,6 +1002,64 @@ def test_forced_export_retries_backup_cleanup_after_manifest_publication(
     assert set(bin_dir.iterdir()) == set(committed_paths[1:]) | ({backup} if persistent else set())
 
 
+def test_forced_export_retries_backup_cleanup_after_failed_replace(
+    isolated_cli: HermeticEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    henv = isolated_cli
+    bin_dir = henv.sheba_bin_dir
+    bin_dir.mkdir(parents=True, mode=0o700)
+    target = bin_dir / "sheba-pi"
+    original = b"#!/bin/sh\n# original user launcher\nexit 7\n"
+    target.write_bytes(original)
+    target.chmod(0o755)
+    initial = target.stat()
+    replace_file = os.replace
+    unlink = os.unlink
+    replace_failed = False
+    cleanup_attempts: list[str] = []
+
+    def fail_replace(source: str | Path, destination: str | Path, **dir_fds: int) -> None:
+        nonlocal replace_failed
+        if destination == target.name and not replace_failed:
+            assert Path(source).name.startswith(".sheba-tmp-")
+            (backup,) = bin_dir.glob(".sheba-bak-*")
+            assert os.path.samestat(backup.stat(), initial)
+            replace_failed = True
+            raise OSError(errno.EIO, "injected launcher replacement failure")
+        replace_file(source, destination, **dir_fds)
+
+    def fail_first_backup_unlink(name: str, *, dir_fd: int | None = None) -> None:
+        if name.startswith(".sheba-bak-"):
+            assert replace_failed
+            backup_info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+            assert os.path.samestat(backup_info, initial) and backup_info.st_nlink == 2
+            cleanup_attempts.append(name)
+            if len(cleanup_attempts) == 1:
+                raise OSError(errno.EIO, "injected backup unlink failure")
+        unlink(name, dir_fd=dir_fd)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(os, "replace", fail_replace)
+        fault.setattr(os, "unlink", fail_first_backup_unlink)
+        with pytest.raises(ShebaError) as error:
+            shims.export_shims(henv.root, henv.env, force=True)
+
+    assert error.value.exit_code == 6
+    first_attempt, retry = cleanup_attempts
+    assert first_attempt == retry
+    assert not list(bin_dir.glob(".sheba-bak-*"))
+    assert not list(bin_dir.glob(".sheba-tmp-*"))
+    assert not _manifest_path(henv).exists()
+    assert target.read_bytes() == original
+    current = target.stat()
+    assert os.path.samestat(current, initial)
+    assert stat.S_IMODE(current.st_mode) == 0o755
+    assert current.st_nlink == 1
+
+    _assert_exit(_export(henv, "--force"), 0)
+    assert _MARKER.encode() in target.read_bytes()
+
+
 def test_forced_export_preserves_preexisting_backup_name_collision(
     isolated_cli: HermeticEnv, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3264,6 +3322,109 @@ def test_codex_root_help_takes_precedence_over_invalid_config(
 
     argv = _assert_handoff(henv, codex_host, result)["argv"]
     assert argv[-len(args) :] == list(args)
+
+
+@pytest.mark.parametrize(
+    ("args", "exit_code", "message"),
+    [
+        pytest.param(
+            ("--version", "--model", "missing-public"),
+            3,
+            "missing model binding",
+            id="version-before-model",
+        ),
+        pytest.param(
+            ("--model", "missing-public", "--version"),
+            3,
+            "missing model binding",
+            id="version-after-model",
+        ),
+        pytest.param(
+            ("--help", "--model", "missing-public"),
+            3,
+            "missing model binding",
+            id="help-before-model",
+        ),
+        pytest.param(
+            ("--model", "missing-public", "--help"),
+            3,
+            "missing model binding",
+            id="help-after-model",
+        ),
+        pytest.param(
+            ("-V", "-m", "missing-public"), 3, "missing model binding", id="short-options"
+        ),
+        pytest.param(
+            ("--version", "--model=missing-public"), 3, "missing model binding", id="inline-model"
+        ),
+        pytest.param(
+            ("--version", "--profile", "missing-profile"),
+            3,
+            "missing profile binding",
+            id="missing-profile",
+        ),
+        pytest.param(
+            ("--version", "--model", "private-model"),
+            4,
+            "requires a clone grant",
+            id="private-model",
+        ),
+        pytest.param(
+            ("exec", "-c", "invalid", "--help"),
+            4,
+            "backend mode lacks verified isolation",
+            id="exec-invalid-config",
+        ),
+        pytest.param(
+            ("--help", "exec", "one", "two"),
+            4,
+            "backend mode lacks verified isolation",
+            id="exec-extra-positionals",
+        ),
+        pytest.param(("-c", "invalid", "--help"), 0, None, id="root-invalid-config"),
+        pytest.param(
+            ("--version", "--", "--model", "missing-public"), 0, None, id="after-double-dash"
+        ),
+        pytest.param(("--version",), 0, None, id="bare-version"),
+        pytest.param(("--help",), 0, None, id="bare-help"),
+    ],
+)
+def test_codex_mixed_metadata_resolves_model_and_profile_selectors(
+    isolated_cli: HermeticEnv,
+    clone_a: Path,
+    codex_host: FakeHost,
+    args: tuple[str, ...],
+    exit_code: int,
+    message: str | None,
+) -> None:
+    henv = isolated_cli
+    (clone_a / "sheba.toml").write_text(_CONFIG_V1, encoding="utf-8")
+    henv.write_host_toml(
+        _CONFIG_V1
+        + """
+[providers.fixture]
+protocol = "openai-compatible"
+auth_kind = "none"
+visibility = "public"
+
+[models.private-model]
+provider = "fixture"
+remote_id = "private-model"
+visibility = "granted-projects"
+"""
+    )
+
+    result = _run(
+        henv.root / "tools" / "sheba", henv, "_launch", "--host", "codex", "--", *args, cwd=clone_a
+    )
+
+    if message is not None:
+        _assert_no_handoff(henv, codex_host, result, exit_code)
+        assert message.encode() in result.stderr
+    else:
+        _assert_exit(result, exit_code)
+        assert _exec_log(henv).is_file()
+        assert _capture(codex_host)["argv"][-len(args) :] == list(args)
 
 
 def test_codex_accepts_repeatable_config_and_option_like_prompt(
@@ -6879,17 +7040,15 @@ visibility = "public"
 _PI_ALPHA_DEFAULT = {"defaultProvider": "alpha", "defaultModel": "alpha-model"}
 _PI_ALPHA_SCOPE = {"enabledModels": ["alpha/alpha-model"]}
 _PI_FALLBACK_ARGS = ("--mode", "rpc", "--no-session", "--no-extensions")
+_PI_FALLBACK_PREFERENCES = [
+    pytest.param(_PI_ALPHA_DEFAULT, id="saved-default"),
+    pytest.param(_PI_ALPHA_SCOPE, id="enabled-models"),
+    pytest.param({}, id="empty-settings"),
+]
 
 
-@pytest.mark.parametrize("auth_source", ["absent", "opaque-auth", "active-extension"])
-@pytest.mark.parametrize(
-    "preferences",
-    [
-        pytest.param(_PI_ALPHA_DEFAULT, id="saved-default"),
-        pytest.param(_PI_ALPHA_SCOPE, id="enabled-models"),
-        pytest.param({}, id="empty-settings"),
-    ],
-)
+@pytest.mark.parametrize("auth_source", ["absent", "empty-auth", "opaque-auth", "active-extension"])
+@pytest.mark.parametrize("preferences", _PI_FALLBACK_PREFERENCES)
 def test_pinned_pi_launch_checks_fallback_past_keyless_custom_provider(
     isolated_cli: HermeticEnv,
     clone_a: Path,
@@ -6903,9 +7062,9 @@ def test_pinned_pi_launch_checks_fallback_past_keyless_custom_provider(
     )
     (henv.pi_agent_dir / "settings.json").write_text(json.dumps(preferences), encoding="utf-8")
     args = _PI_FALLBACK_ARGS
-    if auth_source == "opaque-auth":
+    if auth_source in {"empty-auth", "opaque-auth"}:
         auth = henv.pi_agent_dir / "auth.json"
-        auth.write_text('{"alpha":{"type":"api_key","key":"fixture-stored-key"}}', encoding="utf-8")
+        auth.write_bytes(b"{}" if auth_source == "empty-auth" else b'{"opaque": true}')
         auth.chmod(0o600)
     elif auth_source == "active-extension":
         extension = create_pi_fixture_extension(henv.root / "caller-extension")
@@ -6915,7 +7074,7 @@ def test_pinned_pi_launch_checks_fallback_past_keyless_custom_provider(
         henv.root / "tools" / "sheba", henv, "_launch", "--host", "pi", "--", *args, cwd=clone_a
     )
 
-    if auth_source == "absent":
+    if auth_source in {"absent", "empty-auth"}:
         capture = _assert_handoff(henv, pinned_pi_host, result)
         assert not result.stderr
         assert capture["env"].keys().isdisjoint({"ALPHA_BINDING", "ALPHA_HEADER"})
@@ -6925,6 +7084,59 @@ def test_pinned_pi_launch_checks_fallback_past_keyless_custom_provider(
         assert not result.stdout
         error = _launch_error(henv, "pi", clone_a, args)
         assert isinstance(error, MissingBindingError)
+        assert error.code == "missing_env_var"
+        assert error.message.encode() in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("radius_key", "exit_code"),
+    [
+        pytest.param(None, 0, id="unset"),
+        pytest.param(" \t ", 0, id="whitespace"),
+        pytest.param("\ufeff", 0, id="bom"),
+        pytest.param("fixture-radius-key", 3, id="usable"),
+    ],
+)
+@pytest.mark.parametrize("empty_auth", [False, True], ids=["absent-auth", "empty-auth"])
+@pytest.mark.parametrize("preferences", _PI_FALLBACK_PREFERENCES)
+def test_pinned_pi_launch_checks_radius_auth_for_custom_provider(
+    isolated_cli: HermeticEnv,
+    clone_a: Path,
+    pinned_pi_host: FakeHost,
+    radius_key: str | None,
+    exit_code: int,
+    empty_auth: bool,
+    preferences: dict[str, object],
+) -> None:
+    henv = isolated_cli
+    _write_pi_fallback_catalog(henv, {"oauth": "radius"}, alpha_binding="ALPHA_BINDING")
+    (henv.pi_agent_dir / "settings.json").write_text(json.dumps(preferences), encoding="utf-8")
+    if empty_auth:
+        auth = henv.pi_agent_dir / "auth.json"
+        auth.write_bytes(b"{}")
+        auth.chmod(0o600)
+    if radius_key is not None:
+        henv.env["RADIUS_API_KEY"] = radius_key
+
+    result = _run(
+        henv.root / "tools" / "sheba",
+        henv,
+        "_launch",
+        "--host",
+        "pi",
+        "--",
+        *_PI_FALLBACK_ARGS,
+        cwd=clone_a,
+    )
+
+    if exit_code == 0:
+        capture = _assert_handoff(henv, pinned_pi_host, result)
+        assert not result.stderr
+        assert "ALPHA_BINDING" not in capture["env"]
+        assert not _option_values(capture["argv"], "--model", "--provider")
+    else:
+        _assert_no_handoff(henv, pinned_pi_host, result, exit_code)
+        error = _launch_error(henv, "pi", clone_a, _PI_FALLBACK_ARGS)
         assert error.code == "missing_env_var"
         assert error.message.encode() in result.stderr
 

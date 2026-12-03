@@ -3051,6 +3051,94 @@ def test_sync_retains_intent_if_pi_lease_is_lost_at_publication(
     assert not native_lock.exists()
 
 
+@pytest.mark.parametrize("boundary", ["native-staging", "initial-ledger-replace"])
+def test_sync_leaves_no_pending_write_if_pi_lease_expires_before_intent(
+    work: _Workspace, production_pi_cli: CLI, monkeypatch: pytest.MonkeyPatch, boundary: str
+) -> None:
+    initial = work.seed_owned()
+    native_before = _fingerprint(work.target)
+    ledger_before = _fingerprint(work.ledger)
+    native_parent = work.target.parent.stat()
+    native_lock = work.target.with_name("settings.json.lock")
+    start_ns = now_ns = time.monotonic_ns()
+    temp_creates: list[str] = []
+    stage_temp = state.stage_temp_file
+    check_target = safeio._check_target_at
+    open_file = os.open
+
+    def expire_lease() -> None:
+        nonlocal now_ns
+        assert now_ns == start_ns
+        assert native_lock.is_dir()
+        now_ns += pi_host._LEASE_BUDGET_NS
+
+    def expire_before_stage(
+        *args: object, **kwargs: object
+    ) -> tuple[os.stat_result, os.stat_result]:
+        expire_lease()
+        return stage_temp(*args, **kwargs)
+
+    def expire_before_ledger_replace(dir_fd: int, name: str, **kwargs: object) -> None:
+        check_target(dir_fd, name, **kwargs)
+        if name == work.ledger.name:
+            # The ledger temp file is synchronized, but before_replace has yet to run.
+            (ledger_temp,) = work.ledger.parent.glob(".sheba-tmp-*")
+            staged_ledger = state.parse_ledger_json(ledger_temp.read_text(encoding="utf-8"))
+            intent = _intent(staged_ledger[initial.target_key])
+            (staged,) = work.target.parent.glob(".sheba-tmp-*")
+            assert temp_creates == [intent.temp_name]
+            assert staged.name == intent.temp_name
+            assert _identity(staged.stat()) == (intent.staged_dev, intent.staged_ino)
+            assert _sha256(staged.read_bytes()) == intent.expected_digest
+            assert _fingerprint(work.ledger) == ledger_before
+            expire_lease()
+
+    def observe_temp_creates(
+        path: str | Path, flags: int, mode: int = 0o777, *, dir_fd: int | None = None
+    ) -> int:
+        if (
+            flags & os.O_CREAT
+            and dir_fd is not None
+            and Path(path).name.startswith(".sheba-tmp-")
+            and os.path.samestat(os.fstat(dir_fd), native_parent)
+        ):
+            temp_creates.append(Path(path).name)
+        return open_file(path, flags, mode, dir_fd=dir_fd)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(
+            pi_host, "time", SimpleNamespace(monotonic_ns=lambda: now_ns, time_ns=time.time_ns)
+        )
+        scoped.setattr(os, "open", observe_temp_creates)
+        if boundary == "native-staging":
+            scoped.setattr(state, "stage_temp_file", expire_before_stage)
+        else:
+            scoped.setattr(safeio, "_check_target_at", expire_before_ledger_replace)
+        denied = production_pi_cli("sync", "--yes", "--json")
+
+    _assert_exit(denied, 4)
+    assert json.loads(denied.stderr)["error"]["code"] == "write_window_unavailable"
+    assert now_ns == start_ns + pi_host._LEASE_BUDGET_NS
+    if boundary == "native-staging":
+        assert not temp_creates
+    assert not list(work.target.parent.glob(".sheba-tmp-*"))
+    assert not list(work.ledger.parent.glob(".sheba-tmp-*"))
+    assert work.read() == {initial.target_key: initial}
+    assert _fingerprint(work.ledger) == ledger_before
+    assert _fingerprint(work.target) == native_before
+
+    # Age the abandoned lock so the next sync can reclaim it and acquire a fresh lease.
+    stale_ns = time.time_ns() - pi_host._LOCK_STALE_NS
+    os.utime(native_lock, ns=(stale_ns, stale_ns))
+    retried = production_pi_cli("sync", "--yes", "--json")
+
+    _assert_exit(retried, 0)
+    assert json.loads(retried.stdout)["status"] == "committed"
+    assert json.loads(work.target.read_bytes()) == _settings(_NEW)
+    _assert_committed(work, _settings(_NEW))
+    assert not native_lock.exists()
+
+
 @pytest.mark.parametrize("command", ["sync", "recover"])
 def test_final_ledger_replace_requires_active_pi_lease(
     work: _Workspace, production_pi_cli: CLI, monkeypatch: pytest.MonkeyPatch, command: str

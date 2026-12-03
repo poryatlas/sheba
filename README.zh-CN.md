@@ -68,8 +68,14 @@ sheba check --host pi --entry t3:sheba-pi --json
   "declared": {
     "provider": "public-default",
     "model": "fast-v2",
-    "source_layer": "project",
-    "visibility": "public"
+    "visibility": "public",
+    "provenance": {
+      "model": {
+        "value": "fast-v2",
+        "source_layer": "project",
+        "source_label": "project:sheba.toml"
+      }
+    }
   },
   "on_disk": { "provider": "public-default", "model": "fast-v2", "source": ".pi/settings.json" },
   "shim": { "name": "sheba-pi", "status": "current" },
@@ -78,7 +84,7 @@ sheba check --host pi --entry t3:sheba-pi --json
     "missing": ["session_bound_host_readout"],
     "candidate_causes": ["trust_gate", "explicit_cli_override", "cwd_or_instance_mismatch"]
   },
-  "next_action": "Supply redacted thread readout via `sheba check --evidence -` to verify runtime selection."
+  "next_action": "Supply redacted thread readout via `sheba check --host pi --entry t3:sheba-pi --evidence -` to verify runtime selection."
 }
 ```
 

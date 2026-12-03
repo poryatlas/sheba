@@ -1548,6 +1548,37 @@ def _check_evidence(henv: HermeticEnv, repo: Path, payload: str) -> CompletedPro
     return _diagnose(henv, repo, "check", *_PI_ARGS, "--evidence", "-", stdin_text=payload)
 
 
+@pytest.mark.parametrize("readme", ["README.md", "README.zh-CN.md"])
+def test_day_one_readme_pi_example_matches_check_and_accepts_readout(
+    hermetic_env: HermeticEnv, repo: Path, public_catalog: None, readme: str
+) -> None:
+    henv = hermetic_env
+    text = (Path(__file__).resolve().parents[1] / readme).read_text(encoding="utf-8")
+    check_argv = ["sheba", "check", *_PI_ARGS, "--json"]
+    _, command, workflow = text.partition(shlex.join(check_argv) + "\n")
+    assert command
+    example = re.search(r"^```json\n(.*?)^```$", workflow, re.MULTILINE | re.DOTALL)
+    assert example is not None
+    documented = json.loads(example[1])
+    action = _next_action_argv(documented)
+    assert action == ["sheba", "check", *_PI_ARGS, "--evidence", "-"]
+
+    _write_project(repo, 'default_model = "public-fast"\n')
+    _install_pi_package(henv)
+    _assert_exit(run_sheba_subprocess(["export-bin"], henv.env, cwd=repo), 0)
+    report = _report(_diagnose(henv, repo, "check", *_PI_ARGS))
+    assert report["entry"] == documented["entry"] == _PI_ENTRY
+    declared = report["declared"]
+    provenance = declared["provenance"]["model"]
+    documented_provenance = documented["declared"]["provenance"]["model"]
+    assert provenance["source_layer"] == documented_provenance["source_layer"] == "project"
+    assert report["runtime_observed"]["status"] == documented["runtime_observed"]["status"]
+
+    evidence = _evidence(repo) | {"provider": declared["provider"], "model": declared["model"]}
+    with_readout = _report(_diagnose(henv, repo, *action[1:], stdin_text=json.dumps(evidence)))
+    assert with_readout["runtime_observed"]["status"] == "passed"
+
+
 @pytest.mark.parametrize("next_command", ["init", "export-bin", "check"])
 @pytest.mark.parametrize("with_evidence", [False, True], ids=["no-evidence", "matching-evidence"])
 def test_check_redacts_credential_shaped_paths(
@@ -2873,6 +2904,39 @@ def test_codex_diagnostics_validate_native_startup_settings(
             _assert_no_echo(result, settings.strip())
 
 
+@pytest.mark.parametrize(
+    ("model", "inactive_profile", "valid"),
+    [
+        pytest.param("", False, False, id="empty"),
+        pytest.param(" ", False, False, id="space"),
+        pytest.param("\t", False, False, id="tab"),
+        pytest.param("\u00a0", False, False, id="nbsp"),
+        pytest.param("\u0085", False, False, id="nel"),
+        pytest.param(None, False, True, id="omitted"),
+        pytest.param("gpt-5.4", False, True, id="nonblank"),
+        pytest.param("gpt-5.4", True, True, id="inactive-blank-profile"),
+    ],
+)
+def test_codex_diagnostics_validate_root_model_selector(
+    hermetic_env: HermeticEnv,
+    repo: Path,
+    model: str | None,
+    inactive_profile: bool,
+    valid: bool,
+) -> None:
+    henv = hermetic_env
+    settings = "" if model is None else f"model = {json.dumps(model)}\n"
+    _write_private_text(henv.codex_home / "config.toml", settings)
+    if inactive_profile:
+        _write_private_text(henv.codex_home / "inactive.config.toml", 'model = ""\n')
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+
+    for command in ("check", "doctor"):
+        report = _report(_diagnose(henv, repo, command, "--host", "codex"))
+        assert report["on_disk"]["config_observe_status"] == "passed"
+        assert report["blockers"] == ([] if valid else ["native_config_unverified"])
+
+
 def _write_codex_v2_profile(henv: HermeticEnv, settings: str) -> Path:
     _append_toml(
         henv.sheba_global_dir / "config.toml",
@@ -2881,6 +2945,60 @@ def _write_codex_v2_profile(henv: HermeticEnv, settings: str) -> Path:
     profile = henv.codex_home / "active.config.toml"
     _write_private_text(profile, settings)
     return profile
+
+
+@pytest.mark.parametrize(
+    ("root_model", "profile_model", "valid"),
+    [
+        pytest.param("", "gpt-5.4", True, id="profile-replaces-blank-model"),
+        pytest.param("gpt-5.4", "", False, id="profile-overrides-with-empty-model"),
+        pytest.param("gpt-5.4", " ", False, id="profile-overrides-with-space-model"),
+    ],
+)
+def test_codex_diagnostics_validate_model_selector_after_v2_profile(
+    hermetic_env: HermeticEnv,
+    repo: Path,
+    public_catalog: None,
+    capsys: pytest.CaptureFixture[str],
+    root_model: str,
+    profile_model: str,
+    valid: bool,
+) -> None:
+    from sheba.cli import main
+    from sheba.hosts import codex
+    from sheba.types import EffectiveResolution
+
+    henv = hermetic_env
+    _write_private_text(
+        henv.codex_home / "config.toml",
+        f"model = {json.dumps(root_model)}\n"
+        'model_providers.public_default.name = "Public default"\n',
+    )
+    _write_codex_v2_profile(henv, f"model = {json.dumps(profile_model)}\n")
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+
+    native_overrides = codex._native_default_overrides
+
+    def inherit_native_model(resolution: EffectiveResolution) -> dict[str, object]:
+        overrides = native_overrides(resolution)
+        del overrides["model"]
+        return overrides
+
+    # Select the native profile through its model binding and isolate the
+    # profile's model value from the explicit model override.
+    with (
+        patch.dict(os.environ, henv.env, clear=True),
+        patch.object(codex, "_native_default_overrides", side_effect=inherit_native_model),
+    ):
+        for command in ("check", "doctor"):
+            status = main(
+                [command, "--host", "codex", "--model", "public-fast", "--cwd", str(repo), "--json"]
+            )
+            output = capsys.readouterr()
+            assert status == 0, output.err
+            report = json.loads(output.out)
+            assert report["on_disk"]["config_observe_status"] == "passed"
+            assert report["blockers"] == ([] if valid else ["native_config_unverified"])
 
 
 @pytest.fixture(params=["root", "v2-profile"])
@@ -4308,6 +4426,19 @@ def _pi_fixture_provider(provider: str, **settings: object) -> dict[str, object]
     }
 
 
+_PI_ALPHA_HOST_CONFIG = (
+    _CONFIG_V1
+    + """
+[providers.alpha]
+protocol = "openai-compatible"
+auth_kind = "api-key"
+env_var = "ALPHA_BINDING"
+visibility = "public"
+base_url = "https://alpha.example.invalid/v1"
+"""
+)
+
+
 @pytest.mark.parametrize(
     ("settings", "auth_source"),
     [
@@ -4317,25 +4448,18 @@ def _pi_fixture_provider(provider: str, **settings: object) -> dict[str, object]
         pytest.param("{}", "absent", id="empty-settings-object"),
         pytest.param("", "absent", id="empty-settings-file"),
         pytest.param(None, "absent", id="absent-settings"),
-        pytest.param(None, "opaque-store", id="opaque-store"),
-        pytest.param(None, "active-extension", id="active-extension"),
+        pytest.param("{}", "empty-store", id="empty-store-empty-settings"),
+        pytest.param(json.dumps(_PI_ALPHA_DEFAULT), "empty-store", id="empty-store-saved-default"),
+        pytest.param(json.dumps(_PI_ALPHA_SCOPE), "empty-store", id="empty-store-enabled-models"),
+        pytest.param("{}", "opaque-store", id="opaque-store"),
+        pytest.param("{}", "active-extension", id="empty-store-active-extension"),
     ],
 )
 def test_pi_diagnostics_skip_keyless_custom_provider_with_working_fallback(
     hermetic_env: HermeticEnv, repo: Path, settings: str | None, auth_source: str
 ) -> None:
     henv = hermetic_env
-    henv.write_host_toml(
-        _CONFIG_V1
-        + """
-[providers.alpha]
-protocol = "openai-compatible"
-auth_kind = "api-key"
-env_var = "ALPHA_BINDING"
-visibility = "public"
-base_url = "https://alpha.example.invalid/v1"
-"""
-    )
+    henv.write_host_toml(_PI_ALPHA_HOST_CONFIG)
     providers = {
         "alpha": _pi_fixture_provider("alpha", headers={"X-Fixture": "$ALPHA_HEADER"}),
         "beta": _pi_fixture_provider(
@@ -4346,8 +4470,10 @@ base_url = "https://alpha.example.invalid/v1"
     if settings is not None:
         _write_private_text(henv.pi_agent_dir / "settings.json", settings)
     auth = henv.pi_agent_dir / "auth.json"
+    if auth_source in {"empty-store", "active-extension"}:
+        _write_private_text(auth, "{}")
     if auth_source == "opaque-store":
-        _write_private_text(auth, '{"alpha":{"type":"api_key","key":"synthetic-stored-key"}}')
+        _write_private_text(auth, '{"type":"oauth"}')
     if auth_source == "active-extension":
         _write_private_text(
             henv.pi_agent_dir / "extensions" / "fixture.ts", "export default function () {}\n"
@@ -4355,7 +4481,11 @@ base_url = "https://alpha.example.invalid/v1"
     henv.env["BETA_HEADER"] = "synthetic-beta-header"
     _install_pi_package(henv)
 
-    missing = [] if auth_source == "absent" else ["ALPHA_BINDING", "ALPHA_HEADER"]
+    missing = (
+        ["ALPHA_BINDING", "ALPHA_HEADER"]
+        if auth_source in {"opaque-store", "active-extension"}
+        else []
+    )
     for command in ("check", "doctor"):
         result = _diagnose(henv, repo, command, "--host", "pi", unreadable=auth)
         report = _report(result)
@@ -4364,21 +4494,87 @@ base_url = "https://alpha.example.invalid/v1"
             item["name"]: item["present"] for item in report["readiness"]["env_vars"]
         } == dict.fromkeys(missing, False) | {"BETA_HEADER": True}
         assert report["blockers"] == [f"missing_env_var:{name}" for name in missing]
-        if auth_source == "absent":
+        if not missing:
             _assert_no_echo(result, "ALPHA_BINDING", "ALPHA_HEADER")
 
 
 @pytest.mark.parametrize(
-    ("settings", "with_beta", "expect_missing_key"),
+    "auth_contents", [None, "{}"], ids=["absent-auth-store", "empty-auth-store"]
+)
+@pytest.mark.parametrize(
+    "settings",
+    [{}, _PI_ALPHA_DEFAULT, _PI_ALPHA_SCOPE],
+    ids=["empty-settings", "saved-default", "enabled-models"],
+)
+@pytest.mark.parametrize(
+    ("radius_key", "api_key", "selects_alpha"),
     [
-        pytest.param(None, False, True, id="sole-provider-absent-settings"),
-        pytest.param("{}", False, True, id="sole-provider-empty-settings-object"),
-        pytest.param("", False, True, id="sole-provider-empty-settings-file"),
-        pytest.param(json.dumps(_PI_ALPHA_SCOPE), False, True, id="sole-provider-exact"),
-        pytest.param(json.dumps(_PI_ALPHA_GLOB_SCOPE), False, True, id="sole-provider-glob"),
-        pytest.param(json.dumps(_PI_ALPHA_SCOPE), True, True, id="multi-provider-exact"),
-        pytest.param(json.dumps(_PI_ALPHA_GLOB_SCOPE), True, True, id="multi-provider-glob"),
-        pytest.param("{}", True, False, id="ambiguous-providers"),
+        pytest.param(None, None, False, id="radius-unset"),
+        pytest.param(" ", None, False, id="radius-space"),
+        pytest.param("\ufeff", None, False, id="radius-bom"),
+        pytest.param("synthetic-radius-key", None, True, id="radius-usable"),
+        pytest.param("synthetic-radius-key", "$MISSING_KEY", False, id="unresolved-explicit-key"),
+    ],
+)
+def test_pi_diagnostics_evaluate_radius_alias_credentials(
+    hermetic_env: HermeticEnv,
+    repo: Path,
+    auth_contents: str | None,
+    settings: dict[str, object],
+    radius_key: str | None,
+    api_key: str | None,
+    selects_alpha: bool,
+) -> None:
+    henv = hermetic_env
+    henv.write_host_toml(_PI_ALPHA_HOST_CONFIG)
+    alpha = _pi_fixture_provider("alpha", oauth="radius", headers={"X-Fixture": "$ALPHA_HEADER"})
+    if api_key is not None:
+        alpha["apiKey"] = api_key
+    beta = _pi_fixture_provider(
+        "beta", apiKey="synthetic-beta-key", headers={"X-Fixture": "$BETA_HEADER"}
+    )
+    _write_private_text(
+        henv.pi_agent_dir / "models.json", json.dumps({"providers": {"alpha": alpha, "beta": beta}})
+    )
+    _write_private_text(henv.pi_agent_dir / "settings.json", json.dumps(settings))
+    auth = henv.pi_agent_dir / "auth.json"
+    if auth_contents is not None:
+        _write_private_text(auth, auth_contents)
+    if radius_key is not None:
+        henv.env["RADIUS_API_KEY"] = radius_key
+    henv.env.update(ALPHA_HEADER="synthetic-alpha-header", BETA_HEADER="synthetic-beta-header")
+    _install_pi_package(henv)
+
+    for command in ("check", "doctor"):
+        report = _report(_diagnose(henv, repo, command, "--host", "pi", unreadable=auth))
+        assert report["on_disk"]["config_observe_status"] == "passed"
+        env_vars = report["readiness"]["env_vars"]
+        if selects_alpha:
+            assert {"name": "ALPHA_BINDING", "present": False} in env_vars
+            assert {"name": "ALPHA_HEADER", "present": True} in env_vars
+            assert report["blockers"] == ["missing_env_var:ALPHA_BINDING"]
+        else:
+            assert env_vars == [{"name": "BETA_HEADER", "present": True}]
+            assert report["blockers"] == []
+
+
+@pytest.mark.parametrize(
+    ("settings", "with_beta", "expect_missing_key", "key_value"),
+    [
+        pytest.param(None, False, True, None, id="sole-provider-absent-settings"),
+        pytest.param("{}", False, True, None, id="sole-provider-empty-settings-object"),
+        pytest.param("", False, True, None, id="sole-provider-empty-settings-file"),
+        pytest.param(json.dumps(_PI_ALPHA_SCOPE), False, True, None, id="sole-provider-exact"),
+        pytest.param(json.dumps(_PI_ALPHA_GLOB_SCOPE), False, True, None, id="sole-provider-glob"),
+        pytest.param(json.dumps(_PI_ALPHA_SCOPE), True, True, None, id="multi-provider-exact"),
+        pytest.param(json.dumps(_PI_ALPHA_GLOB_SCOPE), True, True, None, id="multi-provider-glob"),
+        pytest.param("{}", True, False, None, id="ambiguous-providers"),
+        pytest.param("{}", False, True, " ", id="sole-provider-empty-settings-space"),
+        pytest.param("{}", False, True, "\ufeff", id="sole-provider-empty-settings-bom"),
+        pytest.param(json.dumps(_PI_ALPHA_SCOPE), False, True, " ", id="sole-provider-scope-space"),
+        pytest.param(
+            json.dumps(_PI_ALPHA_SCOPE), False, True, "\ufeff", id="sole-provider-scope-bom"
+        ),
     ],
 )
 def test_pi_diagnostics_report_missing_key_for_unambiguous_unavailable_model(
@@ -4387,6 +4583,7 @@ def test_pi_diagnostics_report_missing_key_for_unambiguous_unavailable_model(
     settings: str | None,
     with_beta: bool,
     expect_missing_key: bool,
+    key_value: str | None,
 ) -> None:
     henv = hermetic_env
     providers = {
@@ -4401,6 +4598,8 @@ def test_pi_diagnostics_report_missing_key_for_unambiguous_unavailable_model(
     _write_private_text(henv.pi_agent_dir / "models.json", json.dumps({"providers": providers}))
     if settings is not None:
         _write_private_text(henv.pi_agent_dir / "settings.json", settings)
+    if key_value is not None:
+        henv.env["ALPHA_BINDING"] = key_value
     henv.env["ALPHA_MODEL_HEADER"] = "synthetic-model-header"
     _install_pi_package(henv)
 
@@ -4605,8 +4804,8 @@ def test_pi_diagnostics_distinguish_literal_and_environment_whitespace_keys(
     for command in ("check", "doctor"):
         report = _report(_diagnose(henv, repo, command, "--host", "pi"))
         if env_reference:
-            assert report["readiness"]["env_vars"] == []
-            assert report["blockers"] == []
+            assert report["readiness"]["env_vars"] == [{"name": "KEY", "present": False}]
+            assert report["blockers"] == ["missing_env_var:KEY"]
         else:
             assert report["readiness"]["env_vars"] == [{"name": "ACTIVE_HEADER", "present": False}]
             assert report["blockers"] == ["missing_env_var:ACTIVE_HEADER"]
@@ -7363,8 +7562,59 @@ def test_grant_update_and_revoke_preserve_comments_and_unrelated_toml(
     assert re.findall(rb"#[^\n]*\n", revoked) == re.findall(rb"#[^\n]*\n", original.encode())
 
 
-def test_grant_replaces_clone_id_with_unbound_override_even_with_active_grant(
-    hermetic_env: HermeticEnv, repo: Path, public_catalog: None
+def test_revoke_retains_verified_binding_from_grant_only_record(
+    hermetic_env: HermeticEnv, repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from sheba import tomledit
+    from sheba.cli import main
+
+    henv = hermetic_env
+    clone_id = _ORPHAN_CLONE_ID
+    binding = _clone_binding(repo)
+    grant = binding | {"granted_at": "2000-01-01T00:00:00Z", "scopes": ["*"]}
+    host_toml = henv.write_host_toml(
+        _CONFIG_V1
+        + f'\n[grants."{clone_id}"]\n'
+        + "".join(f"{key} = {json.dumps(value)}\n" for key, value in grant.items())
+    )
+    clone_id_text = clone_id + "\n"
+    _write_private_text(_clone_id_file(repo), clone_id_text)
+
+    with (
+        patch.dict(os.environ, henv.env, clear=True),
+        patch.object(tomledit, "atomic_write_bytes", wraps=tomledit.atomic_write_bytes) as publish,
+    ):
+        status = main(["grant", "--revoke", "--json", "--cwd", str(repo)])
+    output = capsys.readouterr()
+    assert status == 0, output.err
+    assert json.loads(output.out)["status"] == "revoked"
+    publish.assert_called_once()
+    revoked = _load_host_toml(host_toml)
+    assert not revoked.get("grants")
+    assert revoked["clone_identities"] == {clone_id: binding}
+    assert _clone_id_file(repo).read_text(encoding="utf-8") == clone_id_text
+
+    before_repeat = _snapshot(henv.root)
+    assert _report(_grant(henv, repo, revoke=True))["status"] == "already_ungranted"
+    assert _snapshot(henv.root) == before_repeat
+
+    copied = shutil.copytree(repo, henv.root / "copied-repo", symlinks=True)
+    assert _clone_id_file(copied).read_text(encoding="utf-8") == clone_id_text
+    before_denial = _snapshot(henv.root)
+    denied = _grant(henv, copied, revoke=True)
+    _assert_exit(denied, 4)
+    assert json.loads(denied.stderr)["error"]["code"] == "copied_clone_identity_mismatch"
+    assert _snapshot(henv.root) == before_denial
+
+    copied_id = _granted_clone(_grant(henv, copied), copied)
+    assert copied_id != clone_id
+    _assert_grant_added(host_toml, revoked, copied, copied_id)
+    assert _clone_id_file(repo).read_text(encoding="utf-8") == clone_id_text
+
+
+@pytest.mark.parametrize("revoke_first", [False, True], ids=["active-grant", "revoked-grant"])
+def test_grant_replaces_clone_id_with_unbound_override(
+    hermetic_env: HermeticEnv, repo: Path, public_catalog: None, revoke_first: bool
 ) -> None:
     henv = hermetic_env
     grant = _clone_binding(repo) | {"granted_at": "2000-01-01T00:00:00Z", "scopes": ["*"]}
@@ -7377,11 +7627,19 @@ def test_grant_replaces_clone_id_with_unbound_override_even_with_active_grant(
     host_toml = henv.write_host_toml(original)
     _write_private_text(_clone_id_file(repo), _ORPHAN_CLONE_ID + "\n")
     before = _load_host_toml(host_toml)
+    if revoke_first:
+        assert _report(_grant(henv, repo, revoke=True))["status"] == "revoked"
+        revoked = _load_host_toml(host_toml)
+        assert not revoked.get("grants")
+        assert "clone_identities" not in revoked
+        assert revoked["clone_overrides"] == before["clone_overrides"]
+        before = revoked
+    before_bytes = host_toml.read_bytes()
 
     clone_id = _granted_clone(_grant(henv, repo), repo)
     assert clone_id != _ORPHAN_CLONE_ID
     _assert_grant_added(host_toml, before, repo, clone_id)
-    assert host_toml.read_bytes().startswith(original.encode())
+    assert host_toml.read_bytes().startswith(before_bytes)
 
 
 def test_grant_accepts_multi_value_and_repeated_scope_flags(

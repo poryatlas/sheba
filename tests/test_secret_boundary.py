@@ -1819,6 +1819,53 @@ visibility = "{visibility}"
     assert expected_reads <= set(result.strace_opens)
 
 
+@pytest.mark.parametrize("command", ["check", "doctor"])
+def test_pi_diagnostics_keep_two_byte_auth_store_closed(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, canaries: CanaryFiles, repo: Path, command: str
+) -> None:
+    henv = boundary_env
+    canaries.pi_auth.write_bytes(b"{}")
+    henv.write_host_toml(
+        _CONFIG_V1
+        + """
+[providers.alpha]
+protocol = "openai-compatible"
+auth_kind = "api-key"
+env_var = "ALPHA_BINDING"
+visibility = "public"
+base_url = "https://alpha.example.invalid/v1"
+"""
+    )
+    providers = {
+        provider: {
+            "api": "openai-completions",
+            "baseUrl": f"https://{provider}.example.invalid/v1",
+            "models": [{"id": f"{provider}-model"}],
+        }
+        for provider in ("alpha", "beta")
+    }
+    providers["beta"]["apiKey"] = "$BETA_KEY"
+    registry = henv.pi_agent_dir / "models.json"
+    registry.write_text(json.dumps({"providers": providers}), encoding="utf-8")
+    (henv.pi_agent_dir / "settings.json").write_text(
+        '{"defaultProvider":"alpha","defaultModel":"alpha-model"}', encoding="utf-8"
+    )
+    henv.env["BETA_KEY"] = "synthetic-beta-key"
+    _install_pinned_pi(henv)
+
+    # audit_cli checks the auth canary path and inode in both traces.
+    result = audit_cli(command, "--host", "pi", "--json", cwd=repo)
+
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["readiness"]["env_vars"] == [{"name": "BETA_KEY", "present": True}]
+    assert report["blockers"] == []
+    assert str(registry) in {event.resolved_path for event in result.audit_events}
+    if not result.strace_available:
+        pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
+    assert str(registry) in result.strace_opens
+
+
 @pytest.mark.parametrize(
     "settings",
     [

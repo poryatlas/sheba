@@ -765,8 +765,16 @@ def revoke_clone(cwd: str | Path, env: dict[str, str]) -> GrantResult:
                     code="copied_clone_identity_mismatch",
                 )
             if grant is not None:
+                set_tables: dict[tuple[str, str], dict[str, object]] = {}
+                if record is None and clone_id not in machine.clone_overrides:
+                    set_tables["clone_identities", clone_id] = {
+                        "common_dir_realpath": grant.common_dir_realpath,
+                        "common_dir_dev": grant.common_dir_dev,
+                        "common_dir_ino": grant.common_dir_ino,
+                    }
                 commit_host_toml_edits(
                     _grant_config_dir(host_toml_path),
+                    set_tables=set_tables or None,
                     remove_tables=[("grants", clone_id)],
                     create_if_missing=False,
                 )

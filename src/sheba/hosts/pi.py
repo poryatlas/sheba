@@ -749,21 +749,15 @@ def _unavailable_pi_auth_providers(
     )
     if not builtin_auth_verified:
         return unresolved_keys
-    # Registry keys and Radius overrides can provide auth independently of a
-    # built-in's default env groups.
-    registry_auth = {
-        provider_id
-        for provider_id, route in catalog.routes.items()
-        if "apiKey" in route or "oauth" in route
-    }
-    checked_providers = set(PI_PROVIDER_ENV_AUTH_GROUPS)
-    if catalog.auth_store_state == "absent":
-        # Pi's availability check only considers credential sources. A custom
-        # provider's headers and request options cannot supply startup auth.
-        checked_providers.update(catalog.routes)
-    return unresolved_keys | (
-        checked_providers - possible_external_auth - configured_auth - registry_auth
-    )
+    # Absent and too-small auth stores leave only registry or ambient auth.
+    # A Radius alias replaces the original provider's ambient auth sources.
+    checked_providers = PI_PROVIDER_ENV_AUTH_GROUPS.keys() | catalog.routes.keys()
+    unavailable = set()
+    for provider_id in checked_providers - configured_auth:
+        oauth = catalog.routes.get(provider_id, {}).get("oauth")
+        if oauth == "radius" or (oauth is None and provider_id not in possible_external_auth):
+            unavailable.add(provider_id)
+    return unresolved_keys | unavailable
 
 
 def _route_models(route: dict[str, object]) -> list[dict[str, object]]:
@@ -2871,8 +2865,8 @@ def _missing_pi_key_models(
         for name in _pi_config_value_env_names(key)
         if not is_host_env_value_usable(HostId.PI, env.get(name))
     }
-    # Supply guidance when one unset or empty variable can enable the provider.
-    if len(unusable) == 1 and not env.get(next(iter(unusable))):
+    # Supply guidance when making one variable usable can enable the provider.
+    if len(unusable) == 1:
         return tuple(possible)
     return ()
 
@@ -2962,7 +2956,11 @@ def _native_model_selections(
             unavailable_providers = _unavailable_pi_auth_providers(
                 layer,
                 env,
-                guaranteed_provider_auth,
+                guaranteed_provider_auth
+                if layer is catalogs[0]
+                else _guaranteed_pi_auth_providers(
+                    layer, env, has_active_extensions=has_active_extensions
+                ),
                 possible_external_auth,
                 builtin_auth_verified=builtin_auth_verified,
                 has_active_extensions=has_active_extensions,
