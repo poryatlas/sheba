@@ -32,12 +32,14 @@ from sheba.safeio import (
     path_exists_preserving_io,
     redact_secret_component,
     replace_staged_file,
+    reraise_if_io_error,
     resolve_state_dir,
     safe_read_bytes,
     safe_stat_at,
     sha256_bytes,
     stage_temp_file,
     unlink_matching_file,
+    write_text_checked,
 )
 from sheba.shim_state import (
     _denied_machine_instance_roots,
@@ -245,6 +247,7 @@ def _parse_target(key: str, data: object) -> LedgerTarget:
         )
         or (target_dev is not None and type(target_dev) is not int)
         or (target_ino is not None and type(target_ino) is not int)
+        or (target_dev is None) != (target_ino is None)
         or key != compute_target_key(worktree_root, git_dir, relative_path)
     ):
         raise _corrupt_ledger()
@@ -331,8 +334,6 @@ def json_value_type(value: object) -> JsonValueType:
 def _inode_invalidated(target: LedgerTarget, observed_identity: tuple[int, int] | None) -> bool:
     return (
         bool(target.fields)
-        and target.target_dev is not None
-        and target.target_ino is not None
         and observed_identity is not None
         and observed_identity != (target.target_dev, target.target_ino)
     )
@@ -692,21 +693,8 @@ def _select_target(
             observed = adapter.observe_readonly(
                 root, env, config, authorized_instance=authorized_instance
             )
-        except PathError as exc:
-            if exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
-                raise
-            raise ConflictOrDeniedError(
-                "native target cannot be observed safely", code="unsafe_native_target"
-            ) from None
-        except OSError as exc:
-            if is_io_oserror(exc):
-                raise PathError(
-                    "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
-                ) from None
-            raise ConflictOrDeniedError(
-                "native target cannot be observed safely", code="unsafe_native_target"
-            ) from None
-        except (ValueError, RecursionError):
+        except (PathError, OSError, ValueError, RecursionError) as exc:
+            reraise_if_io_error(exc)
             raise ConflictOrDeniedError(
                 "native target cannot be observed safely", code="unsafe_native_target"
             ) from None
@@ -1559,9 +1547,15 @@ def _confirm_sync(diff_lines: tuple[str, ...]) -> None:
             code="confirmation_required",
             hint="Run `sheba sync --yes` to apply the changes in a non-interactive session.",
         )
-    print(*diff_lines, sep="\n", file=sys.stderr)
-    print("Apply native settings changes? [y/N] ", end="", file=sys.stderr, flush=True)
-    if sys.stdin.readline().strip().lower() not in {"y", "yes"}:
+    prompt = "\n".join((*diff_lines, "Apply native settings changes? [y/N] "))
+    write_text_checked(sys.stderr, prompt)
+    try:
+        answer = sys.stdin.readline()
+    except (OSError, ValueError):
+        raise StateIOError("failed to read confirmation input", code="input_io_error") from None
+    if not isinstance(answer, str):
+        raise StateIOError("failed to read confirmation input", code="input_io_error")
+    if answer.strip().lower() not in {"y", "yes"}:
         raise ConflictOrDeniedError(
             "native settings changes declined", code="confirmation_declined"
         )

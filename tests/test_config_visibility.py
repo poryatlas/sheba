@@ -676,6 +676,45 @@ def test_codex_diagnostics_attribute_trust_to_managed_config(
         assert readiness["native_trust"] == {"verdict": managed_verdict, "source": source}
 
 
+@pytest.mark.parametrize("source", ["home-config", "managed-config"])
+def test_check_propagates_codex_native_config_read_eio(
+    hermetic_env: HermeticEnv,
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    source: str,
+) -> None:
+    from sheba.cli import main
+    from sheba.hosts import codex
+    from sheba.types import ExitCode
+
+    henv = hermetic_env
+    system = henv.root / "system-codex"
+    monkeypatch.setattr(codex, "_SYSTEM_POLICY_DIR", str(system))
+    home_config = henv.codex_home / "config.toml"
+    managed_config = system / "managed_config.toml"
+    _write_private_text(home_config, 'model = "gpt-5.4"\n')
+    _write_private_text(managed_config, 'sandbox_mode = "read-only"\n')
+    target = home_config if source == "home-config" else managed_config
+
+    args = ["check", "--host", "codex", "--cwd", str(repo), "--json"]
+    with patch.dict(os.environ, henv.env, clear=True):
+        assert main(args) == 0
+        report = json.loads(capsys.readouterr().out)
+        assert report["on_disk"]["model"] == "gpt-5.4"
+        assert report["on_disk"]["source"] == "CODEX_HOME/config.toml"
+        assert report["readiness"]["host_managed_policy"] == {
+            "status": "enforced",
+            "source": "/etc/codex/managed_config.toml",
+        }
+        with _inject_file_eio("read", target):
+            status = main(args)
+
+    output = capsys.readouterr()
+    assert status == ExitCode.IO_OR_CORRUPT_STATE, output
+    assert not output.out
+
+
 @pytest.mark.parametrize(
     ("filename", "cases"),
     [
@@ -1710,6 +1749,34 @@ def test_check_propagates_pi_project_trust_io_error(
     assert not output.out
 
 
+def test_check_propagates_pi_pre_trust_settings_read_eio(
+    hermetic_env: HermeticEnv, repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from sheba.cli import main
+    from sheba.types import ExitCode
+
+    henv = hermetic_env
+    (repo / ".pi" / "prompts").mkdir(mode=0o700, parents=True)
+    _write_private_text(henv.pi_agent_dir / "trust.json", json.dumps({str(repo.resolve()): True}))
+    settings = henv.pi_agent_dir / "settings.json"
+    _write_private_text(settings, "{}\n")
+
+    args = ("check", "--host", "pi", "--cwd", str(repo))
+    report = _report(_diagnose(henv, repo, *args))
+    assert report["readiness"]["native_trust"] == {
+        "verdict": "trusted",
+        "source": "pi-agent/trust.json",
+    }
+
+    # Fail only the first read, when Pi checks for extensions before trusting the project.
+    with patch.dict(os.environ, henv.env, clear=True), _inject_file_eio("read", settings):
+        status = main([*args, "--json"])
+
+    output = capsys.readouterr()
+    assert status == ExitCode.IO_OR_CORRUPT_STATE, output
+    assert not output.out
+
+
 def test_check_redacts_credential_shaped_pi_native_labels(
     hermetic_env: HermeticEnv, repo: Path
 ) -> None:
@@ -2039,6 +2106,62 @@ def test_check_requires_eof_on_nonblocking_evidence_stdin(
         assert json.loads(result.stderr)["error"]["code"] != "invalid_evidence"
 
 
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX stdin descriptors")
+@pytest.mark.parametrize(
+    ("writer_open", "inject_error"),
+    [
+        pytest.param(True, False, id="writer-open"),
+        pytest.param(False, False, id="writer-closed"),
+        pytest.param(True, True, id="get-blocking-eio"),
+    ],
+)
+def test_check_propagates_evidence_stdin_get_blocking_eio(
+    hermetic_env: HermeticEnv,
+    repo: Path,
+    public_catalog: None,
+    capsys: pytest.CaptureFixture[str],
+    writer_open: bool,
+    inject_error: bool,
+) -> None:
+    from sheba.cli import main
+    from sheba.types import ExitCode
+
+    evidence = _evidence(repo) | {
+        "entry": "sheba-pi",
+        "provider": "public_default",
+        "model": "public-fast",
+    }
+    payload = json.dumps(evidence).encode("utf-8")
+    args = ["check", "--host", "pi", "--cwd", str(repo), "--evidence", "-", "--json"]
+    read_fd, write_fd = os.pipe()
+    with ExitStack() as writer, os.fdopen(read_fd, encoding="utf-8") as stdin:
+        writer.callback(os.close, write_fd)
+        os.set_blocking(read_fd, False)
+        assert os.write(write_fd, payload) == len(payload)
+        if not writer_open:
+            writer.close()
+        with (
+            patch.dict(os.environ, hermetic_env.env, clear=True),
+            patch.object(sys, "stdin", stdin),
+            patch.object(
+                os,
+                "get_blocking",
+                wraps=os.get_blocking,
+                side_effect=OSError(errno.EIO, "I/O error") if inject_error else None,
+            ) as get_blocking,
+        ):
+            status = main(args)
+        get_blocking.assert_called_once_with(read_fd)
+
+    output = capsys.readouterr()
+    if writer_open:
+        assert status == ExitCode.IO_OR_CORRUPT_STATE, output
+        assert not output.out
+    else:
+        assert status == 0, output.err
+        assert json.loads(output.out)["runtime_observed"]["status"] == "passed"
+
+
 @pytest.mark.parametrize("readme", ["README.md", "README.zh-CN.md"])
 def test_day_one_readme_pi_example_matches_check_and_accepts_readout(
     hermetic_env: HermeticEnv, repo: Path, readme: str
@@ -2105,6 +2228,70 @@ def test_day_one_readme_pi_example_matches_check_and_accepts_readout(
     assert with_readout["declared"] is None
     assert with_readout["shim"]["status"] == "current"
     assert with_readout["runtime_observed"]["status"] == "passed"
+
+
+def test_config_schema_examples_support_both_hosts(
+    hermetic_env: HermeticEnv,
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from sheba.cli import main
+    from sheba.hosts import codex
+
+    henv = hermetic_env
+    monkeypatch.setattr(codex, "_SYSTEM_POLICY_DIR", str(henv.root / "system-codex"))
+    schema = (
+        Path(__file__).resolve().parents[1] / "specs/001-v01-core-launch/contracts/config-schema.md"
+    ).read_text(encoding="utf-8")
+    global_toml, machine_toml, project_toml = re.findall(
+        r"^```toml\n(.*?)^```$", schema, re.MULTILINE | re.DOTALL
+    )
+    pi_binary = _install_pi_package(henv)
+    codex_binary = make_fake_host_binary(
+        henv.root / "bin", "codex", version_text="codex-cli 0.172.0"
+    )
+    _write_private_text(
+        codex_binary.with_name("package.json"),
+        json.dumps({"name": "@openai/codex", "bin": {"codex": "./codex"}, "version": "0.172.0"}),
+    )
+    paths = {
+        ".config/sheba/global": henv.sheba_global_dir,
+        ".local/share/sheba/bin": henv.sheba_bin_dir,
+        ".local/share/sheba/codex-public": henv.codex_public_home,
+        ".local/bin/pi": pi_binary,
+        ".local/bin/codex": codex_binary,
+    }
+    machine_toml = re.sub(
+        r'"/home/user/([^"\n]+)"',
+        lambda match: json.dumps(
+            str(paths.get(match[1], henv.home / match[1])), ensure_ascii=False
+        ),
+        machine_toml,
+    )
+    henv.write_global_config(global_toml)
+    henv.write_host_toml(machine_toml)
+    _write_private_text(repo / "sheba.toml", project_toml)
+
+    reports = {}
+    with patch.dict(os.environ, henv.env, clear=True):
+        for host, version in (("pi", "0.85.1"), ("codex", "0.172.0")):
+            status = main(["check", "--host", host, "--cwd", str(repo), "--json"])
+            output = capsys.readouterr()
+            assert status == 0, output.err
+            report = json.loads(output.out)
+            assert report["host"] == host
+            assert report["readiness"]["host_binary"] == {"status": "available", "version": version}
+            reports[host] = report
+
+    pi_report = reports["pi"]
+    assert pi_report["profile"] == "pi-public"
+    _assert_provenance(pi_report["declared"], "profile", "pi-public", "project")
+    assert pi_report["declared"]["plugins_enabled"] == ["local-pi-ext"]
+
+    codex_report = reports["codex"]
+    assert codex_report["profile"] is None
+    assert codex_report["declared"]["plugins_enabled"] == ["local-codex-plugin"]
 
 
 @pytest.mark.parametrize("global_override", ["SHEBA_GLOBAL_CONFIG", "SHEBA_GLOBAL_DIR"])
@@ -2708,6 +2895,38 @@ def test_diagnostics_observe_a_preexisting_ledger_read_only(
     if baseline_status == "pending":
         assert any("pending" in blocker.lower() for blocker in report["blockers"])
         assert _next_action_argv(report)[1] == "recover"
+
+
+@pytest.mark.parametrize(
+    ("missing_identity", "baseline_status"),
+    [
+        pytest.param((), "matched", id="recorded-identity"),
+        pytest.param(("target_dev",), None, id="null-device"),
+        pytest.param(("target_ino",), None, id="null-inode"),
+        pytest.param(("target_dev", "target_ino"), "invalidated", id="null-identity"),
+    ],
+)
+def test_check_validates_ledger_inode_identity(
+    hermetic_env: HermeticEnv,
+    repo: Path,
+    pi_settings: Path,
+    missing_identity: tuple[str, ...],
+    baseline_status: str | None,
+) -> None:
+    target = _ledger_target(repo, pi_settings)
+    for key in missing_identity:
+        target[key] = None
+    _write_ledger(hermetic_env, _ledger_json(target))
+
+    result = _diagnose(hermetic_env, repo, "check", "--host", "pi")
+    if baseline_status is None:
+        _assert_exit(result, 6)
+        assert not result.stdout
+        assert json.loads(result.stderr)["error"]["code"] == "corrupt_ledger"
+    else:
+        on_disk = _report(result)["on_disk"]
+        assert on_disk["baseline_status"] == baseline_status
+        assert on_disk["drifted"] is (baseline_status == "invalidated")
 
 
 @pytest.mark.parametrize(

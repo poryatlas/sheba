@@ -44,6 +44,7 @@ from sheba.safeio import (
     redact_secret_path,
     reject_path_interpolation,
     reject_protected_path,
+    reraise_if_io_error,
     resolve_existing_dir,
     safe_read_bytes_at,
     safe_read_text,
@@ -673,7 +674,8 @@ def _check_native_home(codex_home: str) -> None:
             pass
     except FileNotFoundError:
         return
-    except (OSError, PathError, ValueError):
+    except (OSError, PathError, ValueError) as exc:
+        reraise_if_io_error(exc)
         raise InvalidInputError(
             "Codex home cannot be verified safely", code="unsafe_codex_home"
         ) from None
@@ -3916,7 +3918,8 @@ def _load_managed_policy_layers(
                 layers.append(config)
                 if relpath == "managed_config.toml":
                     base_layers = (*base_layers, config)
-    except (PathError, ValueError, RecursionError, OSError):
+    except (PathError, ValueError, RecursionError, OSError) as exc:
+        reraise_if_io_error(exc)
         raise ConflictOrDeniedError(
             "native Codex managed policy could not be verified", code="native_default_denied"
         ) from None
@@ -3971,7 +3974,8 @@ def _observe_managed_policy(
                 status = _evaluate_policy_file(relpath, config, base_layers=base_layers)
             except FileNotFoundError:
                 continue
-            except (PathError, ValueError, RecursionError, OSError):
+            except (PathError, ValueError, RecursionError, OSError) as exc:
+                reraise_if_io_error(exc)
                 return "unverified", None, [], False
             if status == "unverified":
                 return "unverified", None, [], False
@@ -5412,7 +5416,8 @@ class CodexAdapter(HostAdapter):
             config = _merge_codex_config(system_config, user_config)
         except ConflictOrDeniedError as exc:
             return NativeReadiness(blockers=(exc.code,))
-        except (PathError, ValueError, RecursionError, OSError):
+        except (PathError, ValueError, RecursionError, OSError) as exc:
+            reraise_if_io_error(exc)
             return NativeReadiness(blockers=("native_config_unverified",))
         try:
             policy_views = _managed_policy_views(
@@ -5457,7 +5462,8 @@ class CodexAdapter(HostAdapter):
                 views.append((candidates, layers))
         except ConflictOrDeniedError as exc:
             return NativeReadiness(blockers=(exc.code,))
-        except (PathError, ValueError, RecursionError, OSError):
+        except (PathError, ValueError, RecursionError, OSError) as exc:
+            reraise_if_io_error(exc)
             return NativeReadiness(blockers=("native_config_unverified",))
         # The last policy view contains the layers loaded by the pinned native host.
         # Codex checks the legacy table collision in the main user config before merging.
@@ -5517,7 +5523,8 @@ class CodexAdapter(HostAdapter):
                 )
             except (ConflictOrDeniedError, InvalidInputError, MissingBindingError) as exc:
                 blockers.add(exc.code)
-            except (PathError, ValueError, RecursionError, OSError):
+            except (PathError, ValueError, RecursionError, OSError) as exc:
+                reraise_if_io_error(exc)
                 return NativeReadiness(blockers=("native_config_unverified",))
 
         matched: dict[str, ProviderRoute] = {}
@@ -5551,7 +5558,8 @@ class CodexAdapter(HostAdapter):
                         _locked_endpoint_override(native_config, route, managed_layers=layers)
                     except InvalidInputError:
                         blockers.add("endpoint_lock_violation")
-                    except (PathError, ValueError, RecursionError, OSError):
+                    except (PathError, ValueError, RecursionError, OSError) as exc:
+                        reraise_if_io_error(exc)
                         blockers.add("native_config_unverified")
         providers = tuple(
             route for route in matched.values() if not route.hosts or self.host_id in route.hosts
@@ -5602,7 +5610,8 @@ class CodexAdapter(HostAdapter):
             user_config, target_info = _read_toml(codex_home, _CONFIG_PATH)
         except FileNotFoundError:
             pass
-        except (PathError, OSError):
+        except (PathError, OSError) as exc:
+            reraise_if_io_error(exc)
             target_unreadable = True
             status = CapabilityState.FAILED
             blockers = (f"{_CONFIG_SOURCE} could not be read safely",)
@@ -5613,7 +5622,8 @@ class CodexAdapter(HostAdapter):
 
         try:
             system_config = _read_optional_toml(_SYSTEM_POLICY_DIR, _CONFIG_PATH)
-        except (PathError, ValueError, RecursionError, OSError):
+        except (PathError, ValueError, RecursionError, OSError) as exc:
+            reraise_if_io_error(exc)
             system_config = {}
             status = CapabilityState.FAILED
             blockers += (f"{_SYSTEM_CONFIG_SOURCE} could not be verified safely",)
@@ -6150,7 +6160,8 @@ class CodexAdapter(HostAdapter):
                     )
                 if not verify_defaults and not changes_discovery and "profile" not in config:
                     registry_config = config | _native_default_overrides(resolution)
-            except (PathError, ValueError, RecursionError, OSError):
+            except (PathError, ValueError, RecursionError, OSError) as exc:
+                reraise_if_io_error(exc)
                 if endpoint_locked and not check_defaults:
                     raise InvalidInputError(
                         "native Codex provider endpoint could not be verified",

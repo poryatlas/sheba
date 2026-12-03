@@ -23,6 +23,7 @@ from sheba.safeio import (
     realpath_preserving_io,
     reject_path_interpolation,
     reject_protected_path,
+    reraise_if_io_error,
     resolve_configured_binary,
     resolve_state_dir,
     safe_read_bytes,
@@ -246,7 +247,8 @@ def path_uses_denied_instance_root(
             for candidate in (Path(os.path.abspath(path)), Path(realpath_preserving_io(path)))
             for denied in denied_paths
         )
-    except (OSError, ValueError):
+    except (OSError, ValueError) as exc:
+        reraise_if_io_error(exc)
         return True
 
 
@@ -273,7 +275,8 @@ def read_pi_package_version(binary_path: str, *, denied_roots: Sequence[str] = (
             package = json.loads(data, object_pairs_hook=_unique_object)
         except FileNotFoundError:
             continue
-        except (PathError, ValueError, RecursionError):
+        except (PathError, ValueError, RecursionError) as exc:
+            reraise_if_io_error(exc)
             return None
         if not isinstance(package, dict) or package.get("name") not in _PI_PACKAGES:
             return None
@@ -307,7 +310,8 @@ def read_codex_package_version(binary_path: str, *, denied_roots: Sequence[str] 
                 package = json.loads(data, object_pairs_hook=_unique_object)
             except FileNotFoundError:
                 continue
-            except (PathError, ValueError, RecursionError):
+            except (PathError, ValueError, RecursionError) as exc:
+                reraise_if_io_error(exc)
                 return None
             if not isinstance(package, dict):
                 return None
@@ -513,7 +517,8 @@ def resolve_trusted_host_binary(
 def _canonical_executable(path: Path | str) -> str | None:
     try:
         return "/" + realpath_preserving_io(path, strict=True).lstrip("/")
-    except OSError:
+    except OSError as exc:
+        reraise_if_io_error(exc)
         return None
 
 

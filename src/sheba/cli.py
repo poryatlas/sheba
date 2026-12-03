@@ -191,13 +191,21 @@ def _valid_evidence_label(value: object) -> bool:
 def _is_nonblocking_stream(stream: object) -> bool:
     try:
         fd = stream.fileno()  # type: ignore[attr-defined]
-    except (AttributeError, OSError, ValueError):
+    except OSError as exc:
+        if exc.errno is not None:
+            raise
+        return False
+    except (AttributeError, ValueError):
         return False
     if not isinstance(fd, int):
         return False
     try:
         return not os.get_blocking(fd)
-    except (AttributeError, OSError, ValueError):
+    except OSError as exc:
+        if exc.errno is not None:
+            raise
+        return False
+    except (AttributeError, ValueError):
         return False
 
 
@@ -812,46 +820,15 @@ def _grant(args) -> dict[str, object]:
 
 
 def _discard_broken_stream(stream: object) -> None:
-    """Detach a failed real stdio fd so Python shutdown cannot override exit 6 to 120."""
-    if stream is None or (stream is not sys.__stdout__ and stream is not sys.__stderr__):
-        return
-    try:
-        fd = stream.fileno()  # type: ignore[attr-defined]
-    except (AttributeError, OSError, ValueError):
-        return
-    try:
-        devnull = os.open(os.devnull, os.O_WRONLY)
-    except OSError:
-        return
-    try:
-        os.dup2(devnull, fd)
-    except OSError:
-        pass
-    finally:
-        os.close(devnull)
+    from sheba.safeio import discard_broken_stream
+
+    discard_broken_stream(stream)
 
 
 def _write_text_checked(stream: object, text: str) -> None:
-    try:
-        if stream is None:
-            raise OSError(errno.EBADF, "output stream is unavailable")
-        buf = getattr(stream, "buffer", None)
-        if buf is not None:
-            stream.flush()  # type: ignore[attr-defined]
-            data = text.encode("utf-8")
-            view = memoryview(data)
-            while view:
-                written = buf.write(view)
-                if written is None or written <= 0:
-                    raise OSError(errno.EAGAIN, "output stream write made no progress")
-                view = view[written:]
-            buf.flush()
-        else:
-            stream.write(text)  # type: ignore[attr-defined]
-            stream.flush()  # type: ignore[attr-defined]
-    except (OSError, ValueError):
-        _discard_broken_stream(stream)
-        raise StateIOError("failed to write output stream", code="output_io_error") from None
+    from sheba.safeio import write_text_checked
+
+    write_text_checked(stream, text)
 
 
 def _flush_stdout() -> None:

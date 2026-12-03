@@ -180,7 +180,6 @@ Git-tracked, **untrusted input**.
 ```toml
 schema_version = 1
 default_host = "pi"
-default_profile = "pi-public"
 default_model = "fast-v2"
 
 [hosts.pi]

@@ -53,6 +53,7 @@ from sheba.safeio import (
     realpath_preserving_io,
     redact_secret_label,
     reject_protected_path,
+    reraise_if_io_error,
     resolve_existing_dir,
     safe_read_bytes,
     safe_read_text,
@@ -764,7 +765,8 @@ def _possible_external_pi_auth(env: Mapping[str, str], cwd: str, home: str) -> f
         os.stat(os.path.join(cwd, path))
     except (FileNotFoundError, NotADirectoryError):
         return frozenset()
-    except OSError:
+    except OSError as exc:
+        reraise_if_io_error(exc)
         # An inconclusive metadata lookup leaves ADC reachable.
         pass
     return frozenset({"google-vertex"})
@@ -1879,13 +1881,15 @@ def _has_pre_trust_extensions(agent_dir: str) -> bool:
         )
     except FileNotFoundError:
         settings = {}
-    except (PathError, ValueError, RecursionError, OSError):
+    except (PathError, ValueError, RecursionError, OSError) as exc:
+        reraise_if_io_error(exc)
         return True
     if any(settings.get(key, []) != [] for key in ("extensions", "packages")):
         return True
     try:
         return bool(_extension_entries(Path(agent_dir) / "extensions", require_verified=True))
-    except (ConflictOrDeniedError, RecursionError, OSError):
+    except (ConflictOrDeniedError, RecursionError, OSError) as exc:
+        reraise_if_io_error(exc)
         return True
 
 
@@ -1945,7 +1949,8 @@ def _native_settings_candidates(
             return _read_json_object(root, path, allow_empty=True, allow_duplicates=True)[0]
         except FileNotFoundError:
             return {}
-        except (PathError, ValueError, RecursionError, OSError):
+        except (PathError, ValueError, RecursionError, OSError) as exc:
+            reraise_if_io_error(exc)
             raise ConflictOrDeniedError(
                 "native Pi defaults could not be verified", code="native_default_denied"
             ) from None
@@ -1993,7 +1998,8 @@ def _has_active_extensions(
         return any(
             _extension_entries(directory, require_verified=True) for directory in directories
         )
-    except (ShebaError, OSError, ValueError, RecursionError):
+    except (ShebaError, OSError, ValueError, RecursionError) as exc:
+        reraise_if_io_error(exc)
         return True
 
 
@@ -2059,7 +2065,8 @@ def _auth_store_state(agent_dir: str) -> _AuthStoreState:
                 return "opaque"
     except FileNotFoundError:
         return "absent"
-    except (PathError, OSError):
+    except (PathError, OSError) as exc:
+        reraise_if_io_error(exc)
         return "opaque"
     # Stored credentials can displace configured keys. A regular file smaller
     # than the shortest credential object cannot contain one.
@@ -2088,7 +2095,8 @@ def _native_model_catalogs(
             overlay, stored_providers, _ = (
                 _read_models_store(agent_dir, agent) if include_store else ({}, frozenset(), None)
             )
-        except (PathError, ValueError, RecursionError, OSError):
+        except (PathError, ValueError, RecursionError, OSError) as exc:
+            reraise_if_io_error(exc)
             raise ConflictOrDeniedError(
                 "native Pi models-store.json could not be verified", code="native_default_denied"
             ) from None
@@ -2126,7 +2134,8 @@ def _native_model_catalogs(
             )
             for provider_id, route in project.items()
         }
-    except (PathError, ValueError, RecursionError, OSError):
+    except (PathError, ValueError, RecursionError, OSError) as exc:
+        reraise_if_io_error(exc)
         raise ConflictOrDeniedError(
             "native Pi models.json could not be verified", code="native_default_denied"
         ) from None
@@ -3722,7 +3731,8 @@ def _extension_entries(
         if require_verified:
             raise ConflictOrDeniedError("Pi extension directory cannot be verified") from None
         return {}
-    except (OSError, PathError, ValueError):
+    except (OSError, PathError, ValueError) as exc:
+        reraise_if_io_error(exc)
         raise ConflictOrDeniedError("Pi extension directory cannot be scanned safely") from None
 
     if has_manifest and read_manifest:
@@ -3735,7 +3745,8 @@ def _extension_entries(
                     declared[entry[0]] = directory
             if declared:
                 return declared
-        except (OSError, PathError, ValueError, RecursionError):
+        except (OSError, PathError, ValueError, RecursionError) as exc:
+            reraise_if_io_error(exc)
             if require_verified:
                 raise ConflictOrDeniedError("Pi extension manifest cannot be verified") from None
             return {}
@@ -3982,7 +3993,8 @@ def _package_manifest_entries(
         for path, entry_info in files:
             _verify_package_entry(path, entry_info)
         return list(dict(files).items())
-    except (OSError, PathError, ValueError, RecursionError):
+    except (OSError, PathError, ValueError, RecursionError) as exc:
+        reraise_if_io_error(exc)
         raise ConflictOrDeniedError(
             "Pi extension package entry points cannot be verified"
         ) from None
@@ -4058,7 +4070,8 @@ def _is_verified_extension(path: Path) -> bool:
             members = _package_manifest_entries(*entry)
             return all(info.st_nlink == 1 for _, info in members)
         return True
-    except (OSError, PathError, ValueError, RecursionError, ConflictOrDeniedError):
+    except (OSError, PathError, ValueError, RecursionError, ConflictOrDeniedError) as exc:
+        reraise_if_io_error(exc)
         return False
 
 
@@ -4155,7 +4168,8 @@ def _settings_extension_sources(
             )
         except FileNotFoundError:
             data = {}
-        except (PathError, ValueError, RecursionError):
+        except (PathError, ValueError, RecursionError) as exc:
+            reraise_if_io_error(exc)
             continue
         patterns = data.get("extensions", [])
         if not isinstance(patterns, list) or any(not isinstance(p, str) for p in patterns):
@@ -4181,9 +4195,9 @@ def _settings_extension_sources(
                 not isinstance(filters, list) or any(not isinstance(p, str) for p in filters)
             ):
                 continue
-            with suppress(OSError, PathError, ValueError, RecursionError, ConflictOrDeniedError):
+            try:
                 files = _configured_extension_files(path, options)
-                if files == [path] and path.is_file():
+                if files == [path] and stat.S_ISREG(os.stat(path).st_mode):
                     # Native Pi treats a file package as a single explicit extension.
                     states = [(path, True)]
                 elif delta or filters:
@@ -4194,6 +4208,8 @@ def _settings_extension_sources(
                     states = [(file, filters is None) for file in files]
                 for file, enabled in states:
                     sources.setdefault(file, (path, enabled))
+            except (OSError, PathError, ValueError, RecursionError, ConflictOrDeniedError) as exc:
+                reraise_if_io_error(exc)
 
     automatic: dict[Path, tuple[Path, bool]] = {}
     for directory, relative_root, discovered, entries in settings:
@@ -4205,11 +4221,17 @@ def _settings_extension_sources(
                 continue
             path = _local_extension_path(ref, directory, home, relative_root=relative_root)
             if path is not None:
-                with suppress(
-                    OSError, PathError, ValueError, RecursionError, ConflictOrDeniedError
-                ):
+                try:
                     for file in _configured_extension_files(path):
                         configured.setdefault(file, path)
+                except (
+                    OSError,
+                    PathError,
+                    ValueError,
+                    RecursionError,
+                    ConflictOrDeniedError,
+                ) as exc:
+                    reraise_if_io_error(exc)
         overrides = [pattern for pattern in patterns if pattern.startswith(("!", "+", "-"))]
         with suppress(ValueError, RecursionError):
             for file, enabled in list(
@@ -4363,7 +4385,8 @@ def _project_extensions(
             return path.stat()
         except (FileNotFoundError, NotADirectoryError):
             return None
-        except (OSError, ValueError):
+        except (OSError, ValueError) as exc:
+            reraise_if_io_error(exc)
             raise ConflictOrDeniedError("Pi extension identity cannot be verified") from None
 
     def extension_members(
@@ -4609,7 +4632,8 @@ class PiAdapter(HostAdapter):
             if path:
                 try:
                     affected_instances.append(os.path.abspath(path))
-                except (OSError, ValueError):
+                except (OSError, ValueError) as exc:
+                    reraise_if_io_error(exc)
                     continue
 
         trust_verdict, trust_source = _observe_trust(
@@ -4623,7 +4647,8 @@ class PiAdapter(HostAdapter):
                 return _read_json_object(root, path, allow_empty=True, allow_duplicates=True)[0]
             except FileNotFoundError:
                 pass
-            except (PathError, OSError):
+            except (PathError, OSError) as exc:
+                reraise_if_io_error(exc)
                 selection_blockers.append("Pi settings cannot be read safely")
             except (ValueError, RecursionError):
                 selection_blockers.append("Invalid Pi settings JSON")
@@ -4637,7 +4662,8 @@ class PiAdapter(HostAdapter):
             raw, info = safe_read_bytes(worktree_root, _PROJECT_SETTINGS)
         except FileNotFoundError:
             pass
-        except (PathError, OSError):
+        except (PathError, OSError) as exc:
+            reraise_if_io_error(exc)
             target_unreadable = True
             target_blockers.append("Pi settings cannot be read safely")
         else:
@@ -4889,7 +4915,8 @@ class PiAdapter(HostAdapter):
                                 candidates, catalogs[0], startup_env, groups
                             ):
                                 native_selections[model.provider, model.id] = False
-        except (ShebaError, ValueError, RecursionError, OSError):
+        except (ShebaError, ValueError, RecursionError, OSError) as exc:
+            reraise_if_io_error(exc)
             blockers["native_config_unverified"] = None
 
         native_env_names: dict[str, None] = {}
@@ -5166,7 +5193,7 @@ class PiAdapter(HostAdapter):
             raise
         static_registry_verified = False
         if loaded_config is not None and not has_active_extensions:
-            with suppress(ShebaError, OSError):
+            try:
                 static_registry_verified = (
                     read_pi_package_version(
                         real_binary,
@@ -5176,6 +5203,8 @@ class PiAdapter(HostAdapter):
                     )
                     == _PINNED_VERSION
                 )
+            except (ShebaError, OSError) as exc:
+                reraise_if_io_error(exc)
         if static_registry_verified:
             _check_pi_native_provider(route, model_id, catalogs[0])
         builtin_auth_verified = (
@@ -5404,7 +5433,8 @@ class PiAdapter(HostAdapter):
                     registry, overlay, selected_provider, selected_model, post_scrub_env
                 ).items():
                     providers.setdefault(provider_id, []).append(endpoint)
-            except (OSError, PathError, InvalidInputError, ValueError, RecursionError):
+            except (OSError, PathError, InvalidInputError, ValueError, RecursionError) as exc:
+                reraise_if_io_error(exc)
                 unreadable = True
 
         if unreadable:
@@ -5468,7 +5498,8 @@ class PiAdapter(HostAdapter):
                     return reclaim_stale and _is_stale_owned_lock(lock)
             except FileNotFoundError:
                 return True
-        except (OSError, ValueError, ShebaError):
+        except (OSError, ValueError, ShebaError) as exc:
+            reraise_if_io_error(exc)
             return False
 
     @contextmanager
@@ -5520,6 +5551,7 @@ class PiAdapter(HostAdapter):
                     _directory_fd(cwd, (_PROJECT_DIR,), create_parents=create_parent)
                 )
             except (OSError, PathError, ValueError) as exc:
+                reraise_if_io_error(exc)
                 if not create_parent and isinstance(exc, FileNotFoundError):
                     raise ConflictOrDeniedError(
                         "target parent directory is missing", code="write_window_unavailable"

@@ -570,6 +570,60 @@ def test_export_dry_run_creates_no_directories_or_files(
     assert _snapshot(henv.root) == before
 
 
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX byte paths")
+@pytest.mark.parametrize("raw_name", [b"bin-control", b"bin-\xff"], ids=["ascii", "non-utf8"])
+@pytest.mark.parametrize("json_output", [False, True], ids=["plain", "json"])
+def test_export_preserves_raw_posix_path_bytes(
+    isolated_cli: HermeticEnv, raw_name: bytes, json_output: bool
+) -> None:
+    henv = isolated_cli
+    raw_bin_dir = os.path.join(os.fsencode(henv.root), raw_name)
+    bin_dir = Path(os.fsdecode(raw_bin_dir))
+    expected_paths = {name: os.path.join(raw_bin_dir, name.encode()) for name in _DEFAULT_SHIMS}
+    # Explicit strict stdout encoding exercises the writer's surrogate handling.
+    env = henv.env | {"PYTHONIOENCODING": "utf-8:strict"}
+
+    def export(*options: str) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run(
+            [sys.executable, "-m", "sheba", "export-bin", "--bin-dir", raw_bin_dir, *options],
+            cwd=henv.root,
+            env=env,
+            capture_output=True,
+            timeout=20,
+            check=False,
+        )
+
+    output_options = ("--json",) if json_output else ()
+    for dry_run in (True, False):
+        mode = ("--dry-run",) if dry_run else ()
+        result = export(*mode, *output_options)
+
+        _assert_exit(result, ExitCode.SUCCESS)
+        if json_output:
+            report = json.loads(result.stdout)
+            assert report["dry_run"] is dry_run
+            assert os.fsencode(report["bin_dir"]) == raw_bin_dir
+            assert {entry["name"]: os.fsencode(entry["path"]) for entry in report["entries"]} == (
+                expected_paths
+            )
+        else:
+            assert sorted(result.stdout.splitlines()) == sorted(expected_paths.values())
+        if dry_run:
+            assert not bin_dir.exists()
+            assert not _manifest_path(henv).exists()
+
+    ((manifest_dir, records),) = _manifest(henv)["directories"].items()
+    assert os.fsencode(manifest_dir) == raw_bin_dir
+    assert records.keys() == expected_paths.keys()
+    for name in records:
+        assert records[name]["sha256"] == hashlib.sha256((bin_dir / name).read_bytes()).hexdigest()
+
+    retry = _report(export("--dry-run", "--json"))
+    assert {entry["name"]: entry["action"] for entry in retry["entries"]} == dict.fromkeys(
+        expected_paths, "unchanged"
+    )
+
+
 @pytest.mark.parametrize("dry_run", [False, True], ids=["write", "dry-run"])
 def test_export_refuses_an_unrecorded_file_unless_forced(
     isolated_cli: HermeticEnv, dry_run: bool
@@ -2925,6 +2979,103 @@ def test_launch_reports_missing_native_host_as_exit_five(
         )
     _assert_exit(_launch(henv, host, *args), ExitCode.HOST_UNAVAILABLE)
     assert not (henv.root / f"{host}-capture.json").exists()
+
+
+@pytest.mark.parametrize("filename", ["settings.json", "models.json", "models-store.json"])
+def test_pi_launch_reports_agent_file_read_io_error(
+    isolated_cli: HermeticEnv,
+    pinned_pi_host: FakeHost,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    filename: str,
+) -> None:
+    henv = isolated_cli
+    for name, content in (
+        ("settings.json", "{}"),
+        ("models.json", '{"providers":{}}'),
+        ("models-store.json", "{}"),
+    ):
+        (henv.pi_agent_dir / name).write_text(content, encoding="utf-8")
+
+    args = ("--no-extensions", "--version")
+    _assert_exit(_launch(henv, "pi", *args), ExitCode.SUCCESS)
+    assert _capture(pinned_pi_host)["argv"][1:] == list(args)
+
+    target_info = (henv.pi_agent_dir / filename).stat()
+    read = os.read
+    failures = 0
+
+    def read_with_fault(fd: int, size: int) -> bytes:
+        nonlocal failures
+        if os.path.samestat(os.fstat(fd), target_info):
+            failures += 1
+            raise OSError(errno.EIO, "injected Pi agent file read failure")
+        return read(fd, size)
+
+    monkeypatch.chdir(henv.root)
+    with (
+        monkeypatch.context() as fault,
+        patch.dict(os.environ, henv.env, clear=True),
+        patch.object(shims, "_exec_host") as handoff,
+    ):
+        fault.setattr(os, "read", read_with_fault)
+        status = main(["_launch", "--host", "pi", "--", *args])
+
+    captured = capsys.readouterr()
+    assert status == ExitCode.IO_OR_CORRUPT_STATE, captured
+    assert failures == 1
+    assert not captured.out
+    handoff.assert_not_called()
+
+
+def test_codex_standalone_reports_native_home_open_io_error(
+    isolated_cli: HermeticEnv,
+    codex_host: FakeHost,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from sheba.hosts import codex
+
+    henv = isolated_cli
+    monkeypatch.chdir(henv.root)
+    monkeypatch.setattr(codex, "_SYSTEM_POLICY_DIR", str(henv.root / "system-codex"))
+    native_home = henv.codex_home
+    parent_info = native_home.parent.stat()
+    open_file = os.open
+    failures = 0
+
+    def open_with_fault(
+        path: str | bytes | Path, flags: int, mode: int = 0o777, *, dir_fd: int | None = None
+    ) -> int:
+        nonlocal failures
+        if (
+            dir_fd is not None
+            and flags & os.O_DIRECTORY
+            and os.fsdecode(path) == native_home.name
+            and os.path.samestat(os.fstat(dir_fd), parent_info)
+        ):
+            failures += 1
+            raise OSError(errno.EIO, "injected Codex home open failure")
+        return open_file(path, flags, mode, dir_fd=dir_fd)
+
+    args = ["_launch", "--host", "codex", "--", "--no-daemon", "--help"]
+    with patch.dict(os.environ, henv.env, clear=True), patch.object(shims, "_exec_host") as handoff:
+        assert main(args) == ExitCode.SUCCESS, capsys.readouterr()
+        handoff.assert_called_once()
+        argv, env, _ = handoff.call_args.args
+        assert argv == [str(codex_host.binary), "--no-daemon", "--help"]
+        assert env["CODEX_HOME"] == str(native_home)
+        handoff.reset_mock()
+
+        with monkeypatch.context() as fault:
+            fault.setattr(os, "open", open_with_fault)
+            status = main(args)
+
+    captured = capsys.readouterr()
+    assert status == ExitCode.IO_OR_CORRUPT_STATE, captured
+    assert failures == 1
+    assert not captured.out
+    handoff.assert_not_called()
 
 
 @pytest.mark.parametrize("host", ["pi", "codex"])
@@ -11370,7 +11521,7 @@ def test_codex_foreground_app_server_rejects_nonpublic_discovery_surface(
     assert b"public" in result.stderr
 
 
-@pytest.mark.parametrize("operation", ["samefile", "read"])
+@pytest.mark.parametrize("operation", ["samefile", "read", "managed-read"])
 def test_codex_app_server_reports_public_discovery_io_error(
     isolated_cli: HermeticEnv,
     codex_host: FakeHost,
@@ -11394,7 +11545,8 @@ binary = {json.dumps(str(codex_host.binary))}
 codex_home = {json.dumps(str(henv.codex_public_home))}
 """
     )
-    public_config = henv.codex_public_home / "config.toml"
+    config_name = "managed_config.toml" if operation == "managed-read" else "config.toml"
+    public_config = henv.codex_public_home / config_name
     public_config.write_text('model_reasoning_effort = "low"\n', encoding="utf-8")
     public_info = public_config.stat()
     root_pair = (str(henv.codex_public_home), str(henv.codex_home))

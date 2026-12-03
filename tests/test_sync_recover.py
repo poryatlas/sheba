@@ -9,6 +9,7 @@ import hashlib
 import io
 import json
 import os
+import pty
 import re
 import shutil
 import signal
@@ -17,6 +18,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterator
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass, replace
 from dis import get_instructions
 from pathlib import Path
@@ -40,6 +42,7 @@ from sheba import safeio, state
 from sheba.cli import main
 from sheba.config import load_config
 from sheba.hosts import clear_adapters, get_adapter, list_adapters, register_adapter
+from sheba.hosts import codex as codex_host
 from sheba.hosts import pi as pi_host
 from sheba.hosts._pi_catalog import PI_BUILTIN_MODEL_DATA_GENERATED_AT
 from sheba.hosts.base import ManagedFieldSpec, NativeAuthFieldSpec, NativeObservation
@@ -2804,6 +2807,53 @@ def test_undeclared_pi_sync_is_read_only(
     assert work.snapshot(work.env.xdg_state) == before
 
 
+@pytest.mark.usefixtures("pinned_codex_target")
+@pytest.mark.parametrize("host", ["pi", "codex"])
+def test_package_metadata_read_error_exits_six(
+    work: _Workspace, production_pi_cli: CLI, monkeypatch: pytest.MonkeyPatch, host: str
+) -> None:
+    work.select(None)
+    monkeypatch.setattr(codex_host, "_SYSTEM_POLICY_DIR", str(work.env.root / "system-codex"))
+    package = (work.env.root / "tools" / host).resolve().with_name("package.json")
+    package_info = package.stat()
+    args = ("sync", "--yes", "--json") if host == "pi" else ("check", "--json")
+    before = work.snapshot(work.env.xdg_state)
+    assert not work.target.exists()
+
+    control = production_pi_cli(*args, host=host)
+
+    _assert_exit(control, ExitCode.SUCCESS)
+    report = json.loads(control.stdout)
+    if host == "pi":
+        assert report["status"] == "noop"
+    else:
+        assert report["readiness"]["host_binary"] == {
+            "status": "available",
+            "version": get_adapter("codex").capability().pinned_version,
+        }
+    assert work.snapshot(work.env.xdg_state) == before
+
+    read = os.read
+    failures = 0
+
+    def read_with_fault(fd: int, size: int) -> bytes:
+        nonlocal failures
+        if os.path.samestat(os.fstat(fd), package_info):
+            failures += 1
+            raise OSError(errno.EIO, "injected package metadata read failure")
+        return read(fd, size)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(os, "read", read_with_fault)
+        result = production_pi_cli(*args, host=host)
+
+    assert failures == 1
+    assert result.returncode == ExitCode.IO_OR_CORRUPT_STATE, result
+    assert not result.stdout
+    assert json.loads(result.stderr)["error"]["code"] == "unsafe_path"
+    assert work.snapshot(work.env.xdg_state) == before
+
+
 @pytest.mark.parametrize("plan", ["create", "update"])
 def test_non_tty_planned_writes_require_yes(work: _Workspace, cli: CLI, plan: str) -> None:
     if plan == "update":
@@ -2845,6 +2895,109 @@ def test_sync_requires_confirmation_with_unavailable_interactive_stdin(
     assert not result.stdout
     assert not work.target.exists()
     assert work.snapshot(work.env.xdg_state) == before
+
+
+@pytest.mark.usefixtures("pinned_pi_binary")
+@pytest.mark.parametrize("stderr_mode", ["writable", "full-buffered", "full-unbuffered", "closed"])
+def test_interactive_sync_requires_writable_stderr(work: _Workspace, stderr_mode: str) -> None:
+    assert not work.target.exists()
+    assert not work.ledger.exists()
+    args = ["sync", "--host", "pi", "--cwd", str(work.repo), "--json"]
+    argv = [sys.executable, "-m", "sheba", *args]
+    env = work.env.env.copy()
+    stderr = subprocess.PIPE
+    with ExitStack() as fds:
+        master, slave = pty.openpty()
+        fds.callback(os.close, master)
+        fds.callback(os.close, slave)
+        assert os.write(master, b"y\n") == 2
+
+        if stderr_mode == "closed":
+            argv = ["/bin/sh", "-c", 'exec "$@" 2<&-', "sh", *argv]
+        if stderr_mode == "full-unbuffered":
+            env["PYTHONUNBUFFERED"] = "1"
+        if stderr_mode.startswith("full"):
+            reader, stderr = os.pipe()
+            read_pipe = fds.enter_context(os.fdopen(reader, "rb"))
+            write_pipe = fds.enter_context(os.fdopen(stderr, "wb", buffering=0))
+            os.set_blocking(stderr, False)
+            padding = bytearray()
+            # Even a short prompt must fail without transferring any bytes.
+            for chunk in (b"x" * 4096, b"x"):
+                with pytest.raises(BlockingIOError):
+                    while True:
+                        padding.extend(chunk[: os.write(stderr, chunk)])
+            assert padding
+
+        result = subprocess.run(
+            argv,
+            cwd=work.repo,
+            env=env,
+            stdin=slave,
+            stdout=subprocess.PIPE,
+            stderr=stderr,
+            timeout=10,
+            check=False,
+        )
+
+        if stderr_mode.startswith("full"):
+            write_pipe.close()
+            assert read_pipe.read() == padding
+        if stderr_mode != "writable":
+            assert result.returncode == ExitCode.IO_OR_CORRUPT_STATE, result
+            os.set_blocking(slave, False)
+            assert os.read(slave, 16) == b"y\n"
+            assert result.stdout == b""
+            assert not work.target.exists()
+            assert not work.ledger.exists()
+            return
+
+    assert result.returncode == ExitCode.SUCCESS, result
+    assert json.loads(result.stdout)["status"] == "committed"
+    assert b"Apply native settings changes? [y/N] " in result.stderr
+    assert json.loads(work.target.read_bytes()) == _settings(_NEW)
+    _assert_committed(work, _settings(_NEW))
+
+
+@pytest.mark.parametrize(
+    ("missing", "exit_code", "error_code"),
+    [
+        pytest.param(
+            ("target_ino",), ExitCode.IO_OR_CORRUPT_STATE, "corrupt_ledger", id="dev-only"
+        ),
+        pytest.param(
+            ("target_dev",), ExitCode.IO_OR_CORRUPT_STATE, "corrupt_ledger", id="ino-only"
+        ),
+        pytest.param(
+            ("target_dev", "target_ino"), ExitCode.CONFLICT_OR_DENIED, "needs_claim", id="null"
+        ),
+    ],
+)
+def test_sync_requires_complete_ledger_identity(
+    work: _Workspace,
+    production_pi_cli: CLI,
+    missing: tuple[str, ...],
+    exit_code: ExitCode,
+    error_code: str,
+) -> None:
+    entry = work.seed_owned()
+    work.save(replace(entry, **dict.fromkeys(missing)))
+    before = work.snapshot(work.env.xdg_state)
+
+    result = production_pi_cli("sync", "--yes", "--json")
+
+    assert result.returncode == exit_code, result
+    assert not result.stdout
+    assert json.loads(result.stderr)["error"]["code"] == error_code
+    assert work.snapshot(work.env.xdg_state) == before
+
+    work.save(entry)
+    control = production_pi_cli("sync", "--yes", "--json")
+
+    _assert_exit(control, ExitCode.SUCCESS)
+    assert json.loads(control.stdout)["status"] == "committed"
+    assert json.loads(work.target.read_bytes()) == _settings(_NEW)
+    _assert_committed(work, _settings(_NEW))
 
 
 @pytest.mark.parametrize("same_content", [True, False], ids=["same-content", "missing-owned-model"])

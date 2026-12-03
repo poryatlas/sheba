@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
 
-from sheba.types import ExitCode, HostId, InvalidInputError, LockBusyError, PathError
+from sheba.types import ExitCode, HostId, InvalidInputError, LockBusyError, PathError, StateIOError
 
 _PRIVATE_DIR_MODE = 0o700
 _PRIVATE_FILE_MODE = 0o600
@@ -110,6 +110,66 @@ _ACCESS_NON_IO_ERRNOS = _NON_IO_ERRNOS | frozenset({errno.EROFS, errno.ETXTBSY})
 def is_io_oserror(exc: OSError, *, non_io_errnos: Collection[int] = _NON_IO_ERRNOS) -> bool:
     """Return True when an OSError carries a filesystem/stream I/O errno."""
     return exc.errno is not None and exc.errno not in non_io_errnos
+
+
+def reraise_if_io_error(exc: BaseException) -> None:
+    """Propagate kernel filesystem/stream I/O errors as ExitCode.IO_OR_CORRUPT_STATE."""
+    if isinstance(exc, PathError) and exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
+        raise exc
+    if isinstance(exc, StateIOError):
+        raise exc
+    if isinstance(exc, OSError) and is_io_oserror(exc):
+        raise PathError(
+            "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+        ) from None
+
+
+def discard_broken_stream(stream: object) -> None:
+    """Detach a failed real stdio fd so Python shutdown cannot override exit 6 to 120."""
+    if stream is None or (stream is not sys.__stdout__ and stream is not sys.__stderr__):
+        return
+    try:
+        fd = stream.fileno()  # type: ignore[attr-defined]
+    except (AttributeError, OSError, ValueError):
+        return
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+    except OSError:
+        return
+    try:
+        os.dup2(devnull, fd)
+    except OSError:
+        pass
+    finally:
+        os.close(devnull)
+
+
+def write_text_checked(stream: object, text: str) -> None:
+    """Write text and verify every byte reaches the underlying stream."""
+    try:
+        if stream is None:
+            raise OSError(errno.EBADF, "output stream is unavailable")
+        buf = getattr(stream, "buffer", None)
+        if buf is not None:
+            stream.flush()  # type: ignore[attr-defined]
+            encoding = getattr(stream, "encoding", None) or "utf-8"
+            errors = getattr(stream, "errors", None) or "strict"
+            if errors == "strict":
+                errors = "surrogateescape"
+            data = text.encode(encoding, errors=errors)
+            view = memoryview(data)
+            while view:
+                written = buf.write(view)
+                if written is None or written <= 0:
+                    raise OSError(errno.EAGAIN, "output stream write made no progress")
+                view = view[written:]
+            buf.flush()
+        else:
+            stream.write(text)  # type: ignore[attr-defined]
+            stream.flush()  # type: ignore[attr-defined]
+    except (OSError, ValueError):
+        discard_broken_stream(stream)
+        raise StateIOError("failed to write output stream", code="output_io_error") from None
 
 
 @cache
