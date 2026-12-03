@@ -700,9 +700,11 @@ def grant_clone(
         # ID selection leaves orphan overrides associated with their original IDs.
         existing_grant = grants.get(clone_id)
         identity_record_matches = _matches_record(identity, clone_identities.get(clone_id))
+        grant_binding_matches = _matches_record(identity, existing_grant)
         if (
             existing_grant is not None
-            and identity_record_matches
+            and grant_binding_matches
+            and (clone_id not in clone_identities or identity_record_matches)
             # Stored scopes were validated on load and may predate credential rejection.
             and set(scopes) == set(existing_grant.scopes)
         ):

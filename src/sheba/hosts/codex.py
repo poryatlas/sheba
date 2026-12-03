@@ -412,6 +412,15 @@ def _effective_native_provider_id(config: dict[str, object]) -> str:
     return provider if isinstance(provider, str) else _DEFAULT_NATIVE_PROVIDER
 
 
+def _valid_native_env_var_name(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and bool(value.strip(RUST_TRIM_CHARS))
+        and "=" not in value
+        and not re.search(r"[\x00-\x1f\x7f-\x9f]", value)
+    )
+
+
 def _check_native_home(codex_home: str) -> None:
     try:
         with _directory_fd(codex_home):
@@ -5084,7 +5093,7 @@ class CodexAdapter(HostAdapter):
         if isinstance(legacy_profiles, dict) and native_profile in legacy_profiles:
             config_unverified = True
         blockers = {"native_config_unverified"} if config_unverified else set()
-        native_env_vars = ()
+        env_bindings: dict[str, bool] = {}
         pinned_config = views[-1][0][0]
         definitions = pinned_config.get("model_providers")
         native_route = (
@@ -5092,18 +5101,19 @@ class CodexAdapter(HostAdapter):
             if isinstance(definitions, dict)
             else None
         )
-        if not config_unverified and isinstance(native_route, dict) and "env_key" in native_route:
-            env_key = native_route["env_key"]
-            if (
-                not isinstance(env_key, str)
-                or not env_key.strip(RUST_TRIM_CHARS)
-                or "=" in env_key
-                or re.search(r"[\x00-\x1f\x7f-\x9f]", env_key)
-            ):
-                blockers.add("native_config_unverified")
-            else:
-                # Codex checks an explicit env_key before other credential sources.
-                native_env_vars = ((env_key, True),)
+        if not config_unverified and isinstance(native_route, dict):
+            if "env_key" in native_route:
+                env_key = native_route["env_key"]
+                if _valid_native_env_var_name(env_key):
+                    # Codex checks an explicit env_key before other credential sources.
+                    env_bindings[env_key] = True
+                else:
+                    blockers.add("native_config_unverified")
+            if isinstance(headers := native_route.get("env_http_headers"), dict):
+                for env_var in headers.values():
+                    if _valid_native_env_var_name(env_var):
+                        env_bindings.setdefault(env_var, False)
+        native_env_vars = tuple(env_bindings.items())
         if loaded_config is None:
             return NativeReadiness(
                 blockers=tuple(sorted(blockers)), native_env_vars=native_env_vars
@@ -5307,7 +5317,7 @@ class CodexAdapter(HostAdapter):
         passthrough: list[str] = []
         scope = None
         positional_count = 0
-        root_prompt = None
+        unknown_root_subcommand = None
         options_by_scope: dict[str | None, set[str]] = {}
         deferred_value_error: InvalidInputError | None = None
         config_error: InvalidInputError | None = None
@@ -5324,8 +5334,9 @@ class CodexAdapter(HostAdapter):
                     positional_count += 1
                     if not displays_metadata:
                         _validate_codex_positionals(scope, positional_count)
-                    if scope is None and root_prompt is None:
-                        root_prompt = arg
+                    if scope is None and positional_count == 1 and len(arg.split(maxsplit=1)) < 2:
+                        # Ambiguous single-word prompts require an explicit -- delimiter.
+                        unknown_root_subcommand = arg
                 elif arg == "help" and not displays_metadata:
                     _validate_codex_help_target(scope, host_args[index:])
                     scope = child
@@ -5484,7 +5495,7 @@ class CodexAdapter(HostAdapter):
             _validate_codex_requirements(scope, positional_count, options_by_scope)
             if config_error is not None:
                 raise config_error
-        subcommand = scope or root_prompt
+        subcommand = scope or unknown_root_subcommand
         seen_options = set().union(*options_by_scope.values())
 
         cwd = default_cwd

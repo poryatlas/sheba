@@ -2711,6 +2711,19 @@ def _scoped_model_selectors(
     return tuple(selections), guaranteed_match and not has_active_extensions
 
 
+def _guaranteed_pi_model_auth(
+    catalog: _NativeModelCatalog,
+    guaranteed_auth: frozenset[str],
+    *,
+    builtin_auth_verified: bool,
+) -> frozenset[str]:
+    # Without a store entry, the Radius models in the agent catalog come from
+    # models.json. Pinned Pi retains those definitions during offline refresh.
+    if builtin_auth_verified:
+        return guaranteed_auth
+    return guaranteed_auth - catalog.unknown_radius_providers
+
+
 def _usable_saved_default(
     catalog: _ModelCatalog,
     guaranteed_providers: frozenset[str],
@@ -2743,9 +2756,10 @@ def _native_readiness_selections(
         builtin_auth_verified=builtin_auth_verified,
         has_active_extensions=has_active_extensions,
     )
-    available_auth = guaranteed_auth - (
-        _CREDENTIAL_FILTERED_PROVIDERS | catalog.unknown_radius_providers
+    guaranteed_model_auth = _guaranteed_pi_model_auth(
+        catalog, guaranteed_auth, builtin_auth_verified=builtin_auth_verified
     )
+    available_auth = guaranteed_model_auth - _CREDENTIAL_FILTERED_PROVIDERS
     models = [
         model
         for provider_id, entries in catalog.models.items()
@@ -2782,7 +2796,7 @@ def _native_readiness_selections(
             yield provider_id, model_id
         fallback_reachable |= not _usable_saved_default(
             catalog.models,
-            guaranteed_auth - catalog.unknown_radius_providers,
+            guaranteed_model_auth,
             provider_id,
             model_id,
         )
@@ -2860,13 +2874,10 @@ def _missing_pi_key_models(
     key = catalog.routes.get(provider_id, {}).get("apiKey")
     if not isinstance(key, str):
         return ()
-    unusable = {
-        name
+    if any(
+        not is_host_env_value_usable(HostId.PI, env.get(name))
         for name in _pi_config_value_env_names(key)
-        if not is_host_env_value_usable(HostId.PI, env.get(name))
-    }
-    # Supply guidance when making one variable usable can enable the provider.
-    if len(unusable) == 1:
+    ):
         return tuple(possible)
     return ()
 
@@ -2924,7 +2935,6 @@ def _native_model_selections(
     guaranteed_provider_auth = _guaranteed_pi_auth_providers(
         catalogs[0], env, has_active_extensions=has_active_extensions
     )
-    guaranteed_available_auth = guaranteed_provider_auth - _CREDENTIAL_FILTERED_PROVIDERS
     # Explicit scopes still require policy checks on the caller's requested models.
     has_cli_scope = any(option == "--models" and value is not None for option, value, _ in groups)
     verified_english = _is_verified_english_locale(env)
@@ -2952,7 +2962,12 @@ def _native_model_selections(
         for layer in catalogs:
             catalog = layer.models
             unknown_radius_providers = layer.unknown_radius_providers
-            guaranteed_available = guaranteed_available_auth - unknown_radius_providers
+            guaranteed_model_auth = _guaranteed_pi_model_auth(
+                layer,
+                guaranteed_provider_auth,
+                builtin_auth_verified=builtin_auth_verified and layer is catalogs[0],
+            )
+            guaranteed_available = guaranteed_model_auth - _CREDENTIAL_FILTERED_PROVIDERS
             unavailable_providers = _unavailable_pi_auth_providers(
                 layer,
                 env,
@@ -2986,10 +3001,15 @@ def _native_model_selections(
                 saved_provider not in known_radius_providers or catalog.get(saved_provider)
             ):
                 defaults[saved] = None
-            guaranteed_saved = guaranteed_provider_auth - (
-                unknown_radius_providers | unavailable_providers
-            )
+            guaranteed_saved = guaranteed_model_auth - unavailable_providers
             if _usable_saved_default(catalog, guaranteed_saved, *saved):
+                if (
+                    saved_provider in unknown_radius_providers
+                    and saved_provider in config.providers
+                ):
+                    selections.update(
+                        dict.fromkeys(_unknown_radius_selectors(config, saved_provider))
+                    )
                 continue
             can_cut_off_fallback = not (has_active_extensions or layer.auth_store_may_override)
             # Pi tries its known default models in order before any other model.
@@ -2997,19 +3017,18 @@ def _native_model_selections(
             for provider_id, model_id in _DEFAULT_MODEL_PER_PROVIDER.items():
                 if provider_id in unavailable_providers:
                     continue
+                has_default = any(model.id == model_id for model in catalog.get(provider_id, ()))
                 if provider_id in unknown_radius_providers:
                     if provider_id in config.providers:
                         selections.update(
                             dict.fromkeys(_unknown_radius_selectors(config, provider_id))
                         )
-                    continue
-                if not any(model.id == model_id for model in catalog.get(provider_id, ())):
-                    continue
-                if provider_id not in _CREDENTIAL_FILTERED_PROVIDERS:
-                    providers_with_defaults.add(provider_id)
-                if provider_id in config.providers:
-                    selections[provider_id, model_id, model_id] = None
-                if can_cut_off_fallback and provider_id in guaranteed_available:
+                elif has_default:
+                    if provider_id not in _CREDENTIAL_FILTERED_PROVIDERS:
+                        providers_with_defaults.add(provider_id)
+                    if provider_id in config.providers:
+                        selections[provider_id, model_id, model_id] = None
+                if has_default and can_cut_off_fallback and provider_id in guaranteed_available:
                     break
             else:
                 # Pi's catalog order comes from the agent registry.

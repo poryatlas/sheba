@@ -507,6 +507,7 @@ def _check(args) -> dict:
     if shim["status"] == "conflict":
         blockers.append("shim_conflict")
 
+    evidence_action = False
     if baseline.has_pending:
         action = ["sheba", "recover"]
         description = "reconcile the pending native write transaction"
@@ -519,6 +520,10 @@ def _check(args) -> dict:
     elif shim["status"] == "conflict":
         action = ["sheba", "export-bin", "--force"]
         description = "replace the conflicting host launcher shim"
+    elif not blockers and runtime["status"] is CapabilityState.UNVERIFIED and evidence is None:
+        action = ["sheba", "check"]
+        evidence_action = True
+        description = "verify runtime selection"
     else:
         action = ["sheba", "check", "--json"]
         description = "re-verify host configuration state"
@@ -544,14 +549,28 @@ def _check(args) -> dict:
             _append_option(action, "--entry", args.entry)
     display_cwd = redact_secret_path(cwd)
     if display_cwd != cwd:
-        next_action = f"Run `{join(action)}` from the target working directory to {description}."
+        if evidence_action:
+            action.extend(("--evidence", "-"))
+            next_action = (
+                f"Supply redacted thread readout via `{join(action)}` "
+                f"from the target working directory to {description}."
+            )
+        else:
+            next_action = (
+                f"Run `{join(action)}` from the target working directory to {description}."
+            )
     else:
         if action[1] != "export-bin" and args.cwd is not None:
             _append_option(action, "--cwd", cwd)
+        if evidence_action:
+            action.extend(("--evidence", "-"))
         command = join(action)
         if action[1] == "export-bin" and args.cwd is not None:
             command = f"(cd {quote(cwd)} && {command})"
-        next_action = f"Run `{command}` to {description}."
+        if evidence_action:
+            next_action = f"Supply redacted thread readout via `{command}` to {description}."
+        else:
+            next_action = f"Run `{command}` to {description}."
 
     return {
         "schema_version": 1,

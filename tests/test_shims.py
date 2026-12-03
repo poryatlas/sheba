@@ -3536,6 +3536,67 @@ def test_bare_codex_always_requests_standalone_and_projects_model_and_plugin_sta
         assert not plugins.get(_CORP_PLUGIN, False)
 
 
+_CODEX_ROOT_PROMPT = "Summarize the sample project."
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        pytest.param(("--no-daemon",), id="standalone"),
+        pytest.param((), id="bare"),
+        pytest.param(("--",), id="delimited"),
+    ],
+)
+def test_codex_interactive_root_prompt_uses_standalone(
+    launch_catalog: HermeticEnv, clone_a: Path, codex_host: FakeHost, prefix: tuple[str, ...]
+) -> None:
+    henv = launch_catalog
+    _assert_exit(_export(henv), 0)
+    args = (*prefix, _CODEX_ROOT_PROMPT)
+
+    result = _run_shim(henv, "sheba-codex", clone_a, *args)
+
+    argv = _assert_handoff(henv, codex_host, result)["argv"]
+    assert argv[-len(args) :] == list(args)
+    assert argv.count("--no-daemon") == 1
+    assert _codex_config(argv)["model"] == _PUBLIC_REMOTE
+
+
+@pytest.mark.parametrize(
+    ("args", "exit_code"),
+    [
+        pytest.param(("future-daemon",), 4, id="future-daemon"),
+        pytest.param(("unknown-subcmd",), 4, id="unknown-subcmd"),
+        pytest.param(("frobnicate",), 4, id="frobnicate"),
+        pytest.param(
+            ("--remote", "https://remote.example.invalid", _CODEX_ROOT_PROMPT), 4, id="remote"
+        ),
+        pytest.param(("--code-mode-host", "remote"), 4, id="code-mode-host"),
+        pytest.param(("--worktree", _CODEX_ROOT_PROMPT), 4, id="worktree"),
+        pytest.param(("app-server", "daemon", "start"), 4, id="managed-daemon"),
+        pytest.param((_CODEX_ROOT_PROMPT, "extra"), 2, id="extra-positional"),
+        pytest.param(("--", _CODEX_ROOT_PROMPT, "extra"), 2, id="extra-delimited-positional"),
+    ],
+)
+def test_codex_interactive_root_prompt_preserves_backend_and_arity_checks(
+    launch_catalog: HermeticEnv,
+    clone_a: Path,
+    codex_host: FakeHost,
+    args: tuple[str, ...],
+    exit_code: int,
+) -> None:
+    henv = launch_catalog
+    _assert_exit(_export(henv), 0)
+
+    result = _run_shim(henv, "sheba-codex", clone_a, *args)
+
+    _assert_no_handoff(henv, codex_host, result, exit_code)
+    if exit_code == 4:
+        assert b"backend mode lacks verified isolation" in result.stderr
+    else:
+        assert b"too many Codex positional arguments" in result.stderr
+
+
 def test_codex_standalone_disables_unauthorized_native_plugins_after_revoke(
     launch_catalog: HermeticEnv, clone_a: Path, codex_host: FakeHost
 ) -> None:
@@ -7007,6 +7068,7 @@ def _write_pi_fallback_catalog(
     *,
     alpha_binding: str | None = None,
     beta_binding: str | None = None,
+    beta_options: dict[str, object] | None = None,
 ) -> None:
     config = _CONFIG_V1
     for provider, binding in (("alpha", alpha_binding), ("beta", beta_binding)):
@@ -7029,7 +7091,7 @@ visibility = "public"
         }
         for provider, options in (
             ("alpha", alpha_options),
-            ("beta", {"apiKey": "fixture-beta-key"}),
+            ("beta", {"apiKey": "fixture-beta-key"} | (beta_options or {})),
         )
     }
     (henv.pi_agent_dir / "models.json").write_text(
@@ -7137,6 +7199,64 @@ def test_pinned_pi_launch_checks_radius_auth_for_custom_provider(
     else:
         _assert_no_handoff(henv, pinned_pi_host, result, exit_code)
         error = _launch_error(henv, "pi", clone_a, _PI_FALLBACK_ARGS)
+        assert error.code == "missing_env_var"
+        assert error.message.encode() in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("auth_source", "exit_code"),
+    [
+        pytest.param("absent", 0, id="absent-auth"),
+        pytest.param("empty-auth", 0, id="empty-auth"),
+        pytest.param("opaque-auth", 3, id="opaque-auth"),
+        pytest.param("active-extension", 3, id="active-extension"),
+        pytest.param("unverified", 3, id="unverified-pin"),
+    ],
+)
+@pytest.mark.parametrize("preferences", _PI_FALLBACK_PREFERENCES)
+def test_pi_launch_guaranteed_static_radius_model_cuts_off_fallback(
+    isolated_cli: HermeticEnv,
+    clone_a: Path,
+    pinned_pi_host: FakeHost,
+    auth_source: str,
+    exit_code: int,
+    preferences: dict[str, object],
+) -> None:
+    henv = isolated_cli
+    henv.env["RADIUS_API_KEY"] = "fixture-radius-key"
+    _write_pi_fallback_catalog(
+        henv,
+        {"oauth": "radius"},
+        alpha_binding="RADIUS_API_KEY",
+        beta_binding="BETA_BINDING",
+        beta_options={"headers": {"X-Fixture": "$BETA_HEADER"}},
+    )
+    (henv.pi_agent_dir / "settings.json").write_text(json.dumps(preferences), encoding="utf-8")
+    args = _PI_FALLBACK_ARGS
+    if auth_source in {"empty-auth", "opaque-auth"}:
+        auth = henv.pi_agent_dir / "auth.json"
+        auth.write_bytes(b"{}" if auth_source == "empty-auth" else b'{"opaque": true}')
+        auth.chmod(0o600)
+    elif auth_source == "active-extension":
+        extension = create_pi_fixture_extension(henv.root / "caller-extension")
+        args += ("-e", str(extension))
+    elif auth_source == "unverified":
+        pinned_pi_host.binary.with_name("package.json").unlink()
+
+    result = _run(
+        henv.root / "tools" / "sheba", henv, "_launch", "--host", "pi", "--", *args, cwd=clone_a
+    )
+
+    if exit_code == 0:
+        capture = _assert_handoff(henv, pinned_pi_host, result)
+        assert not result.stderr
+        assert "--no-extensions" in capture["argv"]
+        assert not _option_values(capture["argv"], "--model", "--provider")
+        assert capture["env"]["RADIUS_API_KEY"] == henv.env["RADIUS_API_KEY"]
+        assert capture["env"].keys().isdisjoint({"BETA_BINDING", "BETA_HEADER"})
+    else:
+        _assert_no_handoff(henv, pinned_pi_host, result, exit_code)
+        error = _launch_error(henv, "pi", clone_a, args)
         assert error.code == "missing_env_var"
         assert error.message.encode() in result.stderr
 

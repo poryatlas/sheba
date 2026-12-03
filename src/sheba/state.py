@@ -1620,16 +1620,21 @@ def _commit_sync(
             before_replace=check_window,
             on_committed=_mark_ledger_committed,
         )
-    except ConflictOrDeniedError as exc:
-        if not ledger_committed and exc.code in {"file_too_large", "write_window_unavailable"}:
-            # Rejected before publishing pending intent; discard only our verified staged inode.
-            with suppress(OSError, PathError):
-                unlink_matching_file(
-                    path.parent,
-                    pending.temp_name,
-                    expected_dev=pending.staged_dev,
-                    expected_ino=pending.staged_ino,
-                )
+    except BaseException:
+        if not ledger_committed:
+            # Confirmed pre-publication failure: discard only our verified staged inode.
+            for attempt in range(2):
+                try:
+                    unlink_matching_file(
+                        path.parent,
+                        pending.temp_name,
+                        expected_dev=pending.staged_dev,
+                        expected_ino=pending.staged_ino,
+                    )
+                    break
+                except (OSError, ShebaError):
+                    if attempt == 0:
+                        continue
         raise
 
     if check_window is not None:

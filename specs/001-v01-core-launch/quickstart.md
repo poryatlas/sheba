@@ -78,8 +78,8 @@ sheba init --cwd "$tmp/repo"
 cmp -s "$tmp/sheba.toml.before" "$tmp/repo/sheba.toml"
 
 # 3. Preview (zero writes) and export shims with copy-ready expanded absolute paths
-sheba export-bin --dry-run --json
-sheba export-bin --json
+(cd "$tmp/repo" && sheba export-bin --dry-run --json)
+(cd "$tmp/repo" && sheba export-bin --json)
 sheba check --cwd "$tmp/repo" --host pi --entry t3:sheba-pi --json
 ```
 

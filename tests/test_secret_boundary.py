@@ -659,6 +659,57 @@ def test_diagnostics_redact_codex_native_env_key_without_opening_credentials(
 
 
 @pytest.mark.parametrize("command", ["check", "doctor"])
+@pytest.mark.parametrize("json_output", [True, False], ids=["json", "text"])
+def test_codex_diagnostics_keep_credentials_closed_when_reporting_env_headers(
+    audit_cli: AuditCLI,
+    boundary_env: HermeticEnv,
+    repo: Path,
+    command: str,
+    json_output: bool,
+) -> None:
+    henv = boundary_env
+    env_value = "synthetic-public-header"
+    literal_value = "synthetic-literal-header"
+    henv.env["PUBLIC_HEADER"] = env_value
+    native = henv.codex_home / "config.toml"
+    native.write_text(
+        f"""model_provider = "pub"
+[model_providers.pub]
+name = "Public"
+base_url = "https://public.example.invalid/v1"
+
+[model_providers.pub.env_http_headers]
+X-P25-Demo = "PUBLIC_HEADER"
+
+[model_providers.pub.http_headers]
+X-Literal = "{literal_value}"
+""",
+        encoding="utf-8",
+    )
+    make_fake_host_binary(henv.root / "tools", "codex", version_text=_HOST_VERSIONS["codex"])
+    before = _snapshot(henv)
+
+    output_args = ("--json",) if json_output else ()
+    result = audit_cli(command, "--host", "codex", *output_args, cwd=repo)
+
+    assert result.returncode == 0, result.stderr
+    if json_output:
+        report = json.loads(result.stdout)
+        assert report["readiness"]["env_vars"] == [{"name": "PUBLIC_HEADER", "present": True}]
+        assert report["blockers"] == []
+    else:
+        assert "Environment variable PUBLIC_HEADER is present." in result.stdout.splitlines()
+    _assert_no_echo(result, env_value, literal_value)
+    _assert_no_write_opens(result)
+    _assert_snapshot_preserved(henv, before)
+    assert all(Path(path).name != "auth.json" for path in result.audit_opens + result.strace_opens)
+    assert str(native) in {event.resolved_path for event in result.audit_events}
+    if not result.strace_available:
+        pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
+    assert str(native) in result.strace_opens
+
+
+@pytest.mark.parametrize("command", ["check", "doctor"])
 @pytest.mark.parametrize("layer", ["root", "v2-profile"])
 @pytest.mark.parametrize(
     "setting", ["model_catalog_json", "model_instructions_file", "experimental_compact_prompt_file"]
