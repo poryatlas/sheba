@@ -2592,6 +2592,7 @@ def _scoped_model_selectors(
     *,
     unavailable_providers: frozenset[str],
     verified_english: bool,
+    check_unlisted_models: bool,
     has_active_extensions: bool = False,
 ) -> tuple[tuple[_ScopedSelection, ...], bool]:
     """Return policy selectors and whether a native scoped match is guaranteed."""
@@ -2645,7 +2646,7 @@ def _scoped_model_selectors(
         guaranteed_match |= confirmed_match
         # Sheba bindings can describe custom models absent from the static registry. Keep
         # their aliases available for policy checks without displacing Pi's native winner.
-        if glob or not matches:
+        if check_unlisted_models and (glob or not matches):
             matches.extend(
                 _scoped_pattern_models(
                     pattern,
@@ -2662,7 +2663,8 @@ def _scoped_model_selectors(
         prefix, slash, _ = pattern.partition("/")
         prefix = _node_lower(_js_trim(prefix))
         if (
-            slash
+            check_unlisted_models
+            and slash
             and (provider_id := route_ids.get(prefix)) is not None
             and provider_id not in unavailable_providers
             and provider_id not in radius_providers
@@ -2987,18 +2989,30 @@ def _native_model_selections(
                 guaranteed_available,
                 unavailable_providers=frozenset() if has_cli_scope else unavailable_providers,
                 verified_english=verified_english,
+                check_unlisted_models=has_cli_scope or not builtin_auth_verified,
                 has_active_extensions=has_active_extensions,
             )
             selections.update(dict.fromkeys(scoped))
             if not inherit_defaults or (guaranteed_match and not can_restore_session):
                 continue
             saved = _native_default_selectors(settings)
-            saved_provider, _ = saved
+            saved_provider, saved_model = saved
             known_radius_providers = (
                 _radius_catalog_providers(layer.routes) - unknown_radius_providers
             )
-            if saved_provider not in unavailable_providers and (
-                saved_provider not in known_radius_providers or catalog.get(saved_provider)
+            # Pi looks up the saved pair exactly. Uncached Radius catalogs may
+            # supply models outside the verified offline catalog.
+            saved_model_absent = (
+                builtin_auth_verified
+                and saved_provider is not None
+                and saved_model is not None
+                and saved_provider not in unknown_radius_providers
+                and not any(model.id == saved_model for model in catalog.get(saved_provider, ()))
+            )
+            if (
+                not saved_model_absent
+                and saved_provider not in unavailable_providers
+                and (saved_provider not in known_radius_providers or catalog.get(saved_provider))
             ):
                 defaults[saved] = None
             guaranteed_saved = guaranteed_model_auth - unavailable_providers
@@ -4428,8 +4442,7 @@ class PiAdapter(HostAdapter):
                         )
                     )
                     if not native_selections:
-                        # If no model can start, report the saved key that could
-                        # make a known model available.
+                        # Report keys that could make a saved or scoped model available.
                         for settings in candidates:
                             provider_id, saved_model = _native_default_selectors(settings)
                             if provider_id is None:
@@ -4444,7 +4457,7 @@ class PiAdapter(HostAdapter):
                                 )
                             ):
                                 native_selections[provider_id, saved_model] = False
-                        if builtin_auth_verified and not native_selections:
+                        if builtin_auth_verified:
                             for model in _missing_pi_key_models(
                                 candidates, catalogs[0], startup_env, groups
                             ):

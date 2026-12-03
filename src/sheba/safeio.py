@@ -12,7 +12,7 @@ import stat
 import sys
 import tomllib
 from collections.abc import Callable, Iterator
-from contextlib import ExitStack, contextmanager, nullcontext, suppress
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
@@ -897,39 +897,39 @@ def _fsync_directory(dir_fd: int) -> None:
 def exclusive_create_bytes(
     root: str | Path, relpath: str, data: bytes, *, mode: int = 0o644
 ) -> os.stat_result | None:
-    """Create and synchronize a new file, returning None for an existing regular file."""
+    """Atomically publish a new file without overwriting an existing regular file."""
+    from secrets import token_hex
+
     reject_protected_path(root, relpath)
     _check_write_size(data)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW_FLAGS
     with _redact_os_errors(), _parent_fd(root, relpath) as (dir_fd, name):
         try:
-            fd = os.open(name, flags, _PRIVATE_FILE_MODE, dir_fd=dir_fd)
-        except FileExistsError:
-            try:
-                info = _stat_file_at(dir_fd, name)
-            except PathError as exc:
-                raise PathError(exc.message, exit_code=ExitCode.CONFLICT_OR_DENIED) from None
-            if info is None:
-                raise PathError(
-                    "target file changed during exclusive create",
-                    exit_code=ExitCode.CONFLICT_OR_DENIED,
-                ) from None
+            existing = _stat_file_at(dir_fd, name)
+        except PathError as exc:
+            raise PathError(exc.message, exit_code=ExitCode.CONFLICT_OR_DENIED) from None
+        if existing is not None:
             return None
-        initial_info = None
+        temp_name = f".sheba-tmp-{token_hex(8)}"
         try:
-            initial_info = os.fstat(fd)
-            _write_all(fd, data, error_message="exclusive file write failed")
-            os.fchmod(fd, mode)
-            os.fsync(fd)
-            _fsync_directory(dir_fd)
-            return os.fstat(fd)
-        except BaseException:
-            if initial_info is not None:
-                with suppress(OSError, PathError):
-                    _unlink_regular_at(dir_fd, name, _identity(initial_info))
+            with _staged_file(dir_fd, temp_name, data, mode, linked_target=name) as info:
+                _publish_staged_at(
+                    dir_fd,
+                    temp_name,
+                    name,
+                    _identity(info),
+                    allow_existing=False,
+                )
+                return info
+        except PathError as exc:
+            if exc.exit_code != ExitCode.CONFLICT_OR_DENIED:
+                raise
+            try:
+                existing = _stat_file_at(dir_fd, name)
+            except PathError as stat_exc:
+                raise PathError(stat_exc.message, exit_code=ExitCode.CONFLICT_OR_DENIED) from None
+            if existing is not None:
+                return None
             raise
-        finally:
-            os.close(fd)
 
 
 def _check_target_at(
@@ -1351,6 +1351,42 @@ def unlink_matching_file(
             return True
     except FileNotFoundError:
         return False
+
+
+@contextmanager
+def try_acquire_existing_state_lock(state_dir: str | Path) -> Iterator[int | None]:
+    """Acquire an existing private state lock without creating directories or lock files."""
+    reject_protected_path(state_dir)
+    with ExitStack() as stack:
+        fd: int | None = None
+        with _redact_os_errors():
+            try:
+                dir_fd = stack.enter_context(
+                    _directory_fd(state_dir, required_mode=_PRIVATE_DIR_MODE, create_root=False)
+                )
+                fd, info = stack.enter_context(_regular_file_fd(dir_fd, "state.lock", os.O_RDWR))
+            except FileNotFoundError:
+                fd = None
+            else:
+                if info.st_uid != os.geteuid():
+                    raise PathError("state lock owner does not match the effective user")
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError as exc:
+                    if isinstance(exc, BlockingIOError) or exc.errno in (
+                        errno.EAGAIN,
+                        errno.EWOULDBLOCK,
+                    ):
+                        raise LockBusyError() from None
+                    raise
+        if fd is None:
+            yield None
+            return
+        try:
+            yield fd
+        finally:
+            with _redact_os_errors():
+                fcntl.flock(fd, fcntl.LOCK_UN)
 
 
 @contextmanager

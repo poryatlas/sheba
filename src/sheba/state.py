@@ -1591,22 +1591,6 @@ def _commit_sync(
         raise ConflictOrDeniedError(
             "native target directory is unavailable", code="unsafe_native_target"
         ) from None
-    pre_dev, pre_ino, pre_digest = native if native is not None else (None, None, None)
-    pending = PendingIntent(
-        txid=txid,
-        parent_dev=parent.st_dev,
-        parent_ino=parent.st_ino,
-        pre_exists=native is not None,
-        pre_dev=pre_dev,
-        pre_ino=pre_ino,
-        pre_digest=pre_digest,
-        expected_digest=sha256_bytes(edited),
-        staged_dev=staged.st_dev,
-        staged_ino=staged.st_ino,
-        temp_name=temp_name,
-        next_fields=fields,
-    )
-    ledger[target.target_key] = replace(target, pending=pending)
     ledger_committed = False
 
     def _mark_ledger_committed(_info: os.stat_result) -> None:
@@ -1614,6 +1598,22 @@ def _commit_sync(
         ledger_committed = True
 
     try:
+        pre_dev, pre_ino, pre_digest = native if native is not None else (None, None, None)
+        pending = PendingIntent(
+            txid=txid,
+            parent_dev=parent.st_dev,
+            parent_ino=parent.st_ino,
+            pre_exists=native is not None,
+            pre_dev=pre_dev,
+            pre_ino=pre_ino,
+            pre_digest=pre_digest,
+            expected_digest=sha256_bytes(edited),
+            staged_dev=staged.st_dev,
+            staged_ino=staged.st_ino,
+            temp_name=temp_name,
+            next_fields=fields,
+        )
+        ledger[target.target_key] = replace(target, pending=pending)
         save_ledger_locked(
             state_dir,
             ledger,
@@ -1627,9 +1627,9 @@ def _commit_sync(
                 try:
                     unlink_matching_file(
                         path.parent,
-                        pending.temp_name,
-                        expected_dev=pending.staged_dev,
-                        expected_ino=pending.staged_ino,
+                        temp_name,
+                        expected_dev=staged.st_dev,
+                        expected_ino=staged.st_ino,
                     )
                     break
                 except (OSError, ShebaError):

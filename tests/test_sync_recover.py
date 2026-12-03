@@ -3166,6 +3166,49 @@ def test_sync_leaves_no_pending_write_if_pi_lease_expires_before_intent(
     assert not native_lock.exists()
 
 
+@pytest.mark.parametrize("existing", [False, True], ids=["new-target", "existing-target"])
+def test_sync_cleans_staged_file_on_interrupt_before_intent(
+    work: _Workspace, production_pi_cli: CLI, monkeypatch: pytest.MonkeyPatch, existing: bool
+) -> None:
+    if existing:
+        work.seed_owned()
+    native_before = _fingerprint(work.target)
+    ledger_before = _fingerprint(work.ledger)
+    digest = state.sha256_bytes
+
+    def interrupt_staged_digest(data: bytes) -> str:
+        staged = list(work.target.parent.glob(".sheba-tmp-*"))
+        if not staged:
+            return digest(data)
+        (temp,) = staged
+        assert temp.read_bytes() == data
+        assert _fingerprint(work.ledger) == ledger_before
+        raise KeyboardInterrupt("interrupted while hashing staged settings")
+
+    with (
+        monkeypatch.context() as scoped,
+        pytest.raises(KeyboardInterrupt, match="interrupted while hashing staged settings"),
+    ):
+        scoped.setattr(state, "sha256_bytes", interrupt_staged_digest)
+        production_pi_cli("sync", "--yes", "--json")
+
+    assert _fingerprint(work.target) == native_before
+    assert _fingerprint(work.ledger) == ledger_before
+    assert not list(work.target.parent.glob(".sheba-tmp-*"))
+
+    recovered = production_pi_cli("recover", "--json")
+
+    _assert_exit(recovered, 0)
+    assert json.loads(recovered.stdout)["status"] == "noop"
+
+    retried = production_pi_cli("sync", "--yes", "--json")
+
+    _assert_exit(retried, 0)
+    assert json.loads(retried.stdout)["status"] == "committed"
+    assert json.loads(work.target.read_bytes()) == _settings(_NEW)
+    _assert_committed(work, _settings(_NEW))
+
+
 @pytest.mark.parametrize("published", [False, True], ids=["ledger-replace", "ledger-fsync"])
 def test_sync_handles_eio_during_initial_intent_publication(
     work: _Workspace, production_pi_cli: CLI, monkeypatch: pytest.MonkeyPatch, published: bool

@@ -33,6 +33,7 @@ from sheba.safeio import (
     reject_path_interpolation,
     reject_secret_persisted_paths,
     resolve_state_dir,
+    try_acquire_existing_state_lock,
 )
 from sheba.types import (
     ENV_VAR_RE,
@@ -689,6 +690,40 @@ def grant_clone(
     ).absolute()
     state_dir = resolve_state_dir(env)
     reject_secret_persisted_paths(common_dir_realpath, host_toml_path, state_dir.absolute())
+
+    def _unchanged_grant_result() -> GrantResult | None:
+        machine, current_host_toml_path = load_machine_config(env)
+        clone_identities = machine.clone_identities if machine is not None else {}
+        grants = machine.grants if machine is not None else {}
+        overrides = machine.clone_overrides if machine is not None else {}
+        clone_id, _needs_id_write = decide_clone_id_for_grant(
+            identity, read_clone_id(identity), clone_identities, grants, overrides
+        )
+        existing_grant = grants.get(clone_id)
+        identity_record_matches = _matches_record(identity, clone_identities.get(clone_id))
+        grant_binding_matches = _matches_record(identity, existing_grant)
+        if (
+            existing_grant is not None
+            and grant_binding_matches
+            and (clone_id not in clone_identities or identity_record_matches)
+            # Stored scopes were validated on load and may predate credential rejection.
+            and set(scopes) == set(existing_grant.scopes)
+        ):
+            return GrantResult(
+                status="unchanged",
+                clone_id=clone_id,
+                common_dir_realpath=common_dir_realpath,
+                scopes=scopes,
+                granted_at=existing_grant.granted_at,
+                host_toml_path=str(current_host_toml_path),
+            )
+        return None
+
+    with try_acquire_existing_state_lock(state_dir):
+        unchanged = _unchanged_grant_result()
+        if unchanged is not None:
+            return unchanged
+
     with acquire_state_lock(state_dir):
         machine, host_toml_path = load_machine_config(env)
         clone_identities = machine.clone_identities if machine is not None else {}
@@ -751,7 +786,40 @@ def revoke_clone(cwd: str | Path, env: dict[str, str]) -> GrantResult:
     from sheba.tomledit import commit_host_toml_edits
 
     identity = _grant_worktree(cwd, revoke=True)
-    with acquire_state_lock(resolve_state_dir(env)):
+    state_dir = resolve_state_dir(env)
+    with try_acquire_existing_state_lock(state_dir):
+        machine, host_toml_path = load_machine_config(env)
+        clone_id = read_clone_id(identity)
+        if machine is None or clone_id is None:
+            return GrantResult(
+                status="already_ungranted",
+                clone_id=clone_id,
+                common_dir_realpath=identity.common_dir_realpath,
+                scopes=(),
+                granted_at=None,
+                host_toml_path=str(host_toml_path),
+            )
+        grant = machine.grants.get(clone_id)
+        record = machine.clone_identities.get(clone_id)
+        if any(
+            binding is not None and not _matches_record(identity, binding)
+            for binding in (record, grant)
+        ):
+            raise ConflictOrDeniedError(
+                "copied clone cannot revoke the original clone's grant",
+                code="copied_clone_identity_mismatch",
+            )
+        if grant is None:
+            return GrantResult(
+                status="already_ungranted",
+                clone_id=clone_id,
+                common_dir_realpath=identity.common_dir_realpath,
+                scopes=(),
+                granted_at=None,
+                host_toml_path=str(host_toml_path),
+            )
+
+    with acquire_state_lock(state_dir):
         machine, host_toml_path = load_machine_config(env)
         clone_id = read_clone_id(identity)
         status = "already_ungranted"

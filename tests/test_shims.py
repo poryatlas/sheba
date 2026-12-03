@@ -3324,6 +3324,90 @@ def test_codex_root_help_takes_precedence_over_invalid_config(
     assert argv[-len(args) :] == list(args)
 
 
+@pytest.mark.parametrize("command", [(), ("exec",)], ids=["root", "exec"])
+@pytest.mark.parametrize(
+    "options",
+    [
+        pytest.param(("--enable=",), id="enable-empty-inline"),
+        pytest.param(("--disable=",), id="disable-empty-inline"),
+        pytest.param(("--enable", ""), id="enable-empty-value"),
+        pytest.param(("--disable", ""), id="disable-empty-value"),
+        pytest.param(("--enable", " "), id="enable-whitespace"),
+        pytest.param(("--enable", "a,"), id="enable-trailing-comma"),
+        pytest.param(("--disable", ",a"), id="disable-leading-comma"),
+    ],
+)
+def test_codex_launch_rejects_empty_feature_names_before_handoff(
+    isolated_cli: HermeticEnv,
+    clone_a: Path,
+    codex_host: FakeHost,
+    command: tuple[str, ...],
+    options: tuple[str, ...],
+) -> None:
+    henv = isolated_cli
+    args = (*command, *options)
+    result = _run(
+        henv.root / "tools" / "sheba", henv, "_launch", "--host", "codex", "--", *args, cwd=clone_a
+    )
+
+    _assert_no_handoff(henv, codex_host, result, 2)
+    error = _launch_error(henv, "codex", clone_a, args)
+    assert error.code == "invalid_arguments"
+    assert error.message.encode() in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("args", "exit_code"),
+    [
+        pytest.param(("--remote-auth-token-env", "EXAMPLE"), 2, id="auth-without-remote"),
+        pytest.param(("--remote-auth-token-env", ""), 2, id="auth-empty-value"),
+        pytest.param(("--remote-auth-token-env=",), 2, id="auth-empty-inline"),
+        pytest.param(
+            ("--remote", "ws://127.0.0.1:1234", "--remote-auth-token-env", ""),
+            2,
+            id="remote-with-empty-auth-value",
+        ),
+        pytest.param(
+            ("--remote", "ws://127.0.0.1:1234", "--remote-auth-token-env="),
+            2,
+            id="remote-with-empty-inline-auth",
+        ),
+        pytest.param(
+            ("--remote", "ws://127.0.0.1:1234", "--remote-auth-token-env", "EXAMPLE"),
+            4,
+            id="complete-remote",
+        ),
+        pytest.param(("--enable", "hooks"), 0, id="enable-named-feature"),
+        pytest.param(("--disable", "shell_snapshot"), 0, id="disable-named-feature"),
+        pytest.param(("--enable=", "--help"), 0, id="help-with-empty-feature"),
+        pytest.param(
+            ("--remote-auth-token-env", "EXAMPLE", "--help"), 0, id="help-with-incomplete-remote"
+        ),
+    ],
+)
+def test_codex_launch_checks_root_startup_options(
+    isolated_cli: HermeticEnv,
+    clone_a: Path,
+    codex_host: FakeHost,
+    args: tuple[str, ...],
+    exit_code: int,
+) -> None:
+    henv = isolated_cli
+    result = _run(
+        henv.root / "tools" / "sheba", henv, "_launch", "--host", "codex", "--", *args, cwd=clone_a
+    )
+
+    if exit_code == 0:
+        argv = _assert_handoff(henv, codex_host, result)["argv"]
+        assert argv[-len(args) :] == list(args)
+        assert not result.stderr
+    else:
+        _assert_no_handoff(henv, codex_host, result, exit_code)
+        error = _launch_error(henv, "codex", clone_a, args)
+        assert error.code == {2: "invalid_arguments", 4: "unsupported_codex_backend"}[exit_code]
+        assert error.message.encode() in result.stderr
+
+
 @pytest.mark.parametrize(
     ("args", "exit_code", "message"),
     [
@@ -7107,6 +7191,88 @@ _PI_FALLBACK_PREFERENCES = [
     pytest.param(_PI_ALPHA_SCOPE, id="enabled-models"),
     pytest.param({}, id="empty-settings"),
 ]
+
+
+@pytest.mark.parametrize(
+    ("case", "exit_code"),
+    [
+        ("removed-model", 0),
+        ("existing-model", 3),
+        ("active-extension", 3),
+        ("unverified-pin", 3),
+        ("explicit-scope", 3),
+    ],
+)
+def test_pi_launch_skips_removed_saved_model_with_verified_static_catalog(
+    isolated_cli: HermeticEnv,
+    clone_a: Path,
+    pinned_pi_host: FakeHost,
+    case: str,
+    exit_code: int,
+) -> None:
+    henv = isolated_cli
+    henv.env.update(ALPHA_NATIVE_KEY="fixture-alpha-key", BETA_NATIVE_KEY="fixture-beta-key")
+    henv.write_host_toml(
+        _CONFIG_V1
+        + """
+[providers.alpha]
+protocol = "openai-compatible"
+auth_kind = "api-key"
+env_var = "ALPHA_BINDING"
+visibility = "public"
+
+[providers.beta]
+protocol = "openai-compatible"
+auth_kind = "api-key"
+env_var = "BETA_NATIVE_KEY"
+visibility = "public"
+"""
+    )
+    # Registry order makes beta the fallback even when alpha also has native auth.
+    providers = {
+        provider: {
+            "api": "openai-completions",
+            "baseUrl": _PUBLIC_URL,
+            "apiKey": f"${provider.upper()}_NATIVE_KEY",
+            "models": [{"id": f"{provider}-model"}],
+        }
+        for provider in ("beta", "alpha")
+    }
+    (henv.pi_agent_dir / "models.json").write_text(
+        json.dumps({"providers": providers}), encoding="utf-8"
+    )
+    settings = {
+        "defaultProvider": "alpha",
+        "defaultModel": "alpha-model" if case == "existing-model" else "removed-model",
+        "enabledModels": ["alpha/removed-model"],
+    }
+    (henv.pi_agent_dir / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
+    args = _PI_FALLBACK_ARGS
+    if case == "active-extension":
+        extension = create_pi_fixture_extension(henv.root / "caller-extension")
+        args += ("-e", str(extension))
+    elif case == "unverified-pin":
+        pinned_pi_host.binary.with_name("package.json").unlink()
+    elif case == "explicit-scope":
+        args += ("--models", "alpha/removed-model")
+
+    result = _run(
+        henv.root / "tools" / "sheba", henv, "_launch", "--host", "pi", "--", *args, cwd=clone_a
+    )
+
+    if exit_code == 0:
+        capture = _assert_handoff(henv, pinned_pi_host, result)
+        assert not result.stderr
+        assert not _option_values(capture["argv"], "--model", "--provider")
+        assert capture["env"]["ALPHA_NATIVE_KEY"] == henv.env["ALPHA_NATIVE_KEY"]
+        assert capture["env"]["BETA_NATIVE_KEY"] == henv.env["BETA_NATIVE_KEY"]
+        assert "ALPHA_BINDING" not in capture["env"]
+    else:
+        _assert_no_handoff(henv, pinned_pi_host, result, exit_code)
+        error = _launch_error(henv, "pi", clone_a, args)
+        assert isinstance(error, MissingBindingError)
+        assert error.code == "missing_env_var"
+        assert error.message.encode() in result.stderr
 
 
 @pytest.mark.parametrize("auth_source", ["absent", "empty-auth", "opaque-auth", "active-extension"])

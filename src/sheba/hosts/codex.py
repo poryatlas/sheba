@@ -132,7 +132,8 @@ _SHORT_VALUE_OPTIONS = {
 _MANAGED_VALUE_OPTIONS = {"--profile", "--model", "--config", "--cd"}
 _ENDPOINT_OVERRIDE_ROOTS = {"model_providers", "openai_base_url"}
 _UNVERIFIED_BACKEND_OPTIONS = {"--remote", "--code-mode-host", "--worktree"}
-_GLOBAL_VALUE_OPTIONS = {"--config", "--disable", "--enable"}
+_FEATURE_VALUE_OPTIONS = {"--disable", "--enable"}
+_GLOBAL_VALUE_OPTIONS = {"--config"} | _FEATURE_VALUE_OPTIONS
 _REMOTE_VALUE_OPTIONS = {"--remote", "--remote-auth-token-env"}
 _HELP_VERSION_OPTIONS = {"--help", "--version"}
 _ROOT_VALUE_OPTIONS = (
@@ -4057,6 +4058,10 @@ def _codex_home_override(
     return env.get("CODEX_HOME")
 
 
+def _codex_startup_env_updates(codex_home: str | None) -> dict[str, str]:
+    return {"CODEX_HOME": codex_home} if codex_home is not None else {}
+
+
 def _directories_overlap(first: str, second: str) -> bool:
     first_path = Path(os.path.realpath(first))
     second_path = Path(os.path.realpath(second))
@@ -5066,6 +5071,15 @@ class CodexAdapter(HostAdapter):
         if config_blockers:
             return NativeReadiness(blockers=config_blockers)
 
+        # check and doctor describe a standalone launch.
+        startup_updates = _codex_startup_env_updates(
+            _codex_home_override(env, loaded_config, resolution.instance)
+        )
+        startup_env = env | startup_updates
+        for key in resolution.env_vars_to_scrub:
+            startup_env.pop(key, None)
+        startup_env["SHEBA_SHIM_DEPTH"] = "1"
+
         overrides = _native_default_overrides(resolution)
         if isinstance(compat, CodexModelNativeCompat) and compat.reasoning_effort:
             overrides["model_reasoning_effort"] = compat.reasoning_effort
@@ -5080,7 +5094,7 @@ class CodexAdapter(HostAdapter):
                     layers,
                     overrides=overrides,
                     denied_roots=denied_roots,
-                    readiness_env=env if layers is policy_views[-1] else None,
+                    readiness_env=startup_env if layers is policy_views[-1] else None,
                 )
                 views.append((candidates, layers))
         except ConflictOrDeniedError as exc:
@@ -5116,7 +5130,9 @@ class CodexAdapter(HostAdapter):
         native_env_vars = tuple(env_bindings.items())
         if loaded_config is None:
             return NativeReadiness(
-                blockers=tuple(sorted(blockers)), native_env_vars=native_env_vars
+                blockers=tuple(sorted(blockers)),
+                native_env_vars=native_env_vars,
+                startup_env_updates=tuple(startup_updates.items()),
             )
 
         explicit_providers = (resolution.provider,) if resolution.provider is not None else ()
@@ -5172,6 +5188,7 @@ class CodexAdapter(HostAdapter):
             providers=providers,
             blockers=tuple(sorted(blockers)),
             native_env_vars=native_env_vars,
+            startup_env_updates=tuple(startup_updates.items()),
         )
 
     def observe_readonly(
@@ -5320,7 +5337,7 @@ class CodexAdapter(HostAdapter):
         unknown_root_subcommand = None
         options_by_scope: dict[str | None, set[str]] = {}
         deferred_value_error: InvalidInputError | None = None
-        config_error: InvalidInputError | None = None
+        startup_error: InvalidInputError | None = None
         displays_metadata = False
 
         index = 0
@@ -5448,12 +5465,22 @@ class CodexAdapter(HostAdapter):
                 passthrough.append(arg)
                 continue
 
-            if option == "--config":
+            # Codex validates startup values after Clap handles help and version.
+            if option in _FEATURE_VALUE_OPTIONS and not re.fullmatch(r"[A-Za-z0-9_]+", value):
+                startup_error = startup_error or InvalidInputError(
+                    f"{option} requires a single feature name", code="invalid_arguments"
+                )
+            elif option == "--remote-auth-token-env" and not _valid_native_env_var_name(value):
+                startup_error = startup_error or InvalidInputError(
+                    "--remote-auth-token-env requires an environment variable name",
+                    code="invalid_arguments",
+                )
+            elif option == "--config":
                 key, equals, config_value = value.partition("=")
                 # Codex trims the full key, then splits on each dot literally.
                 key, config_value = key.strip(RUST_TRIM_CHARS), config_value.strip(RUST_TRIM_CHARS)
                 if not key or not equals:
-                    config_error = config_error or InvalidInputError(
+                    startup_error = startup_error or InvalidInputError(
                         "Codex config override must use key=value"
                     )
                     passthrough.extend(host_args[start:index])
@@ -5466,7 +5493,7 @@ class CodexAdapter(HostAdapter):
                 if root in {"model", "model_provider"}:
                     selection = _config_value(config_value)
                     if "." in key or not isinstance(selection, str) or not selection.strip():
-                        config_error = config_error or InvalidInputError(
+                        startup_error = startup_error or InvalidInputError(
                             "Codex model and provider overrides require strings"
                         )
                         passthrough.extend(host_args[start:index])
@@ -5489,14 +5516,18 @@ class CodexAdapter(HostAdapter):
                 continue
             passthrough.extend(host_args[start:index])
 
+        seen_options = set().union(*options_by_scope.values())
         if not displays_metadata:
             if deferred_value_error is not None:
                 raise deferred_value_error
             _validate_codex_requirements(scope, positional_count, options_by_scope)
-            if config_error is not None:
-                raise config_error
+            if "--remote-auth-token-env" in seen_options and "--remote" not in seen_options:
+                raise InvalidInputError(
+                    "--remote-auth-token-env requires --remote", code="invalid_arguments"
+                )
+            if startup_error is not None:
+                raise startup_error
         subcommand = scope or unknown_root_subcommand
-        seen_options = set().union(*options_by_scope.values())
 
         cwd = default_cwd
         if "--cd" in selections:
@@ -5777,7 +5808,7 @@ class CodexAdapter(HostAdapter):
         argv.extend(parsed_args.passthrough_args)
         return LaunchProjection(
             argv=tuple(argv),
-            env_updates={"CODEX_HOME": codex_home} if codex_home is not None else {},
+            env_updates=_codex_startup_env_updates(codex_home),
             extra_scrub_vars=extra_scrub_vars,
             effective_cwd=parsed_args.effective_cwd,
             effective_provider=effective_provider,

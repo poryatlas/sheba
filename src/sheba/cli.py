@@ -425,12 +425,14 @@ def _check(args) -> dict:
     native_providers = ()
     native_env_vars: tuple[tuple[str, bool], ...] = ()
     native_startup_env: tuple[tuple[str, str], ...] = ()
+    native_extra_scrub: frozenset[str] = frozenset()
     native_blockers = observation.blockers
     if (readiness_fn := getattr(adapter, "effective_native_readiness_readonly", None)) is not None:
         native_readiness = readiness_fn(cwd, env, loaded_config, resolution)
         native_providers = native_readiness.providers
         native_env_vars = native_readiness.native_env_vars
         native_startup_env = native_readiness.startup_env_updates
+        native_extra_scrub = native_readiness.extra_scrub_vars
         native_blockers += native_readiness.blockers
     elif (
         effective_fn := getattr(adapter, "effective_native_providers_readonly", None)
@@ -473,12 +475,16 @@ def _check(args) -> dict:
     if provider_url_missing:
         blockers.append("missing_provider_url")
 
+    scrubbed = resolution.env_vars_to_scrub | native_extra_scrub
     effective_env = dict(env)
     for key, value in native_startup_env:
         effective_env[key] = value
+    for key in scrubbed:
+        effective_env.pop(key, None)
+    effective_env["SHEBA_SHIM_DEPTH"] = "1"
 
     def _env_present(name: str) -> bool:
-        if not name or name in resolution.env_vars_to_scrub:
+        if not name or name in scrubbed:
             return False
         return is_host_env_value_usable(host, effective_env.get(name))
 
@@ -511,6 +517,15 @@ def _check(args) -> dict:
     if baseline.has_pending:
         action = ["sheba", "recover"]
         description = "reconcile the pending native write transaction"
+    elif (
+        shim["status"] == "current"
+        and not blockers
+        and runtime["status"] is CapabilityState.UNVERIFIED
+        and evidence is None
+    ):
+        action = ["sheba", "check"]
+        evidence_action = True
+        description = "verify runtime selection"
     elif loaded_config is None:
         action = ["sheba", "init"]
         description = "create a minimal public sheba.toml"
@@ -520,10 +535,6 @@ def _check(args) -> dict:
     elif shim["status"] == "conflict":
         action = ["sheba", "export-bin", "--force"]
         description = "replace the conflicting host launcher shim"
-    elif not blockers and runtime["status"] is CapabilityState.UNVERIFIED and evidence is None:
-        action = ["sheba", "check"]
-        evidence_action = True
-        description = "verify runtime selection"
     else:
         action = ["sheba", "check", "--json"]
         description = "re-verify host configuration state"

@@ -124,6 +124,7 @@ class NativeReadiness:
     blockers: tuple[str, ...] = ()
     native_env_vars: tuple[tuple[str, bool], ...] = ()
     startup_env_updates: tuple[tuple[str, str], ...] = ()
+    extra_scrub_vars: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)

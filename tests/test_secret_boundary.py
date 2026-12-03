@@ -670,16 +670,23 @@ def test_codex_diagnostics_keep_credentials_closed_when_reporting_env_headers(
     henv = boundary_env
     env_value = "synthetic-public-header"
     literal_value = "synthetic-literal-header"
+    del henv.env["CODEX_HOME"]
     henv.env["PUBLIC_HEADER"] = env_value
+    henv.write_host_toml(
+        _CONFIG_V1 + f"\n[hosts.codex]\ncodex_home = {json.dumps(str(henv.codex_home))}\n"
+    )
     native = henv.codex_home / "config.toml"
     native.write_text(
         f"""model_provider = "pub"
 [model_providers.pub]
 name = "Public"
 base_url = "https://public.example.invalid/v1"
+env_key = "CODEX_HOME"
 
 [model_providers.pub.env_http_headers]
 X-P25-Demo = "PUBLIC_HEADER"
+X-Codex-Home = "CODEX_HOME"
+X-Shim-Depth = "SHEBA_SHIM_DEPTH"
 
 [model_providers.pub.http_headers]
 X-Literal = "{literal_value}"
@@ -693,12 +700,18 @@ X-Literal = "{literal_value}"
     result = audit_cli(command, "--host", "codex", *output_args, cwd=repo)
 
     assert result.returncode == 0, result.stderr
+    names = ("CODEX_HOME", "PUBLIC_HEADER", "SHEBA_SHIM_DEPTH")
     if json_output:
         report = json.loads(result.stdout)
-        assert report["readiness"]["env_vars"] == [{"name": "PUBLIC_HEADER", "present": True}]
+        assert {
+            item["name"]: item["present"] for item in report["readiness"]["env_vars"]
+        } == dict.fromkeys(names, True)
         assert report["blockers"] == []
     else:
-        assert "Environment variable PUBLIC_HEADER is present." in result.stdout.splitlines()
+        lines = result.stdout.splitlines()
+        for name in names:
+            assert f"Environment variable {name} is present." in lines
+        assert not any(line.startswith("Blocker ") for line in lines)
     _assert_no_echo(result, env_value, literal_value)
     _assert_no_write_opens(result)
     _assert_snapshot_preserved(henv, before)
