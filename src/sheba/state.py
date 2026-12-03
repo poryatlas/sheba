@@ -754,7 +754,7 @@ def _read_native(
             raise
         pending = target.pending
         if allow_interrupted_staged_link and pending is not None and not pending.pre_exists:
-            with suppress(PathError):
+            try:
                 if _is_interrupted_staged_link(Path(root) / target.relative_path, pending):
                     return _NativeRead(
                         interrupted_link=(
@@ -763,6 +763,9 @@ def _read_native(
                             pending.staged_ino,
                         )
                     )
+            except PathError as link_exc:
+                if link_exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
+                    raise
         raise ConflictOrDeniedError(
             "native target cannot be read safely", code="unsafe_native_target"
         ) from None

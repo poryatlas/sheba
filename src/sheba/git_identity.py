@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import stat
 from pathlib import Path
@@ -13,12 +14,25 @@ from sheba.types import (
     CloneIdentityRecord,
     CloneOverride,
     ConflictOrDeniedError,
+    ExitCode,
     InvalidInputError,
     PathError,
     WorktreeIdentity,
 )
 
 CLONE_ID_FILENAME = "sheba-clone-id"
+_NON_IO_ERRNOS = frozenset(
+    {
+        errno.ENOENT,
+        errno.EACCES,
+        errno.EISDIR,
+        errno.ELOOP,
+        errno.EMLINK,
+        errno.ENAMETOOLONG,
+        errno.ENOTDIR,
+        errno.EPERM,
+    }
+)
 
 
 def _lstat(path: Path) -> os.stat_result | None:
@@ -26,7 +40,11 @@ def _lstat(path: Path) -> os.stat_result | None:
         return path.lstat()
     except FileNotFoundError:
         return None
-    except OSError:
+    except OSError as exc:
+        if exc.errno not in _NON_IO_ERRNOS:
+            raise PathError(
+                "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+            ) from None
         raise PathError("Git directory metadata is inaccessible") from None
 
 
@@ -45,7 +63,11 @@ def _resolve_pointer(directory: Path, contents: str) -> Path | None:
         resolved = Path(os.path.realpath(os.path.join(directory, target), strict=True))
     except (FileNotFoundError, NotADirectoryError):
         return None
-    except OSError:
+    except OSError as exc:
+        if exc.errno not in _NON_IO_ERRNOS:
+            raise PathError(
+                "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+            ) from None
         raise PathError("Git path target is inaccessible") from None
     reject_protected_path(resolved)
     return resolved
@@ -74,7 +96,11 @@ def _reverse_gitdir_matches(git_dir: Path, dot_git: Path) -> bool:
     try:
         contents, _ = safe_read_text(git_dir, "gitdir")
         return _resolve_pointer(git_dir, contents) == dot_git
-    except (FileNotFoundError, PathError):
+    except FileNotFoundError:
+        return False
+    except PathError as exc:
+        if exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
+            raise
         return False
 
 
@@ -84,7 +110,13 @@ def resolve_worktree_details(cwd: str | Path) -> tuple[WorktreeIdentity, str] | 
         cwd_real = Path(os.path.realpath(cwd, strict=True))
         if not cwd or not cwd_real.is_dir():
             raise InvalidInputError("cwd must be an existing directory", code="invalid_cwd")
-    except (OSError, ValueError):
+    except OSError as exc:
+        if exc.errno not in _NON_IO_ERRNOS:
+            raise PathError(
+                "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+            ) from None
+        raise InvalidInputError("cwd must be an existing directory", code="invalid_cwd") from None
+    except ValueError:
         raise InvalidInputError("cwd must be an existing directory", code="invalid_cwd") from None
 
     for worktree_root in (cwd_real, *cwd_real.parents):

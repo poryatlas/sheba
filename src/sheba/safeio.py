@@ -1089,6 +1089,7 @@ def _publish_staged_at(
         if before_replace is not None:
             before_replace()
         backed_up_identity: tuple[int, int] | None = None
+        no_overwrite = False
         try:
             if backup_name is not None:
                 _check_filename(backup_name)
@@ -1104,7 +1105,29 @@ def _publish_staged_at(
                         dst_dir_fd=dir_fd,
                         follow_symlinks=False,
                     )
-            os.replace(temp_name, target_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                else:
+                    no_overwrite = True
+            if no_overwrite:
+                try:
+                    if not _rename_noreplace_at(dir_fd, temp_name, target_name):
+                        os.link(
+                            temp_name,
+                            target_name,
+                            src_dir_fd=dir_fd,
+                            dst_dir_fd=dir_fd,
+                            follow_symlinks=False,
+                        )
+                        committed = True
+                        if on_committed is not None:
+                            on_committed()
+                        os.unlink(temp_name, dir_fd=dir_fd)
+                except FileExistsError:
+                    raise PathError(
+                        target_conflict_message or "unexpected file exists at target",
+                        exit_code=ExitCode.CONFLICT_OR_DENIED,
+                    ) from None
+            else:
+                os.replace(temp_name, target_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         except BaseException:
             if backed_up_identity is not None and backup_name is not None:
                 for attempt in range(2):
@@ -1226,6 +1249,18 @@ def restore_unlinked_backup_at(
     _check_filename(backup_name)
     _check_filename(target_name)
     with _redact_os_errors():
+        if _matches_staged_links_at(dir_fd, target_name, backup_name, expected_backup_identity):
+            for attempt in range(2):
+                try:
+                    os.unlink(backup_name, dir_fd=dir_fd)
+                    break
+                except FileNotFoundError:
+                    break
+                except OSError:
+                    if attempt == 1:
+                        raise
+            _fsync_directory(dir_fd)
+            return
         _check_target_at(dir_fd, backup_name, expected_identity=expected_backup_identity)
         try:
             if not _rename_noreplace_at(dir_fd, backup_name, target_name):
@@ -1236,7 +1271,15 @@ def restore_unlinked_backup_at(
                     dst_dir_fd=dir_fd,
                     follow_symlinks=False,
                 )
-                os.unlink(backup_name, dir_fd=dir_fd)
+                for attempt in range(2):
+                    try:
+                        os.unlink(backup_name, dir_fd=dir_fd)
+                        break
+                    except FileNotFoundError:
+                        break
+                    except OSError:
+                        if attempt == 1:
+                            raise
         except FileExistsError:
             raise PathError(
                 "unexpected file exists at target", exit_code=ExitCode.CONFLICT_OR_DENIED

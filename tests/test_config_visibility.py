@@ -13,7 +13,8 @@ import shutil
 import stat
 import sys
 import tomllib
-from contextlib import suppress
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import replace
 from datetime import time
 from pathlib import Path
@@ -122,6 +123,53 @@ def _snapshot(
             content = path.readlink()
         snapshot[path] = (info.st_mode, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, content)
     return snapshot
+
+
+@contextmanager
+def _inject_file_eio(operation: str, target: Path) -> Iterator[None]:
+    injected = False
+
+    def fail_once() -> None:
+        nonlocal injected
+        if not injected:
+            injected = True
+            raise OSError(errno.EIO, f"injected {operation} failure")
+
+    if operation == "read":
+        target_info = target.stat()
+        read = os.read
+
+        def read_with_fault(fd: int, size: int) -> bytes:
+            if os.path.samestat(os.fstat(fd), target_info):
+                fail_once()
+            return read(fd, size)
+
+        patch_io = patch.object(os, "read", side_effect=read_with_fault)
+    elif operation in ("lstat", "path_lstat"):
+        lstat_owner = Path if operation == "path_lstat" else os
+        lstat = lstat_owner.lstat
+
+        def lstat_with_fault(path, **kwargs):
+            if kwargs.get("dir_fd") is None and path in (target, str(target)):
+                fail_once()
+            return lstat(path, **kwargs)
+
+        patch_io = patch.object(lstat_owner, "lstat", lstat_with_fault)
+    elif operation == "realpath":
+        realpath = os.path.realpath
+
+        def realpath_with_fault(path, *, strict=False):
+            if strict and os.path.abspath(path) == str(target):
+                fail_once()
+            return realpath(path, strict=strict)
+
+        patch_io = patch.object(os.path, "realpath", side_effect=realpath_with_fault)
+    else:
+        raise ValueError(f"unknown filesystem operation {operation!r}")
+
+    with patch_io:
+        yield
+    assert injected, f"expected {operation} on {target}"
 
 
 def _diagnose(
@@ -301,6 +349,39 @@ def test_check_rejects_relative_machine_host_binary(
     result = _diagnose(hermetic_env, repo, "check", "--host", host)
     _assert_exit(result, 2)
     assert json.loads(result.stderr)["error"]["code"] == "invalid_host_binary"
+
+
+@pytest.mark.parametrize("command", ["check", "doctor"])
+@pytest.mark.parametrize("host", ["pi", "codex"])
+@pytest.mark.parametrize("operation", ["read", "lstat"])
+def test_diagnostics_propagate_host_binary_eio(
+    hermetic_env: HermeticEnv,
+    repo: Path,
+    capsys: pytest.CaptureFixture[str],
+    command: str,
+    host: str,
+    operation: str,
+) -> None:
+    from sheba.cli import main
+    from sheba.types import ExitCode
+
+    henv = hermetic_env
+    binary = make_fake_host_binary(henv.root / "bin", host)
+    args = (command, "--host", host)
+    report = _report(_diagnose(henv, repo, *args))
+    assert report["readiness"]["host_binary"]["status"] == "unverified"
+
+    before = _snapshot(henv.root)
+    with patch.dict(os.environ, henv.env, clear=True), _inject_file_eio(operation, binary):
+        status = main([*args, "--cwd", str(repo), "--json"])
+    output = capsys.readouterr()
+    assert status == ExitCode.IO_OR_CORRUPT_STATE, output
+    assert not output.out
+    assert _snapshot(henv.root) == before
+
+    binary.chmod(0o600)
+    report = _report(_diagnose(henv, repo, *args))
+    assert report["readiness"]["host_binary"] == {"status": "missing", "version": None}
 
 
 @pytest.mark.parametrize("has_binary", [True, False], ids=["write-capable-version", "missing"])
@@ -9005,6 +9086,32 @@ def test_us2_initial_grant_retry_reuses_existing_unbound_clone_id(
     _assert_grant_added(private_catalog, before, repo, clone_id)
 
 
+@pytest.mark.parametrize("operation", ["read", pytest.param("path_lstat", id="lstat"), "realpath"])
+def test_grant_propagates_linked_worktree_eio(
+    hermetic_env: HermeticEnv, repo: Path, capsys: pytest.CaptureFixture[str], operation: str
+) -> None:
+    from sheba.cli import main
+    from sheba.types import ExitCode
+
+    henv = hermetic_env
+    with patch.dict(os.environ, henv.env, clear=True):
+        linked = add_linked_worktree(repo, henv.root / "linked")
+    clone_id = _granted_clone(_grant(henv, linked), repo)
+    assert _granted_clone(_grant(henv, linked), repo, status="unchanged") == clone_id
+
+    reverse_gitdir = repo / ".git" / "worktrees" / linked.name / "gitdir"
+    target = reverse_gitdir if operation == "read" else linked.resolve() / ".git"
+    before = _snapshot(henv.root)
+    with patch.dict(os.environ, henv.env, clear=True), _inject_file_eio(operation, target):
+        status = main(["grant", "--cwd", str(linked), "--json"])
+    output = capsys.readouterr()
+    assert status == ExitCode.IO_OR_CORRUPT_STATE, output
+    assert not output.out
+    assert _snapshot(henv.root) == before
+
+    assert _granted_clone(_grant(henv, linked), repo, status="unchanged") == clone_id
+
+
 def test_us2_copy_safe_grants_for_main_and_linked_worktrees(
     hermetic_env: HermeticEnv, repo: Path, private_catalog: Path
 ) -> None:
@@ -9025,6 +9132,7 @@ def test_us2_copy_safe_grants_for_main_and_linked_worktrees(
     before_denial = _snapshot(henv.sheba_config_dir)
     denied = _grant(henv, linked_copy)
     _assert_exit(denied, 4)
+    assert json.loads(denied.stderr)["error"]["code"] == "copied_linked_worktree"
     guidance = (denied.stdout + denied.stderr).lower()
     assert "git worktree" in guidance
     assert "regist" in guidance or "git worktree add" in guidance

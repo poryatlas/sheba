@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
@@ -50,6 +51,18 @@ _MANIFEST_PATH = "v1/shims.json"
 _MARKER_LINE = SHIM_MARKER.encode("utf-8")
 _PI_PACKAGES = ("@earendil-works/pi-coding-agent", "@mariozechner/pi-coding-agent")
 _PI_VERSION_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?")
+_NON_IO_ERRNOS = frozenset(
+    {
+        errno.ENOENT,
+        errno.EACCES,
+        errno.EISDIR,
+        errno.ELOOP,
+        errno.EMLINK,
+        errno.ENAMETOOLONG,
+        errno.ENOTDIR,
+        errno.EPERM,
+    }
+)
 
 
 def _corrupt_manifest() -> StateIOError:
@@ -463,7 +476,13 @@ def resolve_trusted_host_binary(
             info = binary.lstat()
         if not stat.S_ISREG(info.st_mode) or not os.access(binary, os.X_OK):
             raise HostUnavailableError(missing, code="missing_host_binary")
-    except (OSError, ValueError):
+    except OSError as exc:
+        if exc.errno not in _NON_IO_ERRNOS:
+            raise PathError(
+                "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+            ) from None
+        raise HostUnavailableError(missing, code="missing_host_binary") from None
+    except ValueError:
         raise HostUnavailableError(missing, code="missing_host_binary") from None
 
     if any(binary.is_relative_to(directory) for directory in directories):
@@ -489,7 +508,11 @@ def resolve_trusted_host_binary(
                     "multiply-linked host binary cannot be verified safely",
                     code="ambiguous_host_binary",
                 )
-    except OSError:
+    except OSError as exc:
+        if exc.errno not in _NON_IO_ERRNOS:
+            raise PathError(
+                "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+            ) from None
         raise HostUnavailableError(
             "native host binary could not be inspected", code="invalid_host_binary"
         ) from None

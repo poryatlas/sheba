@@ -294,6 +294,37 @@ _NATIVE_SHORT_SWITCHES = frozenset(
 )
 # Pi 0.85.1 dispatches these before parsing assistant options.
 _PACKAGE_COMMANDS = frozenset({"install", "remove", "uninstall", "update", "list", "config"})
+_AUTH_CHECK_SWITCHES = frozenset({"--json", "--credentials", "--no-refresh"})
+_AUTH_SELECTORS = frozenset({"--provider", "--model"})
+# Auth also accepts assistant options recognized by the native parseArgs.
+_AUTH_NATIVE_SWITCHES = _NATIVE_SHORT_SWITCHES | {
+    "--version",
+    "--continue",
+    "--resume",
+    "--no-session",
+    "--no-tools",
+    "--no-builtin-tools",
+    "--print",
+    "--no-extensions",
+    "--no-skills",
+    "--no-prompt-templates",
+    "--no-themes",
+    "--no-context-files",
+    "--verbose",
+    "--approve",
+    "--no-approve",
+    "--offline",
+    "--list-models",
+}
+_AUTH_NATIVE_VALUE_OPTIONS = (_NATIVE_VALUE_OPTIONS - {"--api-key"}) | {
+    "--mode",
+    "--extension",
+    "-e",
+    "--thinking",
+    "--tui-mode",
+    "--use-theme",
+}
+_AUTH_MIN_EXPIRY = re.compile(r"[0-9]+(?:ms|s|m|h)", re.IGNORECASE)
 _NONINTERACTIVE_MODES = ("rpc", "json")
 _VALID_MODES = ("text", *_NONINTERACTIVE_MODES)
 _NO_EXTENSIONS = ("--no-extensions", "-ne")
@@ -1533,7 +1564,7 @@ def _observe_trust(
 type _ArgGroup = tuple[str, str | None, tuple[str, ...]]
 
 
-def _arg_groups(args: Sequence[str]) -> Iterator[_ArgGroup]:
+def _arg_groups(args: Sequence[str], *, allow_empty: bool = False) -> Iterator[_ArgGroup]:
     index = 0
     while index < len(args):
         start = index
@@ -1571,11 +1602,13 @@ def _arg_groups(args: Sequence[str]) -> Iterator[_ArgGroup]:
                 value = next_arg
             if value is not None:
                 index += 1
-        if flag in _LAUNCH_VALUE_OPTIONS and not value:
+        if flag in _LAUNCH_VALUE_OPTIONS and (value is None or (not value and not allow_empty)):
             raise InvalidInputError(f"{option} requires a value", code="invalid_arguments")
         if flag in ("--name", "-n", "-t", "-xt") and value is None:
             raise InvalidInputError(f"{option} requires a value", code="invalid_arguments")
-        if option == "--use-theme" and (not value or value.startswith("-")):
+        if option == "--use-theme" and (
+            value is None or (not value and not allow_empty) or value.startswith("-")
+        ):
             raise InvalidInputError("--use-theme requires a theme name", code="invalid_arguments")
         if option == "--tui-mode" and value not in ("regular", "fullscreen"):
             raise InvalidInputError(
@@ -1686,11 +1719,63 @@ def _validate_package_command_args(subcommand: str, rest: Sequence[str]) -> None
         )
 
 
-def _validate_session_args(groups: Sequence[_ArgGroup]) -> None:
-    options = {"--name" if flag == "-n" else flag: value for flag, value, _ in groups}
-    # Pi exits for version and export before running its session validators.
+def _parse_auth_command_args(rest: Sequence[str]) -> tuple[_ArgGroup, ...]:
+    # Pi handles help before parsing the command, even after a literal --.
+    if not rest or rest[0] == "help" or not {"-h", "--help"}.isdisjoint(rest):
+        return ()
+    command = rest[0]
+    if command not in ("check", "print-api-key", "print-bearer-token"):
+        raise InvalidInputError("unknown Pi auth command", code="invalid_arguments")
+
+    native_args = []
+    args = iter(rest[1:])
+    for arg in args:
+        if arg in _AUTH_CHECK_SWITCHES:
+            if command != "check":
+                raise InvalidInputError(
+                    "Pi auth check option used with another command", code="invalid_arguments"
+                )
+        elif arg == "--min-expiry":
+            if command != "print-bearer-token" or not _AUTH_MIN_EXPIRY.fullmatch(next(args, "")):
+                raise InvalidInputError("invalid Pi auth --min-expiry", code="invalid_arguments")
+        else:
+            native_args.append(arg)
+
+    selectors: dict[str, _ArgGroup] = {}
+    for option, value, raw in _arg_groups(native_args, allow_empty=True):
+        if raw[0] in _AUTH_SELECTORS and value is not None:
+            selectors[option] = (option, _js_trim(value), raw)
+        elif raw == ("--",) or raw[0] in _AUTH_NATIVE_SWITCHES:
+            continue
+        elif (
+            raw[0] not in _AUTH_NATIVE_VALUE_OPTIONS
+            or value is None
+            or (option == "--thinking" and value not in VALID_PI_THINKING_LEVELS)
+        ):
+            raise InvalidInputError("invalid Pi auth command arguments", code="invalid_arguments")
+    if not any(value for _, value, _ in selectors.values()):
+        raise InvalidInputError("Pi auth requires --provider or --model", code="invalid_arguments")
+    return tuple(selectors.values())
+
+
+def _validate_assistant_args(groups: Sequence[_ArgGroup], *, mode_rpc: bool) -> None:
+    options = {
+        "--name" if flag == "-n" else flag: value
+        for flag, value, _ in groups
+        # A bare trailing --export leaves an earlier native export value in place.
+        if flag != "--export" or value is not None
+    }
+    # Pi exits for version and export before validating RPC operands or sessions.
     if "--version" in options or "-v" in options or options.get("--export"):
         return
+
+    if mode_rpc and any(
+        option.startswith("@") or (option == "--" and any(arg.startswith("@") for arg in raw[1:]))
+        for option, _, raw in groups
+    ):
+        raise InvalidInputError(
+            "Pi RPC mode does not accept file operands", code="invalid_arguments"
+        )
 
     for flag in _SESSION_VALUE_OPTIONS:
         if flag in options and options[flag] is None:
@@ -1943,12 +2028,16 @@ def _include_legacy_pi_api_keys(
     return catalogs
 
 
-def _native_model_catalogs(cwd: str, agent_dir: str) -> tuple[_NativeModelCatalog, ...]:
+def _native_model_catalogs(
+    cwd: str | None, agent_dir: str, *, include_store: bool = True
+) -> tuple[_NativeModelCatalog, ...]:
     try:
         agent = _read_model_registry(agent_dir, "models.json")
-        project = _read_model_registry(cwd, _PROJECT_MODELS)
+        project = _read_model_registry(cwd, _PROJECT_MODELS) if cwd is not None else {}
         try:
-            overlay, stored_providers, _ = _read_models_store(agent_dir, agent)
+            overlay, stored_providers, _ = (
+                _read_models_store(agent_dir, agent) if include_store else ({}, frozenset(), None)
+            )
         except (PathError, ValueError, RecursionError, OSError):
             raise ConflictOrDeniedError(
                 "native Pi models-store.json could not be verified", code="native_default_denied"
@@ -1965,8 +2054,10 @@ def _native_model_catalogs(cwd: str, agent_dir: str) -> tuple[_NativeModelCatalo
         )
         # Pi registers configured Radius aliases with its built-in providers.
         radius_providers = _radius_catalog_providers(agent)
-        # The bundled llama.cpp extension restores its cached models even offline.
-        unknown_stored_providers = stored_providers & {_LLAMA_CPP_PROVIDER}
+        # Assistant startup can restore the bundled llama.cpp extension's cached models.
+        unknown_stored_providers = (
+            stored_providers & {_LLAMA_CPP_PROVIDER} if cwd is not None else frozenset()
+        )
         provider_order = dict.fromkeys(
             (
                 *sorted(bundled_provider_ids() | {"radius"}),
@@ -3440,6 +3531,104 @@ def _native_route_bindings(
         yield replace(native_resolution, provider=provider), tuple(model_ids)
 
 
+def _authorize_auth_request(
+    parsed: ParsedHostArgs,
+    resolution: EffectiveResolution,
+    config: LoadedConfig | None,
+    agent_dir: str,
+    env: Mapping[str, str],
+) -> None:
+    options = {flag: value or None for flag, value, _ in parsed.parsed_groups}
+    if not options:
+        return
+    # Auth uses the agent registry directly. The check command uses an in-memory store.
+    is_check = parsed.passthrough_args[1] == "check"
+    catalogs = _native_model_catalogs(None, agent_dir, include_store=not is_check)
+    if config is None:
+        return
+    catalog = catalogs[0]
+    # Without a refresh or stored credentials, Radius cannot restore legacy model rows.
+    if is_check or not catalog.auth_store_may_override:
+        catalog = replace(catalog, unknown_model_providers=frozenset())
+        catalogs = (catalog,)
+
+    provider = options.get("--provider")
+    model = options.get("--model")
+    requested: list[_NativeDefault] = [(provider, model)]
+    selections: dict[_ScopedSelection, None] = {}
+    if model is None and provider is not None:
+        selections[provider, None, None] = None
+    elif model is not None:
+        qualifier, slash, qualified_model = model.partition("/")
+        qualifier = _node_lower(qualifier) if slash else ""
+        if provider is None and qualifier in config.providers:
+            requested.append((qualifier, _js_trim(qualified_model)))
+        if (binding := config.models.get(model)) is not None:
+            requested.append((binding.provider, model))
+
+        verified_english = _is_verified_english_locale(env)
+        scoped_provider = _node_lower(provider) if provider is not None else None
+        # A bare exact ID in the check command takes precedence over fuzzy
+        # matches. Print commands resolve separately for each credential provider.
+        exact = {}
+        if is_check and scoped_provider is None and not slash:
+            exact = {
+                provider_id: matches
+                for provider_id, models in catalog.models.items()
+                if (matches := _exact_models(models, model))
+            }
+        exact_guaranteed = bool(
+            (exact.keys() & bundled_provider_ids())
+            - catalog.routes.keys()
+            - _CREDENTIAL_FILTERED_PROVIDERS
+            - catalog.unknown_model_providers
+        )
+        for provider_id in catalog.models:
+            native_provider = _node_lower(provider_id)
+            if scoped_provider is not None and native_provider != scoped_provider:
+                continue
+            models = catalog.models[provider_id]
+            winners, unknown = _explicit_cli_winner_models(
+                provider_id, model, catalog, verified_english=verified_english
+            )
+            if unknown:
+                selections[provider_id, None, None] = None
+                for candidate in _pi_model_bindings(config, provider_id):
+                    selections[provider_id, candidate.id, None] = None
+            if exact_guaranteed:
+                winners = exact.get(provider_id, [])
+            for winner in winners:
+                selections[provider_id, winner.id, winner.id] = None
+            if scoped_provider is None and is_check and slash:
+                # A qualified lookup can fall back to the full string as a model ID.
+                for literal in _exact_models(models, model):
+                    selections[provider_id, literal.id, literal.id] = None
+            if (
+                models
+                and not winners
+                and (scoped_provider is not None or (is_check and qualifier == native_provider))
+            ):
+                fallback = _scoped_glob_body(next(_model_patterns(provider_id, model)))
+                selections[provider_id, fallback, fallback] = None
+
+    for provider_id, model_id in requested:
+        _authorize_native_selection(
+            config,
+            resolution,
+            provider_id,
+            model_id,
+            public_only=False,
+            preserve_selected_authorization=resolution.authorization_verdict == "allowed",
+        )
+    for effective, model_ids in _native_route_bindings(config, resolution, (), tuple(selections)):
+        _check_pi_endpoint_lock(
+            effective,
+            catalogs,
+            env,
+            scoped_models=model_ids or (),
+        )
+
+
 def _extension_entries(
     directory: Path,
     *,
@@ -4723,16 +4912,19 @@ class PiAdapter(HostAdapter):
         has_no_session = False
         for option, value, raw in _arg_groups(host_args):
             if (
-                option in _PACKAGE_COMMANDS
+                (option in _PACKAGE_COMMANDS or option == "auth")
                 and not groups
                 and selections.keys().isdisjoint(("--model", "--provider"))
             ):
                 # Leading Sheba-only cwd/profile options are consumed before native dispatch.
-                # The package parser owns every token from the command onward.
+                # The native subcommand owns every token from the command onward.
                 subcommand = option
-                package_args = host_args[selection_tokens:]
-                _validate_package_command_args(subcommand, package_args[1:])
-                passthrough.extend(package_args)
+                command_args = host_args[selection_tokens:]
+                if subcommand == "auth":
+                    groups.extend(_parse_auth_command_args(command_args[1:]))
+                else:
+                    _validate_package_command_args(subcommand, command_args[1:])
+                passthrough.extend(command_args)
                 break
             if value is not None and option in {"--cwd", "--model", "--provider", "--profile"}:
                 selections[option] = value
@@ -4762,7 +4954,8 @@ class PiAdapter(HostAdapter):
             passthrough.extend(raw)
             groups.append((option, value, raw))
 
-        _validate_session_args(groups)
+        if subcommand is None:
+            _validate_assistant_args(groups, mode_rpc=mode_rpc)
 
         cwd = default_cwd
         if "--cwd" in selections:
@@ -4839,6 +5032,22 @@ class PiAdapter(HostAdapter):
             raise ConflictOrDeniedError(
                 "native root overlaps an unauthorized private instance",
                 code="private_instance_denied",
+            )
+        if parsed_args.subcommand == "auth":
+            if parsed_args.parsed_groups and path_uses_denied_instance_root(
+                (Path(effective_agent_dir) / "auth.json",), denied_roots
+            ):
+                raise ConflictOrDeniedError(
+                    "Pi credential store overlaps an unauthorized private instance",
+                    code="private_instance_denied",
+                )
+            _authorize_auth_request(
+                parsed_args, resolution, loaded_config, effective_agent_dir, startup_env
+            )
+            return LaunchProjection(
+                argv=(real_binary, *parsed_args.passthrough_args),
+                env_updates=env_updates,
+                effective_cwd=cwd,
             )
         if parsed_args.subcommand in _PACKAGE_COMMANDS:
             args = parsed_args.passthrough_args

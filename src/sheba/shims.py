@@ -152,11 +152,33 @@ def _check_existing_shim(
     except PathError as exc:
         if exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
             raise
+        if force and dir_fd is not None and record is not None:
+            try:
+                return None, safe_stat_at(dir_fd, name)
+            except PathError as stat_exc:
+                if stat_exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
+                    raise
+                raise ConflictOrDeniedError(
+                    "existing shim file is unmanaged, wrong owner, or unsafe; "
+                    "pass --force to overwrite",
+                    code="shim_conflict",
+                ) from None
         raise ConflictOrDeniedError(
             "existing shim file is unmanaged, wrong owner, or unsafe; pass --force to overwrite",
             code="shim_conflict",
         ) from None
     except InvalidInputError:
+        if force and dir_fd is not None and record is not None:
+            try:
+                return None, safe_stat_at(dir_fd, name)
+            except PathError as stat_exc:
+                if stat_exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
+                    raise
+                raise ConflictOrDeniedError(
+                    "existing shim file is unmanaged, wrong owner, or unsafe; "
+                    "pass --force to overwrite",
+                    code="shim_conflict",
+                ) from None
         raise ConflictOrDeniedError(
             "existing shim file is unmanaged, wrong owner, or unsafe; pass --force to overwrite",
             code="shim_conflict",
@@ -438,7 +460,7 @@ def export_shims(
                             temp_name = f".sheba-tmp-{token_hex(8)}"
                             backup_name = (
                                 f".sheba-bak-{token_hex(8)}"
-                                if identity is not None and (previous is None or force)
+                                if force or (identity is not None and previous is None)
                                 else None
                             )
                             before_replace = (

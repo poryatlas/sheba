@@ -3719,16 +3719,17 @@ def test_recover_boundary_3_commits_baseline_and_staged_identity(
     assert work.read() == {entry.target_key: _committed(entry)}
 
 
-@pytest.mark.parametrize("fault", [None, "wrong-temp", "extra-link", "wrong-inode", "wrong-digest"])
-def test_recover_interrupted_no_overwrite_fallback(
-    work: _Workspace, cli: CLI, monkeypatch: pytest.MonkeyPatch, fault: str | None
-) -> None:
+def _interrupt_create_after_link(
+    work: _Workspace, cli: CLI, monkeypatch: pytest.MonkeyPatch
+) -> LedgerTarget:
     unlink = os.unlink
+    native_parent = work.target.parent.stat()
 
     def interrupt_after_link(name: str | Path, *, dir_fd: int | None = None) -> None:
         if (
             dir_fd is not None
             and Path(name).name.startswith(".sheba-tmp-")
+            and os.path.samestat(os.fstat(dir_fd), native_parent)
             and os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_nlink == 2
         ):
             raise SystemExit(99)
@@ -3740,6 +3741,78 @@ def test_recover_interrupted_no_overwrite_fallback(
         _assert_exit(cli("sync", "--yes"), 99)
 
     (entry,) = work.read().values()
+    return entry
+
+
+@pytest.mark.parametrize("locked_read", [False, True], ids=["preflight", "under-lock"])
+def test_recover_propagates_io_error_reading_interrupted_staged_link(
+    work: _Workspace, production_pi_cli: CLI, monkeypatch: pytest.MonkeyPatch, locked_read: bool
+) -> None:
+    entry = _interrupt_create_after_link(work, production_pi_cli, monkeypatch)
+    pending = _intent(entry)
+    assert not pending.pre_exists
+    staged = work.target.with_name(pending.temp_name)
+    staged_identity = (pending.staged_dev, pending.staged_ino)
+    for path in (work.target, staged):
+        info = path.stat()
+        assert _identity(info) == staged_identity
+        assert info.st_nlink == 2
+    native_bytes = work.target.read_bytes()
+    assert _sha256(native_bytes) == pending.expected_digest
+
+    before = {path: _fingerprint(path) for path in (work.ledger, work.target, staged)}
+    native_parent = work.target.parent.stat()
+    native_lock = work.target.with_name("settings.json.lock")
+    stat_file = os.stat
+    inspections: list[bool] = []
+    injected = False
+
+    def stat_with_fault(
+        path: str | Path | int, *, dir_fd: int | None = None, follow_symlinks: bool = True
+    ) -> os.stat_result:
+        nonlocal injected
+        if path == staged.name and dir_fd is not None:
+            assert not follow_symlinks
+            assert os.path.samestat(os.fstat(dir_fd), native_parent)
+            lock_held = native_lock.is_dir()
+            inspections.append(lock_held)
+            if lock_held == locked_read and not injected:
+                injected = True
+                raise OSError(errno.EIO, "injected recovery staged link stat failure")
+        return stat_file(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(os, "stat", stat_with_fault)
+        failed = production_pi_cli("recover", "--json")
+
+    _assert_exit(failed, ExitCode.IO_OR_CORRUPT_STATE)
+    assert not failed.stdout
+    assert json.loads(failed.stderr)["error"]["code"] == "unsafe_path"
+    assert injected
+    assert inspections == ([False, True] if locked_read else [False])
+    assert {path: _fingerprint(path) for path in before} == before
+    assert work.read() == {entry.target_key: entry}
+    assert work.target.stat().st_nlink == staged.stat().st_nlink == 2
+    assert not native_lock.exists()
+
+    retried = production_pi_cli("recover", "--json")
+
+    _assert_exit(retried, 0)
+    assert json.loads(retried.stdout)["status"] == "committed"
+    assert work.read() == {entry.target_key: _committed(entry)}
+    assert not staged.exists()
+    recovered = work.target.stat()
+    assert _identity(recovered) == staged_identity
+    assert recovered.st_nlink == 1
+    assert work.target.read_bytes() == native_bytes
+    assert not native_lock.exists()
+
+
+@pytest.mark.parametrize("fault", [None, "wrong-temp", "extra-link", "wrong-inode", "wrong-digest"])
+def test_recover_interrupted_no_overwrite_fallback(
+    work: _Workspace, cli: CLI, monkeypatch: pytest.MonkeyPatch, fault: str | None
+) -> None:
+    entry = _interrupt_create_after_link(work, cli, monkeypatch)
     pending = _intent(entry)
     assert not pending.pre_exists
     staged = work.target.with_name(pending.temp_name)

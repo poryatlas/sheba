@@ -14,6 +14,7 @@ import stat
 import subprocess
 import sys
 import tomllib
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
@@ -244,6 +245,21 @@ def _manifest(henv: HermeticEnv) -> dict[str, Any]:
     return manifest
 
 
+def _inject_manifest_replace_eio(
+    fault: pytest.MonkeyPatch, manifest: Path, inspect: Callable[[], None]
+) -> None:
+    replace_file = os.replace
+
+    def fail_manifest_replace(source: str | Path, destination: str | Path, **dir_fds: int) -> None:
+        if destination == manifest.name:
+            assert os.path.samestat(os.fstat(dir_fds["dst_dir_fd"]), manifest.parent.stat())
+            inspect()
+            raise OSError(errno.EIO, "injected manifest publication failure")
+        replace_file(source, destination, **dir_fds)
+
+    fault.setattr(os, "replace", fail_manifest_replace)
+
+
 def _shim_profile(profile: str, name: str, host: str = "pi") -> str:
     return f'\n[profiles.{profile}]\nhost = "{host}"\nshim_name = {json.dumps(name)}\n'
 
@@ -463,9 +479,10 @@ def test_export_and_inspection_propagate_io_error_reading_current_shim(
         return read(fd, size)
 
     monkeypatch.chdir(henv.root)
+    export_options = (("--dry-run",), (), ("--force",))
     with monkeypatch.context() as fault, patch.dict(os.environ, henv.env, clear=True):
         fault.setattr(os, "read", fail_shim_read)
-        for expected_failures, options in enumerate((("--dry-run",), ()), start=1):
+        for expected_failures, options in enumerate(export_options, start=1):
             status = main(["export-bin", *options, "--json"])
             captured = capsys.readouterr()
             assert status == ExitCode.IO_OR_CORRUPT_STATE, captured
@@ -477,7 +494,7 @@ def test_export_and_inspection_propagate_io_error_reading_current_shim(
             inspect_shim_status_readonly(henv.env, None, host=HostId.PI, profile=None)
 
     assert error.value.exit_code == ExitCode.IO_OR_CORRUPT_STATE
-    assert failures == 3
+    assert failures == len(export_options) + 1
     assert _snapshot(henv.root) == before
 
     for options in (("--dry-run",), ()):
@@ -814,6 +831,267 @@ def test_export_rolls_back_shims_when_manifest_publication_fails(
         )
     assert {path.name for path in bin_dir.iterdir()} == expected_names
     assert set(_manifest(henv)["directories"][str(bin_dir)]) == expected_names
+
+
+def test_forced_export_restores_launcher_created_after_preflight(
+    isolated_cli: HermeticEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    henv = isolated_cli
+    target = henv.sheba_bin_dir / "sheba-pi"
+    manifest = _manifest_path(henv)
+    contents = b"#!/bin/sh\n# independent launcher\n"
+    original = None
+    manifest_failures = 0
+    write_at = shims.atomic_write_at
+
+    def write_with_concurrent_launcher(
+        dir_fd: int, name: str, data: bytes, **options: Any
+    ) -> os.stat_result:
+        if name == target.name:
+            on_staged = options["on_staged"]
+
+            def create_launcher(info: os.stat_result) -> None:
+                nonlocal original
+                on_staged(info)
+                with target.open("xb") as launcher:
+                    launcher.write(contents)
+                target.chmod(0o750)
+                original = target.stat()
+
+            options["on_staged"] = create_launcher
+        return write_at(dir_fd, name, data, **options)
+
+    def inspect_publication() -> None:
+        nonlocal manifest_failures
+        assert original is not None and not os.path.samestat(target.stat(), original)
+        assert _MARKER.encode() in target.read_bytes()
+        manifest_failures += 1
+
+    with monkeypatch.context() as fault:
+        fault.setattr(shims, "atomic_write_at", write_with_concurrent_launcher)
+        _inject_manifest_replace_eio(fault, manifest, inspect_publication)
+        with pytest.raises(PathError) as failed:
+            shims.export_shims(henv.root, henv.env, force=True)
+
+    assert failed.value.exit_code == ExitCode.IO_OR_CORRUPT_STATE
+    assert manifest_failures == 1
+    assert original is not None
+    restored = target.stat()
+    assert os.path.samestat(restored, original)
+    assert stat.S_IMODE(restored.st_mode) == 0o750
+    assert restored.st_nlink == 1
+    assert target.read_bytes() == contents
+    assert set(target.parent.iterdir()) == {target}
+    assert not manifest.exists()
+
+
+def test_forced_export_refuses_launcher_created_just_before_no_overwrite_rename(
+    isolated_cli: HermeticEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    henv = isolated_cli
+    target = henv.sheba_bin_dir / "sheba-pi"
+    contents = b"#!/bin/sh\n# independently published launcher\n"
+    original = None
+    rename = safeio._rename_noreplace_at
+
+    def rename_with_concurrent_launcher(
+        dir_fd: int, temp_name: str, name: str, **options: Any
+    ) -> bool:
+        if name == target.name:
+            nonlocal original
+            # Publication has already observed the missing target at this point.
+            with target.open("xb") as launcher:
+                launcher.write(contents)
+            target.chmod(0o750)
+            original = target.stat()
+        return rename(dir_fd, temp_name, name, **options)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(safeio, "_rename_noreplace_at", rename_with_concurrent_launcher)
+        with pytest.raises(PathError) as failed:
+            shims.export_shims(henv.root, henv.env, force=True)
+
+    assert failed.value.exit_code == ExitCode.CONFLICT_OR_DENIED
+    assert original is not None
+    preserved = target.stat()
+    assert os.path.samestat(preserved, original)
+    assert stat.S_IMODE(preserved.st_mode) == 0o750
+    assert preserved.st_nlink == 1
+    assert target.read_bytes() == contents
+    assert set(target.parent.iterdir()) == {target}
+    assert not _manifest_path(henv).exists()
+
+
+@pytest.mark.parametrize("unlink_failures", [1, 2], ids=["inner-retry", "outer-retry"])
+def test_forced_prune_rollback_finishes_portable_backup_unlink(
+    isolated_cli: HermeticEnv,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    unlink_failures: int,
+) -> None:
+    henv = isolated_cli
+    target = henv.sheba_bin_dir / "pi-retired"
+    manifest = _manifest_path(henv)
+    henv.write_host_toml(_CONFIG_V1 + _shim_profile("retired", target.name))
+    _assert_exit(_export(henv), 0)
+    contents = target.read_bytes() + b"# local launcher edit\n"
+    target.write_bytes(contents)
+    target.chmod(0o750)
+    original = target.stat()
+    manifest_before = manifest.read_bytes()
+    henv.write_host_toml(_CONFIG_V1)
+
+    backups: list[Path] = []
+    unlink_attempts: list[str] = []
+    unlink = os.unlink
+
+    def inspect_pruned_launcher() -> None:
+        assert not target.exists()
+        (backup,) = target.parent.glob(".sheba-bak-*")
+        assert os.path.samestat(backup.stat(), original)
+        backups.append(backup)
+
+    def unlink_with_fault(name: str | Path, *, dir_fd: int | None = None) -> None:
+        if isinstance(name, str) and name.startswith(".sheba-bak-"):
+            linked = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+            assert linked.st_nlink == 2
+            assert os.path.samestat(linked, target.stat())
+            assert os.path.samestat(linked, original)
+            unlink_attempts.append(name)
+            if len(unlink_attempts) <= unlink_failures:
+                raise OSError(errno.EIO, "injected restored backup unlink failure")
+        unlink(name, dir_fd=dir_fd)
+
+    monkeypatch.chdir(henv.root)
+    with (
+        monkeypatch.context() as fault,
+        patch.dict(os.environ, henv.env, clear=True),
+        patch.object(
+            shims, "restore_unlinked_backup_at", wraps=shims.restore_unlinked_backup_at
+        ) as restore,
+    ):
+        fault.setattr(safeio, "_rename_noreplace_at", lambda *args, **kwargs: False)
+        fault.setattr(os, "unlink", unlink_with_fault)
+        _inject_manifest_replace_eio(fault, manifest, inspect_pruned_launcher)
+        status = main(["export-bin", "--prune", "--force", "--json"])
+    captured = capsys.readouterr()
+
+    assert status == ExitCode.IO_OR_CORRUPT_STATE, captured
+    assert not captured.out
+    assert json.loads(captured.err)["error"]["code"] == "unsafe_path"
+    (backup,) = backups
+    assert unlink_attempts == [backup.name] * (unlink_failures + 1)
+    assert restore.call_count == unlink_failures
+    restored = target.stat()
+    assert os.path.samestat(restored, original)
+    assert stat.S_IMODE(restored.st_mode) == 0o750
+    assert restored.st_nlink == 1
+    assert target.read_bytes() == contents
+    assert manifest.read_bytes() == manifest_before
+    assert {path.name for path in target.parent.iterdir()} == {*_DEFAULT_SHIMS, target.name}
+
+    retry = _report(_export(henv, "--prune", "--force", "--json"))
+    assert retry["pruned"] == [target.name]
+    assert {path.name for path in target.parent.iterdir()} == set(_DEFAULT_SHIMS)
+
+
+@pytest.mark.parametrize("mode", [0o111, 0o750], ids=["execute-only", "oversized"])
+def test_forced_export_refreshes_and_prunes_recorded_shim_unreadable_to_preflight(
+    isolated_cli: HermeticEnv, monkeypatch: pytest.MonkeyPatch, mode: int
+) -> None:
+    henv = isolated_cli
+    target = henv.sheba_bin_dir / "pi-fixture"
+    manifest = _manifest_path(henv)
+    henv.write_host_toml(_CONFIG_V1 + _shim_profile("fixture", target.name))
+    _assert_exit(_export(henv), 0)
+    managed = target.read_bytes()
+    contents = (
+        b"#!/bin/sh\n# execute-only user launcher\n"
+        if mode == 0o111
+        else b"x" * (4 * 1024 * 1024 + 1)
+    )
+    target.write_bytes(contents)
+    manifest_before = manifest.read_bytes()
+    backups: list[Path] = []
+
+    def inspect_publication() -> None:
+        assert target.read_bytes() == managed
+        (backup,) = target.parent.glob(".sheba-bak-*")
+        assert os.path.samestat(backup.stat(), original)
+        backups.append(backup)
+
+    # Keep a read descriptor for the original inode before making it execute-only.
+    with target.open("rb") as original_file:
+        target.chmod(mode)
+        original = target.stat()
+
+        conflict = _export(henv, "--json")
+        _assert_exit(conflict, ExitCode.CONFLICT_OR_DENIED)
+        assert json.loads(conflict.stderr)["error"]["code"] == "shim_conflict"
+
+        preview = _report(_export(henv, "--dry-run", "--force", "--json"))
+        assert (
+            next(entry for entry in preview["entries"] if entry["name"] == target.name)["action"]
+            == "update"
+        )
+        assert os.path.samestat(target.stat(), original)
+
+        with monkeypatch.context() as fault:
+            _inject_manifest_replace_eio(fault, manifest, inspect_publication)
+            with pytest.raises(PathError) as failed:
+                shims.export_shims(henv.root, henv.env, force=True)
+
+        assert failed.value.exit_code == ExitCode.IO_OR_CORRUPT_STATE
+        assert len(backups) == 1
+        restored = target.stat()
+        assert os.path.samestat(restored, original)
+        assert stat.S_IMODE(restored.st_mode) == mode
+        assert restored.st_nlink == 1
+        assert original_file.read() == contents
+        assert manifest.read_bytes() == manifest_before
+        assert not list(target.parent.glob(".sheba-bak-*"))
+
+    _assert_exit(_export(henv, "--force"), 0)
+    assert target.read_bytes() == managed
+    assert stat.S_IMODE(target.stat().st_mode) == 0o700
+    assert not os.path.samestat(target.stat(), original)
+
+    target.write_bytes(contents)
+    target.chmod(mode)
+    henv.write_host_toml(_CONFIG_V1)
+    retired = target.stat()
+
+    conflict = _export(henv, "--prune", "--json")
+    _assert_exit(conflict, ExitCode.CONFLICT_OR_DENIED)
+    assert json.loads(conflict.stderr)["error"]["code"] == "shim_conflict"
+
+    prune_preview = _report(_export(henv, "--prune", "--dry-run", "--force", "--json"))
+    assert prune_preview["pruned"] == [target.name]
+    assert os.path.samestat(target.stat(), retired)
+    pruned = _report(_export(henv, "--prune", "--force", "--json"))
+    assert pruned["pruned"] == [target.name]
+    assert {path.name for path in target.parent.iterdir()} == set(_DEFAULT_SHIMS)
+
+
+@pytest.mark.parametrize("kind", ["symlink", "directory"])
+def test_forced_export_rejects_unsafe_replacement_of_recorded_shim(
+    isolated_cli: HermeticEnv, kind: str
+) -> None:
+    henv = isolated_cli
+    _assert_exit(_export(henv), 0)
+    target = henv.sheba_bin_dir / "sheba-pi"
+    target.unlink()
+    if kind == "symlink":
+        target.symlink_to(henv.root / "tools" / "sheba")
+    else:
+        target.mkdir()
+    before = _snapshot(henv.root)
+
+    denied = _export(henv, "--force", "--json")
+
+    _assert_exit(denied, ExitCode.CONFLICT_OR_DENIED)
+    assert json.loads(denied.stderr)["error"]["code"] == "shim_conflict"
+    assert _snapshot(henv.root) == before
 
 
 @pytest.mark.parametrize("boundary", ["backup-link", "replace", "record-published"])
@@ -2465,9 +2743,10 @@ def test_launch_rejects_depth_limit_marker_and_hardlinked_shims(
 
 
 @pytest.mark.parametrize("host", ["pi", "codex"])
+@pytest.mark.parametrize("args", [("--version",), ("fixture prompt",)], ids=["probe", "launch"])
 @pytest.mark.parametrize("configured", [False, True], ids=["no-path-match", "missing-configured"])
 def test_launch_reports_missing_native_host_as_exit_five(
-    isolated_cli: HermeticEnv, host: str, configured: bool
+    isolated_cli: HermeticEnv, host: str, args: tuple[str, ...], configured: bool
 ) -> None:
     henv = isolated_cli
     if configured:
@@ -2475,8 +2754,68 @@ def test_launch_reports_missing_native_host_as_exit_five(
         henv.write_host_toml(
             _CONFIG_V1 + f"\n[hosts.{host}]\nbinary = {json.dumps(str(henv.root / 'missing'))}\n"
         )
-    _assert_exit(_launch(henv, host, "--version"), 5)
+    _assert_exit(_launch(henv, host, *args), ExitCode.HOST_UNAVAILABLE)
     assert not (henv.root / f"{host}-capture.json").exists()
+
+
+@pytest.mark.parametrize("host", ["pi", "codex"])
+@pytest.mark.parametrize("args", [("--version",), ("fixture prompt",)], ids=["probe", "launch"])
+@pytest.mark.parametrize("operation", ["read", "lstat"])
+@pytest.mark.parametrize(
+    ("fault_errno", "exit_code"),
+    [
+        pytest.param(errno.EIO, ExitCode.IO_OR_CORRUPT_STATE, id="eio"),
+        pytest.param(errno.EACCES, ExitCode.HOST_UNAVAILABLE, id="eacces"),
+    ],
+)
+def test_launch_classifies_native_binary_inspection_error(
+    isolated_cli: HermeticEnv,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    host: str,
+    args: tuple[str, ...],
+    operation: str,
+    fault_errno: int,
+    exit_code: ExitCode,
+) -> None:
+    henv = isolated_cli
+    fake = _fake_host(henv, host, _PINNED_CODEX if host == "codex" else "pi 0.85.1")
+    binary_info = fake.binary.stat()
+    read = os.read
+    lstat = os.lstat
+    failures = 0
+
+    def read_with_fault(fd: int, size: int) -> bytes:
+        nonlocal failures
+        if size == 4096 and os.path.samestat(os.fstat(fd), binary_info):
+            failures += 1
+            raise OSError(fault_errno, "injected executable header read failure")
+        return read(fd, size)
+
+    def lstat_with_fault(path: str | Path, *, dir_fd: int | None = None) -> os.stat_result:
+        nonlocal failures
+        if os.fsdecode(path) == str(fake.binary):
+            failures += 1
+            raise OSError(fault_errno, "injected executable lstat failure")
+        return lstat(path, dir_fd=dir_fd)
+
+    monkeypatch.chdir(henv.root)
+    with (
+        monkeypatch.context() as fault,
+        patch.dict(os.environ, henv.env, clear=True),
+        patch.object(shims, "_exec_host") as handoff,
+    ):
+        fault.setattr(os, operation, read_with_fault if operation == "read" else lstat_with_fault)
+        status = main(["_launch", "--host", host, "--", *args])
+    captured = capsys.readouterr()
+
+    assert status == exit_code, captured
+    assert failures == 1
+    assert not captured.out
+    assert "injected executable" not in captured.err
+    assert str(fake.binary) not in captured.err
+    handoff.assert_not_called()
+    assert not fake.capture.exists()
 
 
 @pytest.mark.parametrize("host", ["pi", "codex"])
@@ -3055,7 +3394,7 @@ def test_pi_launch_forwards_valid_native_options_and_operands(
 
 @pytest.mark.parametrize("key_present", [True, False], ids=["with-key", "without-key"])
 @pytest.mark.parametrize(
-    "package_args",
+    "native_args",
     [
         pytest.param(("install", "npm:fixture-package"), id="install"),
         pytest.param(("remove", "npm:fixture-package"), id="remove"),
@@ -3068,26 +3407,27 @@ def test_pi_launch_forwards_valid_native_options_and_operands(
         pytest.param(("config", "-l", "--help"), id="config-help"),
         pytest.param(("list", "-l", "-h"), id="short-help-before-unknown-flag"),
         pytest.param(("install", "--provider", "p", "--help"), id="help-before-assistant-flag"),
+        pytest.param(("auth", "--help"), id="auth-help"),
     ],
 )
-def test_pi_package_commands_preserve_native_dispatch_with_default_model(
+def test_pi_subcommands_preserve_native_dispatch_after_sheba_selectors(
     pi_package_catalog: HermeticEnv,
     clone_a: Path,
     pinned_pi_host: FakeHost,
     key_present: bool,
-    package_args: tuple[str, ...],
+    native_args: tuple[str, ...],
 ) -> None:
     henv = pi_package_catalog
     if key_present:
         henv.env["PI_FIXTURE_API_KEY"] = "fixture-public-key"
     else:
         assert "PI_FIXTURE_API_KEY" not in henv.env
-    args = ("--cwd", str(clone_a), "--profile", "pi-package", *package_args)
+    args = ("--cwd", str(clone_a), "--profile", "pi-package", *native_args)
 
     result = _run(henv.root / "tools" / "sheba", henv, "_launch", "--host", "pi", "--", *args)
 
     capture = _assert_handoff(henv, pinned_pi_host, result)
-    assert capture["argv"] == [str(pinned_pi_host.binary), *package_args]
+    assert capture["argv"] == [str(pinned_pi_host.binary), *native_args]
     assert capture["cwd"] == str(clone_a.resolve())
     assert ("PI_FIXTURE_API_KEY" in capture["env"]) is key_present
     _assert_scrubbed_env(henv, capture["env"])
@@ -3119,6 +3459,194 @@ def test_pi_package_commands_reject_invalid_flags_before_handoff(
 
 @pytest.mark.parametrize("key_present", [True, False], ids=["with-key", "without-key"])
 @pytest.mark.parametrize(
+    "auth_args",
+    [
+        pytest.param((), id="bare"),
+        pytest.param(("help",), id="help-command"),
+        pytest.param(("--help",), id="long-help"),
+        pytest.param(("-h",), id="short-help"),
+        pytest.param(("check", "--help"), id="check-help"),
+        pytest.param(("print-api-key", "--help"), id="api-key-help"),
+        pytest.param(("print-bearer-token", "--help"), id="bearer-help"),
+        pytest.param(("--", "--help"), id="help-after-double-dash"),
+        pytest.param(("bogus", "--help"), id="help-after-unknown-command"),
+        pytest.param(
+            ("check", "--provider", "public_default", "--json", "--no-refresh"), id="check"
+        ),
+        pytest.param(("print-api-key", "--model", _PUBLIC_REMOTE), id="api-key"),
+        pytest.param(
+            ("print-bearer-token", "--provider", "public_default", "--min-expiry", "30s"),
+            id="bearer",
+        ),
+    ],
+)
+def test_pi_auth_dispatches_without_assistant_model_options(
+    pi_package_catalog: HermeticEnv,
+    clone_a: Path,
+    pinned_pi_host: FakeHost,
+    key_present: bool,
+    auth_args: tuple[str, ...],
+) -> None:
+    henv = pi_package_catalog
+    if key_present:
+        henv.env["PI_FIXTURE_API_KEY"] = "fixture-public-key"
+    args = ("auth", *auth_args)
+
+    result = _run(
+        henv.root / "tools" / "sheba", henv, "_launch", "--host", "pi", "--", *args, cwd=clone_a
+    )
+
+    capture = _assert_handoff(henv, pinned_pi_host, result)
+    assert capture["argv"] == [str(pinned_pi_host.binary), *args]
+    assert capture["env"].get("PI_FIXTURE_API_KEY") == henv.env.get("PI_FIXTURE_API_KEY")
+    _assert_scrubbed_env(henv, capture["env"])
+
+
+@pytest.mark.parametrize("key_present", [True, False], ids=["with-key", "without-key"])
+@pytest.mark.parametrize(
+    ("auth_args", "raw_operand"),
+    [
+        pytest.param(("bogus",), "bogus", id="unknown-command"),
+        pytest.param(
+            ("check", "--provider", "public_default", "--unknown-auth-flag"),
+            "--unknown-auth-flag",
+            id="unknown-flag",
+        ),
+        pytest.param(("check", "--provider=foo"), "foo", id="inline-provider"),
+        pytest.param(("print-api-key", "-m", "fixture-model"), "fixture-model", id="short-model"),
+        pytest.param(
+            ("check", "--provider", "public_default", "--api-key", "fixture-key-operand"),
+            "fixture-key-operand",
+            id="api-key-flag",
+        ),
+        pytest.param(("check",), None, id="missing-selector"),
+        pytest.param(("check", "--provider"), None, id="missing-provider-value"),
+        pytest.param(("print-api-key", "--model"), None, id="missing-model-value"),
+        pytest.param(
+            ("print-bearer-token", "--provider", "public_default", "--min-expiry", "bad-expiry"),
+            "bad-expiry",
+            id="invalid-expiry",
+        ),
+        pytest.param(
+            ("check", "--provider", "public_default", "extra-auth-operand"),
+            "extra-auth-operand",
+            id="extra-positional",
+        ),
+        pytest.param(("print-api-key", "--model", _PUBLIC_REMOTE, "--json"), None, id="print-json"),
+        pytest.param(
+            ("check", "--provider", "public_default", "--min-expiry", "30s"),
+            "30s",
+            id="check-expiry",
+        ),
+    ],
+)
+def test_pi_auth_rejects_invalid_arguments_without_echo_or_handoff(
+    pi_package_catalog: HermeticEnv,
+    clone_a: Path,
+    pinned_pi_host: FakeHost,
+    key_present: bool,
+    auth_args: tuple[str, ...],
+    raw_operand: str | None,
+) -> None:
+    henv = pi_package_catalog
+    if key_present:
+        henv.env["PI_FIXTURE_API_KEY"] = "fixture-public-key"
+    args = ("auth", *auth_args)
+
+    denied = _run(
+        henv.root / "tools" / "sheba", henv, "_launch", "--host", "pi", "--", *args, cwd=clone_a
+    )
+
+    _assert_no_handoff(henv, pinned_pi_host, denied, ExitCode.INVALID_INPUT_OR_SECURITY)
+    assert not pinned_pi_host.capture.exists()
+    assert not denied.stdout
+    if raw_operand is not None:
+        assert raw_operand.encode() not in denied.stderr
+    assert b"public_default" not in denied.stderr and _PUBLIC_REMOTE.encode() not in denied.stderr
+    error = _launch_error(henv, "pi", clone_a, args)
+    assert error.code == "invalid_arguments"
+    assert error.message.encode() in denied.stderr
+
+
+@pytest.mark.parametrize(
+    ("selector", "operand"),
+    [("--provider", "corp"), ("--model", "fixture-private-model")],
+    ids=["private-provider", "private-model-on-public-provider"],
+)
+def test_pi_auth_denies_ungranted_native_selection(
+    pi_package_catalog: HermeticEnv,
+    clone_a: Path,
+    pinned_pi_host: FakeHost,
+    selector: str,
+    operand: str,
+) -> None:
+    henv = pi_package_catalog
+    _append_host_toml(
+        henv,
+        '\n[models.fixture-private-model]\nprovider = "public_default"\n'
+        'remote_id = "fixture-private-model"\nvisibility = "granted-projects"\n',
+    )
+    args = ("auth", "check", selector, operand)
+
+    denied = _run(
+        henv.root / "tools" / "sheba", henv, "_launch", "--host", "pi", "--", *args, cwd=clone_a
+    )
+
+    _assert_no_handoff(henv, pinned_pi_host, denied, ExitCode.CONFLICT_OR_DENIED)
+    assert _launch_error(henv, "pi", clone_a, args).code == "native_default_denied"
+    assert operand.encode() not in denied.stderr
+
+
+def test_pi_auth_denies_ungranted_private_instance_root(
+    pi_package_catalog: HermeticEnv, clone_a: Path, pinned_pi_host: FakeHost
+) -> None:
+    henv = pi_package_catalog
+    private = henv.pi_agent_dir
+    _append_host_toml(
+        henv,
+        f"\n[hosts.pi.instances.private-auth]\nroot_dir = {json.dumps(str(private))}\n"
+        'visibility = "granted-projects"\n',
+    )
+    args = ("auth", "check", "--provider", "public_default")
+
+    denied = _run(
+        henv.root / "tools" / "sheba", henv, "_launch", "--host", "pi", "--", *args, cwd=clone_a
+    )
+
+    _assert_no_handoff(henv, pinned_pi_host, denied, ExitCode.CONFLICT_OR_DENIED)
+    assert _launch_error(henv, "pi", clone_a, args).code == "private_instance_denied"
+    assert os.fsencode(private) not in denied.stderr
+
+
+@pytest.mark.parametrize(
+    "base_url", [_CORP_URL, "https://unexpected.example.invalid/v1"], ids=["allowed", "denied"]
+)
+def test_pi_auth_enforces_selected_provider_endpoint_lock(
+    pi_package_catalog: HermeticEnv, clone_a: Path, pinned_pi_host: FakeHost, base_url: str
+) -> None:
+    henv = pi_package_catalog
+    _grant_clone(henv, clone_a, "provider:corp")
+    path = henv.root / "pi-public-agent" / "models.json"
+    catalog = json.loads(path.read_bytes())
+    catalog["providers"]["corp"]["baseUrl"] = base_url
+    path.write_text(json.dumps(catalog), encoding="utf-8")
+    args = ("auth", "check", "--provider", "corp")
+
+    result = _run(
+        henv.root / "tools" / "sheba", henv, "_launch", "--host", "pi", "--", *args, cwd=clone_a
+    )
+
+    if base_url == _CORP_URL:
+        capture = _assert_handoff(henv, pinned_pi_host, result)
+        assert capture["argv"] == [str(pinned_pi_host.binary), *args]
+    else:
+        _assert_no_handoff(henv, pinned_pi_host, result, ExitCode.INVALID_INPUT_OR_SECURITY)
+        assert _launch_error(henv, "pi", clone_a, args).code == "endpoint_lock_violation"
+        assert base_url.encode() not in result.stderr
+
+
+@pytest.mark.parametrize("key_present", [True, False], ids=["with-key", "without-key"])
+@pytest.mark.parametrize(
     ("args", "passthrough"),
     [
         pytest.param(("--mode", "rpc"), ("--mode", "rpc"), id="rpc"),
@@ -3129,6 +3657,9 @@ def test_pi_package_commands_reject_invalid_flags_before_handoff(
             id="leading-assistant-selection",
         ),
         pytest.param(("--", "list"), ("--", "list"), id="literal-list"),
+        pytest.param(("--provider", "public_default", "auth"), ("auth",), id="auth-after-provider"),
+        pytest.param(("--model", "public-fast", "auth"), ("auth",), id="auth-after-model"),
+        pytest.param(("--", "auth"), ("--", "auth"), id="literal-auth"),
     ],
 )
 def test_pi_assistant_args_keep_model_projection_and_require_key(
@@ -3159,6 +3690,68 @@ def test_pi_assistant_args_keep_model_projection_and_require_key(
         _PUBLIC_REMOTE,
         *passthrough,
     ]
+
+
+@pytest.mark.parametrize("key_present", [True, False], ids=["with-key", "without-key"])
+@pytest.mark.parametrize(
+    "operands",
+    [
+        pytest.param(("@fixture.txt",), id="file"),
+        pytest.param(("--", "@fixture.txt"), id="file-after-double-dash"),
+        pytest.param(("@",), id="at-only"),
+        pytest.param(("--", "@"), id="at-only-after-double-dash"),
+        pytest.param(("--help", "@fixture.txt"), id="help-with-file"),
+    ],
+)
+def test_pi_rpc_rejects_file_operands_without_echo_or_handoff(
+    pi_package_catalog: HermeticEnv,
+    clone_a: Path,
+    pinned_pi_host: FakeHost,
+    key_present: bool,
+    operands: tuple[str, ...],
+) -> None:
+    henv = pi_package_catalog
+    if key_present:
+        henv.env["PI_FIXTURE_API_KEY"] = "fixture-public-key"
+    args = ("--mode", "rpc", *operands)
+
+    denied = _run(
+        henv.root / "tools" / "sheba", henv, "_launch", "--host", "pi", "--", *args, cwd=clone_a
+    )
+
+    _assert_no_handoff(henv, pinned_pi_host, denied, ExitCode.INVALID_INPUT_OR_SECURITY)
+    assert not pinned_pi_host.capture.exists()
+    assert not denied.stdout
+    assert operands[-1].encode() not in denied.stderr
+    error = _launch_error(henv, "pi", clone_a, args)
+    assert error.code == "invalid_arguments"
+    assert error.message.encode() in denied.stderr
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        pytest.param(("--mode", "rpc", "--version", "@fixture.txt"), id="version"),
+        pytest.param(("--mode", "rpc", "-v", "@fixture.txt"), id="short-version"),
+        pytest.param(("--mode", "rpc", "--export", "out.html", "@fixture.txt"), id="export"),
+        pytest.param(("--mode", "rpc", "--mode", "text", "@fixture.txt"), id="last-mode-wins"),
+        pytest.param(("--mode", "rpc", "--name", "@tag"), id="option-value"),
+        pytest.param(("--mode", "rpc", "regular-prompt"), id="regular-prompt"),
+        pytest.param(("--mode", "text", "@fixture.txt"), id="text-mode-file"),
+    ],
+)
+def test_pi_launch_allows_valid_mode_specific_operands(
+    pi_package_catalog: HermeticEnv, clone_a: Path, pinned_pi_host: FakeHost, args: tuple[str, ...]
+) -> None:
+    henv = pi_package_catalog
+    henv.env["PI_FIXTURE_API_KEY"] = "fixture-public-key"
+
+    result = _run(
+        henv.root / "tools" / "sheba", henv, "_launch", "--host", "pi", "--", *args, cwd=clone_a
+    )
+
+    capture = _assert_handoff(henv, pinned_pi_host, result)
+    assert capture["argv"][-len(args) :] == list(args)
 
 
 def test_pi_package_commands_enforce_profile_and_pretrust_extension_policy(
