@@ -687,6 +687,8 @@ def grant_clone(
     ).absolute()
     state_dir = resolve_state_dir(env)
     reject_secret_persisted_paths(common_dir_realpath, host_toml_path, state_dir.absolute())
+    preflight_machine, preflight_host_path = load_machine_config(env)
+    validate_explicit_config_env(env, machine=preflight_machine, machine_path=preflight_host_path)
 
     def _unchanged_grant_result() -> GrantResult | None:
         machine, current_host_toml_path = load_machine_config(env)
@@ -724,6 +726,7 @@ def grant_clone(
 
     with acquire_state_lock(state_dir):
         machine, host_toml_path = load_machine_config(env)
+        validate_explicit_config_env(env, machine=machine, machine_path=host_toml_path)
         clone_identities = machine.clone_identities if machine is not None else {}
         grants = machine.grants if machine is not None else {}
         overrides = machine.clone_overrides if machine is not None else {}
@@ -787,6 +790,8 @@ def revoke_clone(cwd: str | Path, env: dict[str, str]) -> GrantResult:
     validate_explicit_config_env(env)
     identity = _grant_worktree(cwd, revoke=True)
     state_dir = resolve_state_dir(env)
+    preflight_machine, preflight_host_path = load_machine_config(env)
+    validate_explicit_config_env(env, machine=preflight_machine, machine_path=preflight_host_path)
     with try_acquire_existing_state_lock(state_dir):
         machine, host_toml_path = load_machine_config(env)
         validate_explicit_config_env(env, machine=machine, machine_path=host_toml_path)
@@ -822,6 +827,7 @@ def revoke_clone(cwd: str | Path, env: dict[str, str]) -> GrantResult:
 
     with acquire_state_lock(state_dir):
         machine, host_toml_path = load_machine_config(env)
+        validate_explicit_config_env(env, machine=machine, machine_path=host_toml_path)
         clone_id = read_clone_id(identity)
         status = "already_ungranted"
         if machine is not None and clone_id is not None:

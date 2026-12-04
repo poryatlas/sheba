@@ -259,15 +259,26 @@ def _verify_pin(
     probe_home = root / "codex-version-probe"
     probe_home.mkdir(mode=0o700)
     evidence.binary_sha256 = hashlib.sha256(binary.read_bytes()).hexdigest()
-    result = _run(
-        [*offline, binary, "--version"],
-        env | {"CODEX_HOME": str(probe_home), "PI_OFFLINE": "1"},
-        root,
-    )
-    assert result.returncode == 0, result.stderr
+    try:
+        result = _run(
+            [*offline, binary, "--version"],
+            env | {"CODEX_HOME": str(probe_home), "PI_OFFLINE": "1"},
+            root,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise _EvidenceUnavailable(
+            f"{evidence.host} binary could not execute --version: {exc}"
+        ) from exc
+    if result.returncode != 0:
+        detail = result.stderr.strip() or result.stdout.strip() or f"exit {result.returncode}"
+        raise _EvidenceUnavailable(
+            f"{evidence.host} binary prerequisite failed --version "
+            f"(exit {result.returncode}): {detail}"
+        )
     version_text = result.stdout.strip()
     match = re.fullmatch(r"(?:codex-cli |pi )?(\d+\.\d+\.\d+(?:[-+][\w.+-]+)?)", version_text)
-    assert match is not None, f"Unexpected {evidence.host} --version output: {version_text!r}"
+    if match is None:
+        raise _EvidenceUnavailable(f"Unexpected {evidence.host} --version output: {version_text!r}")
     evidence.version = match[1]
     if expected_version is not None and evidence.version != expected_version:
         raise _EvidenceUnavailable(

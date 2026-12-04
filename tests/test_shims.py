@@ -59,6 +59,7 @@ from sheba.types import (
     ShebaError,
     StateIOError,
 )
+from test_host_evidence import _EvidenceUnavailable, _HostEvidence, _verify_pin
 
 _CONFIG_V1 = "schema_version = 1\n"
 _MARKER = "# managed-by: sheba export-bin"
@@ -3713,6 +3714,29 @@ def test_launch_rejects_credential_hardlink_before_open(
     assert result.returncode == 4, result.stderr
     assert "aliases protected credential storage" in result.stderr
     assert not any(token in result.stdout + result.stderr for token in canaries.all_tokens)
+
+
+def test_l2_pi_version_probe_blocks_on_missing_interpreter(tmp_path: Path) -> None:
+    binary = tmp_path / "pi"
+    binary.write_text("#!/usr/bin/env sheba-nonexistent-node-interp\n", encoding="utf-8")
+    binary.chmod(0o700)
+    evidence = _HostEvidence("pi")
+
+    with pytest.raises(_EvidenceUnavailable, match=r"\bexit 127\b"):
+        _verify_pin(evidence, binary, [], {"PATH": str(tmp_path)}, tmp_path, "0.85.1")
+
+    assert evidence.version is None
+
+
+def test_l2_pi_version_probe_records_matching_version(tmp_path: Path) -> None:
+    binary = tmp_path / "pi"
+    binary.write_text("#!/bin/sh\nprintf 'pi 0.85.1\\n'\n", encoding="utf-8")
+    binary.chmod(0o700)
+    evidence = _HostEvidence("pi")
+
+    _verify_pin(evidence, binary, [], {"PATH": str(tmp_path)}, tmp_path, "0.85.1")
+
+    assert evidence.version == "0.85.1"
 
 
 @pytest.mark.parametrize("flag", _PROBES)

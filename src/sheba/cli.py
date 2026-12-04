@@ -499,6 +499,10 @@ def _next_action_executable(env: dict[str, str]) -> tuple[str, bool]:
         resolved = os.path.abspath(first_path_bin)
     elif (found := find_executable_in_path("sheba", raw_path)) is not None:
         resolved = os.path.abspath(found)
+    else:
+        adjacent = os.path.join(os.path.dirname(sys.executable), "sheba")
+        if is_executable_file(adjacent):
+            resolved = os.path.abspath(adjacent)
 
     if resolved is None:
         return "sheba", False

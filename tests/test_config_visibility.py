@@ -2607,7 +2607,7 @@ visibility = "public"
     assert report["on_disk"]["affected_instances"] == [str(display_cwd / "pi-agent")]
     assert report["shim"]["path"] == str(display_cwd / "data" / "sheba" / "bin" / "sheba-pi")
     assert report["shim"]["status"] == ("current" if next_command == "check" else "missing")
-    expected_command = ["sheba", next_command]
+    expected_command = [str(Path(sys.executable).with_name("sheba")), next_command]
     if next_command == "check":
         expected_command.extend(("--json", *_PI_ARGS))
     assert _next_action_argv(report) == expected_command
@@ -9165,6 +9165,39 @@ def test_broken_explicit_global_paths_fail_without_writes(
         assert clone_id not in _load_host_toml(host_toml).get("grants", {})
 
 
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX flock")
+@pytest.mark.parametrize("revoke", [False, True], ids=["grant", "revoke"])
+def test_grant_validates_machine_global_dir_before_state_lock(
+    hermetic_env: HermeticEnv, repo: Path, revoke: bool
+) -> None:
+    import fcntl
+
+    henv = hermetic_env
+    host_toml = henv.write_host_toml(_CONFIG_V1)
+    _granted_clone(_grant(henv, repo), repo)
+    valid_host = host_toml.read_bytes()
+    state_lock = henv.sheba_state_dir / "state.lock"
+    assert {"SHEBA_GLOBAL_CONFIG", "SHEBA_GLOBAL_DIR"}.isdisjoint(henv.env)
+    _append_toml(host_toml, '\n[global]\ndir = "missing-global"\n')
+
+    with state_lock.open("r+b") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        before = _snapshot(henv.root)
+        invalid = _grant(henv, repo, revoke=revoke)
+        _assert_exit(invalid, 2)
+        assert json.loads(invalid.stderr)["error"]["message"] == (
+            "explicit configuration path is missing"
+        )
+        assert _snapshot(henv.root) == before
+
+        host_toml.write_bytes(valid_host)
+        before = _snapshot(henv.root)
+        denied = _grant(henv, repo, revoke=revoke)
+        _assert_exit(denied, 4)
+        assert json.loads(denied.stderr)["error"]["code"] == "lock_busy"
+        assert _snapshot(henv.root) == before
+
+
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX locale handling")
 @pytest.mark.parametrize("locale_env", _LOCALE_ENVS)
 @pytest.mark.parametrize(
@@ -9395,6 +9428,33 @@ def test_us2_rejects_missing_logical_bindings(
     _assert_exit(_check_config(hermetic_env, repo), 3)
 
 
+def test_global_model_without_provider_still_rejects_unknown_native_keys(
+    hermetic_env: HermeticEnv, repo: Path
+) -> None:
+    henv = hermetic_env
+    henv.write_host_toml(_CONFIG_V1)
+    catalog = henv.root / "catalog.toml"
+    henv.env["SHEBA_GLOBAL_CONFIG"] = str(catalog)
+    model = _CONFIG_V1 + '\n[models.demo]\nremote_id = "demo"\n\n[models.demo.native.pi]\n'
+    _write_private_text(catalog, model + "unlisted_option = true\n")
+
+    before = _snapshot(henv.root)
+    assert _clone_id_file(repo) not in before
+    assert henv.sheba_state_dir / "state.lock" not in before
+    for args in (("check",), ("grant",), ("grant", "--revoke")):
+        result = run_sheba_subprocess([*args, "--json"], henv.env, cwd=repo)
+        _assert_exit(result, 2)
+        assert json.loads(result.stderr)["error"]["message"] == (
+            "unknown key in Pi native compatibility"
+        )
+        assert _snapshot(henv.root) == before
+
+    _write_private_text(catalog, model + 'disabled_thinking_levels = ["low"]\n')
+    result = _check_config(henv, repo)
+    _assert_exit(result, 3)
+    assert json.loads(result.stderr)["error"]["message"] == "model requires a provider binding"
+
+
 @pytest.mark.parametrize("source", ["project", "profile"])
 def test_pi_selection_rejects_codex_plugin_reference(
     hermetic_env: HermeticEnv, repo: Path, source: str
@@ -9512,15 +9572,17 @@ def test_zero_config_ready_shim_prompts_for_runtime_evidence(
 ) -> None:
     henv = hermetic_env
     _install_pi_package(henv)
+    sheba_bin = str(Path(sys.executable).with_name("sheba"))
 
     for command in ("check", "doctor"):
         report = _report(_diagnose(henv, repo, command, *_PI_ARGS))
         assert report["declared"] is None
         assert report["shim"]["status"] == "missing"
-        assert _next_action_argv(report) == ["sheba", "init"]
+        assert _next_action_argv(report) == [sheba_bin, "init"]
 
     _assert_exit(run_sheba_subprocess(["export-bin"], henv.env, cwd=repo), 0)
 
+    readout_command = shlex.join([sheba_bin, "check", *_PI_ARGS, "--evidence", "-"])
     for command in ("check", "doctor"):
         report = _report(_diagnose(henv, repo, command, *_PI_ARGS))
         assert report["declared"] is None
@@ -9529,8 +9591,7 @@ def test_zero_config_ready_shim_prompts_for_runtime_evidence(
         assert report["runtime_observed"]["status"] == "unverified"
         assert report["runtime_observed"]["evidence_received"] is False
         assert report["next_action"] == (
-            "Supply redacted thread readout via "
-            "`sheba check --host pi --entry t3:sheba-pi --evidence -` to verify runtime selection."
+            f"Supply redacted thread readout via `{readout_command}` to verify runtime selection."
         )
 
 
@@ -9658,8 +9719,9 @@ def _assert_readout_then_recheck(
     assert report["shim"]["status"] == "current"
     assert report["runtime_observed"]["status"] == "unverified"
     assert report["runtime_observed"]["evidence_received"] is False
+    sheba_bin = str(Path(sys.executable).with_name("sheba"))
     action = _next_action_argv(report)
-    assert action == ["sheba", "check", *selectors, "--evidence", "-"]
+    assert action == [sheba_bin, "check", *selectors, "--evidence", "-"]
 
     evidence = _evidence(repo) | {
         "entry": report["entry"],
@@ -9673,7 +9735,7 @@ def _assert_readout_then_recheck(
         assert observed[field] == report[field]
 
     recheck = _next_action_argv(observed)
-    assert recheck == ["sheba", "check", "--json", *selectors]
+    assert recheck == [sheba_bin, "check", "--json", *selectors]
     assert _report(run_sheba_subprocess(recheck[1:], henv.env, cwd=repo)) == report
 
 
@@ -9884,6 +9946,43 @@ def test_diagnostics_export_next_action_resolves_sheba_executable(
     assert report["shim"]["status"] == "current"
 
 
+@pytest.mark.skipif(os.name != "posix", reason="requires a POSIX shell")
+@pytest.mark.parametrize("diagnostic", ["check", "doctor"])
+@pytest.mark.parametrize("action", ["init", "export-bin"])
+def test_module_diagnostics_next_action_runs_without_sheba_on_path(
+    hermetic_env: HermeticEnv, repo: Path, diagnostic: str, action: str
+) -> None:
+    henv = hermetic_env
+    henv.env["PATH"] = "/usr/bin:/bin"
+    if shutil.which("sheba", path=henv.env["PATH"]) is not None:
+        pytest.skip("requires sheba to be absent from /usr/bin:/bin")
+
+    if action == "export-bin":
+        _write_project(repo, "")
+    args = (diagnostic, "--cwd", str(repo))
+    report = _report(_diagnose(henv, henv.root, *args))
+    assert report["shim"]["status"] == "missing"
+    (command,) = re.findall(r"`([^`]+)`", report["next_action"])
+    sheba_bin = Path(sys.executable).with_name("sheba")
+    assert shlex.join([str(sheba_bin), action]) in command
+
+    result = run(
+        ["/bin/sh", "-c", command],
+        cwd=henv.root,
+        env=henv.env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    _assert_exit(result, 0)
+    if action == "init":
+        assert tomllib.loads((repo / "sheba.toml").read_text(encoding="utf-8")) == {
+            "schema_version": 1
+        }
+    else:
+        assert _report(_diagnose(henv, henv.root, *args))["shim"]["status"] == "current"
+
+
 @pytest.mark.parametrize("diagnostic", ["check", "doctor"])
 def test_diagnostics_redact_secret_shaped_executable_paths(
     hermetic_env: HermeticEnv, repo: Path, diagnostic: str
@@ -9983,6 +10082,42 @@ def test_diagnostics_plain_next_action_preserves_utf8_under_lossy_ascii_output(
     assert exported.returncode == 0, exported.stderr
     report = _report(_diagnose(replace(henv, env=env), henv.root, *args))
     assert report["shim"]["status"] == "current"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX byte paths and shell")
+@pytest.mark.parametrize("diagnostic", ["check", "doctor"])
+@pytest.mark.parametrize("errors", ["backslashreplace", "replace"])
+def test_diagnostics_plain_next_action_preserves_non_utf8_paths_under_lossy_utf8_output(
+    hermetic_env: HermeticEnv, repo: Path, diagnostic: str, errors: str
+) -> None:
+    henv = hermetic_env
+    worktree = henv.root / os.fsdecode(b"repo-\xff")
+    _add_detached_worktree(henv, repo, worktree)
+    _write_project(worktree, "")
+    (henv.root / "bin" / "sheba").symlink_to(Path(sys.executable).with_name("sheba"))
+    henv.env.update(LC_ALL="C.UTF-8", PYTHONIOENCODING=f"utf-8:{errors}")
+    args = (diagnostic, "--cwd", str(worktree))
+
+    plain = run(
+        [sys.executable, "-m", "sheba", *args],
+        cwd=henv.root,
+        env=henv.env,
+        capture_output=True,
+        timeout=20,
+    )
+    assert plain.returncode == 0, plain.stderr
+    assert b"repo-\xff" in plain.stdout
+    # The diagnostic header uses repr for display. The command must preserve path bytes.
+    (command,) = re.findall(rb"`([^`]+)`", plain.stdout)
+    assert os.fsencode(worktree.resolve()) in command
+    assert rb"repo-\udcff" not in command
+    assert b"repo-?" not in command
+
+    exported = run(
+        ["/bin/sh", "-c", command], cwd=henv.root, env=henv.env, capture_output=True, timeout=20
+    )
+    assert exported.returncode == 0, exported.stderr
+    assert _report(_diagnose(henv, henv.root, *args))["shim"]["status"] == "current"
 
 
 @pytest.mark.parametrize("omitted", ["model", "provider"])

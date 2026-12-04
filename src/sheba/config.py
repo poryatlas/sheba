@@ -643,6 +643,9 @@ def _models(
         remote_id = _text(table["remote_id"], "remote_id") if "remote_id" in table else None
         if template is None and remote_id is None:
             raise InvalidInputError("model requires a template or remote_id")
+        visibility = _visibility(table, layer)
+        hosts = _hosts(table)
+        native = _native_compat(table)
         if "provider" not in table:
             if not validate_references:
                 continue
@@ -652,9 +655,9 @@ def _models(
             template=template,
             remote_id=remote_id,
             provider=_identifier(table["provider"], "provider"),
-            visibility=_visibility(table, layer),
-            hosts=_hosts(table),
-            native=_native_compat(table),
+            visibility=visibility,
+            hosts=hosts,
+            native=native,
             source_layer=layer,
         )
     return models

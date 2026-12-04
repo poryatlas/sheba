@@ -244,14 +244,11 @@ def write_text_checked(stream: object, text: str) -> None:
             stream.flush()  # type: ignore[attr-defined]
             encoding = getattr(stream, "encoding", None) or "utf-8"
             errors = getattr(stream, "errors", None) or "strict"
-            if codecs.lookup(encoding).name == "ascii":
+            if codecs.lookup(encoding).name in {"ascii", "utf-8"}:
                 try:
-                    data = text.encode("ascii", errors="strict")
+                    data = text.encode("utf-8", errors="surrogateescape")
                 except UnicodeEncodeError:
-                    try:
-                        data = text.encode("utf-8", errors="surrogateescape")
-                    except UnicodeEncodeError:
-                        data = text.encode("utf-8", errors="backslashreplace")
+                    data = text.encode("utf-8", errors="backslashreplace")
             else:
                 if errors == "strict":
                     errors = "surrogateescape"
