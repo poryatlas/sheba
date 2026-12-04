@@ -1077,7 +1077,12 @@ def _parse_shebang(header: bytes) -> tuple[str, str | None] | None:
         truncated_at_buf_end = False
     else:
         cp = 255
-        truncated_at_buf_end = last_byte not in (0, ord("\n"), ord(" "), ord("\t"))
+        truncated_at_buf_end = first_nul == 255 and last_byte not in (
+            0,
+            ord("\n"),
+            ord(" "),
+            ord("\t"),
+        )
     buf[cp] = 0
     while cp > 2 and buf[cp - 1] in (ord(" "), ord("\t")):
         cp -= 1

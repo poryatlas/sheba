@@ -12658,6 +12658,82 @@ def test_codex_pin_probe_with_relative_shebang_interpreter(
     assert standalone.stdout == f"{_PINNED_CODEX}\n"
 
 
+@pytest.mark.parametrize(
+    ("shebang", "runner_dir"),
+    [
+        pytest.param("#!/usr/bin/env ./run-codex", ".", id="env"),
+        pytest.param("#!/usr/bin/env -S ./run-codex", ".", id="env-split"),
+        pytest.param("#!/usr/bin/env -S -C ./sub ./run-codex", "sub", id="env-chdir"),
+    ],
+)
+@pytest.mark.parametrize(
+    "version",
+    [
+        pytest.param(_PINNED_CODEX, id="pinned"),
+        pytest.param("codex-cli 0.174.0", id="wrong-pin"),
+        pytest.param(None, id="missing"),
+    ],
+)
+def test_codex_pin_probe_retries_relative_env_command(
+    isolated_cli: HermeticEnv, clone_a: Path, shebang: str, runner_dir: str, version: str | None
+) -> None:
+    henv = isolated_cli
+    launcher = clone_a / "codex"
+    launcher.write_text(f"{shebang}\n", encoding="utf-8")
+    launcher.chmod(0o700)
+    henv.write_host_toml(_CONFIG_V1 + f"\n[hosts.codex]\nbinary = {json.dumps(str(launcher))}\n")
+    runner_cwd = clone_a / runner_dir
+    runner_cwd.mkdir(exist_ok=True)
+    probe_capture = henv.root / "codex-probe.json"
+    if version is not None:
+        native = clone_a / "codex-native"
+        native.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, sys\n"
+            "if sys.argv[1:] == ['--version']:\n"
+            f"    with open({str(probe_capture)!r}, 'w', encoding='utf-8') as log:\n"
+            "        json.dump([os.getcwd(), os.getenv('HOME'), os.getenv('CODEX_HOME')], log)\n"
+            "else:\n"
+            "    assert sys.argv[1:] == ['--no-daemon', '--version']\n"
+            f"print({version!r})\n",
+            encoding="utf-8",
+        )
+        native.chmod(0o700)
+        runner = runner_cwd / "run-codex"
+        runner.write_text(
+            f'#!/bin/sh\nshift\nexec {shlex.quote(str(native))} "$@"\n', encoding="utf-8"
+        )
+        runner.chmod(0o700)
+
+    sheba = henv.root / "tools" / "sheba"
+    launch_args = ("_launch", "--host", "codex", "--")
+    host_args = ("--no-daemon", "--version")
+    result = _run(sheba, henv, *launch_args, *host_args, cwd=clone_a)
+
+    expected_exit = ExitCode.SUCCESS if version == _PINNED_CODEX else ExitCode.CONFLICT_OR_DENIED
+    _assert_exit(result, expected_exit)
+    if version is not None:
+        cwd, home, codex_home = json.loads(probe_capture.read_bytes())
+        assert cwd == str(runner_cwd)
+        assert home and home != henv.env["HOME"]
+        assert codex_home and codex_home != henv.env["CODEX_HOME"]
+
+    if version == _PINNED_CODEX:
+        assert result.stdout == f"{_PINNED_CODEX}\n".encode()
+
+        standalone = _run(sheba, henv, *launch_args, "--version", cwd=clone_a)
+
+        _assert_exit(standalone, ExitCode.SUCCESS)
+        assert standalone.stdout == f"{_PINNED_CODEX}\n".encode()
+    else:
+        assert not result.stdout
+        assert not _exec_log(henv).exists()
+        assert result.stderr == (
+            b"sheba: Codex binary version does not have verified standalone isolation\n"
+        )
+        assert _launch_error(henv, "codex", clone_a, host_args).code == "unsupported_codex_backend"
+
+
 def test_codex_launch_reports_io_error_creating_version_probe_directory(
     isolated_cli: HermeticEnv, monkeypatch: pytest.MonkeyPatch
 ) -> None:

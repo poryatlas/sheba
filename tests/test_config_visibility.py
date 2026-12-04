@@ -2246,6 +2246,37 @@ def test_pi_diagnostics_check_linux_shebang_nul_at_buffer_end(
     assert ("missing_host_interpreter" in report["blockers"]) == (status == "unverified")
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux BINPRM_BUF_SIZE=256 NUL rules")
+@pytest.mark.parametrize("diagnostic", ("check", "doctor"))
+@pytest.mark.parametrize(
+    ("shebang", "status"),
+    [
+        pytest.param(b"#!/bin/true\x00" + b"x" * 256, "available", id="nul-before-nonspace"),
+        pytest.param(b"#!/bin/true\x00" + b" " * 256, "available", id="nul-before-space"),
+        pytest.param(None, "unverified", id="254-byte-path-without-nul"),
+    ],
+)
+def test_pi_diagnostics_check_linux_shebang_early_nul(
+    hermetic_env: HermeticEnv, repo: Path, diagnostic: str, shebang: bytes | None, status: str
+) -> None:
+    henv = hermetic_env
+    binary = _install_pi_package(henv)
+    if shebang is None:
+        base = henv.root / "bin"
+        pad = 254 - len(os.fsencode(base)) - 1
+        assert 1 < pad <= 255, "fixture directory must leave room for the interpreter basenames"
+        interpreter = base / ("i" * pad)
+        interpreter.symlink_to("/bin/true")
+        # Make the truncated path executable too, so accepting it fails the test.
+        interpreter.with_name(interpreter.name[:-1]).symlink_to("/bin/true")
+        shebang = b"#!" + os.fsencode(interpreter) + b"\n"
+    binary.write_bytes(shebang)
+
+    report = _report(_diagnose(henv, repo, diagnostic, "--host", "pi"))
+    assert report["readiness"]["host_binary"] == {"status": status, "version": "0.85.1"}
+    assert ("missing_host_interpreter" in report["blockers"]) == (status == "unverified")
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux BINPRM_BUF_SIZE=256 rules")
 @pytest.mark.parametrize("diagnostic", ["check", "doctor"])
 def test_pi_diagnostics_check_linux_shebang_nul_in_missing_interpreter(

@@ -903,6 +903,14 @@ def _probe_codex_version(
                     raise HostUnavailableError(
                         "native host binary could not be executed", code="invalid_host_binary"
                     ) from None
+            else:
+                if result.returncode != 0 and run_cwd != cwd and cwd:
+                    try:
+                        result = _run_probe(cwd)
+                    except OSError:
+                        raise HostUnavailableError(
+                            "native host binary could not be executed", code="invalid_host_binary"
+                        ) from None
     except OSError as exc:
         if is_io_oserror(exc, non_io_errnos=_EXEC_NON_IO_ERRNOS):
             raise PathError(
