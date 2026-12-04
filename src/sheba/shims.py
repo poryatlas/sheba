@@ -866,15 +866,24 @@ def _probe_codex_version(
                 else:
                     probe_env["PATH"] = env["PATH"]
                     run_cwd = cwd
-            result = subprocess.run(
-                [binary, "--version"],
-                cwd=run_cwd,
-                env=probe_env,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                check=False,
-                timeout=5,
-            )
+            try:
+                result = subprocess.run(
+                    [binary, "--version"],
+                    cwd=run_cwd,
+                    env=probe_env,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    check=False,
+                    timeout=5,
+                )
+            except OSError as exc:
+                if is_io_oserror(exc, non_io_errnos=_EXEC_NON_IO_ERRNOS):
+                    raise PathError(
+                        "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+                    ) from None
+                raise HostUnavailableError(
+                    "native host binary could not be executed", code="invalid_host_binary"
+                ) from None
     except OSError as exc:
         if is_io_oserror(exc, non_io_errnos=_EXEC_NON_IO_ERRNOS):
             raise PathError(

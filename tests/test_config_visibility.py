@@ -1800,8 +1800,10 @@ def _elf_fixture(
     interpreter: Path | None = None,
     abi: tuple[int, int, int] | None = None,
     zero_phdr: bool = False,
+    include_load: bool = True,
+    load_past_eof: bool = False,
 ) -> bytes:
-    """Build a synthetic ELF with PT_LOAD and an optional PT_INTERP for static inspection."""
+    """Build a synthetic ELF with optional program headers for static inspection."""
     elf_class, data, machine = _host_elf_abi() if abi is None else abi
     endian = "<" if data == 1 else ">"
     is_64 = elf_class == 2
@@ -1835,9 +1837,15 @@ def _elf_fixture(
             return program_format.pack(kind, flags, *fields, 1)
         return program_format.pack(kind, *fields, flags, 1)
 
-    payload = b"" if interpreter is None else os.fsencode(interpreter) + b"\x00"
     payload_offset = header_format.size + program_count * program_format.size
-    load = segment(1, 5, 0, payload_offset + len(payload))  # PT_LOAD, PF_R | PF_X
+    if not include_load:
+        assert interpreter is None
+        note = struct.pack(endian + "III", 4, 4, 1) + b"TST\x00note"
+        return header + segment(4, 4, payload_offset, len(note)) + note  # PT_NOTE
+
+    payload = b"" if interpreter is None else os.fsencode(interpreter) + b"\x00"
+    load_size = payload_offset + len(payload) + int(load_past_eof)
+    load = segment(1, 5, 0, load_size)  # PT_LOAD, PF_R | PF_X
     if interpreter is None:
         return header + load
     interp = segment(3, 4, payload_offset, len(payload))  # PT_INTERP, PF_R
@@ -1846,15 +1854,19 @@ def _elf_fixture(
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux ELF ABI check")
 @pytest.mark.parametrize("diagnostic", ["check", "doctor"])
-@pytest.mark.parametrize("defect", ["wrong-machine", "zero-phdr"])
+@pytest.mark.parametrize("defect", ["wrong-machine", "zero-phdr", "note-only", "load-past-eof"])
 def test_pi_diagnostics_reject_invalid_elf_executable(
     hermetic_env: HermeticEnv, repo: Path, diagnostic: str, defect: str
 ) -> None:
     binary = _install_pi_package(hermetic_env)
-    if defect == "wrong-machine":
-        binary.write_bytes(_elf_fixture(abi=_incompatible_elf_abi()))
-    else:
-        binary.write_bytes(_elf_fixture(zero_phdr=True))
+    binary.write_bytes(
+        _elf_fixture(
+            abi=_incompatible_elf_abi() if defect == "wrong-machine" else None,
+            zero_phdr=defect == "zero-phdr",
+            include_load=defect != "note-only",
+            load_past_eof=defect == "load-past-eof",
+        )
+    )
 
     report = _report(_diagnose(hermetic_env, repo, diagnostic, "--host", "pi"))
     assert report["readiness"]["host_binary"] == {"status": "unverified", "version": "0.85.1"}
@@ -1874,6 +1886,7 @@ def test_pi_diagnostics_reject_invalid_elf_executable(
         pytest.param("wrong-class", 0o700, "unverified", id="wrong-elf-class"),
         pytest.param("wrong-machine", 0o700, "unverified", id="wrong-elf-machine"),
         pytest.param("zero-phdr", 0o700, "unverified", id="zero-phdr"),
+        pytest.param("note-only", 0o700, "unverified", id="note-only"),
         pytest.param("symlink-loop", None, "unverified", id="symlink-loop"),
     ],
 )
@@ -1901,7 +1914,11 @@ def test_pi_diagnostics_verify_elf_dynamic_loader(
         elif loader_kind == "wrong-machine":
             contents = _elf_fixture(elf_type=3, abi=_incompatible_elf_abi())
         else:
-            contents = _elf_fixture(elf_type=3, zero_phdr=loader_kind == "zero-phdr")
+            contents = _elf_fixture(
+                elf_type=3,
+                zero_phdr=loader_kind == "zero-phdr",
+                include_load=loader_kind != "note-only",
+            )
         loader.write_bytes(contents)
         loader.chmod(mode)
 
@@ -2054,6 +2071,87 @@ def test_pi_diagnostics_restrict_non_gnu_env_options(
     report = _report(_diagnose(henv, repo, diagnostic, "--host", "pi"))
     assert report["readiness"]["host_binary"] == {"status": status, "version": "0.85.1"}
     assert ("missing_host_interpreter" in report["blockers"]) == (status == "unverified")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux BINPRM_BUF_SIZE=256 rules")
+@pytest.mark.parametrize("diagnostic", ["check", "doctor"])
+@pytest.mark.parametrize(
+    ("leading", "path_size", "suffix", "status"),
+    [
+        pytest.param(b"", 254, b"\n", "unverified", id="254-newline"),
+        pytest.param(b"", 254, b"", "unverified", id="254-eof"),
+        pytest.param(b"", 254, b" arg\n", "unverified", id="254-argument"),
+        pytest.param(b"", 253, b"\n", "available", id="253-newline"),
+        pytest.param(b"", 253, b" arg\n", "available", id="253-argument"),
+        pytest.param(b"", 253, b"", "available", id="253-eof"),
+        pytest.param(b"  ", 252, b"\n", "unverified", id="252-leading-spaces"),
+        pytest.param(b"  ", 251, b"\n", "available", id="251-leading-spaces"),
+    ],
+)
+def test_pi_diagnostics_check_linux_shebang_path_boundary(
+    hermetic_env: HermeticEnv,
+    repo: Path,
+    diagnostic: str,
+    leading: bytes,
+    path_size: int,
+    suffix: bytes,
+    status: str,
+) -> None:
+    henv = hermetic_env
+    binary = _install_pi_package(henv)
+    base = henv.root / "bin"
+    pad = path_size - len(os.fsencode(base)) - 1
+    assert 0 < pad <= 255, "fixture directory must leave room for the interpreter basename"
+    interpreter = base / ("i" * pad)
+    interpreter.symlink_to("/bin/true")
+    binary.write_bytes(b"#!" + leading + os.fsencode(interpreter) + suffix)
+
+    report = _report(_diagnose(henv, repo, diagnostic, "--host", "pi"))
+    assert report["readiness"]["host_binary"] == {"status": status, "version": "0.85.1"}
+    assert ("missing_host_interpreter" in report["blockers"]) == (status == "unverified")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux BINPRM_BUF_SIZE=256 rules")
+@pytest.mark.parametrize("diagnostic", ["check", "doctor"])
+@pytest.mark.parametrize(
+    ("shebang", "status"),
+    [
+        pytest.param(b"#!/bin/true " + b"a" * 300 + b"\n", "available", id="long-argument"),
+        pytest.param(
+            b"#!/usr/bin/env -S " + b"A=1 " * 60 + b"/bin/true\n",
+            "unverified",
+            id="truncated-env-command",
+        ),
+        pytest.param(b"#!/bin/true\x00/nonexistent\n", "available", id="nul-after-interpreter"),
+    ],
+)
+def test_pi_diagnostics_check_linux_shebang_truncation(
+    hermetic_env: HermeticEnv, repo: Path, diagnostic: str, shebang: bytes, status: str
+) -> None:
+    henv = hermetic_env
+    binary = _install_pi_package(henv)
+    binary.write_bytes(shebang)
+
+    report = _report(_diagnose(henv, repo, diagnostic, "--host", "pi"))
+    assert report["readiness"]["host_binary"] == {"status": status, "version": "0.85.1"}
+    assert ("missing_host_interpreter" in report["blockers"]) == (status == "unverified")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux BINPRM_BUF_SIZE=256 rules")
+@pytest.mark.parametrize("diagnostic", ["check", "doctor"])
+def test_pi_diagnostics_check_linux_shebang_nul_in_missing_interpreter(
+    hermetic_env: HermeticEnv, repo: Path, diagnostic: str
+) -> None:
+    henv = hermetic_env
+    binary = _install_pi_package(henv)
+    interpreter = henv.root / "bin" / "tr"
+    # Use a fixture directory because /bin/tr can be executable on the test host.
+    interpreter.with_name("true").symlink_to("/bin/true")
+    binary.write_bytes(b"#!" + os.fsencode(interpreter) + b"\x00ue\n")
+
+    report = _report(_diagnose(henv, repo, diagnostic, "--host", "pi"))
+    assert report["readiness"]["host_binary"] == {"status": "unverified", "version": "0.85.1"}
+    assert "missing_host_interpreter" in report["blockers"]
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux shebang recursion boundary")

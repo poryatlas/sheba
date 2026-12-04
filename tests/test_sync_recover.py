@@ -2966,6 +2966,7 @@ def _linux_elf(
     interpreter: Path | None = None,
     incompatible_machine: bool = False,
     zero_phdrs: bool = False,
+    include_load: bool = True,
 ) -> bytes:
     """Build a synthetic ELF using the running Python executable's ABI."""
     with Path(sys.executable).open("rb") as native:
@@ -3006,11 +3007,17 @@ def _linux_elf(
             return phdr.pack(kind, flags, *fields, 1)
         return phdr.pack(kind, *fields, flags, 1)
 
-    # PT_INTERP, when present, precedes PT_LOAD and points past the program headers.
+    # PT_INTERP, when present, comes first and points past the program headers.
     pathname_offset = ehdr.size + phnum * phdr.size
     interp = segment(3, 4, pathname_offset, 0, len(pathname)) if pathname else b""
-    load = segment(1, 5, 0, 0x400000, pathname_offset + len(pathname))
-    return header + interp + load + pathname
+    payload_offset = pathname_offset + len(pathname)
+    if include_load:
+        load = segment(1, 5, 0, 0x400000, payload_offset)
+        return header + interp + load + pathname
+
+    note = struct.pack(f"{endian}III4s", 4, 0, 1, b"TST\0")
+    note_segment = segment(4, 4, payload_offset, 0, len(note))
+    return header + interp + note_segment + pathname + note
 
 
 def _assert_pi_sync_preview(work: _Workspace) -> None:
@@ -3037,6 +3044,24 @@ def _assert_pi_sync_commit(work: _Workspace) -> None:
     assert json.loads(committed.stdout)["status"] == "committed"
     assert json.loads(work.target.read_bytes()) == _settings(_NEW)
     _assert_committed(work, _settings(_NEW))
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux BINPRM_BUF_SIZE=256 rules")
+def test_pi_sync_requires_shebang_terminator_in_kernel_buffer(
+    work: _Workspace, pinned_pi_binary: Path
+) -> None:
+    work.target.write_bytes(b"{}\n")
+    interpreter_dir = work.env.root / "tools"
+    prefix_size = len(os.fsencode(interpreter_dir)) + 1
+
+    # The newline is outside the kernel buffer at byte 256, and inside at byte 255.
+    for path_size, assert_sync in ((254, _assert_pi_sync_preview), (253, _assert_pi_sync_commit)):
+        interpreter = interpreter_dir / ("x" * (path_size - prefix_size))
+        path = os.fsencode(interpreter)
+        assert len(path) == path_size
+        interpreter.symlink_to("/bin/true")
+        pinned_pi_binary.write_bytes(b"#!" + path + b"\n")
+        assert_sync(work)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux ELF PT_INTERP check")
@@ -3074,6 +3099,23 @@ def test_pi_sync_previews_elf_with_zero_program_headers(
 ) -> None:
     work.target.write_bytes(b"{}\n")
     pinned_pi_binary.write_bytes(_linux_elf(zero_phdrs=True))
+
+    _assert_pi_sync_preview(work)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux ELF PT_LOAD check")
+@pytest.mark.parametrize("component", ["executable", "loader"])
+def test_pi_sync_previews_elf_without_load_segment(
+    work: _Workspace, pinned_pi_binary: Path, component: str
+) -> None:
+    work.target.write_bytes(b"{}\n")
+    if component == "loader":
+        loader = work.env.root / "loader"
+        loader.write_bytes(_linux_elf(elf_type=3, include_load=False))
+        loader.chmod(0o755)
+        pinned_pi_binary.write_bytes(_linux_elf(interpreter=loader))
+    else:
+        pinned_pi_binary.write_bytes(_linux_elf(include_load=False))
 
     _assert_pi_sync_preview(work)
 

@@ -3787,6 +3787,50 @@ def test_pi_launch_classifies_elibbad(
     assert not pi.capture.exists()
 
 
+@pytest.mark.skipif(
+    sys.platform != "linux" or not hasattr(errno, "ELIBBAD"), reason="Linux ELF PT_INTERP check"
+)
+@pytest.mark.parametrize(
+    "args", [(), ("app-server",), ("--version",)], ids=["bare", "app", "version"]
+)
+def test_codex_launch_classifies_unpinned_elf_elibbad(
+    isolated_cli: HermeticEnv, monkeypatch: pytest.MonkeyPatch, args: tuple[str, ...]
+) -> None:
+    henv = isolated_cli
+    loader = henv.root / "loader"
+    # The script must be long enough for the kernel's ELF header read.
+    loader.write_bytes(b"#!/bin/sh\n#" + b"-" * 64 + b"\nexit 0\n")
+    loader.chmod(0o755)
+    binary = henv.root / "tools" / "codex"
+    binary.write_bytes(_linux_elf(interpreter=loader))
+    binary.chmod(0o700)
+    henv.write_host_toml(
+        _CONFIG_V1
+        + f"\n[hosts.codex]\nbinary = {json.dumps(str(binary))}\n"
+        + f"\n[hosts.codex.public]\ncodex_home = {json.dumps(str(henv.codex_public_home))}\n"
+    )
+    assert not binary.with_name("codex-package.json").exists()
+    assert not binary.with_name("package.json").exists()
+    with pytest.raises(OSError) as denied:
+        _run(binary, henv, "--version")
+    assert denied.value.errno == errno.ELIBBAD
+
+    monkeypatch.chdir(henv.root)
+    with (
+        patch.dict(os.environ, henv.env, clear=True),
+        patch.object(cli, "_print_error", wraps=cli._print_error) as report_error,
+        patch.object(shims, "_exec_host", wraps=shims._exec_host) as handoff,
+    ):
+        status = main(["_launch", "--host", "codex", "--", *args])
+
+    assert status == ExitCode.HOST_UNAVAILABLE
+    assert report_error.call_args.args[0].code == "invalid_host_binary"
+    if args == ("--version",):
+        handoff.assert_called_once()
+    else:
+        handoff.assert_not_called()
+
+
 @pytest.mark.parametrize("host", ["pi", "codex"])
 @pytest.mark.parametrize(
     "fault_errno",
@@ -12593,6 +12637,8 @@ def test_codex_launch_reports_io_error_creating_version_probe_directory(
         pytest.param(
             "0.173.0", ("app-server", "--stdio"), "foreground app-server", id="newer-foreground"
         ),
+        pytest.param("0.174.0", (), "standalone", id="0.174.0-standalone"),
+        pytest.param("0.174.0", ("app-server",), "foreground app-server", id="0.174.0-foreground"),
     ],
 )
 def test_codex_launch_requires_pinned_version_before_handoff(

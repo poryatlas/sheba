@@ -909,6 +909,39 @@ def _pread_exact(fd: int, size: int, offset: int) -> bytes | None:
     return b"".join(chunks)
 
 
+def _elf_validate_phdrs(
+    fd: int, header: bytes, file_size: int
+) -> tuple[str, bool, int, bytes] | None:
+    """Read bounded ELF program headers and require at least one valid PT_LOAD segment."""
+    phdr_info = _elf_phdr_table(header, file_size)
+    if phdr_info is None:
+        return None
+    endian, is_64, e_phoff, expected_phentsize, ph_table_size = phdr_info
+    phdrs = _pread_exact(fd, ph_table_size, e_phoff)
+    if phdrs is None:
+        return None
+    has_load = False
+    for offset in range(0, ph_table_size, expected_phentsize):
+        p_type = struct.unpack_from(f"{endian}I", phdrs, offset)[0]
+        if p_type != 1:  # PT_LOAD
+            continue
+        if is_64:
+            p_offset = struct.unpack_from(f"{endian}Q", phdrs, offset + 8)[0]
+            p_filesz = struct.unpack_from(f"{endian}Q", phdrs, offset + 32)[0]
+            p_memsz = struct.unpack_from(f"{endian}Q", phdrs, offset + 40)[0]
+        else:
+            p_offset = struct.unpack_from(f"{endian}I", phdrs, offset + 4)[0]
+            p_filesz = struct.unpack_from(f"{endian}I", phdrs, offset + 16)[0]
+            p_memsz = struct.unpack_from(f"{endian}I", phdrs, offset + 20)[0]
+        if p_filesz > p_memsz or p_offset + p_filesz > file_size:
+            return None
+        if p_memsz > 0:
+            has_load = True
+    if not has_load:
+        return None
+    return (endian, is_64, expected_phentsize, phdrs)
+
+
 def _inspect_elf_interp(
     fd: int,
     header: bytes,
@@ -923,14 +956,11 @@ def _inspect_elf_interp(
     host_abi = _elf_header_identity(header)
     if host_abi is None:
         return (executable, False)
-    phdr_info = _elf_phdr_table(header, file_size)
-    if phdr_info is None:
+    validated = _elf_validate_phdrs(fd, header, file_size)
+    if validated is None:
         return (executable, False)
-    endian, is_64, e_phoff, expected_phentsize, ph_table_size = phdr_info
-    phdrs = _pread_exact(fd, ph_table_size, e_phoff)
-    if phdrs is None:
-        return (executable, False)
-    for offset in range(0, ph_table_size, expected_phentsize):
+    endian, is_64, expected_phentsize, phdrs = validated
+    for offset in range(0, len(phdrs), expected_phentsize):
         p_type = struct.unpack_from(f"{endian}I", phdrs, offset)[0]
         if p_type != 3:  # PT_INTERP
             continue
@@ -996,7 +1026,7 @@ def _inspect_elf_interp(
                     iheader = os.read(ifd, 64)
                     if (
                         _elf_header_identity(iheader) != host_abi
-                        or _elf_phdr_table(iheader, ifile_info.st_size) is None
+                        or _elf_validate_phdrs(ifd, iheader, ifile_info.st_size) is None
                     ):
                         return (interp, False)
             except OSError as exc:
@@ -1008,6 +1038,31 @@ def _inspect_elf_interp(
             finally:
                 os.close(ifd)
     return None
+
+
+def _parse_shebang_line(header: bytes) -> str | None:
+    """Extract a kernel-bounded `#!` line matching Linux BINPRM_BUF_SIZE=256 rules."""
+    buf = header[:256]
+    raw_after = buf[2:]
+    nl_idx = raw_after.find(b"\n")
+    nul_idx = raw_after.find(b"\x00")
+    end_candidates = [idx for idx in (nl_idx, nul_idx) if idx != -1]
+    if end_candidates:
+        line_bytes = raw_after[: min(end_candidates)]
+        truncated_at_buf_end = False
+    elif sys.platform == "linux" and len(buf) == 256:
+        # Kernel replaces buf[255] with NUL; space/tab at buf[255] terminates the interpreter.
+        line_bytes = raw_after[:253]
+        truncated_at_buf_end = buf[255] not in (ord(" "), ord("\t"))
+    else:
+        line_bytes = raw_after
+        truncated_at_buf_end = False
+    stripped_lead = line_bytes.lstrip(b" \t")
+    if not stripped_lead:
+        return None
+    if truncated_at_buf_end and b" " not in stripped_lead and b"\t" not in stripped_lead:
+        return None
+    return os.fsdecode(stripped_lead).rstrip(" \t")
 
 
 def _inspect_shebang_status(
@@ -1085,9 +1140,9 @@ def _inspect_shebang_status(
     if _shebang_depth >= 5:
         return (executable, False)
     next_seen = _seen | {identity}
-    # Linux binfmt_script splits on LF and trims only ASCII space/tab (preserving CR).
-    line = os.fsdecode(header[2:].split(b"\n", 1)[0]).strip(" \t")
-    if not line:
+    # Linux binfmt_script enforces BINPRM_BUF_SIZE=256 and trims only ASCII space/tab (keeping CR).
+    line = _parse_shebang_line(header)
+    if line is None:
         return (executable, False)
     parts = re.split(r"[ \t]+", line, maxsplit=1)
     interpreter = parts[0]
