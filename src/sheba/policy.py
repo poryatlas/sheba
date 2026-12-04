@@ -687,7 +687,8 @@ def grant_clone(
     ).absolute()
     state_dir = resolve_state_dir(env)
     reject_secret_persisted_paths(common_dir_realpath, host_toml_path, state_dir.absolute())
-    load_machine_config_for_mutation(env)
+    _, preflight_host_path = load_machine_config_for_mutation(env)
+    _grant_config_dir(preflight_host_path)
 
     def _unchanged_grant_result() -> GrantResult | None:
         machine, current_host_toml_path = load_machine_config_for_mutation(env)
@@ -787,7 +788,8 @@ def revoke_clone(cwd: str | Path, env: dict[str, str]) -> GrantResult:
     validate_explicit_config_env(env)
     identity = _grant_worktree(cwd, revoke=True)
     state_dir = resolve_state_dir(env)
-    load_machine_config_for_mutation(env)
+    _, preflight_host_path = load_machine_config_for_mutation(env)
+    _grant_config_dir(preflight_host_path)
     with try_acquire_existing_state_lock(state_dir):
         machine, host_toml_path = load_machine_config_for_mutation(env)
         clone_id = read_clone_id(identity)

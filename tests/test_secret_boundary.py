@@ -1411,6 +1411,7 @@ def test_installed_module_diagnostics_respect_cold_cache_boundary(
     ("venv_name", "prefix_name", "with_stray_python"),
     [
         pytest.param("py-user's env", "ub-quote", False, id="quoted-python"),
+        pytest.param(r"q'\''q env", "ub-literal-quote", False, id="literal-shell-quote"),
         pytest.param("py-user", "ub-stray", True, id="stray-python3"),
     ],
 )

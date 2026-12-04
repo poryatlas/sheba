@@ -44,6 +44,7 @@ from sheba.safeio import (
 )
 from sheba.shim_state import (
     _MANIFEST_PATH,
+    _classify_shim_entry_conflict,
     _denied_machine_instance_roots,
     _file_identity,
     _owns_shim,
@@ -161,6 +162,26 @@ def _load_worktree_config(cwd: str | Path, env: dict[str, str]) -> LoadedConfig 
     return load_config(cwd, env, worktree_root=worktree[0].worktree_root if worktree else None)
 
 
+def _shim_conflict_error(dir_fd: int | None, name: str) -> ConflictOrDeniedError:
+    kind = _classify_shim_entry_conflict(dir_fd, name) if dir_fd is not None else None
+    if kind == "shim_entry_dir":
+        return ConflictOrDeniedError(
+            "obstructing directory occupies the launcher path; "
+            "move it aside (preserving its contents) before running export-bin",
+            code="shim_conflict",
+        )
+    if kind == "shim_entry_unsafe":
+        return ConflictOrDeniedError(
+            "existing launcher path is a symlink, non-regular file, hardlinked, or wrong owner; "
+            "move or remove it before running export-bin",
+            code="shim_conflict",
+        )
+    return ConflictOrDeniedError(
+        "existing shim file is unmanaged or modified; pass --force to overwrite",
+        code="shim_conflict",
+    )
+
+
 def _check_existing_shim(
     dir_fd: int | None, name: str, record: ShimRecord | None, *, force: bool
 ) -> tuple[bytes | None, os.stat_result | None]:
@@ -171,36 +192,30 @@ def _check_existing_shim(
             raise
         if force and dir_fd is not None and record is not None:
             try:
-                return None, safe_stat_at(dir_fd, name)
+                info = safe_stat_at(dir_fd, name)
             except PathError as stat_exc:
                 if stat_exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
                     raise
-                raise ConflictOrDeniedError(
-                    "existing shim file is unmanaged, wrong owner, or unsafe; "
-                    "pass --force to overwrite",
-                    code="shim_conflict",
-                ) from None
-        raise ConflictOrDeniedError(
-            "existing shim file is unmanaged, wrong owner, or unsafe; pass --force to overwrite",
-            code="shim_conflict",
-        ) from None
+                raise _shim_conflict_error(dir_fd, name) from None
+            if info is not None and info.st_uid != os.geteuid():
+                raise _shim_conflict_error(dir_fd, name) from None
+            return None, info
+        raise _shim_conflict_error(dir_fd, name) from None
     except InvalidInputError:
         if force and dir_fd is not None and record is not None:
             try:
-                return None, safe_stat_at(dir_fd, name)
+                info = safe_stat_at(dir_fd, name)
             except PathError as stat_exc:
                 if stat_exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
                     raise
-                raise ConflictOrDeniedError(
-                    "existing shim file is unmanaged, wrong owner, or unsafe; "
-                    "pass --force to overwrite",
-                    code="shim_conflict",
-                ) from None
-        raise ConflictOrDeniedError(
-            "existing shim file is unmanaged, wrong owner, or unsafe; pass --force to overwrite",
-            code="shim_conflict",
-        ) from None
+                raise _shim_conflict_error(dir_fd, name) from None
+            if info is not None and info.st_uid != os.geteuid():
+                raise _shim_conflict_error(dir_fd, name) from None
+            return None, info
+        raise _shim_conflict_error(dir_fd, name) from None
 
+    if info is not None and info.st_uid != os.geteuid():
+        raise _shim_conflict_error(dir_fd, name)
     if info is not None and not force and not _owns_shim(record, contents):
         raise ConflictOrDeniedError(
             "existing shim file is unmanaged or modified; pass --force to overwrite",

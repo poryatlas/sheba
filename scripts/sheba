@@ -31,11 +31,26 @@ if [ -f "$bindir/.sheba-python" ] && [ -r "$bindir/.sheba-python" ]; then
                     candidate=${second#"'''exec' '"}
                     candidate=${candidate%"' \"\$0\" \"\$@\""}
                     unescaped=
+                    valid=1
                     while :; do
                         case $candidate in
-                            *"'\"'\"'"*)
-                                unescaped=${unescaped}${candidate%%"'\"'\"'"*}"'"
-                                candidate=${candidate#*"'\"'\"'"}
+                            *"'"*)
+                                unescaped=${unescaped}${candidate%%"'"*}
+                                rest=${candidate#*"'"}
+                                case $rest in
+                                    "\"'\"'"*)
+                                        unescaped="${unescaped}'"
+                                        candidate=${rest#"\"'\"'"}
+                                        ;;
+                                    "\\''"*)
+                                        unescaped="${unescaped}'"
+                                        candidate=${rest#"\\''"}
+                                        ;;
+                                    *)
+                                        valid=0
+                                        break
+                                        ;;
+                                esac
                                 ;;
                             *)
                                 unescaped=${unescaped}${candidate}
@@ -43,23 +58,8 @@ if [ -f "$bindir/.sheba-python" ] && [ -r "$bindir/.sheba-python" ]; then
                                 ;;
                         esac
                     done
-                    candidate=$unescaped
-                    unescaped=
-                    while :; do
-                        case $candidate in
-                            *"'\\''"*)
-                                unescaped=${unescaped}${candidate%%"'\\''"*}"'"
-                                candidate=${candidate#*"'\\''"}
-                                ;;
-                            *)
-                                unescaped=${unescaped}${candidate}
-                                break
-                                ;;
-                        esac
-                    done
-                    candidate=$unescaped
-                    if [ -f "$candidate" ] && [ -x "$candidate" ]; then
-                        python=$candidate
+                    if [ "$valid" -eq 1 ] && [ -f "$unescaped" ] && [ -x "$unescaped" ]; then
+                        python=$unescaped
                     fi
                     ;;
             esac

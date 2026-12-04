@@ -447,12 +447,11 @@ def resolve_trusted_host_binary(
         search = ""
         missing = "configured native host binary is missing"
     else:
-        path = env.get("PATH", "")
-        search = (
-            os.pathsep.join(os.path.join(cwd, part) for part in path.split(os.pathsep))
-            if path
-            else ""
-        )
+        raw_path = env.get("PATH")
+        if raw_path is None:
+            search = os.defpath
+        else:
+            search = os.pathsep.join(os.path.join(cwd, part) for part in raw_path.split(os.pathsep))
         missing = "native host binary not found on PATH"
     candidate = resolve_configured_binary(configured, binary_name, search)
     if candidate is None:
@@ -548,7 +547,7 @@ def _split_env_s(payload: str) -> list[str] | None:
                 current.append(char)
             index += 1
             continue
-        if char.isspace():
+        if char in (" ", "\t"):
             if in_token:
                 tokens.append("".join(current))
                 current = []
@@ -567,6 +566,12 @@ def _split_env_s(payload: str) -> list[str] | None:
             index += 2
             if nxt == "c":
                 break
+            if nxt == "_":
+                if in_token:
+                    tokens.append("".join(current))
+                    current = []
+                    in_token = False
+                continue
             current.append(escapes.get(nxt, nxt))
             in_token = True
             continue
@@ -603,17 +608,18 @@ def missing_shebang_interpreter(executable: str, env: Mapping[str, str], *, cwd:
         os.close(fd)
     if not header.startswith(b"#!"):
         return None
-    line = os.fsdecode(header[2:].split(b"\n", 1)[0].rstrip(b"\r")).strip()
+    # Linux binfmt_script splits on LF and trims only ASCII space/tab (preserving CR).
+    line = os.fsdecode(header[2:].split(b"\n", 1)[0]).strip(" \t")
     if not line:
         return None
-    parts = line.split(None, 1)
+    parts = re.split(r"[ \t]+", line, maxsplit=1)
     interpreter = parts[0]
     interpreter_path = interpreter if os.path.isabs(interpreter) else os.path.join(cwd, interpreter)
     if not is_executable_file(interpreter_path):
         return interpreter
     if os.path.basename(interpreter) != "env" or len(parts) < 2:
         return None
-    remainder = parts[1].strip()
+    remainder = parts[1].strip(" \t")
     if not remainder:
         return None
     split_match = re.match(r"^(?:-[v]*S|--split-string=)(.*)$", remainder)
@@ -855,6 +861,8 @@ def inspect_shim_status_with_issue_readonly(
             raise
         if exc.code == "invalid_bin_dir_mode":
             issue = "bin_dir_mode"
+        elif exc.code == "invalid_bin_dir_special_mode":
+            issue = "bin_dir_special_mode"
         elif exc.code == "writable_bin_dir_mode":
             issue = "bin_dir_writable"
         elif exc.code == "unwritable_bin_dir_mode":

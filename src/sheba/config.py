@@ -1115,14 +1115,26 @@ def load_machine_config(
 def load_machine_config_for_mutation(
     env: Mapping[str, str],
 ) -> tuple[MachineConfig | None, Path]:
-    """Read host.toml once, validate machine and active global schemas, then model bindings."""
+    """Read host.toml once and validate machine + active global schemas and bindings."""
     data, path = _read_machine_config(env)
     machine = _parse_machine(data, validate_references=False) if data is not None else None
     global_data = validate_explicit_config_env(
         env, machine=machine, machine_path=path, check_default=True
     )
-    if _has_missing_model_provider(data) or _has_missing_model_provider(global_data):
-        raise MissingBindingError("model requires a provider binding")
+    global_config = (
+        _parse_global(global_data, validate_references=False) if global_data is not None else None
+    )
+    _assemble_loaded_config(
+        global_config=global_config,
+        machine=machine,
+        project=None,
+        global_data=global_data,
+        machine_data=data,
+        global_path=None,
+        machine_path=path,
+        project_path=None,
+        validate_references=True,
+    )
     return machine, path
 
 
@@ -1258,6 +1270,65 @@ def _has_missing_model_provider(data: TomlTable | None) -> bool:
     return any(isinstance(table, dict) and "provider" not in table for table in raw_models.values())
 
 
+def _assemble_loaded_config(
+    *,
+    global_config: GlobalConfig | None,
+    machine: MachineConfig | None,
+    project: ProjectConfig | None,
+    global_data: TomlTable | None,
+    machine_data: TomlTable | None,
+    global_path: Path | None,
+    machine_path: Path | None,
+    project_path: Path | None,
+    validate_references: bool,
+) -> LoadedConfig | None:
+    global_catalog = global_config or GlobalConfig()
+    machine_catalog = machine or MachineConfig()
+    merged_profiles = global_catalog.profiles | machine_catalog.profiles
+    _validate_profile_shim_names(merged_profiles)
+    if validate_references and (
+        _has_missing_model_provider(machine_data) or _has_missing_model_provider(global_data)
+    ):
+        raise MissingBindingError("model requires a provider binding")
+    if global_config is None and machine is None and project is None:
+        return None
+
+    templates = global_catalog.model_templates
+    providers = global_catalog.providers | machine_catalog.providers
+    models = global_catalog.models | machine_catalog.models
+    for name, model in models.items():
+        if validate_references:
+            _require_binding(model.provider, providers, "provider")
+        if model.template is not None:
+            if validate_references:
+                _require_binding(model.template, templates, "model template")
+            if model.remote_id is None and model.template in templates:
+                models[name] = replace(model, remote_id=templates[model.template].remote_id)
+
+    config = LoadedConfig(
+        global_config=global_config,
+        machine_config=machine,
+        project_config=project,
+        global_path=str(global_path) if global_config is not None and global_path else None,
+        machine_path=str(machine_path) if machine is not None and machine_path else None,
+        project_path=str(project_path) if project is not None and project_path else None,
+        model_templates=templates,
+        providers=providers,
+        mcp_env=machine_catalog.mcp_env,
+        models=models,
+        plugins=global_catalog.plugins | machine_catalog.plugins,
+        profiles=merged_profiles,
+        instances={
+            (host, name): instance
+            for host, host_config in machine_catalog.hosts.items()
+            for name, instance in host_config.instances.items()
+        },
+    )
+    if validate_references:
+        _validate_references(config)
+    return config
+
+
 def load_config(
     cwd: str | Path,
     env: dict[str, str],
@@ -1302,51 +1373,17 @@ def load_config(
         raise InvalidInputError("invalid project configuration directory") from None
     project_data = _read_config(project_path, SourceLayer.PROJECT)
     project = _parse_project(project_data) if project_data is not None else None
-    global_catalog = global_config or GlobalConfig()
-    machine_catalog = machine or MachineConfig()
-    merged_profiles = global_catalog.profiles | machine_catalog.profiles
-    _validate_profile_shim_names(merged_profiles)
-    if validate_references and (
-        _has_missing_model_provider(machine_data) or _has_missing_model_provider(global_data)
-    ):
-        raise MissingBindingError("model requires a provider binding")
-    if global_config is None and machine is None and project is None:
-        return None
-
-    templates = global_catalog.model_templates
-    providers = global_catalog.providers | machine_catalog.providers
-    models = global_catalog.models | machine_catalog.models
-    for name, model in models.items():
-        if validate_references:
-            _require_binding(model.provider, providers, "provider")
-        if model.template is not None:
-            if validate_references:
-                _require_binding(model.template, templates, "model template")
-            if model.remote_id is None and model.template in templates:
-                models[name] = replace(model, remote_id=templates[model.template].remote_id)
-
-    config = LoadedConfig(
+    return _assemble_loaded_config(
         global_config=global_config,
-        machine_config=machine,
-        project_config=project,
-        global_path=str(global_path) if global_config is not None else None,
-        machine_path=str(machine_path) if machine is not None else None,
-        project_path=str(project_path) if project is not None else None,
-        model_templates=templates,
-        providers=providers,
-        mcp_env=machine_catalog.mcp_env,
-        models=models,
-        plugins=global_catalog.plugins | machine_catalog.plugins,
-        profiles=global_catalog.profiles | machine_catalog.profiles,
-        instances={
-            (host, name): instance
-            for host, host_config in machine_catalog.hosts.items()
-            for name, instance in host_config.instances.items()
-        },
+        machine=machine,
+        project=project,
+        global_data=global_data,
+        machine_data=machine_data,
+        global_path=global_path,
+        machine_path=machine_path,
+        project_path=project_path,
+        validate_references=validate_references,
     )
-    if validate_references:
-        _validate_references(config)
-    return config
 
 
 @dataclass(frozen=True)

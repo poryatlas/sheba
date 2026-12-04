@@ -860,9 +860,10 @@ def ensure_private_dir(path: str | Path, *, mode: int = _PRIVATE_DIR_MODE) -> Pa
 def _check_publish_dir_mode(mode: int, require_exact_mode: int | None) -> None:
     if require_exact_mode is not None:
         if mode != require_exact_mode:
+            code = "invalid_bin_dir_special_mode" if mode & 0o7000 else "invalid_bin_dir_mode"
             raise PathError(
                 f"export directory permissions must be {require_exact_mode:04o}",
-                code="invalid_bin_dir_mode",
+                code=code,
             )
         return
     group_world_writable = bool(mode & 0o022)

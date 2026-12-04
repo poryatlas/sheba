@@ -463,7 +463,7 @@ def test_export_through_symlinked_sheba_entry_is_current(isolated_cli: HermeticE
     assert _snapshot(henv.root) == before
 
 
-def _install_wheel_venvs(henv: HermeticEnv) -> tuple[Path, Path]:
+def _install_wheel_venvs(henv: HermeticEnv, *, unrelated: Path | None = None) -> tuple[Path, Path]:
     uv = shutil.which("uv")
     assert uv is not None, "uv is required to build and install the test wheel"
     source = Path(__file__).resolve().parents[1]
@@ -484,7 +484,7 @@ def _install_wheel_venvs(henv: HermeticEnv) -> tuple[Path, Path]:
     run_uv("build", "--wheel", "--offline", "--out-dir", str(wheel_dir))
     (wheel,) = wheel_dir.glob("sheba-*.whl")
     active = henv.root / "venv-a"
-    unrelated = henv.root / "venv-b"
+    unrelated = unrelated or henv.root / "venv-b"
     for venv in (active, unrelated):
         run_uv("venv", "--offline", "--python", sys.executable, str(venv))
         run_uv(
@@ -564,6 +564,31 @@ def test_export_next_action_prefers_active_wheel_over_hardlinked_launcher(
         script = (henv.sheba_bin_dir / name).read_text(encoding="utf-8")
         assert shlex.split(script.splitlines()[-1])[:2] == ["exec", str(console)]
     checked = _report(_run(console, henv, "check", "--json", cwd=clone_a))
+    assert checked["shim"]["status"] == "current"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires a POSIX shell")
+@pytest.mark.parametrize("diagnostic", ["check", "doctor"])
+def test_export_next_action_keeps_active_wheel_with_relative_path_entry(
+    isolated_cli: HermeticEnv, clone_a: Path, diagnostic: str
+) -> None:
+    henv = isolated_cli
+    active, _ = _install_wheel_venvs(henv, unrelated=clone_a / ".venv")
+    console = active / "bin" / "sheba"
+    caller = henv.root / "caller"
+    caller.mkdir()
+    henv.env["PATH"] = f".venv/bin:{console.parent}:/usr/bin:/bin"
+
+    assert _report(_run(console, henv, "init", "--json", cwd=clone_a))["status"] == "created"
+    args = ("--cwd", str(clone_a), "--host", "pi", "--json")
+    initial = _report(_run(console, henv, diagnostic, *args, cwd=caller))
+    assert initial["shim"]["status"] == "missing"
+    _, command, _ = initial["next_action"].split("`")
+    assert command.startswith("(") and command.endswith(")")
+    assert shlex.split(command[1:-1]) == ["cd", str(clone_a), "&&", str(console), "export-bin"]
+
+    _assert_exit(_run(Path("/bin/sh"), henv, "-c", command, cwd=caller), 0)
+    checked = _report(_run(console, henv, diagnostic, *args, cwd=caller))
     assert checked["shim"]["status"] == "current"
 
 
@@ -1442,8 +1467,9 @@ def test_forced_export_refreshes_and_prunes_recorded_shim_unreadable_to_prefligh
 
 
 @pytest.mark.parametrize("kind", ["symlink", "directory"])
-def test_forced_export_rejects_unsafe_replacement_of_recorded_shim(
-    isolated_cli: HermeticEnv, kind: str
+@pytest.mark.parametrize("options", [(), ("--force",)], ids=["normal", "force"])
+def test_export_rejects_unsafe_replacement_of_recorded_shim(
+    isolated_cli: HermeticEnv, kind: str, options: tuple[str, ...]
 ) -> None:
     henv = isolated_cli
     _assert_exit(_export(henv), 0)
@@ -1453,12 +1479,19 @@ def test_forced_export_rejects_unsafe_replacement_of_recorded_shim(
         target.symlink_to(henv.root / "tools" / "sheba")
     else:
         target.mkdir()
+        (target / "keep.txt").write_text("User data\n", encoding="utf-8")
     before = _snapshot(henv.root)
 
-    denied = _export(henv, "--force", "--json")
+    denied = _export(henv, *options, "--json")
 
     _assert_exit(denied, ExitCode.CONFLICT_OR_DENIED)
-    assert json.loads(denied.stderr)["error"]["code"] == "shim_conflict"
+    error = json.loads(denied.stderr)["error"]
+    assert error["code"] == "shim_conflict"
+    assert "--force" not in error["message"]
+    if kind == "directory":
+        assert "obstructing directory" in error["message"]
+        assert "move it aside" in error["message"]
+        assert "preserving its contents" in error["message"]
     assert _snapshot(henv.root) == before
 
 
@@ -3264,6 +3297,21 @@ def test_launch_reports_missing_native_host_as_exit_five(
         )
     _assert_exit(_launch(henv, host, *args), ExitCode.HOST_UNAVAILABLE)
     assert not (henv.root / f"{host}-capture.json").exists()
+
+
+def test_launch_finds_pi_in_working_directory_with_empty_path(isolated_cli: HermeticEnv) -> None:
+    henv = isolated_cli
+    cwd = henv.root / "working directory"
+    capture = henv.root / "pi-capture.json"
+    version = "pi 0.85.1"
+    binary = make_fake_host_binary(cwd, "pi", capture, version_text=version)
+    henv.env["PATH"] = ""
+
+    launched = _launch(henv, "pi", "--version", cwd=cwd)
+
+    _assert_exit(launched, ExitCode.SUCCESS)
+    assert launched.stdout == f"{version}\n"
+    assert json.loads(capture.read_bytes())["argv"] == [str(binary), "--version"]
 
 
 @pytest.mark.parametrize("filename", ["settings.json", "models.json", "models-store.json"])
