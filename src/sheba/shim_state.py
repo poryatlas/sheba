@@ -1040,29 +1040,44 @@ def _inspect_elf_interp(
     return None
 
 
-def _parse_shebang_line(header: bytes) -> str | None:
-    """Extract a kernel-bounded `#!` line matching Linux BINPRM_BUF_SIZE=256 rules."""
+def _parse_shebang(header: bytes) -> tuple[str, str | None] | None:
+    """Parse (interpreter, arg) matching Linux fs/binfmt_script.c (BINPRM_BUF_SIZE=256)."""
     buf = header[:256]
     raw_after = buf[2:]
-    nl_idx = raw_after.find(b"\n")
     nul_idx = raw_after.find(b"\x00")
-    end_candidates = [idx for idx in (nl_idx, nul_idx) if idx != -1]
-    if end_candidates:
-        line_bytes = raw_after[: min(end_candidates)]
+    nl_idx = raw_after.find(b"\n")
+    # Linux strchr(buf + 2, '\n') stops at the first NUL byte.
+    has_nl_before_nul = nl_idx != -1 and (nul_idx == -1 or nl_idx < nul_idx)
+    if has_nl_before_nul:
+        line_bytes = raw_after[:nl_idx].rstrip(b" \t")
+        truncated_at_buf_end = False
+    elif nul_idx != -1:
+        # Embedded NUL stops strchr before '\n'; trailing spaces before NUL stay intact.
+        line_bytes = raw_after[:nul_idx]
         truncated_at_buf_end = False
     elif sys.platform == "linux" and len(buf) == 256:
-        # Kernel replaces buf[255] with NUL; space/tab at buf[255] terminates the interpreter.
-        line_bytes = raw_after[:253]
+        # Kernel replaces buf[255] with NUL and trims trailing space/tab adjacent to buf[255].
         truncated_at_buf_end = buf[255] not in (ord(" "), ord("\t"))
+        line_bytes = raw_after[:253].rstrip(b" \t")
+    elif sys.platform == "linux" and len(buf) == 255:
+        # File ends at index 255 (buf[255] is zero-pad); kernel trims space/tab before index 255.
+        line_bytes = raw_after.rstrip(b" \t")
+        truncated_at_buf_end = False
     else:
+        # EOF before index 255: zero-pad separates buf_end, leaving trailing space/tab intact.
         line_bytes = raw_after
         truncated_at_buf_end = False
     stripped_lead = line_bytes.lstrip(b" \t")
     if not stripped_lead:
         return None
-    if truncated_at_buf_end and b" " not in stripped_lead and b"\t" not in stripped_lead:
-        return None
-    return os.fsdecode(stripped_lead).rstrip(" \t")
+    sep_match = re.search(rb"[ \t]", stripped_lead)
+    if sep_match is None:
+        if truncated_at_buf_end:
+            return None
+        return (os.fsdecode(stripped_lead), None)
+    interp = os.fsdecode(stripped_lead[: sep_match.start()])
+    arg_bytes = stripped_lead[sep_match.end() :].lstrip(b" \t")
+    return (interp, os.fsdecode(arg_bytes))
 
 
 def _inspect_shebang_status(
@@ -1140,12 +1155,11 @@ def _inspect_shebang_status(
     if _shebang_depth >= 5:
         return (executable, False)
     next_seen = _seen | {identity}
-    # Linux binfmt_script enforces BINPRM_BUF_SIZE=256 and trims only ASCII space/tab (keeping CR).
-    line = _parse_shebang_line(header)
-    if line is None:
+    # Linux binfmt_script enforces BINPRM_BUF_SIZE=256 and keeps CR / EOF-or-NUL trailing spaces.
+    parsed = _parse_shebang(header)
+    if parsed is None:
         return (executable, False)
-    parts = re.split(r"[ \t]+", line, maxsplit=1)
-    interpreter = parts[0]
+    interpreter, remainder = parsed
     interpreter_path = interpreter if os.path.isabs(interpreter) else os.path.join(cwd, interpreter)
     try:
         os.stat(interpreter_path)
@@ -1180,9 +1194,8 @@ def _inspect_shebang_status(
         os.path.basename(interpreter) == "env" and resolved_interp_name in _ENV_MULTICALL_NAMES
     ):
         return None
-    if len(parts) < 2 or not parts[1].strip(" \t"):
+    if not remainder:
         return (executable, False)
-    remainder = parts[1].strip(" \t")
     is_gnu, supported_longs, short_no_arg_flags, short_req_flags = _inspect_env_capabilities(
         interpreter_path
     )

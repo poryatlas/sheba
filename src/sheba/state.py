@@ -606,6 +606,7 @@ class _TargetContext:
     identity: WorktreeIdentity
     target: LedgerTarget
     target_root: str
+    effective_cwd: str
     adapter: HostAdapter
     config: LoadedConfig | None
     resolution: EffectiveResolution
@@ -695,9 +696,10 @@ def _select_target(
     from sheba.policy import resolve_effective
 
     root = identity.worktree_root
+    effective_cwd = str(cwd)
     config = load_config(cwd, env, worktree_root=root)
     resolution = resolve_effective(
-        config, effective_cwd=str(cwd), env=env, host=host, raise_on_denied=False
+        config, effective_cwd=effective_cwd, env=env, host=host, raise_on_denied=False
     )
     authorized_instance = (
         resolution.instance if resolution.authorization_verdict == "allowed" else None
@@ -719,7 +721,7 @@ def _select_target(
         instance = resolution.instance
         if instance is not None and instance.visibility is not Visibility.PUBLIC:
             _require_authorized(resolution)
-        target_root = native_config_root(root, env, config, authorized_instance=instance)
+        target_root = native_config_root(effective_cwd, env, config, authorized_instance=instance)
     _guard_native_targets(
         target_root,
         targets if target_relpath is None else (relative_path,),
@@ -732,7 +734,7 @@ def _select_target(
     if (target_relpath is None and len(targets) > 1) or pinned_version is not None:
         try:
             observed = adapter.observe_readonly(
-                root, env, config, authorized_instance=authorized_instance
+                effective_cwd, env, config, authorized_instance=authorized_instance
             )
         except (PathError, OSError, ValueError, RecursionError) as exc:
             reraise_if_io_error(exc)
@@ -757,6 +759,7 @@ def _select_target(
         identity,
         _target_for_path(identity, relative_path),
         target_root,
+        effective_cwd,
         adapter,
         config,
         resolution,
@@ -990,9 +993,7 @@ def _preflight_fallback_native_root_auth(
     if raw_config is None:
         machine, _ = load_machine_probe_settings(env, adapter.host_id)
         denied_roots = _denied_machine_instance_roots(machine, authorized_instance=None)
-        target_root = native_config_root(
-            worktree.worktree_root, env, None, authorized_instance=None
-        )
+        target_root = native_config_root(str(cwd), env, None, authorized_instance=None)
         mcp_env_vars = _declared_mcp_env_vars(machine)
     else:
         try:
@@ -1032,7 +1033,7 @@ def _preflight_fallback_native_root_auth(
             raw_config.instances.values(), authorized_instance=authorized_instance
         )
         target_root = native_config_root(
-            worktree.worktree_root, env, raw_config, authorized_instance=authorized_instance
+            str(cwd), env, raw_config, authorized_instance=authorized_instance
         )
         mcp_env_vars = _declared_mcp_env_vars(raw_config)
 
@@ -1390,7 +1391,7 @@ def _snapshot(
         }
     )
     models = context.adapter.check_multi_instance_models(
-        context.target.worktree_root, env, context.config, resolution=context.resolution
+        context.effective_cwd, env, context.config, resolution=context.resolution
     )
     if not models.ok:
         raise ConflictOrDeniedError(
@@ -1438,9 +1439,12 @@ def _verify_write_window(
     env: dict[str, str],
     *,
     authorized_instance: HostInstance | None = None,
+    discovery_cwd: str | None = None,
 ) -> None:
     verify = adapter.verify_write_window
-    options = _write_window_options(verify, authorized_instance=authorized_instance)
+    options = _write_window_options(
+        verify, authorized_instance=authorized_instance, discovery_cwd=discovery_cwd
+    )
     if not verify(worktree_root, target_relpath, env, **options):
         raise ConflictOrDeniedError(
             "host exclusive write window unavailable", code="write_window_unavailable"
@@ -1456,6 +1460,7 @@ def _acquire_write_window(
     *,
     recovering: bool,
     authorized_instance: HostInstance | None = None,
+    discovery_cwd: str | None = None,
 ) -> Iterator[None]:
     acquire = getattr(adapter, "acquire_write_window", None)
     if acquire is not None:
@@ -1464,12 +1469,18 @@ def _acquire_write_window(
             create_parent=not recovering,
             reclaim_stale=True,
             authorized_instance=authorized_instance,
+            discovery_cwd=discovery_cwd,
         )
         with acquire(worktree_root, target_relpath, env, **options):
             yield
     else:
         _verify_write_window(
-            adapter, worktree_root, target_relpath, env, authorized_instance=authorized_instance
+            adapter,
+            worktree_root,
+            target_relpath,
+            env,
+            authorized_instance=authorized_instance,
+            discovery_cwd=discovery_cwd,
         )
         yield
 
@@ -1503,6 +1514,7 @@ def _locked_snapshot(
             env,
             recovering=preflight.pending_txid is not None,
             authorized_instance=authorized_instance,
+            discovery_cwd=context.effective_cwd,
         ),
         acquire_state_lock(state_dir),
     ):
@@ -1555,7 +1567,12 @@ def _locked_snapshot(
             check_active()
         elif getattr(adapter, "acquire_write_window", None) is None:
             _verify_write_window(
-                adapter, root, relative_path, env, authorized_instance=authorized_instance
+                adapter,
+                root,
+                relative_path,
+                env,
+                authorized_instance=authorized_instance,
+                discovery_cwd=context.effective_cwd,
             )
         yield ledger, target, check_active
 

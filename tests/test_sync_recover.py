@@ -975,6 +975,86 @@ def test_sync_read_error_precedes_missing_model_binding(
         assert work.snapshot(*roots) == before
 
 
+@pytest.fixture
+def codex_sync_subdir(work: _Workspace, pinned_codex_target: Path) -> Path:
+    sub = work.repo / "sub"
+    target = sub / "local" / pinned_codex_target.name
+    target.parent.mkdir(parents=True)
+    (work.repo / "local").mkdir()
+    target.write_text('model = "gpt-5.4"\nmodel_provider = "openai"\n', encoding="utf-8")
+    return sub
+
+
+def test_codex_sync_from_subdirectory_with_relative_home(
+    work: _Workspace, codex_sync_subdir: Path
+) -> None:
+    work.env.write_global_config(
+        _PUBLIC_CONFIG
+        + """
+[providers.openai]
+protocol = "openai-compatible"
+auth_kind = "none"
+base_url = "https://api.openai.com/v1"
+visibility = "public"
+
+[models.demo]
+remote_id = "gpt-5.4"
+provider = "openai"
+visibility = "public"
+"""
+    )
+    work.select("demo")
+    sub = codex_sync_subdir
+    roots = (sub / "local", work.repo / "local", work.env.xdg_state)
+    before = work.snapshot(*roots)
+    args = ["sync", "--host", "codex", "--yes", "--json"]
+    diffs = []
+    for home in ("local", str(sub / "local")):
+        result = run_sheba_subprocess(
+            args, work.env.env | {"CODEX_HOME": home}, cwd=sub, stdin_text=""
+        )
+
+        _assert_exit(result, ExitCode.CONFLICT_OR_DENIED)
+        report = json.loads(result.stdout)
+        assert report["status"] == "preview"
+        diffs.append(report["diff_lines"])
+        assert work.snapshot(*roots) == before
+
+    relative, absolute = diffs
+    assert relative == absolute
+    assert relative[0] == "Redacted diff"
+    assert set(relative[1:]) == {
+        "/model (needs_claim_matched): <redacted> -> <redacted>",
+        "/model_provider (needs_claim_matched): <redacted> -> <redacted>",
+    }
+
+
+def test_codex_sync_from_subdirectory_checks_relative_home_auth_before_missing_binding(
+    work: _Workspace, codex_sync_subdir: Path
+) -> None:
+    work.select("missing-model")
+    sub = codex_sync_subdir
+    env = work.env.env | {"CODEX_HOME": "local"}
+    args = ["sync", "--host", "codex", "--yes", "--json"]
+
+    missing = run_sheba_subprocess(args, env, cwd=sub, stdin_text="")
+    _assert_exit(missing, ExitCode.MISSING_BINDING)
+    assert json.loads(missing.stderr)["error"]["message"] == "missing model binding"
+
+    with (sub / "local" / "config.toml").open("a", encoding="utf-8") as config:
+        config.write(f'api_key = "{_PLAINTEXT_CREDENTIAL}"\n')
+    roots = (sub / "local", work.repo / "local", work.env.xdg_state)
+    before = work.snapshot(*roots)
+
+    denied = run_sheba_subprocess(args, env, cwd=sub, stdin_text="")
+
+    _assert_exit(denied, ExitCode.CONFLICT_OR_DENIED)
+    assert json.loads(denied.stderr)["error"]["code"] == "plaintext_native_auth"
+    assert not denied.stdout
+    _assert_no_echo(denied.stderr, _PLAINTEXT_CREDENTIAL)
+    assert work.snapshot(*roots) == before
+
+
 @pytest.mark.parametrize(
     ("headers", "plaintext"),
     [
@@ -2869,6 +2949,75 @@ def test_undeclared_pi_sync_is_read_only(
     assert work.snapshot(work.env.xdg_state) == before
 
 
+@pytest.fixture
+def pi_sync_subdir(work: _Workspace, pinned_pi_binary: Path) -> Path:
+    sub = work.repo / "sub"
+    sub.mkdir()
+    tools = pinned_pi_binary.parent.rename(sub / "tools")
+    (tools / "pi").symlink_to(pinned_pi_binary.name)
+    return sub
+
+
+def test_pi_sync_from_subdirectory_with_relative_path(
+    work: _Workspace, pi_sync_subdir: Path
+) -> None:
+    sub = pi_sync_subdir
+    env = work.env.env | {"PATH": "tools:/usr/bin:/bin"}
+    work.target.write_bytes(b"{}\n")
+    work.select(None)
+    before = work.snapshot(work.env.xdg_state, sub)
+    args = ["sync", "--host", "pi", "--yes", "--json"]
+    for path in (f"{sub / 'tools'}:/usr/bin:/bin", env["PATH"]):
+        noop = run_sheba_subprocess(args, env | {"PATH": path}, cwd=sub, stdin_text="")
+
+        _assert_exit(noop, ExitCode.SUCCESS)
+        assert json.loads(noop.stdout)["status"] == "noop"
+        assert work.snapshot(work.env.xdg_state, sub) == before
+
+    work.select(_NEW)
+    committed = run_sheba_subprocess(args, env, cwd=sub, stdin_text="")
+
+    _assert_exit(committed, ExitCode.SUCCESS)
+    assert json.loads(committed.stdout)["status"] == "committed"
+    assert json.loads(work.target.read_bytes()) == _settings(_NEW)
+    _assert_committed(work, _settings(_NEW))
+    assert not (sub / ".pi").exists()
+
+
+def test_pi_write_window_from_subdirectory_checks_root_lock(
+    work: _Workspace, pi_sync_subdir: Path
+) -> None:
+    sub = pi_sync_subdir
+    env = work.env.env | {"PATH": "tools:/usr/bin:/bin"}
+    absolute_env = env | {"PATH": f"{sub / 'tools'}:/usr/bin:/bin"}
+    work.target.write_bytes(b"{}\n")
+    adapter = PiAdapter()
+
+    assert adapter.verify_write_window(str(sub), _A, env)
+    with adapter.acquire_write_window(str(work.repo), _A, absolute_env):
+        assert work.target.with_suffix(".json.lock").is_dir()
+        assert not adapter.verify_write_window(str(sub), _A, env)
+
+
+@pytest.mark.usefixtures("pinned_pi_binary")
+def test_pi_sync_from_subdirectory_checks_relative_agent_dir(work: _Workspace) -> None:
+    sub = work.repo / "sub"
+    sub.mkdir()
+    _models_file(work.target.parent, _PUBLIC_URL)
+    _models_file(sub / "rel-agent", "https://other.sync-fixture.invalid/v1")
+    env = work.env.env | {"PI_CODING_AGENT_DIR": "rel-agent"}
+    work.target.write_bytes(b"{}\n")
+    before = work.snapshot(work.env.xdg_state, sub)
+
+    denied = run_sheba_subprocess(
+        ["sync", "--host", "pi", "--yes", "--json"], env, cwd=sub, stdin_text=""
+    )
+
+    _assert_exit(denied, ExitCode.CONFLICT_OR_DENIED)
+    assert json.loads(denied.stderr)["error"]["code"] == "multi_instance_models_mismatch"
+    assert work.snapshot(work.env.xdg_state, sub) == before
+
+
 def test_pi_sync_previews_utf16_package_metadata(work: _Workspace, pinned_pi_binary: Path) -> None:
     work.seed_owned()
     package = pinned_pi_binary.with_name("package.json")
@@ -3044,6 +3193,28 @@ def _assert_pi_sync_commit(work: _Workspace) -> None:
     assert json.loads(committed.stdout)["status"] == "committed"
     assert json.loads(work.target.read_bytes()) == _settings(_NEW)
     _assert_committed(work, _settings(_NEW))
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux binfmt_script trailing whitespace rules")
+@pytest.mark.parametrize(
+    ("ending", "assert_sync"),
+    [
+        pytest.param(b"", _assert_pi_sync_commit, id="eof"),
+        pytest.param(b"\x00unused\n", _assert_pi_sync_commit, id="nul"),
+        pytest.param(b"\n", _assert_pi_sync_preview, id="lf"),
+    ],
+)
+def test_pi_sync_with_trailing_space_in_env_shebang(
+    work: _Workspace,
+    pinned_pi_binary: Path,
+    ending: bytes,
+    assert_sync: Callable[[_Workspace], None],
+) -> None:
+    work.target.write_bytes(b"{}\n")
+    (work.env.root / "tools" / "p53-runner ").symlink_to("/bin/true")
+    pinned_pi_binary.write_bytes(b"#!/usr/bin/env p53-runner " + ending)
+
+    assert_sync(work)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux BINPRM_BUF_SIZE=256 rules")

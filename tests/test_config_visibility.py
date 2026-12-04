@@ -2137,6 +2137,66 @@ def test_pi_diagnostics_check_linux_shebang_truncation(
     assert ("missing_host_interpreter" in report["blockers"]) == (status == "unverified")
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux binfmt_script trailing whitespace rules")
+@pytest.mark.parametrize("diagnostic", ("check", "doctor"))
+@pytest.mark.parametrize(
+    ("shebang", "runner_name", "status"),
+    [
+        pytest.param(b"#!/usr/bin/env p53-runner ", "p53-runner ", "available", id="space-eof"),
+        pytest.param(
+            b"#!/usr/bin/env p53-runner \x00unused\n", "p53-runner ", "available", id="space-nul"
+        ),
+        pytest.param(
+            b"#!/usr/bin/env p53-runner \n", "p53-runner ", "unverified", id="space-newline"
+        ),
+        pytest.param(b"#!/usr/bin/env p53-tab\t", "p53-tab\t", "available", id="tab-eof"),
+        pytest.param(b"#!/usr/bin/env p53-tab\t\n", "p53-tab\t", "unverified", id="tab-newline"),
+        pytest.param(
+            b"#!/usr/bin/env p53-runner".ljust(255, b" "),
+            "p53-runner",
+            "available",
+            id="255-byte-trimmed-runner",
+        ),
+        pytest.param(
+            b"#!/usr/bin/env p53-runner".ljust(255, b" "),
+            "p53-runner ",
+            "unverified",
+            id="255-byte-space-runner",
+        ),
+        pytest.param(
+            b"#!/usr/bin/env p53-runner".ljust(256, b" "),
+            "p53-runner",
+            "available",
+            id="256-byte-trimmed-runner",
+        ),
+        pytest.param(
+            b"#!/usr/bin/env p53-runner".ljust(256, b" "),
+            "p53-runner ",
+            "unverified",
+            id="256-byte-space-runner",
+        ),
+        pytest.param(b"#!/usr/bin/env   ", None, "unverified", id="no-command"),
+    ],
+)
+def test_pi_diagnostics_check_linux_shebang_trailing_whitespace(
+    hermetic_env: HermeticEnv,
+    repo: Path,
+    diagnostic: str,
+    shebang: bytes,
+    runner_name: str | None,
+    status: str,
+) -> None:
+    henv = hermetic_env
+    binary = _install_pi_package(henv)
+    if runner_name is not None:
+        (henv.root / "bin" / runner_name).symlink_to("/bin/true")
+    binary.write_bytes(shebang)
+
+    report = _report(_diagnose(henv, repo, diagnostic, "--host", "pi"))
+    assert report["readiness"]["host_binary"] == {"status": status, "version": "0.85.1"}
+    assert ("missing_host_interpreter" in report["blockers"]) == (status == "unverified")
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux BINPRM_BUF_SIZE=256 rules")
 @pytest.mark.parametrize("diagnostic", ["check", "doctor"])
 def test_pi_diagnostics_check_linux_shebang_nul_in_missing_interpreter(

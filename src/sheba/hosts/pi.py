@@ -5389,11 +5389,15 @@ class PiAdapter(HostAdapter):
             post_scrub_env = _post_scrub_env(env, resolution)
 
         instance_roots = [(_local_path(path, cwd, home), True) for path in roots]
-        instance_roots.append((_local_path(_PROJECT_DIR, cwd, home), False))
+        cwd_project_dir = _local_path(_PROJECT_DIR, cwd, home)
+        worktree_project_dir = _local_path(_PROJECT_DIR, _worktree_root(cwd), home)
+        instance_roots.append((cwd_project_dir, False))
+        if worktree_project_dir != cwd_project_dir:
+            instance_roots.append((worktree_project_dir, False))
         if denied_roots and path_uses_denied_instance_root(
             (
                 *(root for root, _ in instance_roots),
-                _local_path(_PROJECT_DIR, _worktree_root(cwd), home),
+                worktree_project_dir,
             ),
             denied_roots,
             check_overlap=True,
@@ -5494,13 +5498,16 @@ class PiAdapter(HostAdapter):
         *,
         reclaim_stale: bool = False,
         authorized_instance: HostInstance | None = None,
+        discovery_cwd: str | None = None,
     ) -> bool:
         if target_relpath != _PROJECT_SETTINGS:
             return False
+        probe_cwd = cwd if discovery_cwd is None else discovery_cwd
+        lock_root = cwd if discovery_cwd is not None else _worktree_root(cwd)
         try:
             machine, _ = load_machine_config(env)
             executable = resolve_trusted_host_binary(
-                HostId.PI, "pi", cwd, env, machine, authorized_instance=authorized_instance
+                HostId.PI, "pi", probe_cwd, env, machine, authorized_instance=authorized_instance
             )
             version = read_pi_package_version(
                 executable,
@@ -5510,10 +5517,10 @@ class PiAdapter(HostAdapter):
             )
             if version != _PINNED_VERSION:
                 return False
-            if missing_shebang_interpreter(executable, env, cwd=cwd) is not None:
+            if missing_shebang_interpreter(executable, env, cwd=probe_cwd) is not None:
                 return False
             try:
-                with _directory_fd(cwd, (_PROJECT_DIR,)) as parent_fd:
+                with _directory_fd(lock_root, (_PROJECT_DIR,)) as parent_fd:
                     lock = os.stat(_SETTINGS_LOCK, dir_fd=parent_fd, follow_symlinks=False)
                     return reclaim_stale and _is_stale_owned_lock(lock)
             except FileNotFoundError:
@@ -5532,16 +5539,21 @@ class PiAdapter(HostAdapter):
         create_parent: bool = True,
         reclaim_stale: bool = False,
         authorized_instance: HostInstance | None = None,
+        discovery_cwd: str | None = None,
     ) -> Iterator[None]:
+        lock_root = cwd if discovery_cwd is not None else _worktree_root(cwd)
+
         def check_available() -> None:
             from inspect import Parameter, signature
 
             verify = self.verify_write_window
             parameters = signature(verify).parameters
             accepts_kwargs = any(p.kind is Parameter.VAR_KEYWORD for p in parameters.values())
-            options: dict[str, HostInstance | bool | None] = {
+            options: dict[str, HostInstance | str | bool | None] = {
                 "authorized_instance": authorized_instance
             }
+            if discovery_cwd is not None:
+                options["discovery_cwd"] = discovery_cwd
             if reclaim_stale and type(self) is PiAdapter:
                 options["reclaim_stale"] = True
             supported_options = {
@@ -5568,7 +5580,7 @@ class PiAdapter(HostAdapter):
                 check_available()
             try:
                 parent_fd = stack.enter_context(
-                    _directory_fd(cwd, (_PROJECT_DIR,), create_parents=create_parent)
+                    _directory_fd(lock_root, (_PROJECT_DIR,), create_parents=create_parent)
                 )
             except (OSError, PathError, ValueError) as exc:
                 reraise_if_io_error(exc)
