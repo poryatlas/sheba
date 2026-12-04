@@ -690,6 +690,7 @@ def grant_clone(
 
     def _unchanged_grant_result() -> GrantResult | None:
         machine, current_host_toml_path = load_machine_config(env)
+        validate_explicit_config_env(env, machine=machine, machine_path=current_host_toml_path)
         clone_identities = machine.clone_identities if machine is not None else {}
         grants = machine.grants if machine is not None else {}
         overrides = machine.clone_overrides if machine is not None else {}
@@ -788,6 +789,7 @@ def revoke_clone(cwd: str | Path, env: dict[str, str]) -> GrantResult:
     state_dir = resolve_state_dir(env)
     with try_acquire_existing_state_lock(state_dir):
         machine, host_toml_path = load_machine_config(env)
+        validate_explicit_config_env(env, machine=machine, machine_path=host_toml_path)
         clone_id = read_clone_id(identity)
         if machine is None or clone_id is None:
             return GrantResult(

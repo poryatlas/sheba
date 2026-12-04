@@ -3160,6 +3160,48 @@ def test_sync_canonical_pty_handles_encoded_confirmation_line(
         _assert_committed(work, _settings(_NEW))
 
 
+@pytest.mark.skipif(os.name != "posix", reason="requires a POSIX PTY")
+@pytest.mark.usefixtures("pinned_pi_binary")
+@pytest.mark.parametrize("encoding", ["utf-16-le", "utf-32-le"])
+def test_sync_restores_canonical_pty_on_sigterm(work: _Workspace, encoding: str) -> None:
+    assert not work.target.exists() and not work.ledger.exists()
+    with ExitStack() as fds:
+        master, slave = pty.openpty()
+        fds.callback(os.close, master)
+        fds.callback(os.close, slave)
+        attributes = termios.tcgetattr(slave)
+        assert attributes[3] & termios.ICANON
+        assert os.get_blocking(slave)
+
+        process = fds.enter_context(
+            subprocess.Popen(
+                [sys.executable, "-m", "sheba", "sync", "--host", "pi", "--json"],
+                cwd=work.repo,
+                env=work.env.env | {"PYTHONIOENCODING": encoding},
+                stdin=slave,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+        )
+        try:
+            deadline = time.monotonic() + 10
+            while termios.tcgetattr(slave)[3] & termios.ICANON:
+                assert process.poll() is None, process.communicate(timeout=10)
+                assert time.monotonic() < deadline, "sync did not clear ICANON"
+                time.sleep(0.01)
+            process.terminate()
+            stdout, stderr = process.communicate(timeout=10)
+        finally:
+            if process.poll() is None:
+                process.kill()
+
+        assert process.returncode == -signal.SIGTERM, (stdout, stderr)
+        assert termios.tcgetattr(slave) == attributes
+
+    assert "Apply native settings changes? [y/N] " in stderr.decode(encoding)
+    assert not work.target.exists() and not work.ledger.exists()
+
+
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX byte paths")
 @pytest.mark.usefixtures("pinned_pi_binary")
 @pytest.mark.parametrize(

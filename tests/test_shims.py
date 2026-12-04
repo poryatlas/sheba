@@ -5090,6 +5090,57 @@ enabled_by_default = true
     assert b"Pi extension identifier matches multiple entries" in result.stderr
 
 
+@pytest.mark.parametrize(
+    ("locale", "enabled"),
+    [
+        pytest.param("C.UTF-8", True, id="utf8-enabled"),
+        pytest.param("C", True, id="ascii-enabled"),
+        pytest.param("C", False, id="ascii-disabled"),
+    ],
+)
+def test_pi_shim_resolves_utf8_extension_identifier(
+    isolated_cli: HermeticEnv, clone_a: Path, locale: str, enabled: bool
+) -> None:
+    henv = isolated_cli
+    henv.env.update(LC_ALL=locale, PYTHONUTF8="0", PYTHONCOERCECLOCALE="0")
+    _install_raw_argv_host(henv, "pi")
+    extension = henv.root / "assets" / "café.mjs"
+    extension.parent.mkdir()
+    extension.write_text("export default () => {};\n", encoding="utf-8")
+    (henv.pi_agent_dir / "settings.json").write_text(
+        json.dumps({"extensions": [str(extension)]}, ensure_ascii=False), encoding="utf-8"
+    )
+    henv.write_host_toml(
+        _CONFIG_V1
+        + """
+[plugins.feature]
+host = "pi"
+native_ref = "ext:café"
+visibility = "public"
+enabled_by_default = true
+"""
+    )
+    if not enabled:
+        (clone_a / "sheba.toml").write_text(
+            _CONFIG_V1 + '\n[hosts.pi]\nplugins_disable = ["feature"]\n', encoding="utf-8"
+        )
+    _assert_exit(_export(henv), ExitCode.SUCCESS)
+
+    result = _run_shim(henv, "sheba-pi", clone_a)
+
+    _assert_exit(result, ExitCode.SUCCESS)
+    assert _exec_log(henv).is_file()
+    argv = result.stdout.split(b"\0")
+    extensions = [
+        value
+        for flag, value in zip(argv, argv[1:], strict=False)
+        if flag in (b"-e", b"--extension")
+    ]
+    assert extensions == ([str(extension).encode("utf-8")] if enabled else [])
+    if not enabled:
+        assert b"--no-extensions" in argv
+
+
 @pytest.mark.parametrize("nested", [False, True], ids=["worktree-root", "trusted-nested-cwd"])
 def test_pi_plugin_disable_preserves_configured_sibling_extensions_and_packages(
     isolated_cli: HermeticEnv, clone_a: Path, pi_host: FakeHost, nested: bool
@@ -5511,6 +5562,40 @@ def test_public_api_key_requires_host_usable_env_at_resolution_and_handoff(
         assert error.code == "missing_env_var"
         assert "after sanitization" in error.message
         assert error.message in result.stderr
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX environment bytes")
+@pytest.mark.parametrize("locale", ["C.UTF-8", "C"], ids=["utf8", "ascii"])
+@pytest.mark.parametrize("host", ["pi", "codex"])
+def test_exported_shim_rejects_utf8_whitespace_api_key(
+    isolated_cli: HermeticEnv,
+    clone_a: Path,
+    codex_host: FakeHost,
+    pi_host: FakeHost,
+    locale: str,
+    host: str,
+) -> None:
+    henv = isolated_cli
+    fake = pi_host if host == "pi" else codex_host
+    henv.env.update(LC_ALL=locale, PYTHONUTF8="0", PYTHONCOERCECLOCALE="0")
+    henv.write_host_toml(
+        _CONFIG_V1
+        + '\n[defaults]\nmodel = "builtin-gpt"\n\n'
+        + _PI_OPENAI_ROUTE.replace("OPENAI_API_KEY", "FIXTURE_AUTH")
+        + _PI_BUILTIN_GPT
+    )
+    _assert_exit(_export(henv), ExitCode.SUCCESS)
+
+    henv.env["FIXTURE_AUTH"] = os.fsdecode(b"\xe3\x80\x80")
+    denied = _run_shim(henv, f"sheba-{host}", clone_a)
+    _assert_no_handoff(henv, fake, denied, ExitCode.MISSING_BINDING)
+    assert not fake.capture.exists()
+    assert not denied.stdout
+    assert b"required provider environment variable is missing after sanitization" in denied.stderr
+
+    henv.env["FIXTURE_AUTH"] = "synthetic-ok"
+    capture = _assert_handoff(henv, fake, _run_shim(henv, f"sheba-{host}", clone_a))
+    assert capture["env"]["FIXTURE_AUTH"] == "synthetic-ok"
 
 
 def _codex_config(argv: list[str]) -> dict[str, Any]:

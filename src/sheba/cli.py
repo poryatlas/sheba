@@ -454,6 +454,60 @@ def _declared_report(resolution: EffectiveResolution, config: LoadedConfig) -> d
     }
 
 
+def _next_action_executable(env: dict[str, str]) -> tuple[str, bool]:
+    """Return the executable token for next_action and whether its path was secret-shaped."""
+    from sheba.safeio import (
+        find_executable_in_path,
+        is_executable_file,
+        path_to_utf8_surrogateescape,
+        redact_secret_path,
+    )
+
+    def _same_executable(left: str, right: str) -> bool:
+        try:
+            return os.path.samefile(left, right)
+        except OSError:
+            return False
+
+    raw_path = env.get("PATH", "")
+    path_entry_is_abs: bool | None = None
+    first_path_bin: str | None = None
+    for entry in raw_path.split(os.pathsep):
+        directory = entry or "."
+        candidate = os.path.join(directory, "sheba")
+        if not is_executable_file(candidate):
+            continue
+        path_entry_is_abs = os.path.isabs(entry)
+        first_path_bin = candidate
+        break
+
+    invoked = sys.argv[0] if sys.argv else ""
+    invoked_is_sheba = bool(
+        invoked and os.path.basename(invoked) == "sheba" and is_executable_file(invoked)
+    )
+    if (
+        path_entry_is_abs is True
+        and first_path_bin is not None
+        and not (invoked_is_sheba and not _same_executable(invoked, first_path_bin))
+    ):
+        return "sheba", False
+
+    resolved: str | None = None
+    if invoked_is_sheba:
+        resolved = os.path.abspath(invoked)
+    elif first_path_bin is not None:
+        resolved = os.path.abspath(first_path_bin)
+    elif (found := find_executable_in_path("sheba", raw_path)) is not None:
+        resolved = os.path.abspath(found)
+
+    if resolved is None:
+        return "sheba", False
+    canonical = path_to_utf8_surrogateescape(resolved)
+    if redact_secret_path(canonical) != canonical:
+        return "sheba", True
+    return canonical, False
+
+
 def _check(args) -> dict:
     from inspect import Parameter, signature
     from shlex import join, quote
@@ -635,9 +689,10 @@ def _check(args) -> dict:
     if shim["status"] == "conflict":
         blockers.append("shim_conflict")
 
+    sheba_exe, sheba_exe_redacted = _next_action_executable(env)
     evidence_action = False
     if baseline.has_pending:
-        action = ["sheba", "recover"]
+        action = [sheba_exe, "recover"]
         description = "reconcile the pending native write transaction"
     elif (
         shim["status"] == "current"
@@ -645,20 +700,20 @@ def _check(args) -> dict:
         and runtime["status"] is CapabilityState.UNVERIFIED
         and evidence is None
     ):
-        action = ["sheba", "check"]
+        action = [sheba_exe, "check"]
         evidence_action = True
         description = "verify runtime selection"
     elif loaded_config is None:
-        action = ["sheba", "init"]
+        action = [sheba_exe, "init"]
         description = "create a minimal public sheba.toml"
     elif shim["status"] in ("missing", "stale"):
-        action = ["sheba", "export-bin"]
+        action = [sheba_exe, "export-bin"]
         description = "generate host launcher shims"
     elif shim["status"] == "conflict":
-        action = ["sheba", "export-bin", "--force"]
+        action = [sheba_exe, "export-bin", "--force"]
         description = "replace the conflicting host launcher shim"
     else:
-        action = ["sheba", "check", "--json"]
+        action = [sheba_exe, "check", "--json"]
         description = "re-verify host configuration state"
 
     def _append_option(cmd: list[str], flag: str, value: str) -> None:
@@ -702,14 +757,18 @@ def _check(args) -> dict:
         command = join(action)
         if action[1] == "export-bin" and args.cwd is not None:
             relative_env: list[str] = []
-            redacted_override = False
+            redacted_override = sheba_exe_redacted
             export_action = list(action)
             configured_bin_dir = (
                 loaded_config.machine_config.export_bin_dir
                 if loaded_config is not None and loaded_config.machine_config is not None
                 else None
             )
-            if configured_bin_dir is not None and not os.path.isabs(configured_bin_dir):
+            if (
+                not redacted_override
+                and configured_bin_dir is not None
+                and not os.path.isabs(configured_bin_dir)
+            ):
                 abs_bin_dir = path_to_utf8_surrogateescape(os.path.dirname(raw_shim_path))
                 if redact_secret_path(abs_bin_dir) != abs_bin_dir:
                     redacted_override = True
@@ -734,8 +793,9 @@ def _check(args) -> dict:
                         break
                     relative_env.append(f"{var}={quote(abs_val)}")
             if redacted_override:
+                safe_command = join(["sheba", *action[1:]])
                 next_action = (
-                    f"Run `{command}` from the target working directory "
+                    f"Run `{safe_command}` from the target working directory "
                     f"with absolute configuration paths to {description}."
                 )
             else:

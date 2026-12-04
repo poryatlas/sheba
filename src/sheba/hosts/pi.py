@@ -4348,6 +4348,8 @@ def _project_extensions(
     def named_extensions(
         name: str, entries: dict[Path, tuple[Path, bool]]
     ) -> dict[Path, list[Path]]:
+        with suppress(UnicodeEncodeError):
+            name = path_to_utf8_surrogateescape(name)
         matches: dict[Path, list[Path]] = {}
         for path, (origin, _) in entries.items():
             if path_to_utf8_surrogateescape(origin.name) == name:
@@ -4378,6 +4380,8 @@ def _project_extensions(
         if not ref.startswith("ext:"):
             continue
         name = ref.removeprefix("ext:")
+        with suppress(UnicodeEncodeError):
+            name = path_from_utf8_surrogateescape(name)
         if not name or name in (".", "..") or Path(name).name != name:
             continue
         for origin, entries in named_extensions(name, available).items():
@@ -4466,6 +4470,8 @@ def _project_extensions(
     for ref in enabled_refs:
         if ref.startswith("ext:"):
             name = ref.removeprefix("ext:")
+            with suppress(UnicodeEncodeError):
+                name = path_from_utf8_surrogateescape(name)
             matches = {
                 origin: entries
                 for origin, entries in named_extensions(name, sources).items()

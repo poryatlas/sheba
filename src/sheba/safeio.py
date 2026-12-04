@@ -244,17 +244,20 @@ def write_text_checked(stream: object, text: str) -> None:
             stream.flush()  # type: ignore[attr-defined]
             encoding = getattr(stream, "encoding", None) or "utf-8"
             errors = getattr(stream, "errors", None) or "strict"
-            if errors == "strict":
-                errors = "surrogateescape"
-            try:
-                data = text.encode(encoding, errors=errors)
-            except UnicodeEncodeError:
-                if codecs.lookup(encoding).name == "ascii":
+            if codecs.lookup(encoding).name == "ascii":
+                try:
+                    data = text.encode("ascii", errors="strict")
+                except UnicodeEncodeError:
                     try:
                         data = text.encode("utf-8", errors="surrogateescape")
                     except UnicodeEncodeError:
                         data = text.encode("utf-8", errors="backslashreplace")
-                else:
+            else:
+                if errors == "strict":
+                    errors = "surrogateescape"
+                try:
+                    data = text.encode(encoding, errors=errors)
+                except UnicodeEncodeError:
                     data = text.encode(encoding, errors="backslashreplace")
             view = memoryview(data)
             while view:
@@ -619,6 +622,8 @@ def is_host_env_value_usable(host: HostId | None, value: str | None) -> bool:
     """Check whether a host treats an environment variable value as non-empty."""
     if not value:
         return False
+    with suppress(UnicodeEncodeError):
+        value = path_to_utf8_surrogateescape(value)
     if host is HostId.PI:
         return bool(value.strip(JS_TRIM_CHARS))
     return bool(value.strip(RUST_TRIM_CHARS))

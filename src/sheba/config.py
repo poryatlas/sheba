@@ -297,14 +297,28 @@ def _explicit_file_path(value: object, field: str) -> Path:
     return Path(raw).absolute()
 
 
-def validate_explicit_config_env(env: Mapping[str, str]) -> None:
+def validate_explicit_config_env(
+    env: Mapping[str, str],
+    *,
+    machine: MachineConfig | None = None,
+    machine_path: Path | None = None,
+) -> None:
     """Validate explicit configuration path overrides before state operations."""
     if "SHEBA_HOST_CONFIG" in env:
         _explicit_file_path(env["SHEBA_HOST_CONFIG"], "SHEBA_HOST_CONFIG")
     if "SHEBA_GLOBAL_CONFIG" in env:
-        _explicit_file_path(env["SHEBA_GLOBAL_CONFIG"], "SHEBA_GLOBAL_CONFIG")
+        global_path = _explicit_file_path(env["SHEBA_GLOBAL_CONFIG"], "SHEBA_GLOBAL_CONFIG")
     elif "SHEBA_GLOBAL_DIR" in env:
-        _path(env["SHEBA_GLOBAL_DIR"], "SHEBA_GLOBAL_DIR")
+        global_path = (
+            Path(_path(env["SHEBA_GLOBAL_DIR"], "SHEBA_GLOBAL_DIR")) / "config.toml"
+        ).absolute()
+    elif machine is not None and machine.global_dir is not None and machine_path is not None:
+        global_path = (machine_path.parent / machine.global_dir / "config.toml").absolute()
+    else:
+        return
+    global_data = _read_config(global_path, SourceLayer.GLOBAL, required=True)
+    if global_data is not None:
+        _parse_global(global_data, validate_references=False)
 
 
 def _optional_path(table: TomlTable, key: str) -> str | None:

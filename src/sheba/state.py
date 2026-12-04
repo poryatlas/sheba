@@ -1595,43 +1595,84 @@ def _read_confirmation_line() -> str:
             termios_fd: int | None = None
             saved_termios = None
             termios_mod = None
-            if not newline_bytes.endswith(b"\n"):
-                import termios as termios_mod
+            saved_signals: list[tuple[int, object]] = []
+            signal_mod = None
 
-                try:
-                    fd = stdin_buffer.fileno()
-                except (AttributeError, OSError, ValueError):
-                    fd = None
-                if fd is not None:
+            def _restore_termios() -> None:
+                if termios_mod is not None and termios_fd is not None and saved_termios is not None:
+                    with suppress(OSError, termios_mod.error):
+                        termios_mod.tcsetattr(termios_fd, termios_mod.TCSANOW, saved_termios)
+
+            try:
+                if not newline_bytes.endswith(b"\n"):
+                    import termios as termios_mod
+
                     try:
-                        attrs = termios_mod.tcgetattr(fd)
-                    except termios_mod.error as exc:
-                        if exc.args and exc.args[0] not in {
-                            errno.ENOTTY,
-                            errno.EBADF,
-                            errno.EINVAL,
-                            errno.ENODEV,
-                            errno.EOPNOTSUPP,
-                        }:
-                            raise StateIOError(
-                                "failed to read confirmation input", code="input_io_error"
-                            ) from None
-                    else:
-                        if attrs[3] & termios_mod.ICANON:
-                            raw_attrs = list(attrs)
-                            raw_attrs[3] &= ~termios_mod.ICANON
-                            raw_attrs[6] = list(attrs[6])
-                            raw_attrs[6][termios_mod.VMIN] = 1
-                            raw_attrs[6][termios_mod.VTIME] = 0
-                            try:
-                                termios_mod.tcsetattr(fd, termios_mod.TCSANOW, raw_attrs)
-                            except termios_mod.error:
+                        fd = stdin_buffer.fileno()
+                    except (AttributeError, OSError, ValueError):
+                        fd = None
+                    if fd is not None:
+                        try:
+                            attrs = termios_mod.tcgetattr(fd)
+                        except termios_mod.error as exc:
+                            if exc.args and exc.args[0] not in {
+                                errno.ENOTTY,
+                                errno.EBADF,
+                                errno.EINVAL,
+                                errno.ENODEV,
+                                errno.EOPNOTSUPP,
+                            }:
                                 raise StateIOError(
                                     "failed to read confirmation input", code="input_io_error"
                                 ) from None
-                            termios_fd = fd
-                            saved_termios = attrs
-            try:
+                        else:
+                            if attrs[3] & termios_mod.ICANON:
+                                import signal as signal_mod
+                                import threading
+
+                                termios_fd = fd
+                                saved_termios = attrs
+                                if threading.current_thread() is threading.main_thread():
+                                    for sig_name in ("SIGTERM", "SIGHUP", "SIGQUIT", "SIGINT"):
+                                        sig = getattr(signal_mod, sig_name, None)
+                                        if sig is None:
+                                            continue
+                                        prev = signal_mod.getsignal(sig)
+                                        if prev is signal_mod.SIG_IGN or (
+                                            sig_name == "SIGINT"
+                                            and prev is signal_mod.default_int_handler
+                                        ):
+                                            continue
+
+                                        def _on_signal(
+                                            signum: int,
+                                            frame: object,
+                                            *,
+                                            _prev: object = prev,
+                                            _sig_mod: object = signal_mod,
+                                        ) -> None:
+                                            _restore_termios()
+                                            _sig_mod.signal(signum, _prev)
+                                            if callable(_prev):
+                                                _prev(signum, frame)
+                                            else:
+                                                os.kill(os.getpid(), signum)
+
+                                        signal_mod.signal(sig, _on_signal)
+                                        saved_signals.append((sig, prev))
+                                raw_attrs = list(attrs)
+                                raw_attrs[3] &= ~termios_mod.ICANON
+                                raw_attrs[6] = list(attrs[6])
+                                raw_attrs[6][termios_mod.VMIN] = 1
+                                raw_attrs[6][termios_mod.VTIME] = 0
+                                try:
+                                    termios_mod.tcsetattr(fd, termios_mod.TCSANOW, raw_attrs)
+                                except termios_mod.error:
+                                    termios_fd = None
+                                    saved_termios = None
+                                    raise StateIOError(
+                                        "failed to read confirmation input", code="input_io_error"
+                                    ) from None
                 chars: list[str] = []
                 read_bytes = 0
                 while read_bytes < 65536:
@@ -1652,9 +1693,11 @@ def _read_confirmation_line() -> str:
                 line = "".join(chars)
                 return line if line.endswith("\n") else ""
             finally:
-                if termios_mod is not None and termios_fd is not None and saved_termios is not None:
-                    with suppress(OSError, termios_mod.error):
-                        termios_mod.tcsetattr(termios_fd, termios_mod.TCSANOW, saved_termios)
+                _restore_termios()
+                if signal_mod is not None and saved_signals:
+                    for sig, prev in saved_signals:
+                        with suppress(OSError, ValueError):
+                            signal_mod.signal(sig, prev)
         nonblocking = is_nonblocking_stream(sys.stdin)
         text_chunks: list[str] = []
         while True:
