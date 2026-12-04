@@ -594,15 +594,17 @@ _ENV_OPTION_SPECS: dict[str, str] = {
     "help": "non_exec",
     "version": "non_exec",
 }
-_ENV_BASE_GNU_LONGS = frozenset(
-    {"ignore-environment", "debug", "chdir", "unset", "split-string", "null", "help", "version"}
-)
-_ENV_CAP_CACHE: dict[tuple[int, int, int, int], tuple[bool, frozenset[str], frozenset[str]]] = {}
+_ENV_CAP_CACHE: dict[
+    tuple[int, int, int, int], tuple[bool, frozenset[str], frozenset[str], frozenset[str]]
+] = {}
+_ENV_MAX_SCAN_BYTES = 8 * 1024 * 1024
 
 
-def _inspect_env_capabilities(env_path: str) -> tuple[bool, frozenset[str], frozenset[str]]:
+def _inspect_env_capabilities(
+    env_path: str,
+) -> tuple[bool, frozenset[str], frozenset[str], frozenset[str]]:
     """Statically inspect supported options of an `env` binary without executing it."""
-    default_gnu = (True, _ENV_BASE_GNU_LONGS, frozenset({"C", "u", "S"}))
+    default_uncertain = (False, frozenset(), frozenset({"i"}), frozenset({"u"}))
     try:
         reject_protected_path(env_path)
         target = realpath_preserving_io(env_path, strict=True)
@@ -615,9 +617,11 @@ def _inspect_env_capabilities(env_path: str) -> tuple[bool, frozenset[str], froz
             ) from None
         if isinstance(exc, PathError) and exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
             raise
-        return default_gnu
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 2 * 1024 * 1024:
-        return default_gnu
+        return default_uncertain
+    if sys.platform == "darwin" and target == "/usr/bin/env":
+        return (False, frozenset(), frozenset({"i", "v"}), frozenset({"u", "S", "P"}))
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > _ENV_MAX_SCAN_BYTES:
+        return default_uncertain
     cache_key = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
     if (cached := _ENV_CAP_CACHE.get(cache_key)) is not None:
         return cached
@@ -628,15 +632,15 @@ def _inspect_env_capabilities(env_path: str) -> tuple[bool, frozenset[str], froz
             raise PathError(
                 "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
             ) from None
-        return default_gnu
+        return default_uncertain
     try:
         opened = os.fstat(fd)
         if (
             not stat.S_ISREG(opened.st_mode)
             or opened.st_nlink != 1
-            or opened.st_size > 2 * 1024 * 1024
+            or opened.st_size > _ENV_MAX_SCAN_BYTES
         ):
-            return default_gnu
+            return default_uncertain
         chunks: list[bytes] = []
         remaining = opened.st_size + 1
         while remaining > 0:
@@ -651,19 +655,23 @@ def _inspect_env_capabilities(env_path: str) -> tuple[bool, frozenset[str], froz
             raise PathError(
                 "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
             ) from None
-        return default_gnu
+        return default_uncertain
     finally:
         os.close(fd)
     if b"GNU coreutils" in data:
         longs = frozenset(
             name for name in _ENV_OPTION_SPECS if (b"\x00" + name.encode("ascii") + b"\x00") in data
         )
-        if not longs:
-            longs = _ENV_BASE_GNU_LONGS
-        short_req = frozenset({"C", "u", "S"} | ({"a"} if "argv0" in longs else set()))
-        result = (True, longs, short_req)
+        short_no_arg = frozenset({"i"} | ({"v"} if "debug" in longs else set()))
+        short_req = frozenset(
+            {"u"}
+            | ({"C"} if "chdir" in longs else set())
+            | ({"S"} if "split-string" in longs else set())
+            | ({"a"} if "argv0" in longs else set())
+        )
+        result = (True, longs, short_no_arg, short_req)
     else:
-        result = (False, frozenset(), frozenset({"u", "S", "P"}))
+        result = default_uncertain
     _ENV_CAP_CACHE[cache_key] = result
     return result
 
@@ -804,9 +812,26 @@ _MACH_O_MAGICS = (
 _ELF_MAX_PHDR_BYTES = 65536
 _ELF_MAX_INTERP_BYTES = 4096
 _ENV_MULTICALL_NAMES = frozenset({"busybox", "coreutils", "toybox"})
+_EXECVP_CONTINUE_ERRNOS = frozenset({errno.ENOENT, errno.EACCES, errno.ENOTDIR})
+_LINUX_ELF_ABIS: dict[str, frozenset[tuple[int, int, int]]] = {
+    "x86_64": frozenset({(2, 1, 62), (1, 1, 3)}),
+    "amd64": frozenset({(2, 1, 62), (1, 1, 3)}),
+    "i386": frozenset({(1, 1, 3)}),
+    "i686": frozenset({(1, 1, 3)}),
+    "aarch64": frozenset({(2, 1, 183), (1, 1, 40)}),
+    "arm64": frozenset({(2, 1, 183), (1, 1, 40)}),
+    "armv7l": frozenset({(1, 1, 40)}),
+    "armv6l": frozenset({(1, 1, 40)}),
+    "arm": frozenset({(1, 1, 40)}),
+    "riscv64": frozenset({(2, 1, 243)}),
+    "ppc64le": frozenset({(2, 1, 21)}),
+    "s390x": frozenset({(2, 2, 22)}),
+    "loongarch64": frozenset({(2, 1, 258)}),
+}
 
 
-def _is_elf_executable_header(header: bytes) -> bool:
+def _elf_header_identity(header: bytes) -> tuple[int, int, int] | None:
+    """Return (ei_class, ei_data, e_machine) if header is a runnable ELF for this host."""
     if (
         not header.startswith(b"\x7fELF")
         or len(header) < 52
@@ -814,18 +839,51 @@ def _is_elf_executable_header(header: bytes) -> bool:
         or header[5] not in (1, 2)
         or len(header) < (64 if header[4] == 2 else 52)
     ):
-        return False
+        return None
+    ei_class = header[4]
+    ei_data = header[5]
+    endian = "<" if ei_data == 1 else ">"
+    e_type, e_machine = struct.unpack_from(f"{endian}HH", header, 16)
+    if e_type not in (2, 3):
+        return None
+    identity = (ei_class, ei_data, e_machine)
+    if sys.platform == "linux":
+        supported = _LINUX_ELF_ABIS.get(os.uname().machine.lower())
+        if supported is not None and identity not in supported:
+            return None
+    return identity
+
+
+def _elf_phdr_table(header: bytes, file_size: int) -> tuple[str, bool, int, int, int] | None:
+    """Validate and return (endian, is_64, e_phoff, expected_phentsize, ph_table_size)."""
     endian = "<" if header[5] == 1 else ">"
-    e_type = struct.unpack_from(f"{endian}H", header, 16)[0]
-    return e_type in (2, 3)
+    is_64 = header[4] == 2
+    if is_64:
+        e_phoff = struct.unpack_from(f"{endian}Q", header, 32)[0]
+        e_phentsize, e_phnum = struct.unpack_from(f"{endian}HH", header, 54)
+        expected_phentsize = 56
+    else:
+        e_phoff = struct.unpack_from(f"{endian}I", header, 28)[0]
+        e_phentsize, e_phnum = struct.unpack_from(f"{endian}HH", header, 42)
+        expected_phentsize = 32
+    ph_table_size = e_phnum * e_phentsize
+    if (
+        e_phnum < 1
+        or e_phentsize != expected_phentsize
+        or ph_table_size <= 0
+        or ph_table_size > _ELF_MAX_PHDR_BYTES
+        or e_phoff + ph_table_size > file_size
+    ):
+        return None
+    return (endian, is_64, e_phoff, expected_phentsize, ph_table_size)
 
 
 def _has_native_executable_magic(header: bytes) -> bool:
     if sys.platform == "linux":
-        return _is_elf_executable_header(header)
+        return _elf_header_identity(header) is not None
     if sys.platform == "darwin":
         return len(header) >= 28 and header.startswith(_MACH_O_MAGICS)
-    return _is_elf_executable_header(header) or (
+    return _elf_header_identity(header) is not None or (
         len(header) >= 28 and header.startswith(_MACH_O_MAGICS)
     )
 
@@ -859,29 +917,16 @@ def _inspect_elf_interp(
     executable: str,
     cwd: str,
 ) -> tuple[str, bool] | None:
-    """Verify any Linux ELF PT_INTERP dynamic loader via bounded read-only inspection."""
-    if sys.platform != "linux" or not _is_elf_executable_header(header):
+    """Verify Linux ELF program headers and any PT_INTERP loader via bounded inspection."""
+    if sys.platform != "linux":
         return None
-    endian = "<" if header[5] == 1 else ">"
-    is_64 = header[4] == 2
-    if is_64:
-        e_phoff = struct.unpack_from(f"{endian}Q", header, 32)[0]
-        e_phentsize, e_phnum = struct.unpack_from(f"{endian}HH", header, 54)
-        expected_phentsize = 56
-    else:
-        e_phoff = struct.unpack_from(f"{endian}I", header, 28)[0]
-        e_phentsize, e_phnum = struct.unpack_from(f"{endian}HH", header, 42)
-        expected_phentsize = 32
-    if e_phnum == 0:
-        return None
-    ph_table_size = e_phnum * e_phentsize
-    if (
-        e_phentsize != expected_phentsize
-        or ph_table_size <= 0
-        or ph_table_size > _ELF_MAX_PHDR_BYTES
-        or e_phoff + ph_table_size > file_size
-    ):
+    host_abi = _elf_header_identity(header)
+    if host_abi is None:
         return (executable, False)
+    phdr_info = _elf_phdr_table(header, file_size)
+    if phdr_info is None:
+        return (executable, False)
+    endian, is_64, e_phoff, expected_phentsize, ph_table_size = phdr_info
     phdrs = _pread_exact(fd, ph_table_size, e_phoff)
     if phdrs is None:
         return (executable, False)
@@ -916,9 +961,9 @@ def _inspect_elf_interp(
                 raise PathError(
                     "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
                 ) from None
-            return (interp, exc.errno == errno.ENOENT)
+            return (interp, exc.errno in _EXECVP_CONTINUE_ERRNOS)
         if not is_executable_file(interp_path):
-            return (interp, False)
+            return (interp, True)
         try:
             interp_target = realpath_preserving_io(interp_path, strict=True)
             reject_protected_path(interp_target)
@@ -932,7 +977,7 @@ def _inspect_elf_interp(
                 raise PathError(
                     "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
                 ) from None
-            return (interp, exc.errno == errno.ENOENT)
+            return (interp, exc.errno in _EXECVP_CONTINUE_ERRNOS)
         # Preserve T071: never open multiply-linked loaders; allow 0111 execute-only loaders.
         if stat.S_ISREG(interp_info.st_mode) and interp_info.st_nlink == 1:
             try:
@@ -950,9 +995,8 @@ def _inspect_elf_interp(
                 if stat.S_ISREG(ifile_info.st_mode) and ifile_info.st_nlink == 1:
                     iheader = os.read(ifd, 64)
                     if (
-                        not _is_elf_executable_header(iheader)
-                        or iheader[4] != header[4]
-                        or iheader[5] != header[5]
+                        _elf_header_identity(iheader) != host_abi
+                        or _elf_phdr_table(iheader, ifile_info.st_size) is None
                     ):
                         return (interp, False)
             except OSError as exc:
@@ -1084,10 +1128,13 @@ def _inspect_shebang_status(
     if len(parts) < 2 or not parts[1].strip(" \t"):
         return (executable, False)
     remainder = parts[1].strip(" \t")
-    is_gnu, supported_longs, short_req_flags = _inspect_env_capabilities(interpreter_path)
+    is_gnu, supported_longs, short_no_arg_flags, short_req_flags = _inspect_env_capabilities(
+        interpreter_path
+    )
     # The kernel passes the entire remainder as argv[1]; -S/--split-string expands it in-place.
     env_tokens = [remainder]
     chdir_target: str | None = None
+    alt_search_path: str | None = None
     ignore_environment = False
     pending_unsets: list[str] = []
     splits = 0
@@ -1147,10 +1194,9 @@ def _inspect_shebang_status(
         spliced = False
         while pos < len(token):
             flag = token[pos]
-            if flag == "i":
-                ignore_environment = True
-                pos += 1
-            elif flag == "v":
+            if flag in short_no_arg_flags:
+                if flag == "i":
+                    ignore_environment = True
                 pos += 1
             elif flag in short_req_flags:
                 rest = token[pos + 1 :]
@@ -1164,6 +1210,8 @@ def _inspect_shebang_status(
                     return (token, False)
                 if flag == "C":
                     chdir_target = val
+                elif flag == "P":
+                    alt_search_path = val
                 elif flag == "u":
                     pending_unsets.append(val)
                 elif flag == "S":
@@ -1237,7 +1285,7 @@ def _inspect_shebang_status(
             _from_env_execvp=True,
         )
         return (nested_cmd[0], False) if nested_cmd is not None else None
-    raw_path = child_env.get("PATH")
+    raw_path = alt_search_path if alt_search_path is not None else child_env.get("PATH")
     if raw_path is None:
         search_dirs = os.defpath.split(os.pathsep)
     else:

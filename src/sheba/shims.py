@@ -918,6 +918,7 @@ _EXEC_NON_IO_ERRNOS = frozenset(
         errno.ENOTDIR,
         errno.EPERM,
         errno.ETXTBSY,
+        *({errno.ELIBBAD} if hasattr(errno, "ELIBBAD") else set()),
     }
 )
 

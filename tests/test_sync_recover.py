@@ -2960,29 +2960,65 @@ def test_pi_sync_previews_plain_text_entrypoint(work: _Workspace, pinned_pi_bina
     _assert_committed(work, _settings(_NEW))
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Linux ELF PT_INTERP check")
-def test_pi_sync_requires_elf_dynamic_loader(work: _Workspace, pinned_pi_binary: Path) -> None:
-    work.target.write_bytes(b"{}\n")
-    loader = work.env.root / "loader"
-    interpreter = os.fsencode(loader) + b"\0"
-    elf_header = "<16sHHIQQQIHHHHHH"
-    elf_ident = b"\x7fELF\x02\x01\x01".ljust(16, b"\0")
-    # ELF64 ET_EXEC with one program header at offset 64. Admission only reads the headers.
-    executable_header = struct.pack(
-        elf_header, elf_ident, 2, 62, 1, 0, 64, 0, 0, 64, 56, 1, 0, 0, 0
-    )
-    # PT_INTERP points to the pathname immediately after the 56-byte program header.
-    interpreter_header = struct.pack(
-        "<IIQQQQQQ", 3, 4, 120, 0, 0, len(interpreter), len(interpreter), 1
-    )
-    pinned_pi_binary.write_bytes(executable_header + interpreter_header + interpreter)
-    pinned_pi_binary.chmod(0o755)
-    before = work.snapshot(work.env.xdg_state)
-    adapter = PiAdapter()
-    args = ["sync", "--host", "pi", "--yes", "--json"]
+def _linux_elf(
+    *,
+    elf_type: int = 2,
+    interpreter: Path | None = None,
+    incompatible_machine: bool = False,
+    zero_phdrs: bool = False,
+) -> bytes:
+    """Build a synthetic ELF using the running Python executable's ABI."""
+    with Path(sys.executable).open("rb") as native:
+        native_header = native.read(64)
+    is_64 = native_header[4] == 2
+    endian = "<" if native_header[5] == 1 else ">"
+    address = "Q" if is_64 else "I"
+    ehdr = struct.Struct(f"{endian}16sHHI{address * 3}I6H")
+    phdr = struct.Struct(f"{endian}II6Q" if is_64 else f"{endian}8I")
+    ident, _, machine, version, _, _, _, flags, *_ = ehdr.unpack_from(native_header)
+    if incompatible_machine:
+        machine = 62 if machine in (40, 183) else 183
 
-    assert not adapter.verify_write_window(str(work.repo), _A, dict(work.env.env))
-    preview = run_sheba_subprocess(args, work.env.env, cwd=work.repo, stdin_text="")
+    pathname = os.fsencode(interpreter) + b"\0" if interpreter is not None else b""
+    phnum = 0 if zero_phdrs else 1 + bool(pathname)
+    header = ehdr.pack(
+        ident,
+        elf_type,
+        machine,
+        version,
+        0,
+        ehdr.size,
+        0,
+        flags,
+        ehdr.size,
+        phdr.size,
+        phnum,
+        0,
+        0,
+        0,
+    )
+    if zero_phdrs:
+        return header
+
+    def segment(kind: int, flags: int, offset: int, vaddr: int, size: int) -> bytes:
+        fields = (offset, vaddr, vaddr, size, size)
+        if is_64:
+            return phdr.pack(kind, flags, *fields, 1)
+        return phdr.pack(kind, *fields, flags, 1)
+
+    # PT_INTERP, when present, precedes PT_LOAD and points past the program headers.
+    pathname_offset = ehdr.size + phnum * phdr.size
+    interp = segment(3, 4, pathname_offset, 0, len(pathname)) if pathname else b""
+    load = segment(1, 5, 0, 0x400000, pathname_offset + len(pathname))
+    return header + interp + load + pathname
+
+
+def _assert_pi_sync_preview(work: _Workspace) -> None:
+    before = work.snapshot(work.env.xdg_state)
+    assert not PiAdapter().verify_write_window(str(work.repo), _A, dict(work.env.env))
+    preview = run_sheba_subprocess(
+        ["sync", "--host", "pi", "--yes", "--json"], work.env.env, cwd=work.repo, stdin_text=""
+    )
 
     _assert_exit(preview, ExitCode.CONFLICT_OR_DENIED)
     assert json.loads(preview.stdout)["status"] == "preview"
@@ -2990,18 +3026,100 @@ def test_pi_sync_requires_elf_dynamic_loader(work: _Workspace, pinned_pi_binary:
     assert not work.ledger.exists()
     assert work.snapshot(work.env.xdg_state) == before
 
-    # ELF64 ET_DYN with no program headers is sufficient for the loader inspection.
-    loader_header = struct.pack(elf_header, elf_ident, 3, 62, 1, 0, 0, 0, 0, 64, 0, 0, 0, 0, 0)
-    loader.write_bytes(loader_header)
-    loader.chmod(0o755)
 
-    assert adapter.verify_write_window(str(work.repo), _A, dict(work.env.env))
-    committed = run_sheba_subprocess(args, work.env.env, cwd=work.repo, stdin_text="")
+def _assert_pi_sync_commit(work: _Workspace) -> None:
+    assert PiAdapter().verify_write_window(str(work.repo), _A, dict(work.env.env))
+    committed = run_sheba_subprocess(
+        ["sync", "--host", "pi", "--yes", "--json"], work.env.env, cwd=work.repo, stdin_text=""
+    )
 
     _assert_exit(committed, ExitCode.SUCCESS)
     assert json.loads(committed.stdout)["status"] == "committed"
     assert json.loads(work.target.read_bytes()) == _settings(_NEW)
     _assert_committed(work, _settings(_NEW))
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux ELF PT_INTERP check")
+def test_pi_sync_requires_elf_dynamic_loader(work: _Workspace, pinned_pi_binary: Path) -> None:
+    work.target.write_bytes(b"{}\n")
+    loader = work.env.root / "loader"
+    pinned_pi_binary.write_bytes(_linux_elf(interpreter=loader))
+    _assert_pi_sync_preview(work)
+
+    loader.write_bytes(_linux_elf(elf_type=3))
+    loader.chmod(0o755)
+    _assert_pi_sync_commit(work)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux ELF ABI check")
+@pytest.mark.parametrize("incompatible_component", ["executable", "loader"])
+def test_pi_sync_previews_incompatible_elf_machine(
+    work: _Workspace, pinned_pi_binary: Path, incompatible_component: str
+) -> None:
+    work.target.write_bytes(b"{}\n")
+    if incompatible_component == "loader":
+        loader = work.env.root / "loader"
+        loader.write_bytes(_linux_elf(elf_type=3, incompatible_machine=True))
+        loader.chmod(0o755)
+        pinned_pi_binary.write_bytes(_linux_elf(interpreter=loader))
+    else:
+        pinned_pi_binary.write_bytes(_linux_elf(incompatible_machine=True))
+
+    _assert_pi_sync_preview(work)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux ELF ABI check")
+def test_pi_sync_previews_elf_with_zero_program_headers(
+    work: _Workspace, pinned_pi_binary: Path
+) -> None:
+    work.target.write_bytes(b"{}\n")
+    pinned_pi_binary.write_bytes(_linux_elf(zero_phdrs=True))
+
+    _assert_pi_sync_preview(work)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux ELF ABI check")
+@pytest.mark.parametrize("multicall_name", ["busybox", "toybox"])
+def test_pi_sync_previews_non_gnu_env_split_string(
+    work: _Workspace, pinned_pi_binary: Path, multicall_name: str
+) -> None:
+    work.target.write_bytes(b"{}\n")
+    multicall = work.env.root / "tools" / multicall_name
+    multicall.write_bytes(_linux_elf())
+    multicall.chmod(0o755)
+    env = multicall.with_name("env")
+    env.symlink_to(multicall.name)
+
+    pinned_pi_binary.write_text(f"#!{env} -S /bin/true\n", encoding="utf-8")
+    _assert_pi_sync_preview(work)
+
+    pinned_pi_binary.write_text(f"#!{env} /bin/true\n", encoding="utf-8")
+    _assert_pi_sync_commit(work)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux ELF PT_INTERP check")
+@pytest.mark.parametrize("bad_loader", ["read-only-loader", "non-directory-ancestor"])
+def test_pi_sync_env_falls_back_after_unusable_elf_loader(
+    work: _Workspace, pinned_pi_binary: Path, bad_loader: str
+) -> None:
+    work.target.write_bytes(b"{}\n")
+    loader = work.env.root / "loader"
+    loader.write_bytes(_linux_elf(elf_type=3))
+    if bad_loader == "read-only-loader":
+        loader.chmod(0o444)
+    else:
+        loader /= "ld.so"
+    first_node = work.env.root / "tools" / "node"
+    first_node.write_bytes(_linux_elf(interpreter=loader))
+    first_node.chmod(0o755)
+    pinned_pi_binary.write_bytes(b"#!/usr/bin/env node\n")
+    _assert_pi_sync_preview(work)
+
+    fallback = work.env.root / "fallback"
+    fallback.mkdir()
+    (fallback / "node").symlink_to("/bin/true")
+    work.env.env["PATH"] += os.pathsep + str(fallback)
+    _assert_pi_sync_commit(work)
 
 
 def test_pi_sync_admits_shell_interpreter_symlink_named_env(

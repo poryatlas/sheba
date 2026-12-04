@@ -1720,23 +1720,17 @@ def test_check_reports_pi_0851_readiness(
 @pytest.mark.parametrize("diagnostic", ["check", "doctor"])
 @pytest.mark.parametrize(("host", "version"), [("pi", "0.85.1"), ("codex", "0.172.0")])
 @pytest.mark.parametrize(
-    ("header", "status"),
+    ("binary_kind", "status"),
     [
-        pytest.param(b"exit 0\n", "unverified", id="plain-text"),
+        ("plain-text", "unverified"),
+        ("native-header", "available"),
         pytest.param(
-            bytes.fromhex("cf fa ed fe 07 00 00 01 03 00 00 00 02 00 00 00") + bytes(16)
-            if sys.platform == "darwin"
-            else b"\x7fELF\x02\x01\x01" + bytes(9) + b"\x02\x00" + bytes(46),
-            "available",
-            id="native-header",
-        ),
-        pytest.param(
-            b"\x7fELF\x02\x01\x01" + bytes(9) + b"\x01\x00" + bytes(46),
+            "elf-relocatable",
             "unverified",
-            id="elf-relocatable",
             marks=pytest.mark.skipif(sys.platform != "linux", reason="Linux ELF header check"),
         ),
     ],
+    ids=["plain-text", "native-header", "elf-relocatable"],
 )
 def test_diagnostics_verify_host_executable_without_shebang(
     hermetic_env: HermeticEnv,
@@ -1744,7 +1738,7 @@ def test_diagnostics_verify_host_executable_without_shebang(
     diagnostic: str,
     host: str,
     version: str,
-    header: bytes,
+    binary_kind: str,
     status: str,
 ) -> None:
     henv = hermetic_env
@@ -1752,7 +1746,15 @@ def test_diagnostics_verify_host_executable_without_shebang(
         binary = _install_pi_package(henv)
     else:
         binary, _ = _install_codex_package(henv, standalone=True)
-    binary.write_bytes(header)
+    if binary_kind == "plain-text":
+        contents = b"exit 0\n"
+    elif binary_kind == "elf-relocatable":
+        contents = _elf_fixture(elf_type=1)
+    elif sys.platform == "darwin":
+        contents = bytes.fromhex("cf fa ed fe 07 00 00 01 03 00 00 00 02 00 00 00") + bytes(16)
+    else:
+        contents = _elf_fixture()
+    binary.write_bytes(contents)
     binary.chmod(0o755)
 
     report = _report(_diagnose(henv, repo, diagnostic, "--host", host))
@@ -1760,41 +1762,103 @@ def test_diagnostics_verify_host_executable_without_shebang(
     assert ("missing_host_interpreter" in report["blockers"]) == (status == "unverified")
 
 
-def _elf64_fixture(*, elf_type: int = 2, interpreter: Path | None = None) -> bytes:
-    """Build an ELF64 header and optional PT_INTERP segment for static inspection."""
-    header_format = struct.Struct("<16sHHIQQQI6H")
-    program_format = struct.Struct("<II6Q")
+def _host_elf_abi() -> tuple[int, int, int]:
+    """Return the fixture's native (EI_CLASS, EI_DATA, e_machine)."""
+    if sys.platform != "linux":
+        return (2, 1, 62)
+    machine = os.uname().machine.lower()
+    abi = {
+        "x86_64": (2, 1, 62),
+        "amd64": (2, 1, 62),
+        "i386": (1, 1, 3),
+        "i686": (1, 1, 3),
+        "aarch64": (2, 1, 183),
+        "arm64": (2, 1, 183),
+        "armv7l": (1, 1, 40),
+        "armv6l": (1, 1, 40),
+        "arm": (1, 1, 40),
+        "riscv64": (2, 1, 243),
+        "ppc64le": (2, 1, 21),
+        "s390x": (2, 2, 22),
+        "loongarch64": (2, 1, 258),
+    }.get(machine)
+    if abi is None:
+        pytest.skip(f"no native ELF fixture for {machine}")
+    return abi
+
+
+def _incompatible_elf_abi() -> tuple[int, int, int]:
+    elf_class, data, machine = _host_elf_abi()
+    if elf_class == 1:
+        return elf_class, data, 40 if machine == 3 else 3
+    return elf_class, data, 183 if machine == 62 else 62
+
+
+def _elf_fixture(
+    *,
+    elf_type: int = 2,
+    interpreter: Path | None = None,
+    abi: tuple[int, int, int] | None = None,
+    zero_phdr: bool = False,
+) -> bytes:
+    """Build a synthetic ELF with PT_LOAD and an optional PT_INTERP for static inspection."""
+    elf_class, data, machine = _host_elf_abi() if abi is None else abi
+    endian = "<" if data == 1 else ">"
+    is_64 = elf_class == 2
+    header_format = struct.Struct(endian + ("16sHHIQQQI6H" if is_64 else "16sHHIIIII6H"))
+    program_format = struct.Struct(endian + ("II6Q" if is_64 else "8I"))
+    program_count = 0 if zero_phdr else 1 + int(interpreter is not None)
+    base_address = 0x400000
     header = header_format.pack(
-        b"\x7fELF\x02\x01\x01",
+        b"\x7fELF" + bytes((elf_class, data, 1)),
         elf_type,
-        62,  # EM_X86_64
+        machine,
         1,  # e_version
-        0,  # e_entry
-        header_format.size if interpreter is not None else 0,  # e_phoff
+        base_address,  # e_entry
+        header_format.size if program_count else 0,  # e_phoff
         0,  # e_shoff
         0,  # e_flags
-        header_format.size,
-        program_format.size,
-        int(interpreter is not None),  # e_phnum
+        header_format.size,  # e_ehsize
+        program_format.size,  # e_phentsize
+        program_count,  # e_phnum
         0,  # e_shentsize
         0,  # e_shnum
         0,  # e_shstrndx
     )
-    if interpreter is None:
+    if zero_phdr:
         return header
 
-    payload = os.fsencode(interpreter) + b"\x00"
-    program = program_format.pack(
-        3,  # PT_INTERP
-        4,  # PF_R
-        header_format.size + program_format.size,  # p_offset
-        0,  # p_vaddr
-        0,  # p_paddr
-        len(payload),  # p_filesz
-        len(payload),  # p_memsz
-        1,  # p_align
-    )
-    return header + program + payload
+    def segment(kind: int, flags: int, offset: int, size: int) -> bytes:
+        address = base_address + offset
+        fields = (offset, address, address, size, size)  # p_offset through p_memsz
+        if is_64:
+            return program_format.pack(kind, flags, *fields, 1)
+        return program_format.pack(kind, *fields, flags, 1)
+
+    payload = b"" if interpreter is None else os.fsencode(interpreter) + b"\x00"
+    payload_offset = header_format.size + program_count * program_format.size
+    load = segment(1, 5, 0, payload_offset + len(payload))  # PT_LOAD, PF_R | PF_X
+    if interpreter is None:
+        return header + load
+    interp = segment(3, 4, payload_offset, len(payload))  # PT_INTERP, PF_R
+    return header + interp + load + payload
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux ELF ABI check")
+@pytest.mark.parametrize("diagnostic", ["check", "doctor"])
+@pytest.mark.parametrize("defect", ["wrong-machine", "zero-phdr"])
+def test_pi_diagnostics_reject_invalid_elf_executable(
+    hermetic_env: HermeticEnv, repo: Path, diagnostic: str, defect: str
+) -> None:
+    binary = _install_pi_package(hermetic_env)
+    if defect == "wrong-machine":
+        binary.write_bytes(_elf_fixture(abi=_incompatible_elf_abi()))
+    else:
+        binary.write_bytes(_elf_fixture(zero_phdr=True))
+
+    report = _report(_diagnose(hermetic_env, repo, diagnostic, "--host", "pi"))
+    assert report["readiness"]["host_binary"] == {"status": "unverified", "version": "0.85.1"}
+    assert "missing_host_interpreter" in report["blockers"]
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux ELF PT_INTERP check")
@@ -1802,12 +1866,14 @@ def _elf64_fixture(*, elf_type: int = 2, interpreter: Path | None = None) -> byt
 @pytest.mark.parametrize(
     ("loader_kind", "mode", "status"),
     [
-        pytest.param("elf64", 0o700, "available", id="executable"),
+        pytest.param("native", 0o700, "available", id="executable"),
         pytest.param("missing", None, "unverified", id="missing"),
-        pytest.param("elf64", 0o444, "unverified", id="non-executable"),
-        pytest.param("elf64", 0o111, "available", id="execute-only"),
+        pytest.param("native", 0o444, "unverified", id="non-executable"),
+        pytest.param("native", 0o111, "available", id="execute-only"),
         pytest.param("script", 0o700, "unverified", id="script"),
-        pytest.param("elf32", 0o700, "unverified", id="wrong-elf-class"),
+        pytest.param("wrong-class", 0o700, "unverified", id="wrong-elf-class"),
+        pytest.param("wrong-machine", 0o700, "unverified", id="wrong-elf-machine"),
+        pytest.param("zero-phdr", 0o700, "unverified", id="zero-phdr"),
         pytest.param("symlink-loop", None, "unverified", id="symlink-loop"),
     ],
 )
@@ -1822,18 +1888,20 @@ def test_pi_diagnostics_verify_elf_dynamic_loader(
     henv = hermetic_env
     binary = _install_pi_package(henv)
     loader = henv.root / "ld-fixture.so"
-    binary.write_bytes(_elf64_fixture(interpreter=loader))
+    binary.write_bytes(_elf_fixture(interpreter=loader))
     if loader_kind == "symlink-loop":
         loader.symlink_to(loader.name)
     elif mode is not None:
         if loader_kind == "script":
             contents = b"#!/bin/sh\nexit 0\n"
-        elif loader_kind == "elf32":
-            contents = struct.pack(
-                "<16sHHIIIII6H", b"\x7fELF\x01\x01\x01", 3, 3, 1, 0, 0, 0, 0, 52, 32, 0, 0, 0, 0
-            )
+        elif loader_kind == "wrong-class":
+            elf_class, data, machine = _host_elf_abi()
+            compat_machine = {62: 3, 183: 40}.get(machine, machine)
+            contents = _elf_fixture(elf_type=3, abi=(3 - elf_class, data, compat_machine))
+        elif loader_kind == "wrong-machine":
+            contents = _elf_fixture(elf_type=3, abi=_incompatible_elf_abi())
         else:
-            contents = _elf64_fixture(elf_type=3)
+            contents = _elf_fixture(elf_type=3, zero_phdr=loader_kind == "zero-phdr")
         loader.write_bytes(contents)
         loader.chmod(mode)
 
@@ -1855,9 +1923,9 @@ def test_pi_diagnostics_do_not_open_protected_elf_dynamic_loader(
     henv = hermetic_env
     binary = _install_pi_package(henv)
     loader = henv.home / ".netrc"
-    loader.write_bytes(_elf64_fixture(elf_type=3))
+    loader.write_bytes(_elf_fixture(elf_type=3))
     loader.chmod(0o700)
-    binary.write_bytes(_elf64_fixture(interpreter=loader))
+    binary.write_bytes(_elf_fixture(interpreter=loader))
 
     report = _diagnose_with_closed_name(
         henv, repo, capsys, diagnostic, "--host", "pi", closed_name=loader.name
@@ -1868,30 +1936,56 @@ def test_pi_diagnostics_do_not_open_protected_elf_dynamic_loader(
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux ELF PT_INTERP check")
 @pytest.mark.parametrize("diagnostic", ["check", "doctor"])
-def test_pi_diagnostics_find_env_command_after_elf_with_missing_loader(
-    hermetic_env: HermeticEnv, repo: Path, diagnostic: str
+@pytest.mark.parametrize(
+    ("loader_kind", "fallback_status"),
+    [
+        pytest.param("missing", "available", id="enoent"),
+        pytest.param("non-executable", "available", id="eacces-mode-0444"),
+        pytest.param("directory", "available", id="eacces-directory"),
+        pytest.param("non-directory-ancestor", "available", id="enotdir"),
+        pytest.param("script", "unverified", id="elibbad"),
+        pytest.param("symlink-loop", "unverified", id="eloop"),
+    ],
+)
+def test_pi_diagnostics_env_path_fallback_for_elf_loader_failure(
+    hermetic_env: HermeticEnv,
+    repo: Path,
+    diagnostic: str,
+    loader_kind: str,
+    fallback_status: str,
 ) -> None:
     henv = hermetic_env
     binary = _install_pi_package(henv)
     binary.write_text("#!/usr/bin/env node\n", encoding="utf-8")
+    loader = henv.root / "ld-fixture.so"
+    if loader_kind == "non-executable":
+        loader.write_bytes(_elf_fixture(elf_type=3))
+        loader.chmod(0o444)
+    elif loader_kind == "directory":
+        loader.mkdir()
+    elif loader_kind == "non-directory-ancestor":
+        loader.touch()
+        loader = loader / "missing"
+    elif loader_kind == "script":
+        loader.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        loader.chmod(0o700)
+    elif loader_kind == "symlink-loop":
+        loader.symlink_to(loader.name)
     first = henv.root / "bin" / "node"
-    first.write_bytes(_elf64_fixture(interpreter=henv.root / "missing-loader.so"))
+    first.write_bytes(_elf_fixture(interpreter=loader))
     first.chmod(0o700)
+    second = make_fake_host_binary(henv.root / "fallback-bin", "node")
+    henv.env["PATH"] = os.pathsep.join((henv.env["PATH"], str(second.parent)))
     args = (diagnostic, "--host", "pi")
 
     report = _report(_diagnose(henv, repo, *args))
+    assert report["readiness"]["host_binary"] == {"status": fallback_status, "version": "0.85.1"}
+    assert ("missing_host_interpreter" in report["blockers"]) == (fallback_status == "unverified")
+
+    second.unlink()
+    report = _report(_diagnose(henv, repo, *args))
     assert report["readiness"]["host_binary"] == {"status": "unverified", "version": "0.85.1"}
     assert "missing_host_interpreter" in report["blockers"]
-
-    second = henv.root / "fallback-bin" / "node"
-    second.parent.mkdir()
-    second.write_bytes(_elf64_fixture())
-    second.chmod(0o700)
-    henv.env["PATH"] = os.pathsep.join((henv.env["PATH"], str(second.parent)))
-
-    report = _report(_diagnose(henv, repo, *args))
-    assert report["readiness"]["host_binary"] == {"status": "available", "version": "0.85.1"}
-    assert "missing_host_interpreter" not in report["blockers"]
 
 
 @pytest.mark.parametrize("diagnostic", ["check", "doctor"])
@@ -1919,6 +2013,43 @@ def test_pi_diagnostics_classify_resolved_env_interpreter(
     interpreter.symlink_to(target)
     shebang = " ".join((str(interpreter), *arguments))
     binary.write_text(f'#!{shebang}\nprintf "0.85.1\\n"\n', encoding="utf-8")
+
+    report = _report(_diagnose(henv, repo, diagnostic, "--host", "pi"))
+    assert report["readiness"]["host_binary"] == {"status": status, "version": "0.85.1"}
+    assert ("missing_host_interpreter" in report["blockers"]) == (status == "unverified")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux ELF env fixture")
+@pytest.mark.parametrize("diagnostic", ["check", "doctor"])
+@pytest.mark.parametrize("implementation", ["busybox", "toybox", "unknown"])
+@pytest.mark.parametrize(
+    ("env_arg", "status"),
+    [
+        pytest.param("-S /bin/true", "unverified", id="split-string"),
+        pytest.param("-S -C . /bin/true", "unverified", id="chdir"),
+        pytest.param("-vS /bin/true", "unverified", id="debug"),
+        pytest.param("--split-string=/bin/true", "unverified", id="long-option"),
+        pytest.param("/bin/true", "available", id="posix-command"),
+    ],
+)
+def test_pi_diagnostics_restrict_non_gnu_env_options(
+    hermetic_env: HermeticEnv,
+    repo: Path,
+    diagnostic: str,
+    implementation: str,
+    env_arg: str,
+    status: str,
+) -> None:
+    henv = hermetic_env
+    binary = _install_pi_package(henv)
+    env_binary = henv.root / "bin" / "env"
+    target = env_binary if implementation == "unknown" else env_binary.with_name(implementation)
+    # Option strings alone do not identify a GNU coreutils executable.
+    target.write_bytes(_elf_fixture() + b"\x00debug\x00chdir\x00split-string\x00")
+    target.chmod(0o700)
+    if target != env_binary:
+        env_binary.symlink_to(target.name)
+    binary.write_text(f"#!{env_binary} {env_arg}\n", encoding="utf-8")
 
     report = _report(_diagnose(henv, repo, diagnostic, "--host", "pi"))
     assert report["readiness"]["host_binary"] == {"status": status, "version": "0.85.1"}
@@ -2011,6 +2142,7 @@ def test_pi_diagnostics_report_shebang_interpreter_readiness(
 @pytest.mark.parametrize(
     ("env_arg", "status"),
     [
+        pytest.param("-S /bin/true", "available", id="system-env-absolute-command"),
         pytest.param("-S ${HOME}/bin/node", "available", id="unquoted-home"),
         pytest.param('-S "${HOME}/bin/node"', "available", id="double-quoted-home"),
         pytest.param("-iS PATH=${HOME}/bin node", "available", id="bundled-path-assignment"),

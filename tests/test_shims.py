@@ -66,6 +66,7 @@ from test_host_evidence import (
     _trace_prefix,
     _verify_pin,
 )
+from test_sync_recover import _linux_elf
 
 _CONFIG_V1 = "schema_version = 1\n"
 _MARKER = "# managed-by: sheba export-bin"
@@ -3733,6 +3734,57 @@ def test_launch_classifies_executable_stat_and_execve_errors(
     else:
         assert status == ExitCode.HOST_UNAVAILABLE
         assert report_error.call_args.args[0].code == unavailable_code
+
+
+@pytest.mark.skipif(not hasattr(errno, "ELIBBAD"), reason="ELIBBAD is unavailable")
+@pytest.mark.parametrize(
+    "arg", ["--version", "--help", "fixture prompt"], ids=["version", "help", "launch"]
+)
+@pytest.mark.parametrize(
+    "kernel_error",
+    [
+        pytest.param(False, id="injected"),
+        pytest.param(
+            True,
+            id="kernel",
+            marks=pytest.mark.skipif(sys.platform != "linux", reason="Linux ELF PT_INTERP check"),
+        ),
+    ],
+)
+def test_pi_launch_classifies_elibbad(
+    isolated_cli: HermeticEnv, monkeypatch: pytest.MonkeyPatch, arg: str, kernel_error: bool
+) -> None:
+    henv = isolated_cli
+    pi = _configured_fake_host(henv, "pi")
+    handoff = nullcontext()
+    if kernel_error:
+        loader = henv.root / "loader"
+        # A short loader would fail the kernel's ELF header read before magic validation.
+        loader.write_bytes(b"#!/bin/sh\n#" + b"-" * 64 + b"\nexit 0\n")
+        loader.chmod(0o755)
+        pi.binary.write_bytes(_linux_elf(interpreter=loader))
+        with pytest.raises(OSError) as denied:
+            _run(pi.binary, henv, arg)
+        assert denied.value.errno == errno.ELIBBAD
+    else:
+        handoff = patch.object(
+            os, "execve", side_effect=OSError(errno.ELIBBAD, os.strerror(errno.ELIBBAD))
+        )
+
+    monkeypatch.chdir(henv.root)
+    with (
+        patch.dict(os.environ, henv.env, clear=True),
+        patch.object(cli, "_print_error", wraps=cli._print_error) as report_error,
+        handoff as execve,
+    ):
+        status = main(["_launch", "--host", "pi", "--", arg])
+
+    assert status == ExitCode.HOST_UNAVAILABLE
+    assert report_error.call_args.args[0].code == "invalid_host_binary"
+    if execve is not None:
+        execve.assert_called_once()
+        assert execve.call_args.args[0] == str(pi.binary)
+    assert not pi.capture.exists()
 
 
 @pytest.mark.parametrize("host", ["pi", "codex"])
