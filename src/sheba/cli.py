@@ -466,11 +466,16 @@ def _next_action_executable(env: dict[str, str]) -> tuple[str, bool]:
         path_to_utf8_surrogateescape,
         redact_secret_path,
     )
+    from sheba.shim_state import find_installed_sheba_bin, resolve_console_executable
 
     def _same_executable(left: str, right: str) -> bool:
         try:
-            return os.path.realpath(left) == os.path.realpath(right) and os.path.samefile(
-                left, right
+            left_resolved = resolve_console_executable(left)
+            right_resolved = resolve_console_executable(right)
+            return (
+                left_resolved is not None
+                and left_resolved == right_resolved
+                and os.path.samefile(left, right)
             )
         except OSError:
             return False
@@ -489,8 +494,6 @@ def _next_action_executable(env: dict[str, str]) -> tuple[str, bool]:
         path_entry_is_abs = os.path.isabs(entry)
         first_path_bin = candidate
         break
-
-    from sheba.shim_state import find_installed_sheba_bin
 
     invoked = sys.argv[0] if sys.argv else ""
     invoked_is_sheba = bool(
@@ -1094,6 +1097,16 @@ def _check(args) -> dict:
                         f"restore search permission on ancestor directory {canon_target} "
                         f"(for recorded export directory {canon_dir}) with "
                         f"`command -p chmod {item.repair_mode} {quote(canon_target)}`"
+                    )
+            elif item.kind == "dir_loop":
+                if target_redacted:
+                    other_steps.append(
+                        "remove or replace the symlink-loop recorded export directory"
+                    )
+                else:
+                    other_steps.append(
+                        f"remove or replace the symlink-loop recorded export directory "
+                        f"at {canon_target}"
                     )
             elif item.kind == "entry_loop":
                 if target_redacted:

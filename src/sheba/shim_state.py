@@ -129,10 +129,18 @@ def _parse_record(name: str, data: object) -> ShimRecord:
     return ShimRecord(name, HostId(data["host"]), profile, digest, sheba_bin)
 
 
+def _reject_json_constant(token: str) -> None:
+    raise ValueError(f"invalid JSON constant: {token}")
+
+
 def parse_shim_manifest(raw_bytes: bytes) -> ShimManifest:
     """Validate every recorded export directory against the closed v1 schema."""
     try:
-        data = json.loads(raw_bytes.decode("utf-8"), object_pairs_hook=_unique_object)
+        data = json.loads(
+            raw_bytes.decode("utf-8"),
+            object_pairs_hook=_unique_object,
+            parse_constant=_reject_json_constant,
+        )
     except (ValueError, RecursionError):
         raise _corrupt_manifest() from None
     if (
@@ -277,13 +285,22 @@ def read_pi_package_version(binary_path: str, *, denied_roots: Sequence[str] = (
         )
         try:
             data, _ = safe_read_bytes(directory, "package.json")
-            package = json.loads(data.decode("utf-8-sig"), object_pairs_hook=_unique_object)
+            package = json.loads(
+                data.decode("utf-8-sig"),
+                object_pairs_hook=_unique_object,
+                parse_constant=_reject_json_constant,
+            )
         except FileNotFoundError:
             continue
         except (PathError, ValueError, RecursionError) as exc:
             reraise_if_io_error(exc)
             return None
-        if not isinstance(package, dict) or package.get("name") not in _PI_PACKAGES:
+        if not isinstance(package, dict):
+            return None
+        if package.get("name") not in _PI_PACKAGES:
+            # Ancillary ESM/CJS scope markers (e.g. {"type": "module"}) have no package identity.
+            if "name" not in package and "version" not in package and "bin" not in package:
+                continue
             return None
         bin_map = package.get("bin")
         entry = executable.relative_to(directory).as_posix()
@@ -303,48 +320,64 @@ def read_codex_package_version(binary_path: str, *, denied_roots: Sequence[str] 
     """Read npm or standalone Codex version metadata without executing the binary."""
     _reject_denied_host_paths((binary_path,), denied_roots, kind="package")
     executable = Path(binary_path)
+    npm_stopped = False
     for directory in executable.parents[:2]:
         entry = executable.relative_to(directory).as_posix()
         entrypoints = (entry, f"./{entry}")
-        saw_manifest = False
-        for filename in ("package.json", "codex-package.json"):
+        if not npm_stopped:
             _reject_denied_host_paths(
-                (directory, directory / filename), denied_roots, kind="package"
+                (directory, directory / "package.json"), denied_roots, kind="package"
             )
             try:
-                data, _ = safe_read_bytes(directory, filename)
-                encoding = "utf-8-sig" if filename == "package.json" else "utf-8"
-                package = json.loads(data.decode(encoding), object_pairs_hook=_unique_object)
+                data, _ = safe_read_bytes(directory, "package.json")
+                package = json.loads(
+                    data.decode("utf-8-sig"),
+                    object_pairs_hook=_unique_object,
+                    parse_constant=_reject_json_constant,
+                )
             except FileNotFoundError:
-                continue
+                pass
             except (PathError, ValueError, RecursionError) as exc:
                 reraise_if_io_error(exc)
-                saw_manifest = True
-                continue
-            saw_manifest = True
-            if not isinstance(package, dict):
-                continue
-            version = package.get("version")
-            if not isinstance(version, str):
-                continue
-            if filename == "codex-package.json":
-                if (
-                    type(package.get("layoutVersion")) is int
-                    and package["layoutVersion"] == 1
-                    and package.get("variant") == "codex"
-                    and package.get("entrypoint") in entrypoints
-                ):
-                    return version
-                continue
-            if package.get("name") != "@openai/codex":
-                continue
-            bin_value = package.get("bin")
-            if isinstance(bin_value, dict):
-                bin_value = bin_value.get("codex")
-            if bin_value in entrypoints:
-                return version
-        if saw_manifest:
+                npm_stopped = True
+            else:
+                if not isinstance(package, dict):
+                    npm_stopped = True
+                elif package.get("name") == "@openai/codex":
+                    version = package.get("version")
+                    bin_value = package.get("bin")
+                    if isinstance(bin_value, dict):
+                        bin_value = bin_value.get("codex")
+                    if isinstance(version, str) and bin_value in entrypoints:
+                        return version
+                    npm_stopped = True
+                elif "name" in package or "version" in package or "bin" in package:
+                    npm_stopped = True
+        _reject_denied_host_paths(
+            (directory, directory / "codex-package.json"), denied_roots, kind="package"
+        )
+        try:
+            data, _ = safe_read_bytes(directory, "codex-package.json")
+            package = json.loads(
+                data.decode("utf-8"),
+                object_pairs_hook=_unique_object,
+                parse_constant=_reject_json_constant,
+            )
+        except FileNotFoundError:
+            continue
+        except (PathError, ValueError, RecursionError) as exc:
+            reraise_if_io_error(exc)
             return None
+        if (
+            isinstance(package, dict)
+            and isinstance(version := package.get("version"), str)
+            and type(package.get("layoutVersion")) is int
+            and package["layoutVersion"] == 1
+            and package.get("variant") == "codex"
+            and package.get("entrypoint") in entrypoints
+        ):
+            return version
+        return None
     return None
 
 
@@ -757,6 +790,35 @@ def _split_env_s(payload: str, env: Mapping[str, str]) -> list[str] | None:
     return tokens
 
 
+_MACH_O_MAGICS = (
+    b"\xfe\xed\xfa\xce",
+    b"\xce\xfa\xed\xfe",
+    b"\xfe\xed\xfa\xcf",
+    b"\xcf\xfa\xed\xfe",
+    b"\xca\xfe\xba\xbe",
+    b"\xbe\xba\xfe\xca",
+)
+
+
+def _has_native_executable_magic(header: bytes) -> bool:
+    if sys.platform == "linux":
+        return (
+            header.startswith(b"\x7fELF")
+            and len(header) >= 52
+            and header[4] in (1, 2)
+            and header[5] in (1, 2)
+            and len(header) >= (64 if header[4] == 2 else 52)
+        )
+    if sys.platform == "darwin":
+        return len(header) >= 28 and header.startswith(_MACH_O_MAGICS)
+    return (
+        header.startswith(b"\x7fELF")
+        and len(header) >= 52
+        and header[4] in (1, 2)
+        and len(header) >= (64 if header[4] == 2 else 52)
+    ) or (len(header) >= 28 and header.startswith(_MACH_O_MAGICS))
+
+
 def _inspect_shebang_status(
     executable: str,
     env: Mapping[str, str],
@@ -765,6 +827,7 @@ def _inspect_shebang_status(
     _shebang_depth: int = 0,
     _total_depth: int = 0,
     _seen: frozenset[tuple[int, int]] = frozenset(),
+    _from_env_execvp: bool = False,
 ) -> tuple[str, bool] | None:
     """Inspect script interpreter readiness without executing: (reason, execvp_continues)."""
     if _shebang_depth > 4 or _total_depth >= 8:
@@ -812,9 +875,15 @@ def _inspect_shebang_status(
     finally:
         os.close(fd)
     if not header:
+        if _from_env_execvp and is_executable_file("/bin/sh"):
+            return None
         return (executable, False)
     if not header.startswith(b"#!"):
-        return None
+        if _has_native_executable_magic(header):
+            return None
+        if _from_env_execvp and b"\x00" not in header and is_executable_file("/bin/sh"):
+            return None
+        return (executable, False)
     next_seen = _seen | {identity}
     # Linux binfmt_script splits on LF and trims only ASCII space/tab (preserving CR).
     line = os.fsdecode(header[2:].split(b"\n", 1)[0]).strip(" \t")
@@ -1006,6 +1075,7 @@ def _inspect_shebang_status(
             _shebang_depth=0,
             _total_depth=_total_depth + 1,
             _seen=next_seen,
+            _from_env_execvp=True,
         )
         return (nested_cmd[0], False) if nested_cmd is not None else None
     raw_path = child_env.get("PATH")
@@ -1035,6 +1105,7 @@ def _inspect_shebang_status(
             _shebang_depth=0,
             _total_depth=_total_depth + 1,
             _seen=next_seen,
+            _from_env_execvp=True,
         )
         if outcome is None:
             return None
@@ -1063,6 +1134,59 @@ def _canonical_executable(path: Path | str) -> str | None:
     except OSError as exc:
         reraise_if_io_error(exc)
         return None
+
+
+def _prefix_sheba_package(prefix: str) -> str | None:
+    py = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    for lib in ("lib", "lib64"):
+        for py_dir in (py, "python3", ""):
+            for pkgdir in ("site-packages", "dist-packages"):
+                site = (
+                    os.path.join(prefix, lib, py_dir, pkgdir)
+                    if py_dir
+                    else os.path.join(prefix, lib, pkgdir)
+                )
+                pkg = os.path.join(site, "sheba")
+                if os.path.isdir(pkg):
+                    try:
+                        return realpath_preserving_io(pkg, strict=True)
+                    except OSError as exc:
+                        reraise_if_io_error(exc)
+                        return None
+    return None
+
+
+def resolve_console_executable(path: Path | str) -> str | None:
+    """Resolve a console script path while preserving a symlinked prefix bin directory."""
+    cur = os.path.normpath(os.path.abspath(os.fspath(path)))
+    for _ in range(40):
+        try:
+            if not os.path.islink(cur):
+                break
+            link = os.readlink(cur)
+        except OSError as exc:
+            reraise_if_io_error(exc)
+            return None
+        cur = os.path.normpath(
+            link if os.path.isabs(link) else os.path.join(os.path.dirname(cur), link)
+        )
+    canonical = _canonical_executable(cur)
+    if canonical is None:
+        return None
+    bin_dir = os.path.dirname(cur)
+    prefix = os.path.dirname(bin_dir)
+    logical_pkg = _prefix_sheba_package(prefix) if prefix else None
+    if logical_pkg is not None:
+        canonical_prefix = os.path.dirname(os.path.dirname(canonical))
+        if _prefix_sheba_package(canonical_prefix) != logical_pkg:
+            try:
+                canon_prefix = realpath_preserving_io(prefix, strict=True)
+            except OSError as exc:
+                reraise_if_io_error(exc)
+                return canonical
+            preserved = os.path.join(canon_prefix, os.path.basename(bin_dir), os.path.basename(cur))
+            return "/" + preserved.lstrip("/")
+    return canonical
 
 
 def find_installed_sheba_bin(env: dict[str, str] | None = None) -> str | None:
@@ -1110,17 +1234,17 @@ def resolve_sheba_bin(env: dict[str, str]) -> str:
     """Find the executable console entry point used by generated launchers."""
     invoked = Path(sys.argv[0])
     if invoked.name == "sheba" and is_executable_file(invoked):
-        resolved = _canonical_executable(invoked)
+        resolved = resolve_console_executable(invoked)
         if resolved is not None:
             return resolved
     package_bin = find_installed_sheba_bin(env)
     if package_bin is not None:
-        resolved = _canonical_executable(package_bin)
+        resolved = resolve_console_executable(package_bin)
         if resolved is not None:
             return resolved
     installed = find_executable_in_path("sheba", env.get("PATH", ""))
     if installed is not None:
-        resolved = _canonical_executable(installed)
+        resolved = resolve_console_executable(installed)
         if resolved is not None:
             return resolved
     raise HostUnavailableError(
@@ -1343,7 +1467,14 @@ def inspect_sibling_shim_conflicts_readonly(
 class RecordedShimIssue:
     """Actionable issue preventing identity inspection of a recorded shim directory or entry."""
 
-    kind: Literal["dir_mode", "dir_unsearchable", "ancestor_mode", "entry_loop", "entry_unreadable"]
+    kind: Literal[
+        "dir_mode",
+        "dir_loop",
+        "dir_unsearchable",
+        "ancestor_mode",
+        "entry_loop",
+        "entry_unreadable",
+    ]
     directory: str
     target_path: str
     repair_mode: str = ""
@@ -1391,6 +1522,9 @@ def inspect_unsearchable_recorded_shim_dirs_readonly(
                 raise PathError(
                     "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
                 ) from None
+            if exc.errno == errno.ELOOP:
+                issues.append(RecordedShimIssue("dir_loop", directory, directory))
+                continue
             ancestor = find_unsearchable_ancestor(directory)
             if ancestor is not None:
                 anc_path, repair_mode = ancestor
@@ -1405,6 +1539,33 @@ def inspect_unsearchable_recorded_shim_dirs_readonly(
             else:
                 issues.append(RecordedShimIssue("dir_unsearchable", directory, directory))
             continue
+        if stat.S_ISLNK(info.st_mode):
+            try:
+                info = os.stat(directory)
+            except (FileNotFoundError, NotADirectoryError, UnicodeEncodeError):
+                continue
+            except OSError as exc:
+                if is_io_oserror(exc):
+                    raise PathError(
+                        "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+                    ) from None
+                if exc.errno == errno.ELOOP:
+                    issues.append(RecordedShimIssue("dir_loop", directory, directory))
+                else:
+                    ancestor = find_unsearchable_ancestor(directory)
+                    if ancestor is not None:
+                        anc_path, repair_mode = ancestor
+                        issues.append(
+                            RecordedShimIssue(
+                                "ancestor_mode" if repair_mode else "dir_unsearchable",
+                                directory,
+                                anc_path,
+                                repair_mode,
+                            )
+                        )
+                    else:
+                        issues.append(RecordedShimIssue("dir_unsearchable", directory, directory))
+                continue
         if not stat.S_ISDIR(info.st_mode):
             continue
         mode = stat.S_IMODE(info.st_mode)

@@ -545,6 +545,40 @@ def test_export_prefers_active_wheel_installation_over_path(
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires a POSIX shell")
+def test_export_preserves_console_through_symlinked_prefix_bin(
+    isolated_cli: HermeticEnv, clone_a: Path
+) -> None:
+    henv = isolated_cli
+    active, _ = _install_wheel_venvs(henv)
+    bin_dir = active / "bin"
+    shared = bin_dir.rename(henv.root / "shared")
+    bin_dir.symlink_to(shared, target_is_directory=True)
+    console = bin_dir / "sheba"
+    henv.env["PATH"] = os.pathsep.join((str(shared), henv.env["PATH"]))
+    assert console.resolve() == shared / "sheba"
+    assert shutil.which("sheba", path=henv.env["PATH"]) == str(shared / "sheba")
+
+    assert _report(_run(console, henv, "init", "--json", cwd=clone_a))["status"] == "created"
+    initial = _report(_run(console, henv, "check", "--json", cwd=clone_a))
+    assert initial["shim"]["status"] == "missing"
+    _, command, _ = initial["next_action"].split("`")
+    assert shlex.split(command) == [str(console), "export-bin"]
+
+    _assert_exit(_run(Path("/bin/sh"), henv, "-c", command, cwd=clone_a), ExitCode.SUCCESS)
+    records = _manifest(henv)["directories"][str(henv.sheba_bin_dir)]
+    assert records.keys() == _DEFAULT_SHIMS.keys()
+    for name, record in records.items():
+        assert record["sheba_bin"] == str(console)
+        script = (henv.sheba_bin_dir / name).read_text(encoding="utf-8")
+        assert shlex.split(script.splitlines()[-1])[:2] == ["exec", str(console)]
+
+    checked = _report(_run(console, henv, "check", "--json", cwd=clone_a))
+    assert checked["shim"]["status"] == "current"
+    _, recheck, _ = checked["next_action"].split("`")
+    assert shlex.split(recheck) == [str(console), "check", "--json"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires a POSIX shell")
 def test_export_next_action_prefers_active_wheel_over_hardlinked_launcher(
     isolated_cli: HermeticEnv, clone_a: Path
 ) -> None:
@@ -608,19 +642,19 @@ def test_export_reports_io_error_resolving_path_sheba_symlink(
     linked_sheba = linked_bin / "sheba"
     linked_sheba.symlink_to(sheba)
     henv.env["PATH"] = os.pathsep.join((str(linked_bin), henv.env["PATH"]))
-    realpath = os.path.realpath
+    readlink = os.readlink
     failures = 0
 
-    def fail_linked_realpath(path: str | bytes | Path, *, strict: bool = False) -> str:
+    def fail_linked_readlink(path: str | bytes | Path, *, dir_fd: int | None = None) -> str | bytes:
         nonlocal failures
-        if strict and os.fsdecode(path) == str(linked_sheba):
+        if dir_fd is None and os.fsdecode(path) == str(linked_sheba):
             failures += 1
             raise OSError(errno.EIO, "injected Sheba symlink resolution failure")
-        return realpath(path, strict=strict)
+        return readlink(path, dir_fd=dir_fd)
 
     with monkeypatch.context() as fault, pytest.raises(PathError) as error:
         fault.setattr(sys, "argv", ["__main__.py"])
-        fault.setattr(os.path, "realpath", fail_linked_realpath)
+        fault.setattr(os, "readlink", fail_linked_readlink)
         shims.export_shims(henv.root, henv.env)
 
     assert failures == 1
@@ -3306,6 +3340,34 @@ def test_launch_denies_unsearchable_secondary_recorded_shim_directory(
     launched = _launch(henv, "pi", "--version")
     _assert_exit(launched, ExitCode.SUCCESS)
     assert launched.stdout == f"{pi_host.version}\n"
+
+
+@pytest.mark.parametrize("ancestor", [False, True], ids=["directory", "ancestor"])
+def test_launch_rejects_symlink_loop_in_secondary_shim_directory(
+    isolated_cli: HermeticEnv, pi_host: FakeHost, ancestor: bool
+) -> None:
+    henv = isolated_cli
+    loop_path = henv.root / ("parent" if ancestor else "secondary")
+    secondary = loop_path / "bin" if ancestor else loop_path
+    _assert_exit(_export(henv), ExitCode.SUCCESS)
+    _assert_exit(_export(henv, "--bin-dir", str(secondary)), ExitCode.SUCCESS)
+    assert {str(henv.sheba_bin_dir), str(secondary)} <= _manifest(henv)["directories"].keys()
+
+    saved = loop_path.rename(loop_path.with_name("saved-secondary"))
+    loop_path.symlink_to(loop_path.name, target_is_directory=True)
+    try:
+        denied = _run_shim(henv, "sheba-pi", henv.root, "--version")
+        _assert_exit(denied, ExitCode.CONFLICT_OR_DENIED)
+        error = _launch_error(henv, "pi", henv.root, ("--version",))
+        assert error.code == "unverifiable_shim_identity"
+        assert not pi_host.capture.exists()
+    finally:
+        loop_path.unlink()
+        saved.rename(loop_path)
+
+    launched = _run_shim(henv, "sheba-pi", henv.root, "--version")
+    _assert_exit(launched, ExitCode.SUCCESS)
+    assert launched.stdout == f"{pi_host.version}\n".encode()
 
 
 def test_launch_reports_io_error_inspecting_recorded_shim_inode(

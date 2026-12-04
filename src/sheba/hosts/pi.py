@@ -5510,6 +5510,8 @@ class PiAdapter(HostAdapter):
             )
             if version != _PINNED_VERSION:
                 return False
+            if missing_shebang_interpreter(executable, env, cwd=cwd) is not None:
+                return False
             try:
                 with _directory_fd(cwd, (_PROJECT_DIR,)) as parent_fd:
                     lock = os.stat(_SETTINGS_LOCK, dir_fd=parent_fd, follow_symlinks=False)

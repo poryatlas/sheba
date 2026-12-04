@@ -1458,21 +1458,48 @@ def test_codex_home_policy_does_not_report_unix_enforcement(
     assert "native_policy_unverified" not in report["blockers"]
 
 
-def _install_pi_package(henv: HermeticEnv, capture: Path | None = None) -> Path:
+def _install_pi_package(
+    henv: HermeticEnv, capture: Path | None = None, *, entrypoint: str = "./cli.js"
+) -> Path:
     package = henv.root / "pi-package"
-    binary = make_fake_host_binary(package, "cli.js", capture, version_text="pi 0.85.1")
+    entry = package / entrypoint
+    binary = make_fake_host_binary(entry.parent, entry.name, capture, version_text="pi 0.85.1")
     _write_private_text(
         package / "package.json",
         json.dumps(
             {
                 "name": "@earendil-works/pi-coding-agent",
-                "bin": {"pi": "./cli.js"},
+                "bin": {"pi": entrypoint},
                 "version": "0.85.1",
             }
         ),
     )
     (henv.root / "bin" / "pi").symlink_to(binary)
     return binary
+
+
+def _install_codex_package(henv: HermeticEnv, *, standalone: bool) -> tuple[Path, Path]:
+    package = henv.root / "codex-package"
+    binary = make_fake_host_binary(package / "bin", "codex")
+    metadata: dict[str, object]
+    if standalone:
+        manifest = package / "codex-package.json"
+        metadata = {
+            "layoutVersion": 1,
+            "variant": "codex",
+            "entrypoint": "bin/codex",
+            "version": "0.172.0",
+        }
+    else:
+        manifest = package / "package.json"
+        metadata = {
+            "name": "@openai/codex",
+            "bin": {"codex": "bin/codex"},
+            "version": "0.172.0",
+        }
+    _write_private_text(manifest, json.dumps(metadata))
+    henv.env["PATH"] = os.pathsep.join((str(binary.parent), henv.env["PATH"]))
+    return binary, manifest
 
 
 @pytest.mark.parametrize(
@@ -1566,6 +1593,103 @@ def test_diagnostics_require_utf8_package_json(
     }
 
 
+@pytest.mark.parametrize("diagnostic", ["check", "doctor"])
+@pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity"])
+@pytest.mark.parametrize(
+    ("host", "standalone"),
+    [
+        pytest.param("pi", False, id="pi"),
+        pytest.param("codex", False, id="codex-npm"),
+        pytest.param("codex", True, id="codex-standalone"),
+    ],
+)
+def test_diagnostics_reject_nonstandard_package_json_constants(
+    hermetic_env: HermeticEnv,
+    repo: Path,
+    diagnostic: str,
+    constant: str,
+    host: str,
+    standalone: bool,
+) -> None:
+    henv = hermetic_env
+    if host == "pi":
+        manifest = _install_pi_package(henv).with_name("package.json")
+    else:
+        _, manifest = _install_codex_package(henv, standalone=standalone)
+    metadata = json.loads(manifest.read_text(encoding="utf-8"))
+    # Keep the package identity intact so the parser must reject the constant itself.
+    metadata["extra"] = float(constant)
+    _write_private_text(manifest, json.dumps(metadata))
+
+    report = _report(_diagnose(henv, repo, diagnostic, "--host", host))
+    assert report["readiness"]["host_binary"] == {"status": "unverified", "version": None}
+
+
+@pytest.mark.parametrize("diagnostic", ["check", "doctor"])
+@pytest.mark.parametrize(
+    ("ancillary", "expected_version"),
+    [
+        pytest.param(b'{"type": "module"}', "0.85.1", id="module-scope"),
+        pytest.param(b"{", None, id="malformed"),
+        pytest.param('{"type": "module"}'.encode("utf-16"), None, id="utf16"),
+        pytest.param(b'{"type": "module", "extra": NaN}', None, id="nan"),
+        pytest.param(b'{"name": "other"}', None, id="different-package"),
+    ],
+)
+def test_pi_diagnostics_read_past_ancillary_package_json(
+    hermetic_env: HermeticEnv,
+    repo: Path,
+    diagnostic: str,
+    ancillary: bytes,
+    expected_version: str | None,
+) -> None:
+    henv = hermetic_env
+    binary = _install_pi_package(henv, entrypoint="dist/bundle/cli.js")
+    _write_private_text(binary.with_name("package.json"), '{"type": "module"}')
+    (binary.parent.parent / "package.json").write_bytes(ancillary)
+
+    report = _report(_diagnose(henv, repo, diagnostic, "--host", "pi"))
+    assert report["readiness"]["host_binary"] == {
+        "status": "unverified" if expected_version is None else "available",
+        "version": expected_version,
+    }
+
+
+@pytest.mark.parametrize("diagnostic", ["check", "doctor"])
+@pytest.mark.parametrize(
+    ("standalone", "ancillary", "root_suffix"),
+    [
+        pytest.param(True, '{"type": "module"}', None, id="standalone-module"),
+        pytest.param(True, '{"name": "unrelated"}', None, id="standalone-unrelated"),
+        pytest.param(False, '{"type": "module"}', None, id="npm-module"),
+        pytest.param(False, '{"type": "module"}', ', "extra": NaN}', id="npm-nan"),
+        pytest.param(False, '{"type": "module"}', "", id="npm-malformed"),
+        pytest.param(True, '{"type": "module"}', "", id="standalone-malformed"),
+    ],
+)
+def test_codex_diagnostics_read_release_metadata_above_bin_package_json(
+    hermetic_env: HermeticEnv,
+    repo: Path,
+    diagnostic: str,
+    standalone: bool,
+    ancillary: str,
+    root_suffix: str | None,
+) -> None:
+    henv = hermetic_env
+    binary, manifest = _install_codex_package(henv, standalone=standalone)
+    _write_private_text(binary.with_name("package.json"), ancillary)
+    if root_suffix is not None:
+        content = manifest.read_text(encoding="utf-8").removesuffix("}")
+        _write_private_text(manifest, content + root_suffix)
+
+    report = _report(_diagnose(henv, repo, diagnostic, "--host", "codex"))
+    assert report["readiness"]["host_binary"] == (
+        {"status": "available", "version": "0.172.0"}
+        if root_suffix is None
+        else {"status": "unverified", "version": None}
+    )
+
+
 @pytest.mark.parametrize("registered", [False, True], ids=["native-path", "shim-directory"])
 def test_check_reports_pi_0851_readiness(
     hermetic_env: HermeticEnv, repo: Path, registered: bool
@@ -1590,6 +1714,63 @@ def test_check_reports_pi_0851_readiness(
         assert readiness["host_binary"] == {"status": "available", "version": "0.85.1"}
         assert readiness["host_managed_policy"] == {"status": "none", "source": None}
     assert not capture.exists()
+
+
+@pytest.mark.parametrize("diagnostic", ["check", "doctor"])
+@pytest.mark.parametrize(("host", "version"), [("pi", "0.85.1"), ("codex", "0.172.0")])
+@pytest.mark.parametrize(
+    ("header", "status"),
+    [
+        pytest.param(b"exit 0\n", "unverified", id="plain-text"),
+        pytest.param(
+            bytes.fromhex("cf fa ed fe 07 00 00 01 03 00 00 00 02 00 00 00") + bytes(16)
+            if sys.platform == "darwin"
+            else b"\x7fELF\x02\x01\x01" + bytes(57),
+            "available",
+            id="native-header",
+        ),
+    ],
+)
+def test_diagnostics_verify_host_executable_without_shebang(
+    hermetic_env: HermeticEnv,
+    repo: Path,
+    diagnostic: str,
+    host: str,
+    version: str,
+    header: bytes,
+    status: str,
+) -> None:
+    henv = hermetic_env
+    if host == "pi":
+        binary = _install_pi_package(henv)
+    else:
+        binary, _ = _install_codex_package(henv, standalone=True)
+    binary.write_bytes(header)
+    binary.chmod(0o755)
+
+    report = _report(_diagnose(henv, repo, diagnostic, "--host", host))
+    assert report["readiness"]["host_binary"] == {"status": status, "version": version}
+    assert ("missing_host_interpreter" in report["blockers"]) == (status == "unverified")
+
+
+@pytest.mark.parametrize("diagnostic", ["check", "doctor"])
+@pytest.mark.parametrize(
+    ("via_env", "status"), [(False, "unverified"), (True, "available")], ids=["direct", "env"]
+)
+def test_pi_diagnostics_distinguish_direct_and_env_plain_text_interpreters(
+    hermetic_env: HermeticEnv, repo: Path, diagnostic: str, via_env: bool, status: str
+) -> None:
+    henv = hermetic_env
+    binary = _install_pi_package(henv)
+    node = henv.root / "bin" / "node"
+    node.write_text("exit 0\n", encoding="utf-8")
+    node.chmod(0o755)
+    interpreter = "/usr/bin/env node" if via_env else str(node)
+    binary.write_text(f"#!{interpreter}\n", encoding="utf-8")
+
+    report = _report(_diagnose(henv, repo, diagnostic, "--host", "pi"))
+    assert report["readiness"]["host_binary"] == {"status": status, "version": "0.85.1"}
+    assert ("missing_host_interpreter" in report["blockers"]) == (status == "unverified")
 
 
 @pytest.mark.parametrize("diagnostic", ["check", "doctor"])
@@ -4863,6 +5044,23 @@ def test_check_rejects_corrupt_ledger_without_writes_or_echo(
     assert result.returncode == 6, result.stderr
     assert result.stdout.strip() or result.stderr.strip()
     _assert_no_echo(result, content, _LEDGER_CANARY)
+
+
+@pytest.mark.parametrize("diagnostic", ["check", "doctor"])
+def test_diagnostics_reject_nan_in_shim_manifest(
+    hermetic_env: HermeticEnv, repo: Path, diagnostic: str
+) -> None:
+    henv = hermetic_env
+    _assert_exit(run_sheba_subprocess(["export-bin"], henv.env, cwd=repo), 0)
+    manifest = henv.sheba_state_dir / "v1" / "shims.json"
+    state = json.loads(manifest.read_bytes())
+    state["directories"][str(henv.sheba_bin_dir)]["sheba-pi"]["profile"] = float("nan")
+    _write_private_text(manifest, json.dumps(state))
+
+    result = _diagnose(henv, repo, diagnostic, "--host", "pi")
+    _assert_exit(result, 6)
+    assert not result.stdout
+    assert json.loads(result.stderr)["error"]["code"] == "corrupt_shim_manifest"
 
 
 @pytest.mark.parametrize("command", ["init", "check", "grant"])
@@ -10911,6 +11109,57 @@ def test_diagnostics_report_recorded_shim_symlink_loops(
     assert "symlink-loop" in action and str(loop) in action
     assert "chmod" not in action
     assert _next_action_argv(report)[1:] == ["check", "--host", "pi"]
+
+
+@pytest.mark.parametrize("diagnostic", ["check", "doctor"])
+@pytest.mark.parametrize("loop_kind", ["directory", "ancestor", "redacted-directory"])
+def test_diagnostics_report_recorded_export_directory_symlink_loops(
+    hermetic_env: HermeticEnv, repo: Path, diagnostic: str, loop_kind: str
+) -> None:
+    henv = hermetic_env
+    _install_pi_package(henv)
+    _write_project(repo, "")
+    loop = henv.root / "secondary"
+    secondary = loop / "bin" if loop_kind == "ancestor" else loop
+    _assert_exit(run_sheba_subprocess(["export-bin"], henv.env, cwd=repo), 0)
+    _assert_exit(
+        run_sheba_subprocess(["export-bin", "--bin-dir", str(secondary)], henv.env, cwd=repo), 0
+    )
+    if loop_kind == "redacted-directory":
+        # Simulate a legacy manifest because export-bin rejects credential-shaped paths.
+        sensitive = henv.root / "-".join(("sk", "synthetic", "loopdirectory000001"))
+        secondary.rename(sensitive)
+        manifest = henv.sheba_state_dir / "v1" / "shims.json"
+        state = json.loads(manifest.read_bytes())
+        directories = state["directories"]
+        directories[str(sensitive)] = directories.pop(str(secondary))
+        _write_private_text(manifest, json.dumps(state))
+        loop = secondary = sensitive
+
+    args = (diagnostic, "--host", "pi")
+    blockers = {"unverifiable_shim_identity", "shim_conflict"}
+    saved = henv.root / "saved-export"
+    loop.rename(saved)
+    loop.symlink_to(loop.name, target_is_directory=True)
+    try:
+        result = _diagnose(henv, repo, *args)
+        if loop_kind == "redacted-directory":
+            _assert_no_echo(result, secondary.name)
+        report = _report(result)
+        assert report["shim"]["status"] == "current"
+        assert blockers <= set(report["blockers"])
+        action = report["next_action"]
+        assert "symlink-loop" in action
+        if loop_kind != "redacted-directory":
+            assert str(secondary) in action
+        assert "chmod" not in action
+        assert _next_action_argv(report)[1:] == ["check", "--host", "pi"]
+    finally:
+        loop.unlink()
+        saved.rename(loop)
+
+    restored = _report(_diagnose(henv, repo, *args))
+    assert blockers.isdisjoint(restored["blockers"])
 
 
 @pytest.mark.skipif(

@@ -281,10 +281,18 @@ def _parse_target(key: str, data: object) -> LedgerTarget:
     )
 
 
+def _reject_json_constant(token: str) -> None:
+    raise ValueError(f"invalid JSON constant: {token}")
+
+
 def parse_ledger_json(raw_text: str) -> dict[str, LedgerTarget]:
     """Validate the complete v1 schema before returning any baseline."""
     try:
-        data = json.loads(raw_text, object_pairs_hook=_unique_object)
+        data = json.loads(
+            raw_text,
+            object_pairs_hook=_unique_object,
+            parse_constant=_reject_json_constant,
+        )
     except (ValueError, RecursionError):
         raise _corrupt_ledger() from None
     if (

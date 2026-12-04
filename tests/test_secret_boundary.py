@@ -1634,6 +1634,63 @@ def test_prefix_wheel_console_takes_precedence_over_venv_installation(
     assert report["host"] == "pi"
 
 
+@pytest.mark.skipif(os.name != "posix", reason="requires a POSIX shell")
+def test_prefix_wheel_preserves_symlinked_console_in_shims_and_next_actions(
+    boundary_env: HermeticEnv, repo: Path, sheba_wheel: Path
+) -> None:
+    henv = boundary_env
+    venv = henv.root / "venv"
+    python = venv / "bin" / "python"
+    _run_wheel_setup("venv", "--offline", "--python", sys.executable, str(venv))
+    (site_packages,) = venv.glob("lib/python*/site-packages")
+    sentinel = site_packages / "sheba"
+    sentinel.mkdir()
+    (sentinel / "__init__.py").touch()
+    (sentinel / "cli.py").write_text("def main():\n    return 99\n", encoding="utf-8")
+
+    prefix = henv.root / "wheel-prefix"
+    bindir = prefix / "bin"
+    shared = henv.root / "shared"
+    prefix.mkdir()
+    shared.mkdir()
+    bindir.symlink_to(shared, target_is_directory=True)
+    _install_wheel(sheba_wheel, python, "--prefix", str(prefix), "--link-mode", "copy")
+    console = bindir / "sheba"
+
+    def invoke(*argv: str | Path, first_on_path: Path = shared) -> subprocess.CompletedProcess[str]:
+        env = henv.env | {"PATH": os.pathsep.join((str(first_on_path), henv.env["PATH"]))}
+        return subprocess.run(
+            argv, cwd=repo, env=env, capture_output=True, text=True, check=False, timeout=20
+        )
+
+    check_args = ("check", "--host", "pi", "--cwd", repo, "--json")
+    older = invoke("sheba", *check_args)
+    assert older.returncode == 99, older.stdout + older.stderr
+
+    out = henv.root / "exported"
+    exported = invoke(console, "export-bin", "--bin-dir", out, "--json")
+    assert exported.returncode == 0, exported.stderr
+    shim = out / "sheba-pi"
+    assert shlex.split(shim.read_text(encoding="utf-8").splitlines()[-1])[:3] == [
+        "exec",
+        str(console),
+        "_launch",
+    ]
+    manifest = json.loads((henv.sheba_state_dir / "v1" / "shims.json").read_bytes())
+    assert manifest["directories"][str(out)]["sheba-pi"]["sheba_bin"] == str(console)
+
+    for first_on_path, expected in ((shared, str(console)), (bindir, "sheba")):
+        checked = invoke(console, *check_args, first_on_path=first_on_path)
+        assert checked.returncode == 0, checked.stderr
+        _, command, _ = json.loads(checked.stdout)["next_action"].split("`")
+        assert shlex.split(command)[0] == expected
+
+    make_fake_host_binary(henv.root / "tools", "pi", extra_stdout="prefix wheel handoff\n")
+    launched = invoke(shim)
+    assert launched.returncode == 0, launched.stderr
+    assert launched.stdout == "prefix wheel handoff\n"
+
+
 def test_user_site_wheel_preserves_bytecode_for_unrelated_scripts(
     boundary_env: HermeticEnv, repo: Path, sheba_wheel: Path
 ) -> None:

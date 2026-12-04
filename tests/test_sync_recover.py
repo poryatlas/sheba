@@ -2900,6 +2900,94 @@ def test_pi_sync_previews_utf16_package_metadata(work: _Workspace, pinned_pi_bin
     _assert_committed(work, _settings(_NEW))
 
 
+@pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity"])
+def test_pi_sync_previews_nonfinite_package_metadata(
+    work: _Workspace, pinned_pi_binary: Path, constant: str
+) -> None:
+    work.target.write_bytes(b"{}\n")
+    package = pinned_pi_binary.with_name("package.json")
+    valid_metadata = package.read_bytes()
+    metadata = json.loads(valid_metadata)
+    metadata["fixtureNumber"] = float(constant)
+    package.write_bytes(_json_bytes(metadata))
+    before = work.snapshot(work.env.xdg_state)
+    args = ["sync", "--host", "pi", "--json"]
+
+    for argv in (args, [*args, "--yes"]):
+        preview = run_sheba_subprocess(argv, work.env.env, cwd=work.repo, stdin_text="yes\n")
+
+        _assert_exit(preview, ExitCode.CONFLICT_OR_DENIED)
+        assert json.loads(preview.stdout)["status"] == "preview"
+        assert not preview.stderr
+        assert not work.ledger.exists()
+        assert work.snapshot(work.env.xdg_state) == before
+
+    package.write_bytes(valid_metadata)
+    committed = run_sheba_subprocess([*args, "--yes"], work.env.env, cwd=work.repo, stdin_text="")
+
+    _assert_exit(committed, ExitCode.SUCCESS)
+    assert json.loads(committed.stdout)["status"] == "committed"
+    assert json.loads(work.target.read_bytes()) == _settings(_NEW)
+    _assert_committed(work, _settings(_NEW))
+
+
+def test_pi_sync_previews_plain_text_entrypoint(work: _Workspace, pinned_pi_binary: Path) -> None:
+    work.target.write_bytes(b"{}\n")
+    valid_executable = pinned_pi_binary.read_bytes()
+    pinned_pi_binary.write_bytes(b"exit 0\n")
+    pinned_pi_binary.chmod(0o755)
+    before = work.snapshot(work.env.xdg_state)
+    adapter = PiAdapter()
+    args = ["sync", "--host", "pi", "--yes", "--json"]
+
+    assert not adapter.verify_write_window(str(work.repo), _A, dict(work.env.env))
+    preview = run_sheba_subprocess(args, work.env.env, cwd=work.repo, stdin_text="")
+
+    _assert_exit(preview, ExitCode.CONFLICT_OR_DENIED)
+    assert json.loads(preview.stdout)["status"] == "preview"
+    assert not preview.stderr
+    assert not work.ledger.exists()
+    assert work.snapshot(work.env.xdg_state) == before
+
+    pinned_pi_binary.write_bytes(valid_executable)
+    assert adapter.verify_write_window(str(work.repo), _A, dict(work.env.env))
+    committed = run_sheba_subprocess(args, work.env.env, cwd=work.repo, stdin_text="")
+
+    _assert_exit(committed, ExitCode.SUCCESS)
+    assert json.loads(committed.stdout)["status"] == "committed"
+    assert json.loads(work.target.read_bytes()) == _settings(_NEW)
+    _assert_committed(work, _settings(_NEW))
+
+
+def test_pi_sync_admits_package_with_ancillary_metadata(
+    work: _Workspace, pinned_pi_binary: Path
+) -> None:
+    package = pinned_pi_binary.parent
+    dist = package / "dist"
+    bundle = dist / "bundle"
+    bundle.mkdir(parents=True)
+    executable = pinned_pi_binary.rename(bundle / "cli.js")
+    pi = work.env.root / "tools" / "pi"
+    pi.unlink()
+    pi.symlink_to(executable)
+    package_json = package / "package.json"
+    metadata = json.loads(package_json.read_bytes())
+    metadata["bin"]["pi"] = "dist/bundle/cli.js"
+    package_json.write_bytes(_json_bytes(metadata))
+    (dist / "package.json").write_bytes(_json_bytes({"type": "module"}))
+    work.target.write_bytes(b"{}\n")
+
+    assert PiAdapter().verify_write_window(str(work.repo), _A, dict(work.env.env))
+    committed = run_sheba_subprocess(
+        ["sync", "--host", "pi", "--yes", "--json"], work.env.env, cwd=work.repo, stdin_text=""
+    )
+
+    _assert_exit(committed, ExitCode.SUCCESS)
+    assert json.loads(committed.stdout)["status"] == "committed"
+    assert json.loads(work.target.read_bytes()) == _settings(_NEW)
+    _assert_committed(work, _settings(_NEW))
+
+
 @pytest.mark.usefixtures("pinned_codex_target")
 @pytest.mark.parametrize("host", ["pi", "codex"])
 def test_package_metadata_read_error_exits_six(
@@ -3519,6 +3607,34 @@ def test_claim_invalidation_vs_corrupt_ledger(work: _Workspace, cli: CLI, fault:
             assert json.loads(corrupt.stderr)["error"]["code"] == "corrupt_ledger"
         assert not work.lock.exists()
     assert work.snapshot(work.env.xdg_state) == before
+
+
+@pytest.mark.usefixtures("pinned_pi_binary")
+def test_pi_sync_and_recover_reject_nan_ledger(work: _Workspace) -> None:
+    entry = work.seed_owned()
+    ledger = json.loads(work.ledger.read_bytes())
+    ledger["targets"][entry.target_key]["target_ino"] = float("nan")
+    work.ledger.write_bytes(_json_bytes(ledger))
+    before = work.snapshot(work.env.xdg_state)
+
+    # Schema validation would also reject an inode of the wrong type.
+    with (
+        patch.object(state, "_parse_target", wraps=state._parse_target) as parse_target,
+        pytest.raises(StateIOError) as error,
+    ):
+        work.read()
+    assert error.value.code == "corrupt_ledger"
+    parse_target.assert_not_called()
+
+    for command in ("sync", "recover"):
+        result = run_sheba_subprocess(
+            [command, "--host", "pi", "--json"], work.env.env, cwd=work.repo, stdin_text=""
+        )
+
+        _assert_exit(result, ExitCode.IO_OR_CORRUPT_STATE)
+        assert not result.stdout
+        assert json.loads(result.stderr)["error"]["code"] == "corrupt_ledger"
+        assert work.snapshot(work.env.xdg_state) == before
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX byte paths")
