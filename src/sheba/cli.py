@@ -500,9 +500,11 @@ def _next_action_executable(env: dict[str, str]) -> tuple[str, bool]:
     elif (found := find_executable_in_path("sheba", raw_path)) is not None:
         resolved = os.path.abspath(found)
     else:
-        adjacent = os.path.join(os.path.dirname(sys.executable), "sheba")
-        if is_executable_file(adjacent):
-            resolved = os.path.abspath(adjacent)
+        from sheba.shim_state import find_installed_sheba_bin
+
+        installed = find_installed_sheba_bin(env)
+        if installed is not None:
+            resolved = os.path.abspath(installed)
 
     if resolved is None:
         return "sheba", False
@@ -529,7 +531,7 @@ def _check(args) -> dict:
         redact_secret_path,
         resolve_state_dir,
     )
-    from sheba.shim_state import inspect_shim_status_readonly, redact_shim_name
+    from sheba.shim_state import inspect_shim_status_with_issue_readonly, redact_shim_name
     from sheba.state import BaselineEvaluation, evaluate_baseline_readonly, load_ledger_readonly
 
     cwd = _resolve_cwd(args.cwd)
@@ -687,7 +689,9 @@ def _check(args) -> dict:
         if required and not present:
             blockers.append(f"missing_env_var:{display_name}")
 
-    shim = inspect_shim_status_readonly(env, loaded_config, host=host, profile=selected_profile)
+    shim, shim_issue = inspect_shim_status_with_issue_readonly(
+        env, loaded_config, host=host, profile=selected_profile
+    )
     raw_shim_path = shim["path"]
     shim["path"] = redact_secret_path(path_to_utf8_surrogateescape(raw_shim_path))
     if shim["status"] == "conflict":
@@ -695,6 +699,8 @@ def _check(args) -> dict:
 
     sheba_exe, sheba_exe_redacted = _next_action_executable(env)
     evidence_action = False
+    bin_dir_repair_mode: str | None = None
+    bin_dir_unsafe = False
     if baseline.has_pending:
         action = [sheba_exe, "recover"]
         description = "reconcile the pending native write transaction"
@@ -714,8 +720,21 @@ def _check(args) -> dict:
         action = [sheba_exe, "export-bin"]
         description = "generate host launcher shims"
     elif shim["status"] == "conflict":
-        action = [sheba_exe, "export-bin", "--force"]
-        description = "replace the conflicting host launcher shim"
+        if shim_issue == "bin_dir_mode":
+            action = [sheba_exe, "export-bin"]
+            bin_dir_repair_mode = "0700"
+            description = "repair export directory permissions and generate host launcher shims"
+        elif shim_issue == "bin_dir_writable":
+            action = [sheba_exe, "export-bin"]
+            bin_dir_repair_mode = "go-w"
+            description = "repair export directory permissions and generate host launcher shims"
+        elif shim_issue == "bin_dir_unsafe":
+            action = [sheba_exe, "export-bin"]
+            bin_dir_unsafe = True
+            description = "generate host launcher shims after replacing the unsafe export directory"
+        else:
+            action = [sheba_exe, "export-bin", "--force"]
+            description = "replace the conflicting host launcher shim"
     else:
         action = [sheba_exe, "check", "--json"]
         description = "re-verify host configuration state"
@@ -742,12 +761,30 @@ def _check(args) -> dict:
 
     canonical_cwd = path_to_utf8_surrogateescape(cwd)
     display_cwd = redact_secret_path(canonical_cwd)
-    if display_cwd != canonical_cwd:
+    canonical_bin_dir = path_to_utf8_surrogateescape(os.path.dirname(raw_shim_path))
+    bin_dir_redacted = redact_secret_path(canonical_bin_dir) != canonical_bin_dir
+    if bin_dir_unsafe:
+        safe_command = join(["sheba", *action[1:]]) if sheba_exe_redacted else join(action)
+        next_action = (
+            f"Replace or remove the unsafe export directory, then run `{safe_command}` "
+            f"from the target working directory to generate host launcher shims."
+            if display_cwd != canonical_cwd or args.cwd is not None
+            else f"Replace or remove the unsafe export directory, then run `{safe_command}` "
+            f"to generate host launcher shims."
+        )
+    elif display_cwd != canonical_cwd:
         if evidence_action:
             action.extend(("--evidence", "-"))
             next_action = (
                 f"Supply redacted thread readout via `{join(action)}` "
                 f"from the target working directory to {description}."
+            )
+        elif bin_dir_repair_mode is not None:
+            safe_command = join(["sheba", *action[1:]]) if sheba_exe_redacted else join(action)
+            next_action = (
+                f"Fix the export directory permissions ({bin_dir_repair_mode}), then run "
+                f"`{safe_command}` from the target working directory to generate host "
+                f"launcher shims."
             )
         else:
             next_action = (
@@ -761,7 +798,9 @@ def _check(args) -> dict:
         command = join(action)
         if action[1] == "export-bin" and args.cwd is not None:
             relative_env: list[str] = []
-            redacted_override = sheba_exe_redacted
+            redacted_override = sheba_exe_redacted or (
+                bin_dir_repair_mode is not None and bin_dir_redacted
+            )
             export_action = list(action)
             configured_bin_dir = (
                 loaded_config.machine_config.export_bin_dir
@@ -773,11 +812,10 @@ def _check(args) -> dict:
                 and configured_bin_dir is not None
                 and not os.path.isabs(configured_bin_dir)
             ):
-                abs_bin_dir = path_to_utf8_surrogateescape(os.path.dirname(raw_shim_path))
-                if redact_secret_path(abs_bin_dir) != abs_bin_dir:
+                if bin_dir_redacted:
                     redacted_override = True
                 else:
-                    _append_option(export_action, "--bin-dir", abs_bin_dir)
+                    _append_option(export_action, "--bin-dir", canonical_bin_dir)
             for var in (
                 "HOME",
                 "SHEBA_HOST_CONFIG",
@@ -798,13 +836,38 @@ def _check(args) -> dict:
                     relative_env.append(f"{var}={quote(abs_val)}")
             if redacted_override:
                 safe_command = join(["sheba", *action[1:]])
-                next_action = (
-                    f"Run `{safe_command}` from the target working directory "
-                    f"with absolute configuration paths to {description}."
-                )
+                if bin_dir_repair_mode is not None:
+                    next_action = (
+                        f"Fix the export directory permissions ({bin_dir_repair_mode}), then run "
+                        f"`{safe_command}` from the target working directory with absolute "
+                        f"configuration paths to generate host launcher shims."
+                    )
+                else:
+                    next_action = (
+                        f"Run `{safe_command}` from the target working directory "
+                        f"with absolute configuration paths to {description}."
+                    )
             else:
                 env_prefix = f"{' '.join(relative_env)} " if relative_env else ""
-                command = f"(cd {quote(canonical_cwd)} && {env_prefix}{join(export_action)})"
+                repair_prefix = (
+                    f"chmod {bin_dir_repair_mode} {quote(canonical_bin_dir)} && "
+                    if bin_dir_repair_mode is not None
+                    else ""
+                )
+                command = (
+                    f"(cd {quote(canonical_cwd)} && "
+                    f"{repair_prefix}{env_prefix}{join(export_action)})"
+                )
+                next_action = f"Run `{command}` to {description}."
+        elif bin_dir_repair_mode is not None:
+            if bin_dir_redacted or sheba_exe_redacted:
+                safe_command = join(["sheba", *action[1:]])
+                next_action = (
+                    f"Fix the export directory permissions ({bin_dir_repair_mode}), then run "
+                    f"`{safe_command}` to generate host launcher shims."
+                )
+            else:
+                command = f"chmod {bin_dir_repair_mode} {quote(canonical_bin_dir)} && {command}"
                 next_action = f"Run `{command}` to {description}."
         elif evidence_action:
             next_action = f"Supply redacted thread readout via `{command}` to {description}."

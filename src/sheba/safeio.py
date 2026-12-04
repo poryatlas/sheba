@@ -870,9 +870,15 @@ def open_publish_dir(
         mode = stat.S_IMODE(info.st_mode)
         if require_exact_mode is not None:
             if mode != require_exact_mode:
-                raise PathError(f"export directory permissions must be {require_exact_mode:04o}")
+                raise PathError(
+                    f"export directory permissions must be {require_exact_mode:04o}",
+                    code="invalid_bin_dir_mode",
+                )
         elif mode & 0o022:
-            raise PathError("publication directory is group- or world-writable")
+            raise PathError(
+                "publication directory is group- or world-writable",
+                code="writable_bin_dir_mode",
+            )
         yield dir_fd
 
 

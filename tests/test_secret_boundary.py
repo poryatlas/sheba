@@ -1233,32 +1233,41 @@ def test_diagnostics_keep_private_ambient_instance_closed(
         pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
 
 
-def test_installed_check_is_read_only_with_cold_python_cache(
+def _run_wheel_setup(*argv: str) -> None:
+    uv = shutil.which("uv")
+    assert uv is not None, "uv is required to build and install the test wheel"
+    result = subprocess.run(
+        [uv, *argv],
+        cwd=Path(__file__).resolve().parents[1],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.fixture
+def sheba_wheel(tmp_path: Path) -> Path:
+    wheel_dir = tmp_path / "dist"
+    _run_wheel_setup("build", "--wheel", "--offline", "--out-dir", str(wheel_dir))
+    (wheel,) = wheel_dir.glob("sheba-*.whl")
+    return wheel
+
+
+def test_installed_diagnostics_are_read_only_with_cold_python_cache(
     boundary_env: HermeticEnv,
     canaries: CanaryFiles,
     configured_repo: Path,
-    tmp_path: Path,
+    sheba_wheel: Path,
 ) -> None:
     henv = boundary_env
-    uv = shutil.which("uv")
-    assert uv is not None, "uv is required to build and install the test wheel"
-    project_root = Path(__file__).resolve().parents[1]
-    wheel_dir = tmp_path / "dist"
-    install_root = tmp_path / "cold-install"
-
-    def run_setup(*argv: str) -> None:
-        result = subprocess.run(
-            argv, cwd=project_root, capture_output=True, text=True, check=False, timeout=60
-        )
-        assert result.returncode == 0, result.stderr
-
-    run_setup(uv, "build", "--wheel", "--offline", "--out-dir", str(wheel_dir))
-    (wheel,) = wheel_dir.glob("sheba-*.whl")
-    run_setup(uv, "venv", "--python", sys.executable, str(install_root))
+    install_root = henv.root / "cold-install"
+    python = install_root / "bin" / "python"
+    _run_wheel_setup("venv", "--python", sys.executable, str(install_root))
     (site_packages,) = install_root.glob("lib/python*/site-packages")
     assert (site_packages / "_virtualenv.pth").is_file()
-    run_setup(
-        uv,
+    _run_wheel_setup(
         "pip",
         "install",
         "--offline",
@@ -1268,8 +1277,8 @@ def test_installed_check_is_read_only_with_cold_python_cache(
         "--link-mode",
         "copy",
         "--python",
-        str(install_root / "bin" / "python"),
-        str(wheel),
+        str(python),
+        str(sheba_wheel),
     )
     for directory in (install_root, site_packages, site_packages / "sheba"):
         assert directory.stat().st_mode & stat.S_IWUSR and os.access(directory, os.W_OK)
@@ -1292,25 +1301,97 @@ def test_installed_check_is_read_only_with_cold_python_cache(
     before = _snapshot_tree(henv.root, exclude=install_root)
     before_install = _snapshot_tree(install_root)
 
-    result = subprocess.run(
-        [str(install_root / "bin" / "sheba"), "check", "--host", "pi", "--json"],
-        cwd=configured_repo,
+    for argv, cwd in (
+        ([str(install_root / "bin" / "sheba"), "check"], configured_repo),
+        ([str(python), "-m", "sheba", "check", "--cwd", str(configured_repo)], henv.root),
+        ([str(python), "-m", "sheba", "doctor", "--cwd", str(configured_repo)], henv.root),
+    ):
+        result = subprocess.run(
+            [*argv, "--host", "pi", "--json"],
+            cwd=cwd,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=20,
+        )
+        assert not imported.exists(), result.stderr
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout)["declared"]["model"] == "boundary-model"
+        _assert_no_echo(result, *canaries.all_tokens)
+        assert not list(install_root.rglob("*.pyc")), argv
+        assert not (site_packages / "sheba" / "__pycache__").exists()
+        assert _snapshot_tree(install_root) == before_install
+        assert _snapshot_tree(henv.root, exclude=install_root) == before
+        assert not list(henv.root.rglob("state.lock"))
+
+    unrelated = subprocess.run(
+        [str(python), "-c", "import sys; print(sys.dont_write_bytecode)", "-m", "sheba"],
+        cwd=henv.root,
         env=env,
         capture_output=True,
         text=True,
         check=False,
         timeout=20,
     )
+    assert unrelated.returncode == 0, unrelated.stderr
+    assert unrelated.stdout == "False\n"
 
-    assert not imported.exists(), result.stderr
-    assert result.returncode == 0, result.stderr
-    assert json.loads(result.stdout)["declared"]["model"] == "boundary-model"
-    _assert_no_echo(result, *canaries.all_tokens)
-    assert not list(install_root.rglob("*.pyc"))
-    assert _snapshot_tree(install_root) == before_install
-    assert _snapshot_tree(henv.root, exclude=install_root) == before
-    assert not list(henv.root.rglob("*.pyc"))
-    assert not list(henv.root.rglob("state.lock"))
+
+@pytest.mark.skipif(os.name != "posix", reason="requires a POSIX shell")
+@pytest.mark.parametrize("diagnostic", ["check", "doctor"])
+def test_user_site_wheel_next_actions_work_without_sheba_on_path(
+    boundary_env: HermeticEnv, repo: Path, sheba_wheel: Path, diagnostic: str
+) -> None:
+    base_python = os.path.realpath(sys.executable)
+    userbase = boundary_env.root / "userbase"
+    env = boundary_env.env | {"PATH": "/usr/bin:/bin", "PYTHONUSERBASE": str(userbase)}
+    for key in ("PYTHONNOUSERSITE", "PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX"):
+        env.pop(key, None)
+    if shutil.which("sheba", path=env["PATH"]) is not None:
+        pytest.skip("requires sheba to be absent from /usr/bin:/bin")
+
+    _run_wheel_setup(
+        "pip",
+        "install",
+        "--offline",
+        "--no-build",
+        "--no-deps",
+        "--no-compile",
+        "--python",
+        base_python,
+        "--prefix",
+        str(userbase),
+        str(sheba_wheel),
+    )
+    console = userbase / "bin" / "sheba"
+    assert console.is_file()
+    assert not list(userbase.rglob("*.pyc"))
+
+    def run_installed(*argv: str) -> str:
+        result = subprocess.run(
+            argv, cwd=repo, env=env, capture_output=True, text=True, check=False, timeout=20
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert not list(userbase.rglob("*.pyc")), argv
+        return result.stdout
+
+    module = (base_python, "-m", "sheba")
+    project = repo / "sheba.toml"
+    assert not project.exists()
+    report = json.loads(run_installed(*module, diagnostic, "--json"))
+    _, init, _ = report["next_action"].split("`")
+    assert shlex.split(init) == [str(console), "init"]
+    run_installed("/bin/sh", "-c", init)
+    assert project.read_text(encoding="utf-8") == _CONFIG_V1
+
+    report = json.loads(run_installed(*module, "check", "--json"))
+    _, export, _ = report["next_action"].split("`")
+    assert shlex.split(export) == [str(console), "export-bin"]
+    run_installed("/bin/sh", "-c", export)
+    report = json.loads(run_installed(*module, "check", "--json"))
+    assert report["shim"]["status"] == "current"
+    run_installed(*module, "export-bin", "--json")
 
 
 @pytest.mark.parametrize("create", [False, True], ids=["preserved", "created"])

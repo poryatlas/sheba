@@ -145,7 +145,12 @@ def _host_binary(host: str) -> Path:
             reason += " and codex was not found on PATH"
         raise _EvidenceUnavailable(reason)
     path = Path(candidate).absolute()
-    if not path.is_file() or not os.access(path, os.X_OK):
+    try:
+        is_exec = path.is_file() and os.access(path, os.X_OK)
+    except OSError as exc:
+        source = variable if configured else "codex on PATH"
+        raise _EvidenceUnavailable(f"{source} cannot be inspected: {exc}") from exc
+    if not is_exec:
         source = variable if configured else "codex on PATH"
         raise _EvidenceUnavailable(f"{source} is not an executable file")
     return path
@@ -258,7 +263,12 @@ def _verify_pin(
 ) -> None:
     probe_home = root / "codex-version-probe"
     probe_home.mkdir(mode=0o700)
-    evidence.binary_sha256 = hashlib.sha256(binary.read_bytes()).hexdigest()
+    try:
+        evidence.binary_sha256 = hashlib.sha256(binary.read_bytes()).hexdigest()
+    except OSError as exc:
+        raise _EvidenceUnavailable(
+            f"{evidence.host} binary is unreadable for SHA-256 verification: {exc}"
+        ) from exc
     try:
         result = _run(
             [*offline, binary, "--version"],

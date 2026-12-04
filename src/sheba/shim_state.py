@@ -524,6 +524,47 @@ def _canonical_executable(path: Path | str) -> str | None:
         return None
 
 
+def find_installed_sheba_bin(env: dict[str, str] | None = None) -> str | None:
+    """Locate the installed sheba console executable for the active Python package."""
+    package_path = Path(__file__).resolve()
+    for index, parent in enumerate(package_path.parents):
+        if parent.name in ("site-packages", "dist-packages"):
+            for prefix in package_path.parents[index + 1 : index + 4]:
+                candidate = prefix / "bin" / "sheba"
+                if is_executable_file(candidate):
+                    return os.path.normpath(str(candidate))
+            break
+    try:
+        from importlib import metadata
+
+        dist = metadata.distribution("sheba")
+    except Exception:
+        dist = None
+    if dist is not None:
+        for file in dist.files or ():
+            if file.name == "sheba":
+                located = os.path.normpath(str(dist.locate_file(file)))
+                if is_executable_file(located):
+                    return located
+    adjacent = Path(sys.executable).with_name("sheba")
+    if is_executable_file(adjacent):
+        return os.path.normpath(str(adjacent))
+    userbase = env.get("PYTHONUSERBASE") if env is not None else None
+    if userbase:
+        candidate = Path(os.path.abspath(userbase)) / "bin" / "sheba"
+        if is_executable_file(candidate):
+            return os.path.normpath(str(candidate))
+    try:
+        import site
+
+        user_bin = Path(site.getuserbase()) / "bin" / "sheba"
+        if is_executable_file(user_bin):
+            return os.path.normpath(str(user_bin))
+    except Exception:
+        pass
+    return None
+
+
 def resolve_sheba_bin(env: dict[str, str]) -> str:
     """Find the executable console entry point used by generated launchers."""
     invoked = Path(sys.argv[0])
@@ -536,9 +577,9 @@ def resolve_sheba_bin(env: dict[str, str]) -> str:
         resolved = _canonical_executable(installed)
         if resolved is not None:
             return resolved
-    adjacent = Path(sys.executable).with_name("sheba")
-    if is_executable_file(adjacent):
-        resolved = _canonical_executable(adjacent)
+    package_bin = find_installed_sheba_bin(env)
+    if package_bin is not None:
+        resolved = _canonical_executable(package_bin)
         if resolved is not None:
             return resolved
     raise HostUnavailableError(
@@ -587,24 +628,28 @@ def _read_existing_shim(
         return None, None
 
 
-def inspect_shim_status_readonly(
+def inspect_shim_status_with_issue_readonly(
     env: dict[str, str],
     loaded_config: LoadedConfig | None,
     *,
     host: HostId,
     profile: ProfileConfig | None,
-) -> dict[str, str]:
-    """Report an exported shim's ownership and freshness without mutating state."""
+) -> tuple[dict[str, str], str | None]:
+    """Report an exported shim's status plus any export-directory conflict reason."""
     name = profile.shim_name if profile is not None else f"sheba-{host.value}"
     directory, required_mode = resolve_bin_dir(env, loaded_config)
     if is_credential_shaped_shim_name(name, host) or (
         profile is not None and is_credential_shaped_shim_name(profile.name, host)
     ):
-        return {"name": "<redacted>", "path": str(directory / "<redacted>"), "status": "conflict"}
+        return (
+            {"name": "<redacted>", "path": str(directory / "<redacted>"), "status": "conflict"},
+            None,
+        )
     _reject_protected_shim_name(name)
     manifest = load_shim_manifest_readonly(resolve_state_dir(env))
     record = manifest.directories.get(str(directory), {}).get(name) if manifest else None
     status = "conflict"
+    issue: str | None = None
     try:
         with open_publish_dir(directory, require_exact_mode=required_mode) as dir_fd:
             contents, info = _read_existing_shim(dir_fd, name, record)
@@ -613,8 +658,14 @@ def inspect_shim_status_readonly(
     except PathError as exc:
         if exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
             raise
+        if exc.code == "invalid_bin_dir_mode":
+            issue = "bin_dir_mode"
+        elif exc.code == "writable_bin_dir_mode":
+            issue = "bin_dir_writable"
+        else:
+            issue = "bin_dir_unsafe"
     except InvalidInputError:
-        pass
+        issue = "bin_dir_unsafe"
     else:
         if info is None:
             status = "missing"
@@ -632,4 +683,18 @@ def inspect_shim_status_readonly(
                     == render_shim_script(sheba_bin, host, profile_name, shim_dir=str(directory))
                 ):
                     status = "current"
-    return {"name": name, "path": str(directory / name), "status": status}
+    return {"name": name, "path": str(directory / name), "status": status}, issue
+
+
+def inspect_shim_status_readonly(
+    env: dict[str, str],
+    loaded_config: LoadedConfig | None,
+    *,
+    host: HostId,
+    profile: ProfileConfig | None,
+) -> dict[str, str]:
+    """Report an exported shim's ownership and freshness without mutating state."""
+    shim, _ = inspect_shim_status_with_issue_readonly(
+        env, loaded_config, host=host, profile=profile
+    )
+    return shim

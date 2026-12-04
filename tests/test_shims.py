@@ -3739,6 +3739,24 @@ def test_l2_pi_version_probe_records_matching_version(tmp_path: Path) -> None:
     assert evidence.version == "0.85.1"
 
 
+@pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="requires non-root POSIX I/O")
+def test_l2_codex_pin_blocks_on_execute_only_binary(tmp_path: Path) -> None:
+    binary = tmp_path / "codex"
+    version = "0.172.0"
+    binary.write_text(f"#!/bin/sh\nprintf 'codex-cli {version}\\n'\n", encoding="utf-8")
+    evidence = _HostEvidence("codex")
+
+    binary.chmod(0o111)
+    try:
+        with pytest.raises(_EvidenceUnavailable, match="unreadable for SHA-256 verification"):
+            _verify_pin(evidence, binary, [], {"PATH": str(tmp_path)}, tmp_path, version)
+    finally:
+        binary.chmod(0o700)
+
+    assert evidence.version is None
+    assert evidence.binary_sha256 is None
+
+
 @pytest.mark.parametrize("flag", _PROBES)
 @pytest.mark.parametrize("host,profile", [("pi", "pi-corp"), ("codex", "corp")])
 @pytest.mark.parametrize("broken_project", [False, True], ids=["ungranted", "invalid-project"])

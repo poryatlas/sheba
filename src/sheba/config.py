@@ -302,21 +302,28 @@ def validate_explicit_config_env(
     *,
     machine: MachineConfig | None = None,
     machine_path: Path | None = None,
+    check_default: bool = False,
 ) -> None:
     """Validate explicit configuration path overrides before state operations."""
     if "SHEBA_HOST_CONFIG" in env:
         _explicit_file_path(env["SHEBA_HOST_CONFIG"], "SHEBA_HOST_CONFIG")
     if "SHEBA_GLOBAL_CONFIG" in env:
         global_path = _explicit_file_path(env["SHEBA_GLOBAL_CONFIG"], "SHEBA_GLOBAL_CONFIG")
+        required = True
     elif "SHEBA_GLOBAL_DIR" in env:
         global_path = (
             Path(_path(env["SHEBA_GLOBAL_DIR"], "SHEBA_GLOBAL_DIR")) / "config.toml"
         ).absolute()
+        required = True
     elif machine is not None and machine.global_dir is not None and machine_path is not None:
         global_path = (machine_path.parent / machine.global_dir / "config.toml").absolute()
+        required = True
+    elif check_default:
+        global_path = (resolve_config_dir(env) / "global" / "config.toml").absolute()
+        required = False
     else:
         return
-    global_data = _read_config(global_path, SourceLayer.GLOBAL, required=True)
+    global_data = _read_config(global_path, SourceLayer.GLOBAL, required=required)
     if global_data is not None:
         _parse_global(global_data, validate_references=False)
 
@@ -633,10 +640,9 @@ def _native_compat(table: TomlTable) -> dict[HostId, PiModelNativeCompat | Codex
     return result
 
 
-def _models(
-    data: TomlTable, layer: SourceLayer, *, validate_references: bool = True
-) -> dict[str, ModelBinding]:
+def _parse_models(data: TomlTable, layer: SourceLayer) -> tuple[dict[str, ModelBinding], bool]:
     models = {}
+    missing_provider = False
     keys = {"template", "remote_id", "provider", "visibility", "hosts", "native"}
     for name, table in _entries(data, "models", keys):
         template = _optional_id(table, "template")
@@ -647,9 +653,8 @@ def _models(
         hosts = _hosts(table)
         native = _native_compat(table)
         if "provider" not in table:
-            if not validate_references:
-                continue
-            raise MissingBindingError("model requires a provider binding")
+            missing_provider = True
+            continue
         models[name] = ModelBinding(
             id=name,
             template=template,
@@ -660,6 +665,15 @@ def _models(
             native=native,
             source_layer=layer,
         )
+    return models, missing_provider
+
+
+def _models(
+    data: TomlTable, layer: SourceLayer, *, validate_references: bool = True
+) -> dict[str, ModelBinding]:
+    models, missing_provider = _parse_models(data, layer)
+    if validate_references and missing_provider:
+        raise MissingBindingError("model requires a provider binding")
     return models
 
 
@@ -767,16 +781,20 @@ def _parse_project(data: TomlTable) -> ProjectConfig:
 def _parse_global(data: TomlTable, *, validate_references: bool = True) -> GlobalConfig:
     _table(data, "global config", _CATALOG_KEYS | {"model_templates"})
     host, model = _defaults(data)
-    return GlobalConfig(
+    models, missing_provider = _parse_models(data, SourceLayer.GLOBAL)
+    parsed = GlobalConfig(
         schema_version=_schema_version(data),
         default_host=host,
         default_model=model,
         model_templates=_model_templates(data),
         providers=_providers(data, SourceLayer.GLOBAL),
-        models=_models(data, SourceLayer.GLOBAL, validate_references=validate_references),
+        models=models,
         plugins=_plugins(data, SourceLayer.GLOBAL),
         profiles=_profiles(data, SourceLayer.GLOBAL),
     )
+    if validate_references and missing_provider:
+        raise MissingBindingError("model requires a provider binding")
+    return parsed
 
 
 def _same_codex_root(public_home: str, private_home: str) -> bool:
@@ -929,7 +947,8 @@ def _parse_machine(data: TomlTable, *, validate_references: bool = True) -> Mach
     _table(data, "host.toml", _CATALOG_KEYS | keys)
     global_settings = _table(data.get("global", {}), "global", {"dir"})
     host, model = _defaults(data)
-    return replace(
+    models, missing_provider = _parse_models(data, SourceLayer.MACHINE)
+    parsed = replace(
         _parse_machine_host_settings(data),
         default_host=host,
         default_model=model,
@@ -944,7 +963,7 @@ def _parse_machine(data: TomlTable, *, validate_references: bool = True) -> Mach
             )
             for name, table in _entries(data, "mcp_env", {"env_var", "visibility", "hosts"})
         },
-        models=_models(data, SourceLayer.MACHINE, validate_references=validate_references),
+        models=models,
         plugins=_plugins(data, SourceLayer.MACHINE),
         profiles=_profiles(data, SourceLayer.MACHINE),
         clone_identities={
@@ -956,6 +975,9 @@ def _parse_machine(data: TomlTable, *, validate_references: bool = True) -> Mach
         grants=_grants(data),
         clone_overrides=_clone_overrides(data),
     )
+    if validate_references and missing_provider:
+        raise MissingBindingError("model requires a provider binding")
+    return parsed
 
 
 def _parse_toml(contents: str, layer: SourceLayer) -> TomlTable:
@@ -1082,6 +1104,18 @@ def load_machine_config(
     ), path
 
 
+def load_machine_config_for_mutation(
+    env: Mapping[str, str],
+) -> tuple[MachineConfig | None, Path]:
+    """Read host.toml once, validate machine and active global schemas, then model bindings."""
+    data, path = _read_machine_config(env)
+    machine = _parse_machine(data, validate_references=False) if data is not None else None
+    validate_explicit_config_env(env, machine=machine, machine_path=path, check_default=True)
+    if _has_missing_model_provider(data):
+        raise MissingBindingError("model requires a provider binding")
+    return machine, path
+
+
 def load_machine_host_settings(env: Mapping[str, str]) -> tuple[MachineConfig | None, Path]:
     """Read machine settings needed to resolve a trusted native executable."""
     data, path = _read_machine_config(env)
@@ -1200,6 +1234,15 @@ def _validate_references(config: LoadedConfig) -> None:
             _require_plugin_binding(plugin_id, config.plugins, host)
 
 
+def _has_missing_model_provider(data: TomlTable | None) -> bool:
+    if data is None:
+        return False
+    raw_models = data.get("models")
+    if not isinstance(raw_models, dict):
+        return False
+    return any(isinstance(table, dict) and "provider" not in table for table in raw_models.values())
+
+
 def load_config(
     cwd: str | Path,
     env: dict[str, str],
@@ -1208,7 +1251,12 @@ def load_config(
     validate_references: bool = True,
 ) -> LoadedConfig | None:
     """Load the three layers and resolve references against the merged catalogs."""
-    machine, machine_path = load_machine_config(env, validate_references=validate_references)
+    machine_data, machine_path = _read_machine_config(env)
+    machine = (
+        _parse_machine(machine_data, validate_references=False)
+        if machine_data is not None
+        else None
+    )
     if "SHEBA_GLOBAL_CONFIG" in env:
         global_path = _explicit_file_path(env["SHEBA_GLOBAL_CONFIG"], "SHEBA_GLOBAL_CONFIG")
         explicit_global = True
@@ -1224,9 +1272,7 @@ def load_config(
     global_path = global_path.absolute()
     global_data = _read_config(global_path, SourceLayer.GLOBAL, required=explicit_global)
     global_config = (
-        _parse_global(global_data, validate_references=validate_references)
-        if global_data is not None
-        else None
+        _parse_global(global_data, validate_references=False) if global_data is not None else None
     )
 
     try:
@@ -1241,6 +1287,10 @@ def load_config(
         raise InvalidInputError("invalid project configuration directory") from None
     project_data = _read_config(project_path, SourceLayer.PROJECT)
     project = _parse_project(project_data) if project_data is not None else None
+    if validate_references and (
+        _has_missing_model_provider(machine_data) or _has_missing_model_provider(global_data)
+    ):
+        raise MissingBindingError("model requires a provider binding")
     if global_config is None and machine is None and project is None:
         return None
 

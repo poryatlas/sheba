@@ -1516,6 +1516,38 @@ def test_check_reports_pi_0851_readiness(
     assert not capture.exists()
 
 
+@pytest.mark.parametrize("diagnostic", ["check", "doctor"])
+@pytest.mark.parametrize(
+    "shebang",
+    [
+        pytest.param("#!/usr/bin/env node", id="env"),
+        pytest.param("#!/nonexistent/interp", id="direct"),
+    ],
+)
+def test_pi_diagnostics_report_shebang_interpreter_readiness(
+    hermetic_env: HermeticEnv, repo: Path, diagnostic: str, shebang: str
+) -> None:
+    henv = hermetic_env
+    binary = _install_pi_package(henv)
+    binary.write_text(shebang + "\n", encoding="utf-8")
+    henv.write_host_toml(_CONFIG_V1 + f"\n[hosts.pi]\nbinary = {json.dumps(str(binary))}\n")
+    system_path = "/usr/bin:/bin"
+    if shutil.which("node", path=system_path) is None:
+        henv.env["PATH"] = system_path
+
+    args = (diagnostic, "--host", "pi")
+    report = _report(_diagnose(henv, repo, *args))
+    assert report["readiness"]["host_binary"] == {"status": "unverified", "version": "0.85.1"}
+    assert "missing_host_interpreter" in report["blockers"]
+
+    if shebang == "#!/usr/bin/env node":
+        node = make_fake_host_binary(henv.root / "node-bin", "node", henv.root / "node-invoked")
+        henv.env["PATH"] = os.pathsep.join((str(node.parent), henv.env["PATH"]))
+        report = _report(_diagnose(henv, repo, *args))
+        assert report["readiness"]["host_binary"] == {"status": "available", "version": "0.85.1"}
+        assert "missing_host_interpreter" not in report["blockers"]
+
+
 def test_pi_config_observation_is_independent_of_binary_readiness(
     hermetic_env: HermeticEnv, repo: Path, pi_settings: Path
 ) -> None:
@@ -9198,6 +9230,59 @@ def test_grant_validates_machine_global_dir_before_state_lock(
         assert _snapshot(henv.root) == before
 
 
+@pytest.mark.parametrize(
+    "missing_provider", [False, True], ids=["valid-host", "missing-host-provider"]
+)
+def test_default_global_schema_errors_prevent_grant_writes(
+    hermetic_env: HermeticEnv, repo: Path, missing_provider: bool
+) -> None:
+    henv = hermetic_env
+    model = '\n[models.a]\nremote_id = "r1"\n' if missing_provider else ""
+    henv.write_host_toml(_CONFIG_V1 + model)
+    henv.write_global_config(
+        _CONFIG_V1
+        + """
+[models.demo]
+provider = "demo"
+remote_id = "r2"
+
+[models.demo.native.pi]
+unlisted_option = true
+"""
+    )
+
+    before = _snapshot(henv.root)
+    assert _clone_id_file(repo) not in before
+    assert henv.sheba_state_dir / "state.lock" not in before
+    for args in (("check",), ("grant",), ("grant", "--revoke")):
+        result = run_sheba_subprocess([*args, "--json"], henv.env, cwd=repo)
+        _assert_exit(result, 2)
+        assert json.loads(result.stderr)["error"]["message"] == (
+            "unknown key in Pi native compatibility"
+        )
+        assert _snapshot(henv.root) == before
+
+
+@pytest.mark.parametrize("override_default", [False, True], ids=["absent", "overridden"])
+def test_grant_accepts_absent_or_overridden_default_global_config(
+    hermetic_env: HermeticEnv, repo: Path, override_default: bool
+) -> None:
+    henv = hermetic_env
+    host_config = _CONFIG_V1
+    if override_default:
+        henv.write_global_config(_CONFIG_V1 + "unlisted_option = true\n")
+        active_catalog = henv.root / "active-global"
+        _write_private_text(active_catalog / "config.toml", _CONFIG_V1)
+        host_config += f"\n[global]\ndir = {json.dumps(str(active_catalog))}\n"
+    host_toml = henv.write_host_toml(host_config)
+
+    clone_id = _granted_clone(_grant(henv, repo), repo)
+    assert clone_id in _load_host_toml(host_toml)["grants"]
+    revoked = _report(_grant(henv, repo, revoke=True))
+    assert (revoked["status"], revoked["clone_id"]) == ("revoked", clone_id)
+    assert clone_id not in _load_host_toml(host_toml).get("grants", {})
+
+
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX locale handling")
 @pytest.mark.parametrize("locale_env", _LOCALE_ENVS)
 @pytest.mark.parametrize(
@@ -9453,6 +9538,59 @@ def test_global_model_without_provider_still_rejects_unknown_native_keys(
     result = _check_config(henv, repo)
     _assert_exit(result, 3)
     assert json.loads(result.stderr)["error"]["message"] == "model requires a provider binding"
+
+
+@pytest.mark.parametrize("layer", ["host", "global"])
+@pytest.mark.parametrize("reverse", [False, True], ids=["a-before-b", "b-before-a"])
+def test_diagnostics_prioritize_model_schema_errors_in_either_order(
+    hermetic_env: HermeticEnv, repo: Path, layer: str, reverse: bool
+) -> None:
+    henv = hermetic_env
+    write_catalog = henv.write_host_toml if layer == "host" else henv.write_global_config
+    provider = (
+        _CONFIG_V1
+        + """
+[providers.demo]
+protocol = "openai-compatible"
+auth_kind = "none"
+"""
+    )
+    model_a = '\n[models.a]\nremote_id = "r1"\n'
+    model_b = '\n[models.b]\nprovider = "demo"\nremote_id = "r2"\n\n[models.b.native.pi]\n'
+
+    for extra, status, message in (
+        ("unlisted_option = true\n", 2, "unknown key in Pi native compatibility"),
+        ("", 3, "model requires a provider binding"),
+    ):
+        models = (model_b + extra, model_a) if reverse else (model_a, model_b + extra)
+        write_catalog(provider + "".join(models))
+        for diagnostic in ("check", "doctor"):
+            result = _diagnose(henv, repo, diagnostic)
+            _assert_exit(result, status)
+            assert json.loads(result.stderr)["error"]["message"] == message
+
+
+@pytest.mark.parametrize("placement", ["host", "global", "host-and-global"])
+def test_diagnostics_prioritize_plugin_schema_errors_over_missing_provider(
+    hermetic_env: HermeticEnv, repo: Path, placement: str
+) -> None:
+    henv = hermetic_env
+    write_catalog = henv.write_host_toml if placement == "host" else henv.write_global_config
+    model = '\n[models.a]\nremote_id = "r1"\n'
+    plugin = '\n[plugins.demo]\nhost = "pi"\nnative_ref = "ext:demo"\n'
+    if placement == "host-and-global":
+        henv.write_host_toml(_CONFIG_V1 + model)
+        model = ""
+
+    for extra, status, message in (
+        ("unlisted_option = true\n", 2, "unknown key in plugins"),
+        ("", 3, "model requires a provider binding"),
+    ):
+        write_catalog(_CONFIG_V1 + model + plugin + extra)
+        for diagnostic in ("check", "doctor"):
+            result = _diagnose(henv, repo, diagnostic)
+            _assert_exit(result, status)
+            assert json.loads(result.stderr)["error"]["message"] == message
 
 
 @pytest.mark.parametrize("source", ["project", "profile"])
@@ -9833,6 +9971,118 @@ def test_check_export_next_action_runs_in_explicit_cwd(
 
 @pytest.mark.skipif(os.name != "posix", reason="requires a POSIX shell")
 @pytest.mark.parametrize("diagnostic", ["check", "doctor"])
+@pytest.mark.parametrize("layout", ["default", "explicit-cwd", "relative-xdg-data", "custom"])
+def test_diagnostics_export_directory_permission_repair_runs_verbatim(
+    hermetic_env: HermeticEnv, repo: Path, diagnostic: str, layout: str
+) -> None:
+    henv = hermetic_env
+    tools = henv.root / "bin"
+    (tools / "sheba").symlink_to(Path(sys.executable).with_name("sheba"))
+    chmod = shutil.which("chmod")
+    assert chmod is not None
+    (tools / "chmod").symlink_to(Path(chmod).resolve())
+
+    export_dir = henv.sheba_bin_dir
+    host_config = _CONFIG_V1
+    if layout == "custom":
+        export_dir = henv.root / "owner's launchers"
+        host_config += f"\n[export]\nbin_dir = {json.dumps(str(export_dir))}\n"
+    henv.write_host_toml(host_config)
+    export_dir.mkdir(parents=True)
+    export_dir.chmod(0o775 if layout == "custom" else 0o755)
+
+    explicit_cwd = layout in {"explicit-cwd", "relative-xdg-data"}
+    caller = henv.root if explicit_cwd else repo
+    args = (diagnostic, "--cwd", str(repo)) if explicit_cwd else (diagnostic,)
+    if layout == "relative-xdg-data":
+        henv.env["XDG_DATA_HOME"] = henv.xdg_data.name
+
+    report = _report(_diagnose(henv, caller, *args))
+    assert report["shim"]["status"] == "conflict"
+    assert report["shim"]["path"] == str(export_dir / "sheba-pi")
+    action = report["next_action"]
+    assert "--force" not in action
+    (command,) = re.findall(r"`([^`]+)`", action)
+    repair_mode = "go-w" if layout == "custom" else "0700"
+    assert f"chmod {repair_mode} {shlex.quote(str(export_dir))} && " in command
+    assert "sheba export-bin" in command
+    if explicit_cwd:
+        assert f"cd {shlex.quote(str(repo))} && " in command
+
+    result = run(
+        ["/bin/sh", "-c", command],
+        cwd=caller,
+        env=henv.env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    _assert_exit(result, 0)
+    assert stat.S_IMODE(export_dir.stat().st_mode) == (0o755 if layout == "custom" else 0o700)
+    assert _report(_diagnose(henv, caller, *args))["shim"] == report["shim"] | {"status": "current"}
+
+
+@pytest.mark.parametrize("diagnostic", ["check", "doctor"])
+def test_diagnostics_recommend_replacing_unsafe_export_directory(
+    hermetic_env: HermeticEnv, repo: Path, diagnostic: str
+) -> None:
+    henv = hermetic_env
+    real_dir = henv.root / "real-launchers"
+    real_dir.mkdir(mode=0o700)
+    export_dir = henv.root / "linked-launchers"
+    export_dir.symlink_to(real_dir, target_is_directory=True)
+    henv.write_host_toml(_CONFIG_V1 + f"\n[export]\nbin_dir = {json.dumps(str(export_dir))}\n")
+
+    report = _report(_diagnose(henv, repo, diagnostic))
+    assert report["shim"]["status"] == "conflict"
+    action = report["next_action"].lower()
+    assert "unsafe export directory" in action
+    assert "replace" in action or "remove" in action
+    assert "--force" not in action
+
+
+@pytest.mark.parametrize("diagnostic", ["check", "doctor"])
+@pytest.mark.parametrize("sensitive_path", ["bin-dir", "executable"])
+def test_diagnostics_redact_export_permission_repair_paths(
+    hermetic_env: HermeticEnv, repo: Path, diagnostic: str, sensitive_path: str
+) -> None:
+    henv = hermetic_env
+    credential = "-".join(("sk", "synthetic", "repairpath000001"))
+    sensitive = henv.root / credential
+    export_dir = henv.sheba_bin_dir
+    executable = [sys.executable, "-m", "sheba"]
+    if sensitive_path == "bin-dir":
+        henv.env["XDG_DATA_HOME"] = str(sensitive)
+        export_dir = sensitive / "sheba" / "bin"
+    else:
+        sensitive.mkdir()
+        console = Path(sys.executable).with_name("sheba")
+        executable = [str(shutil.copy2(console, sensitive / "sheba"))]
+    henv.write_host_toml(_CONFIG_V1)
+    export_dir.mkdir(parents=True)
+    export_dir.chmod(0o755)
+
+    before = _snapshot(henv.root)
+    for cwd, args in ((repo, ()), (henv.root, ("--cwd", str(repo)))):
+        result = run(
+            [*executable, diagnostic, *args, "--json"],
+            cwd=cwd,
+            env=henv.env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert _snapshot(henv.root) == before
+        _assert_no_echo(result, credential)
+        report = _report(result)
+        assert report["shim"]["status"] == "conflict"
+        assert "export directory permissions" in report["next_action"]
+        assert "--force" not in report["next_action"]
+        assert _next_action_argv(report) == ["sheba", "export-bin"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires a POSIX shell")
+@pytest.mark.parametrize("diagnostic", ["check", "doctor"])
 def test_diagnostics_export_next_action_preserves_relative_global_config(
     hermetic_env: HermeticEnv, repo: Path, diagnostic: str
 ) -> None:
@@ -9993,7 +10243,7 @@ def test_diagnostics_redact_secret_shaped_executable_paths(
     executable_dir = henv.root / credential
     executable_dir.mkdir()
     executable = executable_dir / "sheba"
-    executable.symlink_to(Path(sys.executable).with_name("sheba"))
+    shutil.copy2(Path(sys.executable).with_name("sheba"), executable)
 
     result = run(
         [executable, diagnostic, "--cwd", str(repo), "--json"],

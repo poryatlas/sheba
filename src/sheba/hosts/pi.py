@@ -47,7 +47,10 @@ from sheba.safeio import (
     JS_TRIM_CHARS,
     _directory_fd,
     defer_termination_signals,
+    find_executable_in_path,
+    is_executable_file,
     is_host_env_value_usable,
+    is_io_oserror,
     is_protected_segment,
     path_exists_preserving_io,
     path_from_utf8_surrogateescape,
@@ -1490,6 +1493,69 @@ def _machine_denied_instance_roots(
     )
 
 
+def _missing_shebang_interpreter(executable: str, env: dict[str, str]) -> str | None:
+    """Return a missing script interpreter name without executing the target binary."""
+    try:
+        target = realpath_preserving_io(executable, strict=True)
+        fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as exc:
+        if is_io_oserror(exc):
+            raise PathError(
+                "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+            ) from None
+        return None
+    try:
+        header = os.read(fd, 256)
+    except OSError as exc:
+        if is_io_oserror(exc):
+            raise PathError(
+                "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+            ) from None
+        return None
+    finally:
+        os.close(fd)
+    if not header.startswith(b"#!"):
+        return None
+    line = os.fsdecode(header[2:].split(b"\n", 1)[0].rstrip(b"\r")).strip()
+    if not line:
+        return None
+    parts = line.split(None, 1)
+    interpreter = parts[0]
+    if not is_executable_file(interpreter):
+        return interpreter
+    if os.path.basename(interpreter) != "env" or len(parts) < 2:
+        return None
+    remainder = parts[1].strip()
+    if not remainder:
+        return None
+    env_tokens = remainder.split()
+    index = 0
+    while index < len(env_tokens):
+        token = env_tokens[index]
+        if token == "--":
+            index += 1
+            break
+        if token.startswith("-"):
+            if token == "-S" and index + 1 < len(env_tokens):
+                index += 1
+                continue
+            if token in ("-u", "-C", "--unset", "--chdir") and index + 1 < len(env_tokens):
+                index += 2
+                continue
+            index += 1
+            continue
+        if "=" in token and not token.startswith("="):
+            index += 1
+            continue
+        break
+    if index >= len(env_tokens):
+        return None
+    command = env_tokens[index]
+    if "/" in command:
+        return None if is_executable_file(command) else command
+    return None if find_executable_in_path(command, env.get("PATH", "")) is not None else command
+
+
 def _observe_binary(
     cwd: str,
     env: dict[str, str],
@@ -1511,6 +1577,8 @@ def _observe_binary(
         return "missing", None, ()
     except (InvalidInputError, ConflictOrDeniedError) as exc:
         return "unverified", None, (exc.code,)
+    if _missing_shebang_interpreter(executable, env) is not None:
+        return "unverified", version, ("missing_host_interpreter",)
     return ("available" if version is not None else "unverified"), version, ()
 
 
