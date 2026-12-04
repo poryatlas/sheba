@@ -50,6 +50,8 @@ from sheba.safeio import (
     is_host_env_value_usable,
     is_protected_segment,
     path_exists_preserving_io,
+    path_from_utf8_surrogateescape,
+    path_to_utf8_surrogateescape,
     realpath_preserving_io,
     redact_secret_label,
     reject_protected_path,
@@ -1550,7 +1552,9 @@ def _observe_trust(
         return "unverified", None
 
     for directory in (project, *project.parents):
-        decision = trust.get(str(directory))
+        decision = trust.get(path_to_utf8_surrogateescape(directory))
+        if not isinstance(decision, bool):
+            decision = trust.get(str(directory))
         if isinstance(decision, bool):
             if for_diagnostics and _has_pre_trust_extensions(agent_dir):
                 return "unverified", None
@@ -3774,6 +3778,8 @@ type _PackageEntry = tuple[Path, os.stat_result]
 def _package_entry_parts(directory: Path, entry: object) -> tuple[str, ...]:
     if not isinstance(entry, str) or not entry.strip() or "\\" in entry or "\0" in entry:
         raise ValueError("invalid Pi package entry")
+    with suppress(UnicodeEncodeError):
+        entry = path_from_utf8_surrogateescape(entry)
     path = Path(entry)
     if any(part == ".." or is_protected_segment(part) for part in path.parts):
         raise ValueError("unsafe Pi package entry path")
@@ -4000,6 +4006,8 @@ def _package_manifest_entries(
 
 
 def _local_path(path: str, cwd: str, home: str) -> str:
+    with suppress(UnicodeEncodeError):
+        path = path_from_utf8_surrogateescape(path)
     if path == "~":
         path = home
     elif path.startswith("~/"):
@@ -4075,9 +4083,11 @@ def _is_verified_extension(path: Path) -> bool:
 
 
 def _extension_pattern_matches(path: Path, root: Path, pattern: str, *, exact: bool) -> bool:
-    relative = os.path.relpath(path, root)
+    relative = path_to_utf8_surrogateescape(os.path.relpath(path, root))
+    canonical_path = path_to_utf8_surrogateescape(path)
+    canonical_name = path_to_utf8_surrogateescape(path.name)
     if exact:
-        return pattern.removeprefix("./") in (relative, str(path))
+        return pattern.removeprefix("./") in (relative, canonical_path)
     if "\\" in pattern or pattern.startswith(("!", "#")):
         raise ValueError("unsupported Pi extension pattern")
 
@@ -4098,7 +4108,7 @@ def _extension_pattern_matches(path: Path, root: Path, pattern: str, *, exact: b
     return any(
         matches(Path(candidate).parts, Path(expanded).parts)
         for expanded in _expand_package_patterns(pattern)
-        for candidate in (relative, path.name, str(path))
+        for candidate in (relative, canonical_name, canonical_path)
     )
 
 
@@ -4340,9 +4350,9 @@ def _project_extensions(
     ) -> dict[Path, list[Path]]:
         matches: dict[Path, list[Path]] = {}
         for path, (origin, _) in entries.items():
-            if origin.name == name:
+            if path_to_utf8_surrogateescape(origin.name) == name:
                 matches.setdefault(origin, []).append(path)
-            elif path.stem == name:
+            elif path_to_utf8_surrogateescape(path.stem) == name:
                 matches.setdefault(path, []).append(path)
         return matches
 

@@ -297,6 +297,16 @@ def _explicit_file_path(value: object, field: str) -> Path:
     return Path(raw).absolute()
 
 
+def validate_explicit_config_env(env: Mapping[str, str]) -> None:
+    """Validate explicit configuration path overrides before state operations."""
+    if "SHEBA_HOST_CONFIG" in env:
+        _explicit_file_path(env["SHEBA_HOST_CONFIG"], "SHEBA_HOST_CONFIG")
+    if "SHEBA_GLOBAL_CONFIG" in env:
+        _explicit_file_path(env["SHEBA_GLOBAL_CONFIG"], "SHEBA_GLOBAL_CONFIG")
+    elif "SHEBA_GLOBAL_DIR" in env:
+        _path(env["SHEBA_GLOBAL_DIR"], "SHEBA_GLOBAL_DIR")
+
+
 def _optional_path(table: TomlTable, key: str) -> str | None:
     return _path(table[key], key) if key in table else None
 

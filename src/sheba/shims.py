@@ -28,6 +28,7 @@ from sheba.safeio import (
     is_host_env_value_usable,
     is_io_oserror,
     open_publish_dir,
+    path_from_utf8_surrogateescape,
     path_to_utf8_surrogateescape,
     reject_protected_path,
     reject_secret_persisted_paths,
@@ -884,15 +885,26 @@ _EXEC_NON_IO_ERRNOS = frozenset(
 def _exec_host(argv: list[str], env: dict[str, str], cwd: str) -> NoReturn:
     if cwd:
         try:
-            os.chdir(cwd)
-        except OSError as exc:
-            if is_io_oserror(exc):
+            os.chdir(path_from_utf8_surrogateescape(cwd))
+        except (OSError, UnicodeEncodeError) as exc:
+            if isinstance(exc, OSError) and is_io_oserror(exc):
                 raise PathError(
                     "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
                 ) from None
             raise InvalidInputError("launch cwd is unavailable", code="invalid_cwd") from None
     try:
-        os.execve(argv[0], argv, env)
+        exec_argv = [path_from_utf8_surrogateescape(arg) for arg in argv]
+        exec_env = {
+            path_from_utf8_surrogateescape(key): path_from_utf8_surrogateescape(value)
+            for key, value in env.items()
+        }
+    except UnicodeEncodeError:
+        raise InvalidInputError(
+            "launch arguments or environment contain unencodable characters",
+            code="invalid_launch_encoding",
+        ) from None
+    try:
+        os.execve(exec_argv[0], exec_argv, exec_env)
     except OSError as exc:
         if is_io_oserror(exc, non_io_errnos=_EXEC_NON_IO_ERRNOS):
             raise PathError(

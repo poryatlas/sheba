@@ -9,6 +9,7 @@ import re
 import stat
 import sys
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from functools import partial
 from ipaddress import IPv6Address, ip_address
@@ -39,6 +40,8 @@ from sheba.safeio import (
     is_protected_segment,
     parse_native_toml,
     path_exists_preserving_io,
+    path_from_utf8_surrogateescape,
+    path_to_utf8_surrogateescape,
     realpath_preserving_io,
     redact_secret_label,
     redact_secret_path,
@@ -705,7 +708,10 @@ def _sanitize_native_label(value: object) -> str | None:
 def _native_trust_verdict(projects: object, canonical_path: Path) -> str:
     if not isinstance(projects, dict):
         return "unverified"
-    return _project_trust_level(projects.get(str(canonical_path)))
+    project = projects.get(path_to_utf8_surrogateescape(canonical_path))
+    if project is None:
+        project = projects.get(str(canonical_path))
+    return _project_trust_level(project)
 
 
 def _project_trust_level(project: object) -> str:
@@ -4763,6 +4769,8 @@ def _check_public_plugin_dirs(
                     source = marketplace.get("source")
                     if not isinstance(source, str):
                         raise ValueError("expected a local marketplace source")
+                    with suppress(UnicodeEncodeError):
+                        source = path_from_utf8_surrogateescape(source)
                     relative = Path(source).relative_to(codex_home)
                     if ".." in relative.parts:
                         raise ValueError("marketplace source escapes the public Codex home")
@@ -4782,7 +4790,10 @@ def _check_public_plugin_dirs(
                         if entry.name == ".git":
                             continue
                         directory = entry.is_dir(follow_symlinks=False)
-                        if (directory and entry.name in private_plugins) or (
+                        if (
+                            directory
+                            and path_to_utf8_surrogateescape(entry.name) in private_plugins
+                        ) or (
                             private_plugins
                             and entry.name in _PLUGIN_MANIFESTS
                             and _manifest_lists_private_plugin(fd, entry.name, private_plugins)
@@ -4867,11 +4878,17 @@ def _codex_project_roots(
         markers = native_config["project_root_markers"]
         if not isinstance(markers, list) or any(not isinstance(mark, str) for mark in markers):
             raise ValueError("expected a list of project root markers")
+
+        def _marker_path(base: Path, mark: str) -> Path:
+            with suppress(UnicodeEncodeError):
+                mark = path_from_utf8_surrogateescape(mark)
+            return base / mark
+
         project_root = next(
             (
                 path
                 for path in (directory, *directory.parents)
-                if any(path_exists_preserving_io(path / mark) for mark in markers)
+                if any(path_exists_preserving_io(_marker_path(path, mark)) for mark in markers)
             ),
             directory,
         )

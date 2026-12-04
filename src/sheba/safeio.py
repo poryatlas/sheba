@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import errno
 import fcntl
 import hashlib
@@ -248,7 +249,13 @@ def write_text_checked(stream: object, text: str) -> None:
             try:
                 data = text.encode(encoding, errors=errors)
             except UnicodeEncodeError:
-                data = text.encode(encoding, errors="backslashreplace")
+                if codecs.lookup(encoding).name == "ascii":
+                    try:
+                        data = text.encode("utf-8", errors="surrogateescape")
+                    except UnicodeEncodeError:
+                        data = text.encode("utf-8", errors="backslashreplace")
+                else:
+                    data = text.encode(encoding, errors="backslashreplace")
             view = memoryview(data)
             while view:
                 written = buf.write(view)

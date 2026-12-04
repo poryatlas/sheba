@@ -13,6 +13,7 @@ from sheba.config import (
     merge_preferences,
     normalize_origin,
     resolve_config_dir,
+    validate_explicit_config_env,
     validate_scope,
 )
 from sheba.git_identity import (
@@ -677,6 +678,7 @@ def grant_clone(
     from sheba.tomledit import commit_host_toml_edits
 
     scopes = normalize_scopes(raw_scopes)
+    validate_explicit_config_env(env)
     identity = _grant_worktree(cwd)
     common_dir_realpath = reject_path_interpolation(identity.common_dir_realpath)
     explicit_path = env.get("SHEBA_HOST_CONFIG")
@@ -781,6 +783,7 @@ def revoke_clone(cwd: str | Path, env: dict[str, str]) -> GrantResult:
     """Revoke only this clone's active grant under the state lock."""
     from sheba.tomledit import commit_host_toml_edits
 
+    validate_explicit_config_env(env)
     identity = _grant_worktree(cwd, revoke=True)
     state_dir = resolve_state_dir(env)
     with try_acquire_existing_state_lock(state_dir):

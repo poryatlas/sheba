@@ -464,6 +464,7 @@ def _check(args) -> dict:
     from sheba.policy import resolve_effective
     from sheba.safeio import (
         is_host_env_value_usable,
+        path_to_utf8_surrogateescape,
         redact_env_var_name,
         redact_host_version,
         redact_secret_component,
@@ -503,7 +504,8 @@ def _check(args) -> dict:
     shim_entry = (
         selected_profile.shim_name if selected_profile is not None else f"sheba-{host.value}"
     )
-    entry = args.entry if args.entry is not None else shim_entry
+    raw_entry = path_to_utf8_surrogateescape(args.entry) if args.entry is not None else None
+    entry = raw_entry if raw_entry is not None else shim_entry
     adapter = get_adapter(host)
     observe = adapter.observe_readonly
     parameters = signature(observe).parameters
@@ -557,7 +559,10 @@ def _check(args) -> dict:
     for route in native_providers:
         effective_providers.setdefault(route.id, route)
 
-    blockers = [redact_secret_component(redact_secret_path(blocker)) for blocker in native_blockers]
+    blockers = [
+        redact_secret_component(redact_secret_path(path_to_utf8_surrogateescape(blocker)))
+        for blocker in native_blockers
+    ]
     if baseline.has_pending:
         blockers.append("unresolved_pending_transaction")
     runtime, evidence_blocker = _runtime_readout(
@@ -625,7 +630,8 @@ def _check(args) -> dict:
             blockers.append(f"missing_env_var:{display_name}")
 
     shim = inspect_shim_status_readonly(env, loaded_config, host=host, profile=selected_profile)
-    shim["path"] = redact_secret_path(shim["path"])
+    raw_shim_path = shim["path"]
+    shim["path"] = redact_secret_path(path_to_utf8_surrogateescape(raw_shim_path))
     if shim["status"] == "conflict":
         blockers.append("shim_conflict")
 
@@ -669,12 +675,11 @@ def _check(args) -> dict:
         if args.model is not None and redact_secret_component(args.model) == args.model:
             _append_option(action, "--model", args.model)
         if (
-            args.entry is not None
-            and redact_shim_name(args.entry) == args.entry
-            and redact_secret_component(args.entry) == args.entry
+            raw_entry is not None
+            and redact_shim_name(raw_entry) == raw_entry
+            and redact_secret_component(raw_entry) == raw_entry
         ):
-            _append_option(action, "--entry", args.entry)
-    from sheba.safeio import path_to_utf8_surrogateescape
+            _append_option(action, "--entry", raw_entry)
 
     canonical_cwd = path_to_utf8_surrogateescape(cwd)
     display_cwd = redact_secret_path(canonical_cwd)
@@ -698,7 +703,20 @@ def _check(args) -> dict:
         if action[1] == "export-bin" and args.cwd is not None:
             relative_env: list[str] = []
             redacted_override = False
+            export_action = list(action)
+            configured_bin_dir = (
+                loaded_config.machine_config.export_bin_dir
+                if loaded_config is not None and loaded_config.machine_config is not None
+                else None
+            )
+            if configured_bin_dir is not None and not os.path.isabs(configured_bin_dir):
+                abs_bin_dir = path_to_utf8_surrogateescape(os.path.dirname(raw_shim_path))
+                if redact_secret_path(abs_bin_dir) != abs_bin_dir:
+                    redacted_override = True
+                else:
+                    _append_option(export_action, "--bin-dir", abs_bin_dir)
             for var in (
+                "HOME",
                 "SHEBA_HOST_CONFIG",
                 "SHEBA_GLOBAL_CONFIG",
                 "SHEBA_GLOBAL_DIR",
@@ -706,6 +724,8 @@ def _check(args) -> dict:
                 "XDG_STATE_HOME",
                 "XDG_DATA_HOME",
             ):
+                if redacted_override:
+                    break
                 raw_val = env.get(var)
                 if raw_val and not os.path.isabs(raw_val):
                     abs_val = path_to_utf8_surrogateescape(os.path.abspath(raw_val))
@@ -720,7 +740,7 @@ def _check(args) -> dict:
                 )
             else:
                 env_prefix = f"{' '.join(relative_env)} " if relative_env else ""
-                command = f"(cd {quote(canonical_cwd)} && {env_prefix}{command})"
+                command = f"(cd {quote(canonical_cwd)} && {env_prefix}{join(export_action)})"
                 next_action = f"Run `{command}` to {description}."
         elif evidence_action:
             next_action = f"Supply redacted thread readout via `{command}` to {description}."
@@ -747,14 +767,15 @@ def _check(args) -> dict:
                 if observation.model is not None
                 else None
             ),
-            "source": redact_secret_path(observation.source)
+            "source": redact_secret_path(path_to_utf8_surrogateescape(observation.source))
             if observation.source is not None
             else None,
             "config_observe_status": observation.config_observe_status,
             "baseline_status": baseline.baseline_status,
             "drifted": baseline.drifted,
             "affected_instances": [
-                redact_secret_path(path) for path in observation.affected_instances
+                redact_secret_path(path_to_utf8_surrogateescape(path))
+                for path in observation.affected_instances
             ],
         },
         "readiness": {
@@ -774,11 +795,19 @@ def _check(args) -> dict:
             "native_oauth": "unverified",
             "native_trust": {
                 "verdict": observation.native_trust_verdict,
-                "source": observation.native_trust_source,
+                "source": (
+                    path_to_utf8_surrogateescape(observation.native_trust_source)
+                    if observation.native_trust_source is not None
+                    else None
+                ),
             },
             "host_managed_policy": {
                 "status": observation.host_managed_policy_status,
-                "source": observation.host_managed_policy_source,
+                "source": (
+                    path_to_utf8_surrogateescape(observation.host_managed_policy_source)
+                    if observation.host_managed_policy_source is not None
+                    else None
+                ),
             },
         },
         "shim": shim,

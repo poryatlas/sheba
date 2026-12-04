@@ -2730,6 +2730,22 @@ def _fake_host(henv: HermeticEnv, host: str, version: str) -> FakeHost:
     return FakeHost(binary, capture, version)
 
 
+def _install_raw_argv_host(henv: HermeticEnv, host: str) -> None:
+    binary = henv.root / "tools" / host
+    version = _PINNED_CODEX if host == "codex" else "pi 0.85.1"
+    binary.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        "args = sys.argv[1:]\n"
+        "if args in (['--version'], ['-V']):\n"
+        f"    print({version!r})\n"
+        "else:\n"
+        "    sys.stdout.buffer.write(b'\\0'.join(map(os.fsencode, args)))\n",
+        encoding="utf-8",
+    )
+    binary.chmod(0o700)
+
+
 def _configured_fake_host(henv: HermeticEnv, host: str) -> FakeHost:
     fake = _fake_host(henv, host, _PINNED_CODEX if host == "codex" else "pi 0.85.1")
     henv.write_host_toml(
@@ -3870,6 +3886,42 @@ def _option_values(argv: list[str], *options: str) -> list[str]:
         if flag in options:
             values.append(value if equals else argv[index + 1])
     return values
+
+
+@pytest.mark.parametrize("locale", ["C.UTF-8", "C"], ids=["utf8", "ascii"])
+@pytest.mark.parametrize("host", ["pi", "codex"])
+def test_exported_shim_passes_utf8_remote_model_bytes(
+    isolated_cli: HermeticEnv, clone_a: Path, host: str, locale: str
+) -> None:
+    henv = isolated_cli
+    henv.env.update(LC_ALL=locale, PYTHONUTF8="0", PYTHONCOERCECLOCALE="0")
+    _install_raw_argv_host(henv, host)
+    henv.write_global_config(
+        _CONFIG_V1
+        + """
+[defaults]
+model = "public-cafe"
+
+[providers.openai]
+protocol = "openai-compatible"
+auth_kind = "none"
+visibility = "public"
+
+[models.public-cafe]
+provider = "openai"
+remote_id = "café"
+visibility = "public"
+"""
+    )
+    _assert_exit(_export(henv), ExitCode.SUCCESS)
+
+    result = _run_shim(henv, f"sheba-{host}", clone_a)
+
+    _assert_exit(result, ExitCode.SUCCESS)
+    assert _exec_log(henv).is_file()
+    argv = result.stdout.split(b"\0")
+    selection = (b"--model", b"caf\xc3\xa9") if host == "pi" else (b"-c", b'model="caf\xc3\xa9"')
+    assert selection in zip(argv, argv[1:], strict=False), argv
 
 
 def test_pi_shim_normalizes_inline_value_options(
@@ -5092,6 +5144,54 @@ plugins_disable = ["toggle"]
     assert capture["cwd"] == str(project_cwd)
     assert "--no-extensions" in capture["argv"]
     assert sorted(_option_values(capture["argv"], "-e")) == sorted(expected)
+
+
+@pytest.mark.parametrize("locale", ["C.UTF-8", "C"], ids=["utf8", "ascii"])
+@pytest.mark.parametrize("pattern", ["glob", "exact"])
+def test_pi_plugin_disable_preserves_configured_utf8_sibling(
+    isolated_cli: HermeticEnv, clone_a: Path, locale: str, pattern: str
+) -> None:
+    henv = isolated_cli
+    henv.env.update(LC_ALL=locale, PYTHONUTF8="0", PYTHONCOERCECLOCALE="0")
+    _install_raw_argv_host(henv, "pi")
+    managed = henv.pi_agent_dir / "extensions" / "managed.js"
+    managed.parent.mkdir()
+    managed.write_text("export default () => {};\n", encoding="utf-8")
+    sibling = create_pi_fixture_extension(henv.root / "café")
+    patterns = (
+        [str(sibling.with_name("*.mjs"))] if pattern == "glob" else ["!index.mjs", f"+{sibling}"]
+    )
+    (henv.pi_agent_dir / "settings.json").write_text(
+        json.dumps({"extensions": [str(sibling), *patterns]}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    henv.write_host_toml(
+        _CONFIG_V1
+        + """
+[plugins.managed]
+host = "pi"
+native_ref = "ext:managed"
+visibility = "public"
+enabled_by_default = true
+"""
+    )
+    (clone_a / "sheba.toml").write_text(
+        _CONFIG_V1 + '\n[hosts.pi]\nplugins_disable = ["managed"]\n', encoding="utf-8"
+    )
+    _assert_exit(_export(henv), ExitCode.SUCCESS)
+
+    result = _run_shim(henv, "sheba-pi", clone_a)
+
+    _assert_exit(result, ExitCode.SUCCESS)
+    assert _exec_log(henv).is_file()
+    argv = result.stdout.split(b"\0")
+    assert b"--no-extensions" in argv
+    assert [
+        value
+        for flag, value in zip(argv, argv[1:], strict=False)
+        if flag in (b"-e", b"--extension")
+    ] == [str(sibling).encode("utf-8")]
+    assert os.fsencode(managed) not in argv
 
 
 @pytest.mark.parametrize(
@@ -11682,6 +11782,30 @@ def test_codex_foreground_app_server_rejects_nonpublic_discovery_surface(
     result = _run_shim(henv, "sheba-codex", clone_a, "app-server", "--stdio")
     _assert_no_handoff(henv, codex_host, result, 4)
     assert b"public" in result.stderr
+
+
+def test_codex_foreground_app_server_accepts_public_utf8_marketplace_under_ascii_locale(
+    isolated_cli: HermeticEnv, clone_a: Path, codex_host: FakeHost
+) -> None:
+    henv = isolated_cli
+    henv.env.update(LC_ALL="C", PYTHONUTF8="0", PYTHONCOERCECLOCALE="0")
+    public_home = henv.codex_public_home
+    henv.write_host_toml(
+        _CONFIG_V1 + f"[hosts.codex.public]\ncodex_home = {json.dumps(str(public_home))}\n"
+    )
+    marketplace = create_codex_fixture_marketplace(public_home / "café")
+    source = json.dumps(str(marketplace["market_dir"]), ensure_ascii=False)
+    (public_home / "config.toml").write_text(
+        f'[marketplaces.sheba-local-market]\nsource_type = "local"\nsource = {source}\n',
+        encoding="utf-8",
+    )
+    _assert_exit(_export(henv), ExitCode.SUCCESS)
+
+    result = _run_shim(henv, "sheba-codex", clone_a, "app-server", "--stdio")
+
+    capture = _assert_handoff(henv, codex_host, result)
+    assert capture["argv"][1:] == ["app-server", "--stdio"]
+    assert capture["env"]["CODEX_HOME"] == str(public_home)
 
 
 @pytest.mark.parametrize("operation", ["samefile", "read", "managed-read"])

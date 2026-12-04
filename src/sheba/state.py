@@ -1591,23 +1591,70 @@ def _read_confirmation_line() -> str:
             is_nonblocking_stream(stdin_buffer)
             encoding = getattr(sys.stdin, "encoding", None) or "utf-8"
             decoder = codecs.getincrementaldecoder(encoding)(errors="replace")
-            chars: list[str] = []
-            read_bytes = 0
-            while read_bytes < 65536:
-                chunk = stdin_buffer.read(1)
-                if chunk is None:
-                    raise StateIOError("failed to read confirmation input", code="input_io_error")
-                if not chunk:
-                    chars.append(decoder.decode(b"", final=True))
-                    break
-                read_bytes += len(chunk)
-                piece = decoder.decode(chunk, final=False)
-                if piece:
-                    chars.append(piece)
-                    if "\n" in piece:
+            newline_bytes = "\n".encode(encoding)
+            termios_fd: int | None = None
+            saved_termios = None
+            termios_mod = None
+            if not newline_bytes.endswith(b"\n"):
+                import termios as termios_mod
+
+                try:
+                    fd = stdin_buffer.fileno()
+                except (AttributeError, OSError, ValueError):
+                    fd = None
+                if fd is not None:
+                    try:
+                        attrs = termios_mod.tcgetattr(fd)
+                    except termios_mod.error as exc:
+                        if exc.args and exc.args[0] not in {
+                            errno.ENOTTY,
+                            errno.EBADF,
+                            errno.EINVAL,
+                            errno.ENODEV,
+                            errno.EOPNOTSUPP,
+                        }:
+                            raise StateIOError(
+                                "failed to read confirmation input", code="input_io_error"
+                            ) from None
+                    else:
+                        if attrs[3] & termios_mod.ICANON:
+                            raw_attrs = list(attrs)
+                            raw_attrs[3] &= ~termios_mod.ICANON
+                            raw_attrs[6] = list(attrs[6])
+                            raw_attrs[6][termios_mod.VMIN] = 1
+                            raw_attrs[6][termios_mod.VTIME] = 0
+                            try:
+                                termios_mod.tcsetattr(fd, termios_mod.TCSANOW, raw_attrs)
+                            except termios_mod.error:
+                                raise StateIOError(
+                                    "failed to read confirmation input", code="input_io_error"
+                                ) from None
+                            termios_fd = fd
+                            saved_termios = attrs
+            try:
+                chars: list[str] = []
+                read_bytes = 0
+                while read_bytes < 65536:
+                    chunk = stdin_buffer.read(1)
+                    if chunk is None:
+                        raise StateIOError(
+                            "failed to read confirmation input", code="input_io_error"
+                        )
+                    if not chunk:
+                        chars.append(decoder.decode(b"", final=True))
                         break
-            line = "".join(chars)
-            return line if line.endswith("\n") else ""
+                    read_bytes += len(chunk)
+                    piece = decoder.decode(chunk, final=False)
+                    if piece:
+                        chars.append(piece)
+                        if "\n" in piece:
+                            break
+                line = "".join(chars)
+                return line if line.endswith("\n") else ""
+            finally:
+                if termios_mod is not None and termios_fd is not None and saved_termios is not None:
+                    with suppress(OSError, termios_mod.error):
+                        termios_mod.tcsetattr(termios_fd, termios_mod.TCSANOW, saved_termios)
         nonblocking = is_nonblocking_stream(sys.stdin)
         text_chunks: list[str] = []
         while True:

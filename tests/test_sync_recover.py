@@ -3082,6 +3082,84 @@ def test_sync_nonblocking_pty_requires_complete_confirmation_line(
         _assert_committed(work, _settings(_NEW))
 
 
+@pytest.mark.skipif(os.name != "posix", reason="requires a POSIX PTY")
+@pytest.mark.usefixtures("pinned_pi_binary")
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-16-le", "utf-32-le"])
+@pytest.mark.parametrize(
+    ("blocking", "reply", "exit_code", "error_code"),
+    [
+        pytest.param(True, "y\n", ExitCode.SUCCESS, None, id="blocking-confirmed"),
+        pytest.param(False, "y\n", ExitCode.SUCCESS, None, id="nonblocking-confirmed"),
+        pytest.param(
+            True,
+            "yesterday\n",
+            ExitCode.CONFLICT_OR_DENIED,
+            "confirmation_declined",
+            id="blocking-declined",
+        ),
+        pytest.param(
+            False,
+            "yesterday\n",
+            ExitCode.CONFLICT_OR_DENIED,
+            "confirmation_declined",
+            id="nonblocking-declined",
+        ),
+        pytest.param(
+            False, None, ExitCode.IO_OR_CORRUPT_STATE, "input_io_error", id="nonblocking-partial"
+        ),
+    ],
+)
+def test_sync_canonical_pty_handles_encoded_confirmation_line(
+    work: _Workspace,
+    encoding: str,
+    blocking: bool,
+    reply: str | None,
+    exit_code: ExitCode,
+    error_code: str | None,
+) -> None:
+    before = work.snapshot(work.env.xdg_state, work.env.pi_agent_dir)
+    data = reply.encode(encoding) if reply is not None else "y\n".encode(encoding)[:-1]
+    with ExitStack() as fds:
+        master, slave = pty.openpty()
+        fds.callback(os.close, master)
+        fds.callback(os.close, slave)
+        attributes = termios.tcgetattr(slave)
+        assert attributes[3] & termios.ICANON
+        os.set_blocking(slave, blocking)
+        assert os.write(master, data) == len(data)
+        if b"\n" in data:
+            assert select.select([slave], [], [], 5)[0]
+
+        # Keep the master open after the single reply so the child never receives EOF.
+        result = subprocess.run(
+            [sys.executable, "-m", "sheba", "sync", "--host", "pi", "--json"],
+            cwd=work.repo,
+            env=work.env.env | {"PYTHONIOENCODING": encoding},
+            stdin=slave,
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+
+        assert result.returncode == exit_code, result
+        assert termios.tcgetattr(slave) == attributes
+
+    _, prompt, error = result.stderr.decode(encoding).partition(
+        "Apply native settings changes? [y/N] "
+    )
+    assert prompt
+    if error_code is not None:
+        assert not result.stdout
+        assert json.loads(error)["error"]["code"] == error_code
+        assert not work.target.exists() and not work.ledger.exists()
+        assert work.snapshot(work.env.xdg_state, work.env.pi_agent_dir) == before
+    else:
+        assert not error
+        assert json.loads(result.stdout.decode(encoding))["status"] == "committed"
+        assert json.loads(work.target.read_bytes()) == _settings(_NEW)
+        _assert_committed(work, _settings(_NEW))
+
+
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX byte paths")
 @pytest.mark.usefixtures("pinned_pi_binary")
 @pytest.mark.parametrize(
