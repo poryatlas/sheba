@@ -4002,12 +4002,38 @@ def _observe_managed_policy(
     return "none", None, managed_configs, False
 
 
+def _codex_handoff_probe_env(
+    env: dict[str, str],
+    machine_config: MachineConfig | None,
+    *,
+    authorized_instance: HostInstance | None = None,
+    scrubbed_vars: frozenset[str] = frozenset(),
+) -> dict[str, str]:
+    updates: dict[str, str] = {"SHEBA_SHIM_DEPTH": "1"}
+    host = machine_config.hosts.get(HostId.CODEX) if machine_config is not None else None
+    codex_home = (
+        authorized_instance.root_dir
+        if authorized_instance is not None
+        else (
+            host.codex_home
+            if host is not None and host.codex_home is not None
+            else env.get("CODEX_HOME")
+        )
+    )
+    if codex_home is not None:
+        updates["CODEX_HOME"] = codex_home
+    probe_env = {key: value for key, value in (env | updates).items() if key not in scrubbed_vars}
+    probe_env["SHEBA_SHIM_DEPTH"] = "1"
+    return probe_env
+
+
 def _observe_binary(
     cwd: str,
     env: dict[str, str],
     machine_config: MachineConfig | None,
     *,
     authorized_instance: HostInstance | None = None,
+    scrubbed_vars: frozenset[str] = frozenset(),
 ) -> tuple[str, str | None, tuple[str, ...]]:
     try:
         executable = resolve_trusted_host_binary(
@@ -4031,7 +4057,10 @@ def _observe_binary(
     except (InvalidInputError, ConflictOrDeniedError) as exc:
         return "unverified", None, (exc.code,)
     valid_version = version if version and _VERSION.fullmatch(version) else None
-    if missing_shebang_interpreter(executable, env, cwd=cwd) is not None:
+    probe_env = _codex_handoff_probe_env(
+        env, machine_config, authorized_instance=authorized_instance, scrubbed_vars=scrubbed_vars
+    )
+    if missing_shebang_interpreter(executable, probe_env, cwd=cwd) is not None:
         return "unverified", valid_version, ("missing_host_interpreter",)
     if valid_version is None:
         return "unverified", None, ()
@@ -5501,7 +5530,11 @@ class CodexAdapter(HostAdapter):
                 and loaded_config is not None
                 and native_provider_id in loaded_config.providers
                 and _observe_binary(
-                    cwd, env, loaded_config.machine_config, authorized_instance=resolution.instance
+                    cwd,
+                    env,
+                    loaded_config.machine_config,
+                    authorized_instance=resolution.instance,
+                    scrubbed_vars=resolution.env_vars_to_scrub,
                 )[1]
                 == self.capability().pinned_version
             ):
@@ -5601,6 +5634,7 @@ class CodexAdapter(HostAdapter):
         loaded_config: LoadedConfig | None,
         *,
         authorized_instance: HostInstance | None = None,
+        scrubbed_vars: frozenset[str] = frozenset(),
     ) -> NativeObservation:
         instances = loaded_config.instances.values() if loaded_config is not None else ()
         denied_roots = denied_private_instance_roots(
@@ -5620,7 +5654,11 @@ class CodexAdapter(HostAdapter):
             )
         machine_config = loaded_config.machine_config if loaded_config else None
         binary_status, binary_version, binary_blockers = _observe_binary(
-            cwd, env, machine_config, authorized_instance=authorized_instance
+            cwd,
+            env,
+            machine_config,
+            authorized_instance=authorized_instance,
+            scrubbed_vars=scrubbed_vars,
         )
         user_config: dict[str, object] = {}
         target_info = None

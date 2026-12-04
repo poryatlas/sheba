@@ -1460,7 +1460,11 @@ def test_codex_home_policy_does_not_report_unix_enforcement(
 
 
 def _install_pi_package(
-    henv: HermeticEnv, capture: Path | None = None, *, entrypoint: str = "./cli.js"
+    henv: HermeticEnv,
+    capture: Path | None = None,
+    *,
+    entrypoint: str = "./cli.js",
+    package_name: str = "@earendil-works/pi-coding-agent",
 ) -> Path:
     package = henv.root / "pi-package"
     entry = package / entrypoint
@@ -1469,7 +1473,7 @@ def _install_pi_package(
         package / "package.json",
         json.dumps(
             {
-                "name": "@earendil-works/pi-coding-agent",
+                "name": package_name,
                 "bin": {"pi": entrypoint},
                 "version": "0.85.1",
             }
@@ -2438,6 +2442,152 @@ def test_pi_diagnostics_validate_env_split_shebang(
     report = _report(_diagnose(henv, repo, diagnostic, "--host", "pi"))
     assert report["readiness"]["host_binary"] == {"status": status, "version": "0.85.1"}
     assert ("missing_host_interpreter" in report["blockers"]) == (status == "unverified")
+
+
+@pytest.fixture
+def gnu_env_split() -> None:
+    reason = "requires GNU env -S with variable expansion on Linux"
+    if sys.platform != "linux" or not os.access("/usr/bin/env", os.X_OK):
+        pytest.skip(reason)
+    native = run(
+        ["/usr/bin/env", "-S", "${SHEBA_TEST_ENV} --version"],
+        env={"SHEBA_TEST_ENV": "/usr/bin/env", "LC_ALL": "C"},
+        capture_output=True,
+        check=False,
+        timeout=20,
+    )
+    if native.returncode != 0 or b"GNU coreutils" not in native.stdout:
+        pytest.skip(reason)
+
+
+@pytest.mark.usefixtures("gnu_env_split")
+def test_pi_diagnostics_use_configured_agent_dir_for_interpreter(
+    hermetic_env: HermeticEnv, repo: Path
+) -> None:
+    henv = hermetic_env
+    binary = _install_pi_package(henv, package_name="@mariozechner/pi-coding-agent")
+    binary.write_text("#!/usr/bin/env node\n", encoding="utf-8")
+    node = henv.root / "bin" / "node"
+    node.write_text(
+        """#!/usr/bin/env -S ${PI_CODING_AGENT_DIR}/bin/sh
+for arg in "$@"; do
+    if [ "$arg" = --version ]; then
+        printf '0.85.1\\n'
+        exit 0
+    fi
+done
+exit 1
+""",
+        encoding="utf-8",
+    )
+    node.chmod(0o700)
+    agent_dir = henv.root / "configured-agent"
+    configured_shell = agent_dir / "bin" / "sh"
+    configured_shell.parent.mkdir(mode=0o700, parents=True)
+    configured_shell.symlink_to("/bin/sh")
+    henv.write_host_toml(
+        _CONFIG_V1
+        + f"\n[hosts.pi]\nbinary = {json.dumps(str(binary))}\n"
+        + f"agent_dir = {json.dumps(str(agent_dir))}\n"
+    )
+
+    _assert_exit(run_sheba_subprocess(["export-bin"], henv.env, cwd=repo), 0)
+    for diagnostic in ("check", "doctor"):
+        report = _report(_diagnose(henv, repo, diagnostic, "--host", "pi"))
+        assert report["readiness"]["host_binary"] == {"status": "available", "version": "0.85.1"}
+        assert report["blockers"] == []
+        assert report["shim"]["status"] == "current"
+
+    launched = run(
+        [str(henv.sheba_bin_dir / "sheba-pi"), "--offline", "--version"],
+        cwd=repo,
+        env=henv.env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=20,
+    )
+    _assert_exit(launched, 0)
+    assert launched.stdout == "0.85.1\n"
+
+    caller_shell = henv.pi_agent_dir / "bin" / "sh"
+    caller_shell.parent.mkdir(mode=0o700)
+    configured_shell.rename(caller_shell)
+    for diagnostic in ("check", "doctor"):
+        report = _report(_diagnose(henv, repo, diagnostic, "--host", "pi"))
+        assert report["readiness"]["host_binary"] == {"status": "unverified", "version": "0.85.1"}
+        assert "missing_host_interpreter" in report["blockers"]
+
+
+@pytest.mark.usefixtures("gnu_env_split")
+@pytest.mark.parametrize("diagnostic", ["check", "doctor"])
+def test_pi_diagnostics_scrub_unauthorized_interpreter_env_var(
+    hermetic_env: HermeticEnv, repo: Path, public_catalog: None, diagnostic: str
+) -> None:
+    henv = hermetic_env
+    binary = _install_pi_package(henv)
+    binary.write_text("#!/usr/bin/env node\n", encoding="utf-8")
+    node = henv.root / "bin" / "node"
+    node.write_text("#!/usr/bin/env -S ${PRIVATE_HELPER_DIR}/bin/sh_custom\n", encoding="utf-8")
+    node.chmod(0o700)
+    helper_dir = henv.root / "private-helper"
+    shell = helper_dir / "bin" / "sh_custom"
+    shell.parent.mkdir(mode=0o700, parents=True)
+    shell.symlink_to("/bin/sh")
+    henv.env["PRIVATE_HELPER_DIR"] = str(helper_dir)
+    henv.write_host_toml(
+        _CONFIG_V1
+        + """
+[providers.priv]
+protocol = "openai-compatible"
+auth_kind = "api-key"
+base_url = "https://priv.example.invalid/v1"
+env_var = "PRIVATE_HELPER_DIR"
+visibility = "granted-projects"
+"""
+    )
+    _write_project(repo, 'default_model = "public-fast"\n')
+
+    args = (diagnostic, "--host", "pi")
+    before = _report(_diagnose(henv, repo, *args))
+    assert before["readiness"]["host_binary"] == {"status": "unverified", "version": "0.85.1"}
+    assert "missing_host_interpreter" in before["blockers"]
+
+    assert _report(_grant(henv, repo, "provider:priv"))["scopes"] == ["provider:priv"]
+    after = _report(_diagnose(henv, repo, *args))
+    assert after["readiness"]["host_binary"] == {"status": "available", "version": "0.85.1"}
+    assert "missing_host_interpreter" not in after["blockers"]
+
+
+@pytest.mark.usefixtures("gnu_env_split")
+@pytest.mark.parametrize("diagnostic", ["check", "doctor"])
+def test_codex_diagnostics_use_configured_home_for_interpreter(
+    hermetic_env: HermeticEnv, repo: Path, diagnostic: str
+) -> None:
+    henv = hermetic_env
+    binary, _ = _install_codex_package(henv, standalone=False)
+    binary.write_text("#!/usr/bin/env -S ${CODEX_HOME}/bin/sh\n", encoding="utf-8")
+    codex_home = henv.root / "configured-codex"
+    configured_shell = codex_home / "bin" / "sh"
+    configured_shell.parent.mkdir(mode=0o700, parents=True)
+    configured_shell.symlink_to("/bin/sh")
+    henv.write_host_toml(
+        _CONFIG_V1
+        + f"\n[hosts.codex]\nbinary = {json.dumps(str(binary))}\n"
+        + f"codex_home = {json.dumps(str(codex_home))}\n"
+    )
+
+    args = (diagnostic, "--host", "codex")
+    available = _report(_diagnose(henv, repo, *args))
+    assert available["readiness"]["host_binary"] == {"status": "available", "version": "0.172.0"}
+    assert available["blockers"] == []
+
+    caller_shell = henv.codex_home / "bin" / "sh"
+    caller_shell.parent.mkdir(mode=0o700)
+    configured_shell.rename(caller_shell)
+    unverified = _report(_diagnose(henv, repo, *args))
+    assert unverified["readiness"]["host_binary"] == {"status": "unverified", "version": "0.172.0"}
+    assert "missing_host_interpreter" in unverified["blockers"]
 
 
 @pytest.mark.parametrize("diagnostic", ["check", "doctor"])

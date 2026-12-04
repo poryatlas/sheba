@@ -12793,6 +12793,102 @@ def test_codex_pin_probe_retries_relative_env_command(
         assert _launch_error(henv, "codex", clone_a, host_args).code == "unsupported_codex_backend"
 
 
+@pytest.mark.parametrize(
+    ("version", "expected_exit"),
+    [
+        pytest.param(_PINNED_CODEX, ExitCode.SUCCESS, id="pinned-after-chdir"),
+        pytest.param("codex-cli 0.174.0", ExitCode.CONFLICT_OR_DENIED, id="wrong-pin-after-chdir"),
+    ],
+)
+def test_codex_pin_probe_preserves_path_after_env_chdir(
+    isolated_cli: HermeticEnv, clone_a: Path, version: str, expected_exit: ExitCode
+) -> None:
+    henv = isolated_cli
+    henv.env["PATH"] = ".:/usr/bin:/bin"
+    sub = clone_a / "sub"
+    sub.mkdir()
+    launcher = clone_a / "codex"
+    launcher.write_text(f"#!/usr/bin/env -S -C {shlex.quote(str(sub))} runner\n", encoding="utf-8")
+    launcher.chmod(0o700)
+    henv.write_host_toml(_CONFIG_V1 + f"\n[hosts.codex]\nbinary = {json.dumps(str(launcher))}\n")
+
+    outer_runner = clone_a / "runner"
+    if version == _PINNED_CODEX:
+        outer_runner.symlink_to("/bin/true")
+    else:
+        outer_runner.write_text(f"#!/bin/sh\nprintf '%s\\n' '{_PINNED_CODEX}'\n", encoding="utf-8")
+        outer_runner.chmod(0o700)
+
+    capture = henv.root / "codex-invocations.jsonl"
+    isolated_vars = ("HOME", "CODEX_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "TMPDIR")
+    runner = sub / "runner"
+    runner.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        f"env = {{key: os.getenv(key) for key in {(*isolated_vars, 'PATH')!r}}}\n"
+        f"with open({str(capture)!r}, 'a', encoding='utf-8') as log:\n"
+        "    log.write(json.dumps([sys.argv[2:], os.getcwd(), env]) + '\\n')\n"
+        f"print({version!r})\n",
+        encoding="utf-8",
+    )
+    runner.chmod(0o700)
+
+    sheba = henv.root / "tools" / "sheba"
+    launch_args = ("_launch", "--host", "codex", "--")
+    host_args = ("--no-daemon", "--version")
+    result = _run(sheba, henv, *launch_args, *host_args, cwd=clone_a)
+
+    _assert_exit(result, expected_exit)
+    probe, *handoffs = map(json.loads, capture.read_text(encoding="utf-8").splitlines())
+    argv, probe_cwd, probe_env = probe
+    assert argv == ["--version"]
+    assert probe_cwd == str(sub)
+    assert probe_env["PATH"] == henv.env["PATH"]
+    for name in isolated_vars:
+        assert probe_env[name] and probe_env[name] != henv.env[name], name
+
+    if expected_exit == ExitCode.CONFLICT_OR_DENIED:
+        assert result.stdout == b""
+        assert not handoffs
+        assert not _exec_log(henv).exists()
+        error = _launch_error(henv, "codex", clone_a, host_args)
+        assert error.code == "unsupported_codex_backend"
+        assert error.message.encode() in result.stderr
+        return
+
+    assert result.stdout == f"{_PINNED_CODEX}\n".encode()
+    assert [handoff[0] for handoff in handoffs] == [list(host_args)]
+
+    standalone = _run(sheba, henv, *launch_args, "--version", cwd=clone_a)
+
+    _assert_exit(standalone, ExitCode.SUCCESS)
+    assert standalone.stdout == f"{_PINNED_CODEX}\n".encode()
+
+
+def test_codex_pin_probe_retries_shell_wrapper_after_empty_version(
+    isolated_cli: HermeticEnv, clone_a: Path
+) -> None:
+    henv = isolated_cli
+    henv.env["PATH"] = ".:/usr/bin:/bin"
+    sub = clone_a / "sub"
+    sub.mkdir()
+    (clone_a / "runner").symlink_to("/bin/true")
+    runner = sub / "runner"
+    runner.write_text(f"#!/bin/sh\nprintf '%s\\n' '{_PINNED_CODEX}'\n", encoding="utf-8")
+    runner.chmod(0o700)
+    launcher = clone_a / "codex"
+    launcher.write_text(
+        f'#!/bin/sh\ncd {shlex.quote(str(sub))}\nexec runner dummy "$@"\n', encoding="utf-8"
+    )
+    launcher.chmod(0o700)
+    henv.write_host_toml(_CONFIG_V1 + f"\n[hosts.codex]\nbinary = {json.dumps(str(launcher))}\n")
+
+    result = _launch(henv, "codex", "--no-daemon", "--version", cwd=clone_a)
+
+    _assert_exit(result, ExitCode.SUCCESS)
+    assert result.stdout == f"{_PINNED_CODEX}\n"
+
+
 def test_codex_launch_reports_io_error_creating_version_probe_directory(
     isolated_cli: HermeticEnv, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -3219,6 +3219,42 @@ def _assert_pi_sync_commit(work: _Workspace) -> None:
     _assert_committed(work, _settings(_NEW))
 
 
+@pytest.mark.parametrize(
+    ("shell_root", "assert_sync"),
+    [
+        pytest.param("agent", _assert_pi_sync_commit, id="configured-shell-present"),
+        pytest.param("old", _assert_pi_sync_preview, id="caller-shell-only"),
+    ],
+)
+def test_pi_sync_checks_interpreter_in_configured_agent_dir(
+    work: _Workspace,
+    pinned_pi_binary: Path,
+    shell_root: str,
+    assert_sync: Callable[[_Workspace], None],
+) -> None:
+    henv = work.env
+    agent = henv.root / "agent"
+    old = henv.root / "old"
+    agent.mkdir(mode=0o700)
+    old.mkdir(mode=0o700)
+    shell_dir = henv.root / shell_root / "bin"
+    shell_dir.mkdir()
+    (shell_dir / "sh").symlink_to("/bin/sh")
+    henv.env["PI_CODING_AGENT_DIR"] = str(old)
+    henv.write_host_toml(
+        _MACHINE_CONFIG + f"\n[hosts.pi]\nbinary = {json.dumps(str(pinned_pi_binary))}\n"
+        f"agent_dir = {json.dumps(str(agent))}\n"
+    )
+
+    pinned_pi_binary.write_bytes(b"#!/usr/bin/env node\n")
+    node = henv.root / "tools" / "node"
+    node.write_bytes(b"#!/usr/bin/env -S ${PI_CODING_AGENT_DIR}/bin/sh\n")
+    node.chmod(0o700)
+    work.target.write_bytes(b"{}\n")
+
+    assert_sync(work)
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux binfmt_script trailing whitespace rules")
 @pytest.mark.parametrize(
     ("ending", "assert_sync"),

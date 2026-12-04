@@ -586,10 +586,12 @@ def _check(args) -> dict:
     adapter = get_adapter(host)
     observe = adapter.observe_readonly
     parameters = signature(observe).parameters
-    if "authorized_instance" in parameters or any(
-        p.kind is Parameter.VAR_KEYWORD for p in parameters.values()
-    ):
-        observation = observe(cwd, env, loaded_config, authorized_instance=authorized_instance)
+    accepts_kwargs = any(p.kind is Parameter.VAR_KEYWORD for p in parameters.values())
+    if "authorized_instance" in parameters or accepts_kwargs:
+        observe_kwargs: dict[str, object] = {"authorized_instance": authorized_instance}
+        if "scrubbed_vars" in parameters or accepts_kwargs:
+            observe_kwargs["scrubbed_vars"] = resolution.env_vars_to_scrub
+        observation = observe(cwd, env, loaded_config, **observe_kwargs)
     else:
         observation_env = env
         if authorized_instance is not None:

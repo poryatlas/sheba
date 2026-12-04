@@ -1491,12 +1491,36 @@ def _machine_denied_instance_roots(
     )
 
 
+def _pi_handoff_probe_env(
+    env: dict[str, str],
+    machine: MachineConfig | None,
+    *,
+    authorized_instance: HostInstance | None = None,
+    scrubbed_vars: frozenset[str] = frozenset(),
+) -> dict[str, str]:
+    updates = {
+        "PI_OFFLINE": "1",
+        "AI_AGENT": "pi",
+        "PI_CODING_AGENT": "true",
+        "SHEBA_SHIM_DEPTH": "1",
+    }
+    agent_dir = _agent_dir_override(env, machine, authorized_instance)
+    if agent_dir is not None:
+        updates["PI_CODING_AGENT_DIR"] = agent_dir
+    if "PI_OFFLINE" not in scrubbed_vars:
+        updates["PI_SKIP_VERSION_CHECK"] = "1"
+    probe_env = {key: value for key, value in (env | updates).items() if key not in scrubbed_vars}
+    probe_env["SHEBA_SHIM_DEPTH"] = "1"
+    return probe_env
+
+
 def _observe_binary(
     cwd: str,
     env: dict[str, str],
     machine: MachineConfig | None,
     *,
     authorized_instance: HostInstance | None = None,
+    scrubbed_vars: frozenset[str] = frozenset(),
 ) -> tuple[str, str | None, tuple[str, ...]]:
     try:
         executable = resolve_trusted_host_binary(
@@ -1512,7 +1536,10 @@ def _observe_binary(
         return "missing", None, ()
     except (InvalidInputError, ConflictOrDeniedError) as exc:
         return "unverified", None, (exc.code,)
-    if missing_shebang_interpreter(executable, env, cwd=cwd) is not None:
+    probe_env = _pi_handoff_probe_env(
+        env, machine, authorized_instance=authorized_instance, scrubbed_vars=scrubbed_vars
+    )
+    if missing_shebang_interpreter(executable, probe_env, cwd=cwd) is not None:
         return "unverified", version, ("missing_host_interpreter",)
     return ("available" if version is not None else "unverified"), version, ()
 
@@ -4608,6 +4635,7 @@ class PiAdapter(HostAdapter):
         loaded_config: LoadedConfig | None,
         *,
         authorized_instance: HostInstance | None = None,
+        scrubbed_vars: frozenset[str] = frozenset(),
     ) -> NativeObservation:
         machine = loaded_config.machine_config if loaded_config is not None else None
         instances = loaded_config.instances.values() if loaded_config is not None else ()
@@ -4637,7 +4665,11 @@ class PiAdapter(HostAdapter):
                 blockers=("private_instance_denied",),
             )
         binary_status, version, binary_blockers = _observe_binary(
-            cwd, env, machine, authorized_instance=authorized_instance
+            cwd,
+            env,
+            machine,
+            authorized_instance=authorized_instance,
+            scrubbed_vars=scrubbed_vars,
         )
         instance_dirs = [agent_dir]
         instance_dirs.extend(
@@ -4862,7 +4894,13 @@ class PiAdapter(HostAdapter):
                 static_registry_verified = (
                     (loaded_config is not None or bool(catalogs[0].routes))
                     and not has_active_extensions
-                    and _observe_binary(cwd, env, machine, authorized_instance=instance)[1]
+                    and _observe_binary(
+                        cwd,
+                        env,
+                        machine,
+                        authorized_instance=instance,
+                        scrubbed_vars=resolution.env_vars_to_scrub,
+                    )[1]
                     == _PINNED_VERSION
                 )
                 if static_registry_verified:
@@ -5499,6 +5537,7 @@ class PiAdapter(HostAdapter):
         reclaim_stale: bool = False,
         authorized_instance: HostInstance | None = None,
         discovery_cwd: str | None = None,
+        scrubbed_vars: frozenset[str] = frozenset(),
     ) -> bool:
         if target_relpath != _PROJECT_SETTINGS:
             return False
@@ -5517,7 +5556,10 @@ class PiAdapter(HostAdapter):
             )
             if version != _PINNED_VERSION:
                 return False
-            if missing_shebang_interpreter(executable, env, cwd=probe_cwd) is not None:
+            probe_env = _pi_handoff_probe_env(
+                env, machine, authorized_instance=authorized_instance, scrubbed_vars=scrubbed_vars
+            )
+            if missing_shebang_interpreter(executable, probe_env, cwd=probe_cwd) is not None:
                 return False
             try:
                 with _directory_fd(lock_root, (_PROJECT_DIR,)) as parent_fd:
@@ -5540,6 +5582,7 @@ class PiAdapter(HostAdapter):
         reclaim_stale: bool = False,
         authorized_instance: HostInstance | None = None,
         discovery_cwd: str | None = None,
+        scrubbed_vars: frozenset[str] = frozenset(),
     ) -> Iterator[None]:
         lock_root = cwd if discovery_cwd is not None else _worktree_root(cwd)
 
@@ -5549,11 +5592,11 @@ class PiAdapter(HostAdapter):
             verify = self.verify_write_window
             parameters = signature(verify).parameters
             accepts_kwargs = any(p.kind is Parameter.VAR_KEYWORD for p in parameters.values())
-            options: dict[str, HostInstance | str | bool | None] = {
-                "authorized_instance": authorized_instance
-            }
+            options: dict[str, object] = {"authorized_instance": authorized_instance}
             if discovery_cwd is not None:
                 options["discovery_cwd"] = discovery_cwd
+            if scrubbed_vars:
+                options["scrubbed_vars"] = scrubbed_vars
             if reclaim_stale and type(self) is PiAdapter:
                 options["reclaim_stale"] = True
             supported_options = {

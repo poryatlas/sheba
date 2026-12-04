@@ -733,9 +733,12 @@ def _select_target(
     version_matches = not check_version
     if (target_relpath is None and len(targets) > 1) or pinned_version is not None:
         try:
-            observed = adapter.observe_readonly(
-                effective_cwd, env, config, authorized_instance=authorized_instance
+            observe_options = _write_window_options(
+                adapter.observe_readonly,
+                authorized_instance=authorized_instance,
+                scrubbed_vars=resolution.env_vars_to_scrub,
             )
+            observed = adapter.observe_readonly(effective_cwd, env, config, **observe_options)
         except (PathError, OSError, ValueError, RecursionError) as exc:
             reraise_if_io_error(exc)
             raise ConflictOrDeniedError(
@@ -1440,10 +1443,14 @@ def _verify_write_window(
     *,
     authorized_instance: HostInstance | None = None,
     discovery_cwd: str | None = None,
+    scrubbed_vars: frozenset[str] = frozenset(),
 ) -> None:
     verify = adapter.verify_write_window
     options = _write_window_options(
-        verify, authorized_instance=authorized_instance, discovery_cwd=discovery_cwd
+        verify,
+        authorized_instance=authorized_instance,
+        discovery_cwd=discovery_cwd,
+        scrubbed_vars=scrubbed_vars,
     )
     if not verify(worktree_root, target_relpath, env, **options):
         raise ConflictOrDeniedError(
@@ -1461,6 +1468,7 @@ def _acquire_write_window(
     recovering: bool,
     authorized_instance: HostInstance | None = None,
     discovery_cwd: str | None = None,
+    scrubbed_vars: frozenset[str] = frozenset(),
 ) -> Iterator[None]:
     acquire = getattr(adapter, "acquire_write_window", None)
     if acquire is not None:
@@ -1470,6 +1478,7 @@ def _acquire_write_window(
             reclaim_stale=True,
             authorized_instance=authorized_instance,
             discovery_cwd=discovery_cwd,
+            scrubbed_vars=scrubbed_vars,
         )
         with acquire(worktree_root, target_relpath, env, **options):
             yield
@@ -1481,6 +1490,7 @@ def _acquire_write_window(
             env,
             authorized_instance=authorized_instance,
             discovery_cwd=discovery_cwd,
+            scrubbed_vars=scrubbed_vars,
         )
         yield
 
@@ -1515,6 +1525,7 @@ def _locked_snapshot(
             recovering=preflight.pending_txid is not None,
             authorized_instance=authorized_instance,
             discovery_cwd=context.effective_cwd,
+            scrubbed_vars=resolution.env_vars_to_scrub,
         ),
         acquire_state_lock(state_dir),
     ):
@@ -1573,6 +1584,7 @@ def _locked_snapshot(
                 env,
                 authorized_instance=authorized_instance,
                 discovery_cwd=context.effective_cwd,
+                scrubbed_vars=resolution.env_vars_to_scrub,
             )
         yield ledger, target, check_active
 

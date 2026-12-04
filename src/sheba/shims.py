@@ -58,6 +58,7 @@ from sheba.shim_state import (
     resolve_bin_dir,
     resolve_sheba_bin,
     resolve_trusted_host_binary,
+    shebang_needs_caller_cwd_and_path,
 )
 from sheba.shim_state import inspect_shim_status_readonly as inspect_shim_status_readonly
 from sheba.shim_state import parse_shim_manifest as parse_shim_manifest
@@ -851,6 +852,13 @@ def _probe_codex_version(
     expected = pinned_version.encode("ascii")
     env_tmpdir = env.get("TMPDIR") or None
     probe_dir = env_tmpdir if env_tmpdir and os.pathsep not in env_tmpdir else None
+
+    def _matches_pin(proc: subprocess.CompletedProcess[bytes]) -> bool:
+        return proc.returncode == 0 and proc.stdout.strip() in (
+            expected,
+            b"codex-cli " + expected,
+        )
+
     try:
         with tempfile.TemporaryDirectory(prefix="sheba-codex-probe-", dir=probe_dir) as root:
             run_cwd = root
@@ -862,16 +870,19 @@ def _probe_codex_version(
                 "TMPDIR": root,
                 "LC_ALL": "C",
             }
+            retry_env = dict(probe_env)
             if "PATH" in env:
+                retry_env["PATH"] = env["PATH"]
+            if cwd and shebang_needs_caller_cwd_and_path(binary, retry_env, cwd=cwd):
+                probe_env = retry_env
+                run_cwd = cwd
+            elif "PATH" in env:
                 resolved_path = _resolve_probe_path(env["PATH"], cwd, root)
                 if resolved_path is not None:
                     probe_env["PATH"] = resolved_path
                 else:
                     probe_env["PATH"] = env["PATH"]
                     run_cwd = cwd
-            retry_env = dict(probe_env)
-            if "PATH" in env:
-                retry_env["PATH"] = env["PATH"]
 
             def _run_probe(
                 probe_cwd: str, run_env: dict[str, str]
@@ -912,7 +923,7 @@ def _probe_codex_version(
                         "native host binary could not be executed", code="invalid_host_binary"
                     ) from None
             else:
-                if result.returncode != 0 and run_cwd != cwd and cwd:
+                if not _matches_pin(result) and run_cwd != cwd and cwd:
                     try:
                         result = _run_probe(cwd, retry_env)
                     except OSError:
@@ -927,7 +938,7 @@ def _probe_codex_version(
         return False
     except subprocess.TimeoutExpired:
         return False
-    return result.returncode == 0 and result.stdout.strip() in (expected, b"codex-cli " + expected)
+    return _matches_pin(result)
 
 
 def _require_codex_pin(

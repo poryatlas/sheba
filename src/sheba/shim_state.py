@@ -1102,122 +1102,25 @@ def _parse_shebang(header: bytes) -> tuple[str, str | None] | None:
     return (interp, os.fsdecode(arg_bytes))
 
 
-def _inspect_shebang_status(
-    executable: str,
+@dataclass(frozen=True)
+class _EnvInvocation:
+    child_env: dict[str, str]
+    chdir_target: str | None
+    alt_search_path: str | None
+    command: str | None
+    assigned_path: bool
+
+
+def _path_has_relative_entry(raw_path: str) -> bool:
+    return any(not part or not os.path.isabs(part) for part in raw_path.split(os.pathsep))
+
+
+def _parse_env_invocation(
+    interpreter_path: str,
+    remainder: str,
     env: Mapping[str, str],
-    *,
-    cwd: str,
-    _shebang_depth: int = 0,
-    _total_depth: int = 0,
-    _seen: frozenset[tuple[int, int]] = frozenset(),
-    _from_env_execvp: bool = False,
-) -> tuple[str, bool] | None:
-    """Inspect script interpreter readiness without executing: (reason, execvp_continues)."""
-    if _total_depth >= 16:
-        return (executable, False)
-    try:
-        reject_protected_path(executable)
-        target = realpath_preserving_io(executable, strict=True)
-        reject_protected_path(target)
-        target_info = os.lstat(target)
-    except (PathError, ConflictOrDeniedError) as exc:
-        if exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
-            raise
-        return (executable, False)
-    except OSError as exc:
-        if is_io_oserror(exc):
-            raise PathError(
-                "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
-            ) from None
-        return (executable, True)
-    # Never open multiply-linked executables (T071 metadata-only admission boundary).
-    if not stat.S_ISREG(target_info.st_mode) or target_info.st_nlink != 1:
-        return None
-    try:
-        fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    except OSError as exc:
-        if is_io_oserror(exc):
-            raise PathError(
-                "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
-            ) from None
-        return (executable, False)
-    elf_outcome: tuple[str, bool] | None = None
-    elf_checked = False
-    try:
-        file_info = os.fstat(fd)
-        if not stat.S_ISREG(file_info.st_mode) or file_info.st_nlink != 1:
-            return None
-        identity = _file_identity(file_info)
-        if identity in _seen:
-            return (executable, False)
-        header = os.read(fd, 256)
-        if header and not header.startswith(b"#!") and _has_native_executable_magic(header):
-            elf_outcome = _inspect_elf_interp(
-                fd, header, file_info.st_size, executable=executable, cwd=cwd
-            )
-            elf_checked = True
-    except OSError as exc:
-        if is_io_oserror(exc):
-            raise PathError(
-                "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
-            ) from None
-        return (executable, False)
-    finally:
-        os.close(fd)
-    if not header:
-        if _from_env_execvp and is_executable_file("/bin/sh"):
-            return None
-        return (executable, False)
-    if not header.startswith(b"#!"):
-        if elf_checked:
-            return elf_outcome
-        if _from_env_execvp and b"\x00" not in header and is_executable_file("/bin/sh"):
-            return None
-        return (executable, False)
-    if _shebang_depth >= 5:
-        return (executable, False)
-    next_seen = _seen | {identity}
-    # Linux binfmt_script enforces BINPRM_BUF_SIZE=256 and keeps CR / EOF-or-NUL trailing spaces.
-    parsed = _parse_shebang(header)
-    if parsed is None:
-        return (executable, False)
-    interpreter, remainder = parsed
-    interpreter_path = interpreter if os.path.isabs(interpreter) else os.path.join(cwd, interpreter)
-    try:
-        os.stat(interpreter_path)
-    except OSError as exc:
-        if is_io_oserror(exc):
-            raise PathError(
-                "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
-            ) from None
-        return (interpreter, exc.errno != errno.ELOOP)
-    if not is_executable_file(interpreter_path):
-        return (interpreter, True)
-    nested_interp = _inspect_shebang_status(
-        interpreter_path,
-        env,
-        cwd=cwd,
-        _shebang_depth=_shebang_depth + 1,
-        _total_depth=_total_depth + 1,
-        _seen=next_seen,
-    )
-    if nested_interp is not None:
-        return nested_interp
-    try:
-        resolved_interp = realpath_preserving_io(interpreter_path, strict=True)
-    except OSError as exc:
-        if is_io_oserror(exc):
-            raise PathError(
-                "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
-            ) from None
-        return (interpreter, True)
-    resolved_interp_name = os.path.basename(resolved_interp)
-    if resolved_interp_name != "env" and not (
-        os.path.basename(interpreter) == "env" and resolved_interp_name in _ENV_MULTICALL_NAMES
-    ):
-        return None
-    if not remainder:
-        return (executable, False)
+) -> _EnvInvocation | tuple[str, bool]:
+    """Parse `env` options, variable assignments, and command without executing it."""
     is_gnu, supported_longs, short_no_arg_flags, short_req_flags = _inspect_env_capabilities(
         interpreter_path
     )
@@ -1334,11 +1237,146 @@ def _inspect_shebang_status(
                 return (unset_name or "-u", False)
             child_env.pop(unset_name, None)
     # Phase 3: NAME=VALUE environment assignments (before COMMAND).
+    assigned_path = False
     while index < len(env_tokens) and "=" in env_tokens[index]:
         key, value = env_tokens[index].split("=", 1)
         if key:
             child_env[key] = value
+            if key == "PATH":
+                assigned_path = True
         index += 1
+    command = env_tokens[index] if index < len(env_tokens) else None
+    return _EnvInvocation(
+        child_env=child_env,
+        chdir_target=chdir_target,
+        alt_search_path=alt_search_path,
+        command=command,
+        assigned_path=assigned_path,
+    )
+
+
+def _inspect_shebang_status(
+    executable: str,
+    env: Mapping[str, str],
+    *,
+    cwd: str,
+    _shebang_depth: int = 0,
+    _total_depth: int = 0,
+    _seen: frozenset[tuple[int, int]] = frozenset(),
+    _from_env_execvp: bool = False,
+) -> tuple[str, bool] | None:
+    """Inspect script interpreter readiness without executing: (reason, execvp_continues)."""
+    if _total_depth >= 16:
+        return (executable, False)
+    try:
+        reject_protected_path(executable)
+        target = realpath_preserving_io(executable, strict=True)
+        reject_protected_path(target)
+        target_info = os.lstat(target)
+    except (PathError, ConflictOrDeniedError) as exc:
+        if exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
+            raise
+        return (executable, False)
+    except OSError as exc:
+        if is_io_oserror(exc):
+            raise PathError(
+                "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+            ) from None
+        return (executable, True)
+    # Never open multiply-linked executables (T071 metadata-only admission boundary).
+    if not stat.S_ISREG(target_info.st_mode) or target_info.st_nlink != 1:
+        return None
+    try:
+        fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as exc:
+        if is_io_oserror(exc):
+            raise PathError(
+                "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+            ) from None
+        return (executable, False)
+    elf_outcome: tuple[str, bool] | None = None
+    elf_checked = False
+    try:
+        file_info = os.fstat(fd)
+        if not stat.S_ISREG(file_info.st_mode) or file_info.st_nlink != 1:
+            return None
+        identity = _file_identity(file_info)
+        if identity in _seen:
+            return (executable, False)
+        header = os.read(fd, 256)
+        if header and not header.startswith(b"#!") and _has_native_executable_magic(header):
+            elf_outcome = _inspect_elf_interp(
+                fd, header, file_info.st_size, executable=executable, cwd=cwd
+            )
+            elf_checked = True
+    except OSError as exc:
+        if is_io_oserror(exc):
+            raise PathError(
+                "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+            ) from None
+        return (executable, False)
+    finally:
+        os.close(fd)
+    if not header:
+        if _from_env_execvp and is_executable_file("/bin/sh"):
+            return None
+        return (executable, False)
+    if not header.startswith(b"#!"):
+        if elf_checked:
+            return elf_outcome
+        if _from_env_execvp and b"\x00" not in header and is_executable_file("/bin/sh"):
+            return None
+        return (executable, False)
+    if _shebang_depth >= 5:
+        return (executable, False)
+    next_seen = _seen | {identity}
+    # Linux binfmt_script enforces BINPRM_BUF_SIZE=256 and keeps CR / EOF-or-NUL trailing spaces.
+    parsed = _parse_shebang(header)
+    if parsed is None:
+        return (executable, False)
+    interpreter, remainder = parsed
+    interpreter_path = interpreter if os.path.isabs(interpreter) else os.path.join(cwd, interpreter)
+    try:
+        os.stat(interpreter_path)
+    except OSError as exc:
+        if is_io_oserror(exc):
+            raise PathError(
+                "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+            ) from None
+        return (interpreter, exc.errno != errno.ELOOP)
+    if not is_executable_file(interpreter_path):
+        return (interpreter, True)
+    nested_interp = _inspect_shebang_status(
+        interpreter_path,
+        env,
+        cwd=cwd,
+        _shebang_depth=_shebang_depth + 1,
+        _total_depth=_total_depth + 1,
+        _seen=next_seen,
+    )
+    if nested_interp is not None:
+        return nested_interp
+    try:
+        resolved_interp = realpath_preserving_io(interpreter_path, strict=True)
+    except OSError as exc:
+        if is_io_oserror(exc):
+            raise PathError(
+                "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+            ) from None
+        return (interpreter, True)
+    resolved_interp_name = os.path.basename(resolved_interp)
+    if resolved_interp_name != "env" and not (
+        os.path.basename(interpreter) == "env" and resolved_interp_name in _ENV_MULTICALL_NAMES
+    ):
+        return None
+    if not remainder:
+        return (executable, False)
+    parsed_env = _parse_env_invocation(interpreter_path, remainder, env)
+    if isinstance(parsed_env, tuple):
+        return parsed_env
+    child_env = parsed_env.child_env
+    chdir_target = parsed_env.chdir_target
+    alt_search_path = parsed_env.alt_search_path
     effective_cwd = cwd
     if chdir_target is not None:
         if not chdir_target:
@@ -1356,9 +1394,9 @@ def _inspect_shebang_status(
             return (effective_cwd, False)
         if not stat.S_ISDIR(dir_info.st_mode) or not check_executable_access(effective_cwd):
             return (effective_cwd, False)
-    if index >= len(env_tokens):
+    if parsed_env.command is None:
         return (executable, False)
-    command = env_tokens[index]
+    command = parsed_env.command
     if not command:
         return (remainder, False)
     if "/" in command:
@@ -1412,6 +1450,188 @@ def _inspect_shebang_status(
         if first_failure is None:
             first_failure = reason
     return (first_failure if first_failure is not None else command, False)
+
+
+def _shebang_needs_caller_cwd_or_path(
+    executable: str,
+    env: Mapping[str, str],
+    *,
+    cwd: str,
+    _shebang_depth: int = 0,
+    _total_depth: int = 0,
+    _seen: frozenset[tuple[int, int]] = frozenset(),
+) -> bool:
+    """Return True when a single-link `#!` chain depends on caller cwd or raw PATH lookup."""
+    if _total_depth >= 16 or _shebang_depth >= 5:
+        return False
+    try:
+        reject_protected_path(executable)
+        target = realpath_preserving_io(executable, strict=True)
+        reject_protected_path(target)
+        target_info = os.lstat(target)
+    except (PathError, ConflictOrDeniedError) as exc:
+        if exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
+            raise
+        return False
+    except OSError as exc:
+        if is_io_oserror(exc):
+            raise PathError(
+                "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+            ) from None
+        return False
+    # Preserve T071: never open multiply-linked executables.
+    if not stat.S_ISREG(target_info.st_mode) or target_info.st_nlink != 1:
+        return False
+    try:
+        fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as exc:
+        if is_io_oserror(exc):
+            raise PathError(
+                "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+            ) from None
+        return False
+    try:
+        file_info = os.fstat(fd)
+        if not stat.S_ISREG(file_info.st_mode) or file_info.st_nlink != 1:
+            return False
+        identity = _file_identity(file_info)
+        if identity in _seen:
+            return False
+        header = os.read(fd, 256)
+    except OSError as exc:
+        if is_io_oserror(exc):
+            raise PathError(
+                "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+            ) from None
+        return False
+    finally:
+        os.close(fd)
+    if not header.startswith(b"#!"):
+        return False
+    parsed = _parse_shebang(header)
+    if parsed is None:
+        return False
+    interpreter, remainder = parsed
+    if not os.path.isabs(interpreter):
+        return True
+    try:
+        os.stat(interpreter)
+    except OSError as exc:
+        if is_io_oserror(exc):
+            raise PathError(
+                "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+            ) from None
+        return False
+    if not is_executable_file(interpreter):
+        return False
+    next_seen = _seen | {identity}
+    if _shebang_needs_caller_cwd_or_path(
+        interpreter,
+        env,
+        cwd=cwd,
+        _shebang_depth=_shebang_depth + 1,
+        _total_depth=_total_depth + 1,
+        _seen=next_seen,
+    ):
+        return True
+    try:
+        resolved_interp = realpath_preserving_io(interpreter, strict=True)
+    except OSError as exc:
+        if is_io_oserror(exc):
+            raise PathError(
+                "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+            ) from None
+        return False
+    resolved_interp_name = os.path.basename(resolved_interp)
+    if resolved_interp_name != "env" and not (
+        os.path.basename(interpreter) == "env" and resolved_interp_name in _ENV_MULTICALL_NAMES
+    ):
+        return False
+    if not remainder:
+        return False
+    parsed_env = _parse_env_invocation(interpreter, remainder, env)
+    if isinstance(parsed_env, tuple):
+        return False
+    if parsed_env.chdir_target is not None:
+        return True
+    if parsed_env.alt_search_path is not None and _path_has_relative_entry(
+        parsed_env.alt_search_path
+    ):
+        return True
+    if (
+        parsed_env.assigned_path
+        and "PATH" in parsed_env.child_env
+        and _path_has_relative_entry(parsed_env.child_env["PATH"])
+    ):
+        return True
+    command = parsed_env.command
+    if not command:
+        return False
+    if "/" in command:
+        if not os.path.isabs(command):
+            return True
+        return _shebang_needs_caller_cwd_or_path(
+            command,
+            parsed_env.child_env,
+            cwd=cwd,
+            _shebang_depth=0,
+            _total_depth=_total_depth + 1,
+            _seen=next_seen,
+        )
+    raw_path = (
+        parsed_env.alt_search_path
+        if parsed_env.alt_search_path is not None
+        else parsed_env.child_env.get("PATH")
+    )
+    if raw_path is None:
+        search_dirs = os.defpath.split(os.pathsep)
+    else:
+        search_dirs = [os.path.join(cwd, part) for part in raw_path.split(os.pathsep)]
+    for search_dir in search_dirs:
+        candidate = os.path.join(search_dir, command)
+        try:
+            os.stat(candidate)
+        except OSError as exc:
+            if is_io_oserror(exc):
+                raise PathError(
+                    "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+                ) from None
+            if exc.errno == errno.ELOOP:
+                return False
+            continue
+        if not is_executable_file(candidate):
+            continue
+        if _shebang_needs_caller_cwd_or_path(
+            candidate,
+            parsed_env.child_env,
+            cwd=cwd,
+            _shebang_depth=0,
+            _total_depth=_total_depth + 1,
+            _seen=next_seen,
+        ):
+            return True
+        outcome = _inspect_shebang_status(
+            candidate,
+            parsed_env.child_env,
+            cwd=cwd,
+            _shebang_depth=0,
+            _total_depth=_total_depth + 1,
+            _seen=next_seen,
+            _from_env_execvp=True,
+        )
+        if outcome is None or not outcome[1]:
+            return False
+    return False
+
+
+def shebang_needs_caller_cwd_and_path(
+    executable: str,
+    env: Mapping[str, str],
+    *,
+    cwd: str,
+) -> bool:
+    """Return True when launching `executable` depends on caller cwd or raw PATH lookup."""
+    return _shebang_needs_caller_cwd_or_path(executable, env, cwd=cwd)
 
 
 def missing_shebang_interpreter(
