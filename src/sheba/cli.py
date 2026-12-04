@@ -540,7 +540,7 @@ def _check(args) -> dict:
     )
     from sheba.shim_state import (
         inspect_shim_status_with_issue_readonly,
-        inspect_sibling_shim_conflicts_readonly,
+        inspect_sibling_shim_conflicts_with_state_readonly,
         redact_shim_name,
     )
     from sheba.state import BaselineEvaluation, evaluate_baseline_readonly, load_ledger_readonly
@@ -759,12 +759,15 @@ def _check(args) -> dict:
         description = "re-verify host configuration state"
 
     sibling_conflicts: list[tuple[str, str | None]] = []
+    sibling_conflicts_uninspectable = False
     if action[1] == "export-bin" and not bin_dir_unsafe:
-        sibling_conflicts = inspect_sibling_shim_conflicts_readonly(
-            env,
-            loaded_config,
-            exclude_name=None if bin_dir_repair_mode is not None else shim["name"],
-            allow_repairable_mode=bin_dir_repair_mode is not None,
+        sibling_conflicts, sibling_conflicts_uninspectable = (
+            inspect_sibling_shim_conflicts_with_state_readonly(
+                env,
+                loaded_config,
+                exclude_name=None if bin_dir_repair_mode is not None else shim["name"],
+                allow_repairable_mode=bin_dir_repair_mode is not None,
+            )
         )
 
     def _append_option(cmd: list[str], flag: str, value: str) -> None:
@@ -910,6 +913,26 @@ def _check(args) -> dict:
             f"(or pass --force to overwrite conflicting launchers)."
         )
 
+    def _recheck_cmd_clause() -> str:
+        recheck = ["sheba" if sheba_exe_redacted else sheba_exe, "check"]
+        if args.host is not None:
+            _append_option(recheck, "--host", args.host)
+        if args.profile is not None and redact_shim_name(args.profile) == args.profile:
+            _append_option(recheck, "--profile", args.profile)
+        if args.model is not None and redact_secret_component(args.model) == args.model:
+            _append_option(recheck, "--model", args.model)
+        if (
+            raw_entry is not None
+            and redact_shim_name(raw_entry) == raw_entry
+            and redact_secret_component(raw_entry) == raw_entry
+        ):
+            _append_option(recheck, "--entry", raw_entry)
+        if display_cwd != canonical_cwd:
+            return f"`{join(recheck)}` from the target working directory"
+        if args.cwd is not None:
+            _append_option(recheck, "--cwd", canonical_cwd)
+        return f"`{join(recheck)}`"
+
     if action[1] == "export-bin":
         cmd_clause, repair_redacted = _export_cmd_clause()
         obs_names = ", ".join(obstructed_siblings)
@@ -985,6 +1008,18 @@ def _check(args) -> dict:
                         f"before running {export_only_clause} "
                         f"(or pass --force to overwrite conflicting launchers)."
                     )
+            elif sibling_conflicts_uninspectable:
+                recheck_clause = _recheck_cmd_clause()
+                perm_step = (
+                    f"Fix the export directory permissions ({bin_dir_repair_mode})"
+                    if bin_dir_redacted
+                    else f"Repair export directory permissions with "
+                    f"`command -p chmod {bin_dir_repair_mode} {quote(canonical_bin_dir)}`"
+                )
+                next_action = (
+                    f"{perm_step}, then run {recheck_clause} "
+                    f"to inspect existing launchers before exporting."
+                )
             elif repair_redacted:
                 next_action = (
                     f"Fix the export directory permissions ({bin_dir_repair_mode}), then run "

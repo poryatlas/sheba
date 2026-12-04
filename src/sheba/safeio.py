@@ -13,7 +13,7 @@ import signal
 import stat
 import sys
 import tomllib
-from collections.abc import Callable, Collection, Iterator
+from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from functools import cache
@@ -540,27 +540,32 @@ def resolve_state_dir(env: dict[str, str]) -> Path:
     return Path(state_home) / "sheba"
 
 
-def find_executable_in_path(name: str, path_value: str | None) -> str | None:
-    """Find a POSIX executable in PATH or at an explicit path."""
+def find_executable_in_dirs(name: str, directories: Sequence[str]) -> str | None:
+    """Find a POSIX executable across explicit directory paths without re-splitting on pathsep."""
     directory, basename = os.path.split(name)
-    if directory:
-        directories = [directory]
-    else:
-        if path_value is None:
-            path_value = os.environ.get("PATH")
-            if path_value is None:
-                try:
-                    path_value = os.confstr("CS_PATH")
-                except (AttributeError, ValueError):
-                    path_value = os.defpath
-        if not path_value:
-            return None
-        directories = path_value.split(os.pathsep)
-    for directory in directories:
-        candidate = os.path.join(directory, basename)
+    search_dirs: Sequence[str] = [directory] if directory else directories
+    for item in search_dirs:
+        candidate = os.path.join(item, basename)
         if is_executable_file(candidate):
             return candidate
     return None
+
+
+def find_executable_in_path(name: str, path_value: str | None) -> str | None:
+    """Find a POSIX executable in PATH or at an explicit path."""
+    directory, _ = os.path.split(name)
+    if directory:
+        return find_executable_in_dirs(name, [directory])
+    if path_value is None:
+        path_value = os.environ.get("PATH")
+        if path_value is None:
+            try:
+                path_value = os.confstr("CS_PATH")
+            except (AttributeError, ValueError):
+                path_value = os.defpath
+    if not path_value:
+        return None
+    return find_executable_in_dirs(name, path_value.split(os.pathsep))
 
 
 def resolve_configured_binary(
@@ -897,16 +902,56 @@ def open_publish_dir(
     reject_protected_path(path)
     target = Path(path)
     with _redact_os_errors():
+        if not check_mode:
+            dir_fd: int | None = None
+            try:
+                with _directory_fd(target, create_root=False) as opened_fd:
+                    info = os.fstat(opened_fd)
+                    if info.st_uid != os.geteuid():
+                        raise PathError(
+                            "publication directory owner does not match the effective user"
+                        )
+                    if (stat.S_IMODE(info.st_mode) & 0o100) == 0:
+                        raise PermissionError(errno.EACCES, "directory is not searchable")
+                    dir_fd = os.dup(opened_fd)
+            except PermissionError:
+                search_flag = getattr(os, "O_PATH", 0) or getattr(os, "O_SEARCH", 0)
+                if not (search_flag and target.name and target.parent != target):
+                    raise
+                with _directory_fd(target.parent) as parent_fd:
+                    leaf_fd = os.open(
+                        target.name,
+                        search_flag | os.O_DIRECTORY | _NOFOLLOW_FLAGS,
+                        dir_fd=parent_fd,
+                    )
+                try:
+                    leaf_info = os.fstat(leaf_fd)
+                    if not stat.S_ISDIR(leaf_info.st_mode):
+                        raise PathError("expected a directory")
+                    if leaf_info.st_uid != os.geteuid():
+                        raise PathError(
+                            "publication directory owner does not match the effective user"
+                        )
+                    if (stat.S_IMODE(leaf_info.st_mode) & 0o100) == 0:
+                        raise PermissionError(errno.EACCES, "directory is not searchable")
+                except BaseException:
+                    os.close(leaf_fd)
+                    raise
+                dir_fd = leaf_fd
+            try:
+                yield dir_fd
+            finally:
+                os.close(dir_fd)
+            return
         try:
             with _directory_fd(target, create_root=create) as dir_fd:
                 info = os.fstat(dir_fd)
                 if info.st_uid != os.geteuid():
                     raise PathError("publication directory owner does not match the effective user")
-                if check_mode:
-                    _check_publish_dir_mode(stat.S_IMODE(info.st_mode), require_exact_mode)
+                _check_publish_dir_mode(stat.S_IMODE(info.st_mode), require_exact_mode)
                 yield dir_fd
         except PermissionError:
-            if check_mode and target.name and target.parent != target:
+            if target.name and target.parent != target:
                 try:
                     with _directory_fd(target.parent) as parent_fd:
                         leaf = os.stat(target.name, dir_fd=parent_fd, follow_symlinks=False)

@@ -1501,6 +1501,67 @@ def test_prefix_wheel_diagnostics_keep_cold_cache(
         assert not list(boundary_env.root.rglob("*.pyc")), argv
 
 
+def test_user_site_wheel_preserves_bytecode_for_unrelated_scripts(
+    boundary_env: HermeticEnv, repo: Path, sheba_wheel: Path
+) -> None:
+    root = boundary_env.root
+    venv = root / "user-site-venv"
+    python = venv / "bin" / "python"
+    prefix = root / "wheel-prefix"
+    _run_wheel_setup(
+        "venv", "--offline", "--system-site-packages", "--python", sys.executable, str(venv)
+    )
+    _install_wheel(sheba_wheel, python, "--prefix", str(prefix), "--link-mode", "copy")
+    (site_packages,) = prefix.glob("lib/python*/site-packages")
+    assert (site_packages / "00_sheba_no_bytecode.pth").is_file()
+
+    env = boundary_env.env | {"PYTHONUSERBASE": str(prefix)}
+    del env["PYTHONNOUSERSITE"]
+    del env["PYTHONDONTWRITEBYTECODE"]
+    helper = python.with_name("wheel_fixture_helper.py")
+    helper.write_text("VALUE = 42\n", encoding="utf-8")
+
+    scripts = [python.with_name(name) for name in ("sheba", "unrelated-program")]
+    for script in scripts:
+        script.write_text(
+            "import site, sys\n"
+            "import wheel_fixture_helper\n"
+            "assert site.getusersitepackages() in sys.path\n"
+            "assert wheel_fixture_helper.VALUE == 42\n"
+            "print(sys.dont_write_bytecode)\n",
+            encoding="utf-8",
+        )
+
+    assert not list(root.rglob("*.pyc"))
+    result = subprocess.run(
+        [str(prefix / "bin" / "sheba"), "doctor", "--cwd", str(repo), "--json"],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=20,
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["schema_version"] == 1
+    assert not list(root.rglob("*.pyc"))
+
+    for script in scripts:
+        result = subprocess.run(
+            [str(python), str(script)],
+            cwd=root,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=20,
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == "False\n", script.name
+        (bytecode,) = helper.parent.glob(f"__pycache__/{helper.stem}.*.pyc")
+        bytecode.unlink()
+
+
 @pytest.mark.skipif(os.name != "posix", reason="requires a POSIX shell")
 @pytest.mark.parametrize(
     ("venv_name", "prefix_name", "with_stray_python"),

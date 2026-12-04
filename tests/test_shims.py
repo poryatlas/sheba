@@ -3260,6 +3260,59 @@ def test_launch_rejects_first_path_match_in_every_manifest_directory(
     assert not fallback.capture.exists()
 
 
+@pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="requires non-root POSIX I/O")
+@pytest.mark.parametrize("mode", [0o400, 0o000], ids=["0400", "0000"])
+def test_launch_denies_unsearchable_recorded_shim_directory(
+    isolated_cli: HermeticEnv, pi_host: FakeHost, mode: int
+) -> None:
+    henv = isolated_cli
+    _assert_exit(_export(henv), ExitCode.SUCCESS)
+    bin_dir = henv.sheba_bin_dir
+    assert "sheba-pi" in _manifest(henv)["directories"][str(bin_dir)]
+
+    try:
+        bin_dir.chmod(mode)
+        denied = _launch(henv, "pi", "--version")
+    finally:
+        bin_dir.chmod(0o700)
+
+    _assert_exit(denied, ExitCode.CONFLICT_OR_DENIED)
+    assert "unreadable recorded shim directory" in denied.stderr
+    assert not pi_host.capture.exists()
+
+
+def test_launch_reports_io_error_inspecting_recorded_shim_inode(
+    isolated_cli: HermeticEnv, pi_host: FakeHost, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    henv = isolated_cli
+    _assert_exit(_export(henv), ExitCode.SUCCESS)
+    target = str(henv.sheba_bin_dir / "sheba-pi")
+    stat_path = os.stat
+    failures = 0
+
+    def fail_shim_stat(path: str | bytes | Path | int, **kwargs: Any) -> os.stat_result:
+        nonlocal failures
+        if not isinstance(path, int) and os.fsdecode(path) == target:
+            failures += 1
+            raise OSError(errno.EIO, "injected recorded shim stat failure")
+        return stat_path(path, **kwargs)
+
+    monkeypatch.chdir(henv.root)
+    with (
+        patch.dict(os.environ, henv.env, clear=True),
+        patch.object(cli, "_print_error", wraps=cli._print_error) as report_error,
+        patch.object(shims, "_exec_host", side_effect=AssertionError("unexpected native handoff")),
+        monkeypatch.context() as fault,
+    ):
+        fault.setattr(os, "stat", fail_shim_stat)
+        status = main(["_launch", "--host", "pi", "--", "--version"])
+
+    assert status == ExitCode.IO_OR_CORRUPT_STATE
+    assert failures == 1
+    assert isinstance(report_error.call_args.args[0], StateIOError)
+    assert not pi_host.capture.exists()
+
+
 @pytest.mark.parametrize("guard", ["depth", "marker", "inode"])
 def test_launch_rejects_depth_limit_marker_and_hardlinked_shims(
     isolated_cli: HermeticEnv, pi_host: FakeHost, guard: str
@@ -3317,6 +3370,22 @@ def test_launch_finds_pi_in_working_directory_with_empty_path(isolated_cli: Herm
 
     _assert_exit(launched, ExitCode.SUCCESS)
     assert launched.stdout == f"{version}\n"
+    assert json.loads(capture.read_bytes())["argv"] == [str(binary), "--version"]
+
+
+def test_launch_finds_codex_on_relative_path_from_worktree_with_colon(
+    isolated_cli: HermeticEnv, clone_a: Path
+) -> None:
+    henv = isolated_cli
+    cwd = clone_a.rename(henv.root / "work:tree")
+    capture = henv.root / "codex-capture.json"
+    binary = make_fake_host_binary(cwd / "tools", "codex", capture, version_text=_PINNED_CODEX)
+    henv.env["PATH"] = "tools:/usr/bin:/bin"
+
+    result = _launch(henv, "codex", "--version", cwd=cwd)
+
+    _assert_exit(result, ExitCode.SUCCESS)
+    assert result.stdout == f"{_PINNED_CODEX}\n"
     assert json.loads(capture.read_bytes())["argv"] == [str(binary), "--version"]
 
 
@@ -12225,6 +12294,41 @@ def test_codex_standalone_launch_resolves_pin_probe_path(
     _assert_exit(result, ExitCode.SUCCESS)
     assert result.stdout == f"{_PINNED_CODEX}\n"
     assert json.loads(capture.read_bytes())["argv"] == [str(native), "--no-daemon", "--version"]
+
+
+@pytest.mark.parametrize("path", ["tools:/usr/bin:/bin", ""], ids=["relative", "empty"])
+def test_codex_standalone_launch_resolves_pin_probe_path_from_worktree_with_colon(
+    isolated_cli: HermeticEnv, clone_a: Path, path: str
+) -> None:
+    henv = isolated_cli
+    cwd = clone_a.rename(henv.root / "work:tree")
+    tools = cwd / "tools"
+    tools.mkdir()
+    wrapper = tools / "codex"
+    wrapper.write_text('#!/bin/sh\nexec codex-native "$@"\n', encoding="utf-8")
+    wrapper.chmod(0o700)
+    capture = henv.root / "codex-invocations.jsonl"
+    native = (tools if path else cwd) / "codex-native"
+    native.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        f"with open({str(capture)!r}, 'a', encoding='utf-8') as log:\n"
+        "    log.write(json.dumps([sys.argv[1:], os.getcwd()]) + '\\n')\n"
+        f"print({_PINNED_CODEX!r})\n",
+        encoding="utf-8",
+    )
+    native.chmod(0o700)
+    henv.write_host_toml(_CONFIG_V1 + f"\n[hosts.codex]\nbinary = {json.dumps(str(wrapper))}\n")
+    henv.env["PATH"] = path
+
+    result = _launch(henv, "codex", "--no-daemon", "--version", cwd=cwd)
+
+    _assert_exit(result, ExitCode.SUCCESS)
+    assert result.stdout == f"{_PINNED_CODEX}\n"
+    probe, launch = map(json.loads, capture.read_text(encoding="utf-8").splitlines())
+    assert probe[0] == ["--version"]
+    assert probe[1] != str(cwd)
+    assert launch == [["--no-daemon", "--version"], str(cwd)]
 
 
 def test_codex_standalone_launch_omits_unset_path_from_pin_probe(

@@ -825,11 +825,19 @@ def _probe_env(env: dict[str, str]) -> dict[str, str]:
     }
 
 
-def _resolve_probe_path(raw_path: str, cwd: str) -> str:
-    return os.pathsep.join(
-        cwd if not part else (part if os.path.isabs(part) else os.path.join(cwd, part))
-        for part in raw_path.split(os.pathsep)
-    )
+def _resolve_probe_path(raw_path: str, cwd: str, alias_root: str) -> str:
+    resolved_entries: list[str] = []
+    alias_index = 0
+    for part in raw_path.split(os.pathsep):
+        resolved = cwd if not part else (part if os.path.isabs(part) else os.path.join(cwd, part))
+        if os.pathsep in resolved:
+            alias = os.path.join(alias_root, f"path-{alias_index}")
+            alias_index += 1
+            os.symlink(resolved, alias)
+            resolved_entries.append(alias)
+        else:
+            resolved_entries.append(resolved)
+    return os.pathsep.join(resolved_entries)
 
 
 def _probe_codex_version(
@@ -839,10 +847,11 @@ def _probe_codex_version(
     import tempfile
 
     expected = pinned_version.encode("ascii")
+    env_tmpdir = env.get("TMPDIR") or None
+    probe_dir = env_tmpdir if env_tmpdir and os.pathsep not in env_tmpdir else None
     try:
-        with tempfile.TemporaryDirectory(
-            prefix="sheba-codex-probe-", dir=env.get("TMPDIR") or None
-        ) as root:
+        with tempfile.TemporaryDirectory(prefix="sheba-codex-probe-", dir=probe_dir) as root:
+            run_cwd = root
             probe_env = {
                 "HOME": root,
                 "CODEX_HOME": root,
@@ -852,10 +861,14 @@ def _probe_codex_version(
                 "LC_ALL": "C",
             }
             if "PATH" in env:
-                probe_env["PATH"] = _resolve_probe_path(env["PATH"], cwd)
+                if os.pathsep not in root:
+                    probe_env["PATH"] = _resolve_probe_path(env["PATH"], cwd, root)
+                else:
+                    probe_env["PATH"] = env["PATH"]
+                    run_cwd = cwd
             result = subprocess.run(
                 [binary, "--version"],
-                cwd=root,
+                cwd=run_cwd,
                 env=probe_env,
                 stdin=subprocess.DEVNULL,
                 capture_output=True,

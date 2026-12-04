@@ -15,6 +15,7 @@ from typing import Literal
 from sheba.safeio import (
     check_executable_access,
     contains_secret_component,
+    find_executable_in_dirs,
     find_executable_in_path,
     is_canonical_utf8_posix_path,
     is_executable_file,
@@ -364,8 +365,13 @@ def _matches_shim_inode(binary_info: os.stat_result, manifest: ShimManifest) -> 
                 info = os.stat(os.path.join(directory, name))
             except (FileNotFoundError, NotADirectoryError, UnicodeEncodeError):
                 continue
-            except OSError:
-                raise StateIOError("could not inspect recorded shim identity") from None
+            except OSError as exc:
+                if is_io_oserror(exc):
+                    raise StateIOError("could not inspect recorded shim identity") from None
+                raise ConflictOrDeniedError(
+                    "could not verify host binary against unreadable recorded shim directory",
+                    code="unverifiable_shim_identity",
+                ) from None
             if _file_identity(info) == identity:
                 return True
     return False
@@ -444,16 +450,16 @@ def resolve_trusted_host_binary(
                 "host binary must be an absolute path", code="invalid_host_binary"
             )
         reject_protected_path(configured)
-        search = ""
+        candidate = resolve_configured_binary(configured, binary_name, "")
         missing = "configured native host binary is missing"
     else:
         raw_path = env.get("PATH")
         if raw_path is None:
-            search = os.defpath
+            search_dirs = os.defpath.split(os.pathsep)
         else:
-            search = os.pathsep.join(os.path.join(cwd, part) for part in raw_path.split(os.pathsep))
+            search_dirs = [os.path.join(cwd, part) for part in raw_path.split(os.pathsep)]
+        candidate = find_executable_in_dirs(binary_name, search_dirs)
         missing = "native host binary not found on PATH"
-    candidate = resolve_configured_binary(configured, binary_name, search)
     if candidate is None:
         raise HostUnavailableError(missing, code="missing_host_binary")
 
@@ -649,11 +655,27 @@ def _split_env_s(payload: str, env: Mapping[str, str]) -> list[str] | None:
     return tokens
 
 
-def missing_shebang_interpreter(executable: str, env: Mapping[str, str], *, cwd: str) -> str | None:
+def missing_shebang_interpreter(
+    executable: str,
+    env: Mapping[str, str],
+    *,
+    cwd: str,
+    _shebang_depth: int = 0,
+    _total_depth: int = 0,
+    _seen: frozenset[tuple[int, int]] = frozenset(),
+) -> str | None:
     """Return a missing script interpreter name without executing the target binary."""
+    if _shebang_depth > 4 or _total_depth >= 8:
+        return executable
     try:
+        reject_protected_path(executable)
         target = realpath_preserving_io(executable, strict=True)
+        reject_protected_path(target)
         fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except (PathError, ConflictOrDeniedError) as exc:
+        if exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
+            raise
+        return executable
     except OSError as exc:
         if is_io_oserror(exc):
             raise PathError(
@@ -661,6 +683,10 @@ def missing_shebang_interpreter(executable: str, env: Mapping[str, str], *, cwd:
             ) from None
         return None
     try:
+        file_info = os.fstat(fd)
+        identity = _file_identity(file_info)
+        if identity in _seen:
+            return executable
         header = os.read(fd, 256)
     except OSError as exc:
         if is_io_oserror(exc):
@@ -672,6 +698,7 @@ def missing_shebang_interpreter(executable: str, env: Mapping[str, str], *, cwd:
         os.close(fd)
     if not header.startswith(b"#!"):
         return None
+    next_seen = _seen | {identity}
     # Linux binfmt_script splits on LF and trims only ASCII space/tab (preserving CR).
     line = os.fsdecode(header[2:].split(b"\n", 1)[0]).strip(" \t")
     if not line:
@@ -681,6 +708,16 @@ def missing_shebang_interpreter(executable: str, env: Mapping[str, str], *, cwd:
     interpreter_path = interpreter if os.path.isabs(interpreter) else os.path.join(cwd, interpreter)
     if not is_executable_file(interpreter_path):
         return interpreter
+    nested_interp = missing_shebang_interpreter(
+        interpreter_path,
+        env,
+        cwd=cwd,
+        _shebang_depth=_shebang_depth + 1,
+        _total_depth=_total_depth + 1,
+        _seen=next_seen,
+    )
+    if nested_interp is not None:
+        return nested_interp
     if os.path.basename(interpreter) != "env" or len(parts) < 2:
         return None
     remainder = parts[1].strip(" \t")
@@ -688,27 +725,25 @@ def missing_shebang_interpreter(executable: str, env: Mapping[str, str], *, cwd:
         return None
     # The kernel passes the entire remainder as argv[1]; -S/--split-string expands it in-place.
     env_tokens = [remainder]
-    effective_cwd = cwd
-    saw_chdir = False
-    raw_path: str | None = env.get("PATH")
+    chdir_target: str | None = None
+    child_env: dict[str, str] = dict(env)
     splits = 0
     index = 0
+    # Phase 1: GNU env options stop at "--" or the first non-option (including bare "-" or "K=V").
     while index < len(env_tokens):
         token = env_tokens[index]
         if token == "--":
             index += 1
             break
-        if token == "-":
-            raw_path = None
-            index += 1
-            continue
+        if token == "-" or not token.startswith("-"):
+            break
         if token.startswith("--"):
             opt, has_eq, arg = token.partition("=")
             if opt in _ENV_LONG_NO_ARG:
                 if has_eq:
                     return token
                 if opt == "--ignore-environment":
-                    raw_path = None
+                    child_env = {}
                 index += 1
                 continue
             if opt in _ENV_LONG_REQ_ARG:
@@ -721,13 +756,11 @@ def missing_shebang_interpreter(executable: str, env: Mapping[str, str], *, cwd:
                 else:
                     return token
                 if opt == "--chdir":
-                    effective_cwd = val if os.path.isabs(val) else os.path.join(cwd, val)
-                    saw_chdir = True
+                    chdir_target = val
                 elif opt == "--unset":
                     if not val or "=" in val:
                         return token
-                    if val == "PATH":
-                        raw_path = None
+                    child_env.pop(val, None)
                 elif opt == "--split-string":
                     splits += 1
                     if splits > 8:
@@ -743,60 +776,65 @@ def missing_shebang_interpreter(executable: str, env: Mapping[str, str], *, cwd:
                 index += 1
                 continue
             return token
-        if token.startswith("-"):
-            pos = 1
-            spliced = False
-            while pos < len(token):
-                flag = token[pos]
-                if flag == "i":
-                    raw_path = None
-                    pos += 1
-                elif flag == "v":
-                    pos += 1
-                elif flag in ("C", "u", "S", "a"):
-                    rest = token[pos + 1 :]
-                    if rest:
-                        val = rest
-                        advance = 1
-                    elif index + 1 < len(env_tokens):
-                        val = env_tokens[index + 1]
-                        advance = 2
-                    else:
-                        return token
-                    if flag == "C":
-                        effective_cwd = val if os.path.isabs(val) else os.path.join(cwd, val)
-                        saw_chdir = True
-                    elif flag == "u":
-                        if not val or "=" in val:
-                            return token
-                        if val == "PATH":
-                            raw_path = None
-                    elif flag == "S":
-                        splits += 1
-                        if splits > 8:
-                            return token
-                        expanded_tokens = _split_env_s(val, env)
-                        if expanded_tokens is None:
-                            return token
-                        env_tokens[index : index + advance] = expanded_tokens
-                        spliced = True
-                        break
-                    index += advance
-                    spliced = True
-                    break
+        pos = 1
+        spliced = False
+        while pos < len(token):
+            flag = token[pos]
+            if flag == "i":
+                child_env = {}
+                pos += 1
+            elif flag == "v":
+                pos += 1
+            elif flag in ("C", "u", "S", "a"):
+                rest = token[pos + 1 :]
+                if rest:
+                    val = rest
+                    advance = 1
+                elif index + 1 < len(env_tokens):
+                    val = env_tokens[index + 1]
+                    advance = 2
                 else:
                     return token
-            if not spliced:
-                index += 1
-            continue
-        if "=" in token and not token.startswith("="):
-            key, value = token.split("=", 1)
-            if key == "PATH":
-                raw_path = value
+                if flag == "C":
+                    chdir_target = val
+                elif flag == "u":
+                    if not val or "=" in val:
+                        return token
+                    child_env.pop(val, None)
+                elif flag == "S":
+                    splits += 1
+                    if splits > 8:
+                        return token
+                    expanded_tokens = _split_env_s(val, env)
+                    if expanded_tokens is None:
+                        return token
+                    env_tokens[index : index + advance] = expanded_tokens
+                    spliced = True
+                    break
+                index += advance
+                spliced = True
+                break
+            else:
+                return token
+        if not spliced:
             index += 1
-            continue
-        break
-    if saw_chdir:
+    # Phase 2: Optional single leading bare "-" implies -i after getopt_long stops.
+    if index < len(env_tokens) and env_tokens[index] == "-":
+        child_env = {}
+        index += 1
+    # Phase 3: NAME=VALUE environment assignments (before COMMAND).
+    while index < len(env_tokens) and "=" in env_tokens[index]:
+        key, value = env_tokens[index].split("=", 1)
+        if key:
+            child_env[key] = value
+        index += 1
+    effective_cwd = cwd
+    if chdir_target is not None:
+        if not chdir_target:
+            return "-C"
+        effective_cwd = (
+            chdir_target if os.path.isabs(chdir_target) else os.path.join(cwd, chdir_target)
+        )
         try:
             dir_info = os.stat(effective_cwd)
         except OSError as exc:
@@ -813,15 +851,28 @@ def missing_shebang_interpreter(executable: str, env: Mapping[str, str], *, cwd:
     if not command:
         return remainder
     if "/" in command:
-        cmd_path = command if os.path.isabs(command) else os.path.join(effective_cwd, command)
-        return None if is_executable_file(cmd_path) else command
-    if raw_path is None:
-        search = os.defpath
-    else:
-        search = os.pathsep.join(
-            os.path.join(effective_cwd, part) for part in raw_path.split(os.pathsep)
+        cmd_path: str | None = (
+            command if os.path.isabs(command) else os.path.join(effective_cwd, command)
         )
-    return None if find_executable_in_path(command, search) is not None else command
+        if not is_executable_file(cmd_path):
+            return command
+    else:
+        raw_path = child_env.get("PATH")
+        if raw_path is None:
+            search_dirs = os.defpath.split(os.pathsep)
+        else:
+            search_dirs = [os.path.join(effective_cwd, part) for part in raw_path.split(os.pathsep)]
+        cmd_path = find_executable_in_dirs(command, search_dirs)
+        if cmd_path is None:
+            return command
+    return missing_shebang_interpreter(
+        cmd_path,
+        child_env,
+        cwd=effective_cwd,
+        _shebang_depth=0,
+        _total_depth=_total_depth + 1,
+        _seen=next_seen,
+    )
 
 
 def _canonical_executable(path: Path | str) -> str | None:
@@ -1029,14 +1080,14 @@ def inspect_shim_status_with_issue_readonly(
     return {"name": name, "path": str(directory / name), "status": status}, issue
 
 
-def inspect_sibling_shim_conflicts_readonly(
+def inspect_sibling_shim_conflicts_with_state_readonly(
     env: dict[str, str],
     loaded_config: LoadedConfig | None,
     *,
     exclude_name: str | None = None,
     allow_repairable_mode: bool = False,
-) -> list[tuple[str, str | None]]:
-    """Report conflicting sibling launchers that would block a directory-wide export-bin."""
+) -> tuple[list[tuple[str, str | None]], bool]:
+    """Report conflicting launchers plus whether the export directory could not be inspected."""
     directory, required_mode = resolve_bin_dir(env, loaded_config)
     targets: dict[str, tuple[HostId, ProfileConfig | None]] = {
         f"sheba-{host.value}": (host, None) for host in HostId
@@ -1080,12 +1131,29 @@ def inspect_sibling_shim_conflicts_readonly(
                         conflicts.append((name, "shim_entry_unsafe"))
                     elif not (record is not None and _owns_shim(record, contents)):
                         conflicts.append((name, None))
-    except (FileNotFoundError, PermissionError):
-        return []
-    except (PathError, InvalidInputError) as exc:
+    except FileNotFoundError:
+        return [], False
+    except (PermissionError, PathError, InvalidInputError) as exc:
         if isinstance(exc, PathError) and exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
             raise
-        return []
+        return [], True
+    return conflicts, False
+
+
+def inspect_sibling_shim_conflicts_readonly(
+    env: dict[str, str],
+    loaded_config: LoadedConfig | None,
+    *,
+    exclude_name: str | None = None,
+    allow_repairable_mode: bool = False,
+) -> list[tuple[str, str | None]]:
+    """Report conflicting sibling launchers that would block a directory-wide export-bin."""
+    conflicts, _ = inspect_sibling_shim_conflicts_with_state_readonly(
+        env,
+        loaded_config,
+        exclude_name=exclude_name,
+        allow_repairable_mode=allow_repairable_mode,
+    )
     return conflicts
 
 
