@@ -1559,8 +1559,13 @@ def test_prefix_wheel_diagnostics_keep_cold_cache(
 
 
 @pytest.mark.parametrize("use_userbase", [True, False], ids=["userbase", "no-userbase"])
+@pytest.mark.parametrize("symlinked_bin", [False, True], ids=["direct-bin", "symlinked-bin"])
 def test_prefix_wheel_console_takes_precedence_over_venv_installation(
-    boundary_env: HermeticEnv, repo: Path, sheba_wheel: Path, use_userbase: bool
+    boundary_env: HermeticEnv,
+    repo: Path,
+    sheba_wheel: Path,
+    use_userbase: bool,
+    symlinked_bin: bool,
 ) -> None:
     venv = boundary_env.root / "venv"
     python = venv / "bin" / "python"
@@ -1568,12 +1573,22 @@ def test_prefix_wheel_console_takes_precedence_over_venv_installation(
     _run_wheel_setup(
         "venv", "--offline", "--system-site-packages", "--python", sys.executable, str(venv)
     )
-    _install_wheel(sheba_wheel, python, "--prefix", str(prefix), "--link-mode", "copy")
     (venv_site,) = venv.glob("lib/python*/site-packages")
-    (prefix_site,) = prefix.glob("lib/python*/site-packages")
     sentinel = venv_site / "sheba"
-    shutil.copytree(prefix_site / "sheba", sentinel)
+    sentinel.mkdir()
+    (sentinel / "__init__.py").touch()
     (sentinel / "cli.py").write_text("def main():\n    return 99\n", encoding="utf-8")
+    if symlinked_bin:
+        shared = boundary_env.root / "shared"
+        shared.mkdir()
+        prefix.mkdir()
+        (prefix / "bin").symlink_to(shared, target_is_directory=True)
+    _install_wheel(sheba_wheel, python, "--prefix", str(prefix), "--link-mode", "copy")
+    (prefix_site,) = prefix.glob("lib/python*/site-packages")
+    assert (prefix_site / "sheba" / "cli.py").is_file()
+    console = prefix / "bin" / "sheba"
+    if symlinked_bin:
+        assert console.resolve() == shared / "sheba"
 
     env = boundary_env.env.copy()
     del env["PYTHONNOUSERSITE"]
@@ -1605,7 +1620,7 @@ def test_prefix_wheel_console_takes_precedence_over_venv_installation(
         assert str(prefix_site) not in paths
 
     result = subprocess.run(
-        [str(prefix / "bin" / "sheba"), "check", "--host", "pi", "--json"],
+        [str(console), "check", "--host", "pi", "--json"],
         cwd=repo,
         env=env,
         capture_output=True,

@@ -4746,7 +4746,7 @@ def _check_public_config(
 
 def _manifest_lists_private_plugin(dir_fd: int, filename: str, private_plugins: set[str]) -> bool:
     data, _ = safe_read_bytes_at(dir_fd, filename)
-    manifest = json.loads(data)
+    manifest = json.loads(data.decode("utf-8"))
     if not isinstance(manifest, dict):
         raise ValueError("expected a plugin or marketplace manifest")
     plugins = [manifest] if filename == "plugin.json" else manifest.get("plugins", [])

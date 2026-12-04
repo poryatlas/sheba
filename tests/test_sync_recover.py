@@ -2868,6 +2868,38 @@ def test_undeclared_pi_sync_is_read_only(
     assert work.snapshot(work.env.xdg_state) == before
 
 
+def test_pi_sync_previews_utf16_package_metadata(work: _Workspace, pinned_pi_binary: Path) -> None:
+    work.seed_owned()
+    package = pinned_pi_binary.with_name("package.json")
+    utf8 = package.read_bytes()
+    # Node rejects a UTF-16 package.json with ERR_INVALID_PACKAGE_CONFIG.
+    package.write_bytes(utf8.decode("utf-8").encode("utf-16"))
+    args = ["sync", "--host", "pi", "--json"]
+    before = work.snapshot(work.env.xdg_state)
+
+    preview = run_sheba_subprocess(args, work.env.env, cwd=work.repo, stdin_text="")
+
+    _assert_exit(preview, ExitCode.CONFLICT_OR_DENIED)
+    assert json.loads(preview.stdout)["status"] == "preview"
+    assert not preview.stderr
+    assert work.snapshot(work.env.xdg_state) == before
+
+    package.write_bytes(utf8)
+    confirmation = run_sheba_subprocess(args, work.env.env, cwd=work.repo, stdin_text="")
+
+    _assert_exit(confirmation, ExitCode.CONFLICT_OR_DENIED)
+    assert json.loads(confirmation.stderr)["error"]["code"] == "confirmation_required"
+    assert not confirmation.stdout
+    assert work.snapshot(work.env.xdg_state) == before
+
+    committed = run_sheba_subprocess([*args, "--yes"], work.env.env, cwd=work.repo, stdin_text="")
+
+    _assert_exit(committed, ExitCode.SUCCESS)
+    assert json.loads(committed.stdout)["status"] == "committed"
+    assert json.loads(work.target.read_bytes()) == _settings(_NEW)
+    _assert_committed(work, _settings(_NEW))
+
+
 @pytest.mark.usefixtures("pinned_codex_target")
 @pytest.mark.parametrize("host", ["pi", "codex"])
 def test_package_metadata_read_error_exits_six(

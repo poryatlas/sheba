@@ -539,6 +539,7 @@ def _check(args) -> dict:
         resolve_state_dir,
     )
     from sheba.shim_state import (
+        find_unsearchable_ancestor,
         inspect_shim_status_with_issue_readonly,
         inspect_sibling_shim_conflicts_with_state_readonly,
         inspect_unsearchable_recorded_shim_dirs_readonly,
@@ -708,11 +709,9 @@ def _check(args) -> dict:
     active_bin_dir = os.path.dirname(raw_shim_path)
     shim["path"] = redact_secret_path(path_to_utf8_surrogateescape(raw_shim_path))
     extra_unsearchable_dirs = [
-        (directory, repair_mode)
-        for directory, repair_mode in inspect_unsearchable_recorded_shim_dirs_readonly(
-            env, loaded_config
-        )
-        if directory != active_bin_dir
+        item
+        for item in inspect_unsearchable_recorded_shim_dirs_readonly(env, loaded_config)
+        if not (shim["status"] == "conflict" and item.directory == active_bin_dir)
     ]
     if (
         shim["status"] == "conflict" or extra_unsearchable_dirs
@@ -954,10 +953,30 @@ def _check(args) -> dict:
         obs_names = ", ".join(obstructed_siblings)
         edit_names = ", ".join(edited_siblings)
         if bin_dir_unsafe:
-            next_action = (
-                f"Replace or remove the unsafe export directory, then run {cmd_clause} "
-                f"to generate host launcher shims."
-            )
+            active_ancestor = find_unsearchable_ancestor(active_bin_dir)
+            if active_ancestor is not None:
+                anc_path, anc_mode = active_ancestor
+                canon_anc = path_to_utf8_surrogateescape(anc_path)
+                anc_redacted = redact_secret_path(canon_anc) != canon_anc
+                recheck_clause = _recheck_cmd_clause()
+                if anc_mode and not anc_redacted and not bin_dir_redacted:
+                    next_action = (
+                        f"Restore search permission on ancestor directory {canon_anc} "
+                        f"(for export directory {canonical_bin_dir}) with "
+                        f"`command -p chmod {anc_mode} {quote(canon_anc)}`, then run "
+                        f"{recheck_clause} to inspect existing launchers before exporting."
+                    )
+                else:
+                    next_action = (
+                        f"Restore search permission on an ancestor directory of the export "
+                        f"directory, then run {recheck_clause} to inspect existing launchers "
+                        f"before exporting."
+                    )
+            else:
+                next_action = (
+                    f"Replace or remove the unsafe export directory, then run {cmd_clause} "
+                    f"to generate host launcher shims."
+                )
         elif shim_entry_issue is not None:
             if shim_entry_issue == "shim_entry_dir":
                 lead = (
@@ -1049,25 +1068,73 @@ def _check(args) -> dict:
             next_action = f"Run {cmd_clause} to {description}."
     elif repair_extra_unsearchable:
         recheck_clause = _recheck_cmd_clause()
-        chmod_cmds: list[str] = []
-        can_emit_exact = True
-        for directory, repair_mode in extra_unsearchable_dirs:
-            canon_dir = path_to_utf8_surrogateescape(directory)
-            if not repair_mode or redact_secret_path(canon_dir) != canon_dir:
-                can_emit_exact = False
-                break
-            chmod_cmds.append(f"command -p chmod {repair_mode} {quote(canon_dir)}")
-        if can_emit_exact:
-            chmod_joined = " && ".join(chmod_cmds)
-            next_action = (
-                f"Repair unsearchable recorded export directory permissions with "
-                f"`{chmod_joined}`, then run {recheck_clause} to {description}."
+        dir_chmod_cmds: list[str] = []
+        dir_chmod_redacted = False
+        other_steps: list[str] = []
+        for item in extra_unsearchable_dirs:
+            canon_dir = path_to_utf8_surrogateescape(item.directory)
+            canon_target = path_to_utf8_surrogateescape(item.target_path)
+            dir_redacted = redact_secret_path(canon_dir) != canon_dir
+            target_redacted = redact_secret_path(canon_target) != canon_target
+            if item.kind == "dir_mode":
+                if not item.repair_mode or target_redacted:
+                    dir_chmod_redacted = True
+                else:
+                    dir_chmod_cmds.append(
+                        f"command -p chmod {item.repair_mode} {quote(canon_target)}"
+                    )
+            elif item.kind == "ancestor_mode":
+                if not item.repair_mode or dir_redacted or target_redacted:
+                    other_steps.append(
+                        "restore search permission on an ancestor directory of the "
+                        "unsearchable recorded export directory"
+                    )
+                else:
+                    other_steps.append(
+                        f"restore search permission on ancestor directory {canon_target} "
+                        f"(for recorded export directory {canon_dir}) with "
+                        f"`command -p chmod {item.repair_mode} {quote(canon_target)}`"
+                    )
+            elif item.kind == "entry_loop":
+                if target_redacted:
+                    other_steps.append(
+                        "remove or replace the symlink-loop launcher in the recorded "
+                        "export directory"
+                    )
+                else:
+                    other_steps.append(
+                        f"remove or replace the symlink-loop launcher at {canon_target}"
+                    )
+            elif item.kind == "entry_unreadable":
+                if target_redacted:
+                    other_steps.append(
+                        "repair or replace the unreadable launcher in the recorded export directory"
+                    )
+                else:
+                    other_steps.append(
+                        f"repair or replace the unreadable recorded launcher at {canon_target}"
+                    )
+            else:
+                if dir_redacted:
+                    other_steps.append(
+                        "fix permissions on the unsearchable recorded export directory"
+                    )
+                else:
+                    other_steps.append(
+                        f"fix permissions on the unsearchable recorded export directory {canon_dir}"
+                    )
+        steps: list[str] = []
+        if dir_chmod_redacted:
+            steps.append("fix permissions on the unsearchable recorded export directory")
+        elif dir_chmod_cmds:
+            chmod_joined = " && ".join(dir_chmod_cmds)
+            steps.append(
+                f"repair unsearchable recorded export directory permissions with `{chmod_joined}`"
             )
-        else:
-            next_action = (
-                f"Fix permissions on the unsearchable recorded export directory, "
-                f"then run {recheck_clause} to {description}."
-            )
+        steps.extend(other_steps)
+        lead = "; ".join(steps)
+        lead = lead[0].upper() + lead[1:] if lead else "Fix recorded export directory state"
+        next_action = f"{lead}, then run {recheck_clause} to {description}."
     elif display_cwd != canonical_cwd:
         if evidence_action:
             action.extend(("--evidence", "-"))

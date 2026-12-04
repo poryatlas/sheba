@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
@@ -9,6 +10,7 @@ import stat
 import sys
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
@@ -275,7 +277,7 @@ def read_pi_package_version(binary_path: str, *, denied_roots: Sequence[str] = (
         )
         try:
             data, _ = safe_read_bytes(directory, "package.json")
-            package = json.loads(data, object_pairs_hook=_unique_object)
+            package = json.loads(data.decode("utf-8-sig"), object_pairs_hook=_unique_object)
         except FileNotFoundError:
             continue
         except (PathError, ValueError, RecursionError) as exc:
@@ -304,23 +306,27 @@ def read_codex_package_version(binary_path: str, *, denied_roots: Sequence[str] 
     for directory in executable.parents[:2]:
         entry = executable.relative_to(directory).as_posix()
         entrypoints = (entry, f"./{entry}")
+        saw_manifest = False
         for filename in ("package.json", "codex-package.json"):
             _reject_denied_host_paths(
                 (directory, directory / filename), denied_roots, kind="package"
             )
             try:
                 data, _ = safe_read_bytes(directory, filename)
-                package = json.loads(data, object_pairs_hook=_unique_object)
+                encoding = "utf-8-sig" if filename == "package.json" else "utf-8"
+                package = json.loads(data.decode(encoding), object_pairs_hook=_unique_object)
             except FileNotFoundError:
                 continue
             except (PathError, ValueError, RecursionError) as exc:
                 reraise_if_io_error(exc)
-                return None
+                saw_manifest = True
+                continue
+            saw_manifest = True
             if not isinstance(package, dict):
-                return None
+                continue
             version = package.get("version")
             if not isinstance(version, str):
-                return None
+                continue
             if filename == "codex-package.json":
                 if (
                     type(package.get("layoutVersion")) is int
@@ -329,13 +335,16 @@ def read_codex_package_version(binary_path: str, *, denied_roots: Sequence[str] 
                     and package.get("entrypoint") in entrypoints
                 ):
                     return version
-                return None
+                continue
             if package.get("name") != "@openai/codex":
-                return None
+                continue
             bin_value = package.get("bin")
             if isinstance(bin_value, dict):
                 bin_value = bin_value.get("codex")
-            return version if bin_value in entrypoints else None
+            if bin_value in entrypoints:
+                return version
+        if saw_manifest:
+            return None
     return None
 
 
@@ -802,6 +811,8 @@ def _inspect_shebang_status(
         return (executable, False)
     finally:
         os.close(fd)
+    if not header:
+        return (executable, False)
     if not header.startswith(b"#!"):
         return None
     next_seen = _seen | {identity}
@@ -812,6 +823,14 @@ def _inspect_shebang_status(
     parts = re.split(r"[ \t]+", line, maxsplit=1)
     interpreter = parts[0]
     interpreter_path = interpreter if os.path.isabs(interpreter) else os.path.join(cwd, interpreter)
+    try:
+        os.stat(interpreter_path)
+    except OSError as exc:
+        if is_io_oserror(exc):
+            raise PathError(
+                "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+            ) from None
+        return (interpreter, exc.errno != errno.ELOOP)
     if not is_executable_file(interpreter_path):
         return (interpreter, True)
     nested_interp = _inspect_shebang_status(
@@ -824,7 +843,15 @@ def _inspect_shebang_status(
     )
     if nested_interp is not None:
         return nested_interp
-    if os.path.basename(interpreter) != "env":
+    try:
+        resolved_interp = realpath_preserving_io(interpreter_path, strict=True)
+    except OSError as exc:
+        if is_io_oserror(exc):
+            raise PathError(
+                "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+            ) from None
+        return (interpreter, True)
+    if os.path.basename(interpreter) != "env" and os.path.basename(resolved_interp) != "env":
         return None
     if len(parts) < 2 or not parts[1].strip(" \t"):
         return (executable, False)
@@ -833,7 +860,8 @@ def _inspect_shebang_status(
     # The kernel passes the entire remainder as argv[1]; -S/--split-string expands it in-place.
     env_tokens = [remainder]
     chdir_target: str | None = None
-    child_env: dict[str, str] = dict(env)
+    ignore_environment = False
+    pending_unsets: list[str] = []
     splits = 0
     index = 0
     # Phase 1: GNU env options stop at "--" or the first non-option (including bare "-" or "K=V").
@@ -858,7 +886,7 @@ def _inspect_shebang_status(
                 if has_eq:
                     return (token, False)
                 if canonical == "ignore-environment":
-                    child_env = {}
+                    ignore_environment = True
                 index += 1
                 continue
             if spec == "req_arg":
@@ -873,9 +901,7 @@ def _inspect_shebang_status(
                 if canonical == "chdir":
                     chdir_target = val
                 elif canonical == "unset":
-                    if not val or "=" in val:
-                        return (token, False)
-                    child_env.pop(val, None)
+                    pending_unsets.append(val)
                 elif canonical == "split-string":
                     splits += 1
                     if splits > 8:
@@ -894,7 +920,7 @@ def _inspect_shebang_status(
         while pos < len(token):
             flag = token[pos]
             if flag == "i":
-                child_env = {}
+                ignore_environment = True
                 pos += 1
             elif flag == "v":
                 pos += 1
@@ -911,9 +937,7 @@ def _inspect_shebang_status(
                 if flag == "C":
                     chdir_target = val
                 elif flag == "u":
-                    if not val or "=" in val:
-                        return (token, False)
-                    child_env.pop(val, None)
+                    pending_unsets.append(val)
                 elif flag == "S":
                     splits += 1
                     if splits > 8:
@@ -933,8 +957,16 @@ def _inspect_shebang_status(
             index += 1
     # Phase 2: Optional single leading bare "-" implies -i after getopt_long stops.
     if index < len(env_tokens) and env_tokens[index] == "-":
-        child_env = {}
+        ignore_environment = True
         index += 1
+    if ignore_environment:
+        child_env: dict[str, str] = {}
+    else:
+        child_env = dict(env)
+        for unset_name in pending_unsets:
+            if not unset_name or "=" in unset_name:
+                return (unset_name or "-u", False)
+            child_env.pop(unset_name, None)
     # Phase 3: NAME=VALUE environment assignments (before COMMAND).
     while index < len(env_tokens) and "=" in env_tokens[index]:
         key, value = env_tokens[index].split("=", 1)
@@ -984,6 +1016,16 @@ def _inspect_shebang_status(
     first_failure: str | None = None
     for search_dir in search_dirs:
         candidate = os.path.join(search_dir, command)
+        try:
+            os.stat(candidate)
+        except OSError as exc:
+            if is_io_oserror(exc):
+                raise PathError(
+                    "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+                ) from None
+            if exc.errno == errno.ELOOP:
+                return (candidate, False)
+            continue
         if not is_executable_file(candidate):
             continue
         outcome = _inspect_shebang_status(
@@ -1297,17 +1339,46 @@ def inspect_sibling_shim_conflicts_readonly(
     return conflicts
 
 
+@dataclass(frozen=True)
+class RecordedShimIssue:
+    """Actionable issue preventing identity inspection of a recorded shim directory or entry."""
+
+    kind: Literal["dir_mode", "dir_unsearchable", "ancestor_mode", "entry_loop", "entry_unreadable"]
+    directory: str
+    target_path: str
+    repair_mode: str = ""
+
+
+def find_unsearchable_ancestor(directory: str) -> tuple[str, str] | None:
+    """Locate the nearest stat-able ancestor directory lacking owner search permission."""
+    for ancestor in Path(directory).parents:
+        try:
+            anc_info = os.lstat(ancestor)
+        except OSError as exc:
+            if is_io_oserror(exc):
+                raise PathError(
+                    "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+                ) from None
+            continue
+        if not stat.S_ISDIR(anc_info.st_mode):
+            continue
+        if (stat.S_IMODE(anc_info.st_mode) & 0o100) == 0:
+            repair_mode = "u+x" if anc_info.st_uid == os.geteuid() else ""
+            return str(ancestor), repair_mode
+    return None
+
+
 def inspect_unsearchable_recorded_shim_dirs_readonly(
     env: dict[str, str],
     loaded_config: LoadedConfig | None,
-) -> list[tuple[str, str]]:
-    """Report recorded manifest export directories that cannot be searched to verify shims."""
+) -> list[RecordedShimIssue]:
+    """Report recorded manifest export directories or entries blocking shim identity inspection."""
     manifest = load_shim_manifest_readonly(resolve_state_dir(env))
     if manifest is None or not manifest.directories:
         return []
     default_dir, _ = resolve_bin_dir(env, None)
     default_dir_str = str(default_dir)
-    unsearchable: list[tuple[str, str]] = []
+    issues: list[RecordedShimIssue] = []
     for directory, records in sorted(manifest.directories.items()):
         if not records:
             continue
@@ -1320,36 +1391,56 @@ def inspect_unsearchable_recorded_shim_dirs_readonly(
                 raise PathError(
                     "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
                 ) from None
-            unsearchable.append((directory, ""))
+            ancestor = find_unsearchable_ancestor(directory)
+            if ancestor is not None:
+                anc_path, repair_mode = ancestor
+                issues.append(
+                    RecordedShimIssue(
+                        "ancestor_mode" if repair_mode else "dir_unsearchable",
+                        directory,
+                        anc_path,
+                        repair_mode,
+                    )
+                )
+            else:
+                issues.append(RecordedShimIssue("dir_unsearchable", directory, directory))
             continue
         if not stat.S_ISDIR(info.st_mode):
             continue
         mode = stat.S_IMODE(info.st_mode)
-        blocked = (mode & 0o100) == 0
-        if not blocked:
-            for name in records:
-                try:
-                    os.stat(os.path.join(directory, name))
-                except (FileNotFoundError, NotADirectoryError, UnicodeEncodeError):
-                    continue
-                except OSError as exc:
-                    if is_io_oserror(exc):
-                        raise PathError(
-                            "filesystem operation failed",
-                            exit_code=ExitCode.IO_OR_CORRUPT_STATE,
-                        ) from None
-                    blocked = True
-                    break
-        if not blocked:
+        if (mode & 0o100) == 0:
+            if info.st_uid != os.geteuid():
+                repair_mode = ""
+            elif directory == default_dir_str:
+                repair_mode = "00700" if (mode & 0o7000) else "0700"
+            else:
+                repair_mode = "u+rwx,go-w" if (mode & 0o022) else "u+rwx"
+            issues.append(
+                RecordedShimIssue(
+                    "dir_mode" if repair_mode else "dir_unsearchable",
+                    directory,
+                    directory,
+                    repair_mode,
+                )
+            )
             continue
-        if info.st_uid != os.geteuid():
-            repair_mode = ""
-        elif directory == default_dir_str:
-            repair_mode = "00700" if (mode & 0o7000) else "0700"
-        else:
-            repair_mode = "u+rwx,go-w" if (mode & 0o022) else "u+rwx"
-        unsearchable.append((directory, repair_mode))
-    return unsearchable
+        for name in sorted(records):
+            entry_path = os.path.join(directory, name)
+            try:
+                os.stat(entry_path)
+            except (FileNotFoundError, NotADirectoryError, UnicodeEncodeError):
+                continue
+            except OSError as exc:
+                if is_io_oserror(exc):
+                    raise PathError(
+                        "filesystem operation failed",
+                        exit_code=ExitCode.IO_OR_CORRUPT_STATE,
+                    ) from None
+                kind: Literal["entry_loop", "entry_unreadable"] = (
+                    "entry_loop" if exc.errno == errno.ELOOP else "entry_unreadable"
+                )
+                issues.append(RecordedShimIssue(kind, directory, entry_path))
+    return issues
 
 
 def inspect_shim_status_readonly(

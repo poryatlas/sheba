@@ -20,6 +20,7 @@ done
 
 directory=${script%/*}
 bindir=$(CDPATH= cd -P "${directory:-/}" && pwd -P) || exit 1
+logical_dir=$(CDPATH= cd -L "${directory:-/}" 2>/dev/null && pwd -L) || logical_dir=$bindir
 python=
 if [ -f "$bindir/.sheba-python" ] && [ -r "$bindir/.sheba-python" ]; then
     IFS= read -r first < "$bindir/.sheba-python" || first=
@@ -82,26 +83,36 @@ fi
 
 exec "$python" -B -P -c 'import os, sys
 script = sys.argv[1]
-prefix = os.path.dirname(os.path.dirname(script))
+logical_dir = sys.argv[2]
+prefixes = []
+for base in (logical_dir, os.path.dirname(script)):
+    parent = os.path.dirname(base)
+    if parent and parent not in prefixes:
+        prefixes.append(parent)
 py = f"python{sys.version_info.major}.{sys.version_info.minor}"
 found = False
-for lib in ("lib", "lib64"):
-    for py_dir in (py, "python3", ""):
-        for pkgdir in ("site-packages", "dist-packages"):
-            site = (
-                os.path.join(prefix, lib, py_dir, pkgdir)
-                if py_dir
-                else os.path.join(prefix, lib, pkgdir)
-            )
-            if os.path.isdir(os.path.join(site, "sheba")):
-                real_site = os.path.realpath(site)
-                sys.path[:] = [site, *(p for p in sys.path if os.path.realpath(p) != real_site)]
-                found = True
+for prefix in prefixes:
+    for lib in ("lib", "lib64"):
+        for py_dir in (py, "python3", ""):
+            for pkgdir in ("site-packages", "dist-packages"):
+                site = (
+                    os.path.join(prefix, lib, py_dir, pkgdir)
+                    if py_dir
+                    else os.path.join(prefix, lib, pkgdir)
+                )
+                if os.path.isdir(os.path.join(site, "sheba")):
+                    real_site = os.path.realpath(site)
+                    sys.path[:] = [site, *(p for p in sys.path if os.path.realpath(p) != real_site)]
+                    if prefix == os.path.dirname(logical_dir):
+                        script = os.path.join(logical_dir or "/", "sheba")
+                    found = True
+                    break
+            if found:
                 break
         if found:
             break
     if found:
         break
-sys.argv = sys.argv[1:]
+sys.argv = [script, *sys.argv[3:]]
 from sheba.cli import main
-raise SystemExit(main())' "${bindir%/}/sheba" "$@"
+raise SystemExit(main())' "${bindir%/}/sheba" "${logical_dir%/}" "$@"
