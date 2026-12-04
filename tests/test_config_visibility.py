@@ -1792,6 +1792,133 @@ def test_diagnostics_reject_unusable_node_interpreter_chain(
     assert "missing_host_interpreter" in report["blockers"]
 
 
+@pytest.mark.skipif(
+    os.name != "posix" or os.geteuid() == 0, reason="requires a non-root POSIX user"
+)
+@pytest.mark.parametrize("diagnostic", ["check", "doctor"])
+@pytest.mark.parametrize(
+    ("host", "package_name", "version"),
+    [("pi", "@earendil-works/pi-coding-agent", "0.85.1"), ("codex", "@openai/codex", "0.172.0")],
+)
+def test_diagnostics_reject_execute_only_node_and_empty_shebang(
+    hermetic_env: HermeticEnv,
+    repo: Path,
+    diagnostic: str,
+    host: str,
+    package_name: str,
+    version: str,
+) -> None:
+    henv = hermetic_env
+    tools = henv.root / "bin"
+    binary = make_fake_host_binary(tools, host)
+    binary.write_text("#!/usr/bin/env node\n", encoding="utf-8")
+    _write_private_text(
+        tools / "package.json",
+        json.dumps({"name": package_name, "bin": {host: f"./{host}"}, "version": version}),
+    )
+    node = tools / "node"
+    node.write_text("#!/no/such/audit-interpreter\n", encoding="utf-8")
+    args = (diagnostic, "--host", host)
+
+    try:
+        node.chmod(0o100)
+        execute_only = _report(_diagnose(henv, repo, *args, unreadable=node))
+    finally:
+        node.chmod(0o700)
+
+    binary.write_text("#!\n", encoding="utf-8")
+    empty = _report(_diagnose(henv, repo, *args))
+    for case, report in (("execute-only node", execute_only), ("empty shebang", empty)):
+        assert report["readiness"]["host_binary"] == {
+            "status": "unverified",
+            "version": version,
+        }, case
+        assert "missing_host_interpreter" in report["blockers"], case
+
+
+@pytest.mark.parametrize("diagnostic", ["check", "doctor"])
+def test_pi_diagnostics_find_later_node_when_first_interpreter_is_missing(
+    hermetic_env: HermeticEnv, repo: Path, diagnostic: str
+) -> None:
+    henv = hermetic_env
+    binary = _install_pi_package(henv)
+    binary.write_text("#!/usr/bin/env node\n", encoding="utf-8")
+    henv.write_host_toml(_CONFIG_V1 + f"\n[hosts.pi]\nbinary = {json.dumps(str(binary))}\n")
+    first, second = henv.root / "first", henv.root / "second"
+    for directory, interpreter in ((first, "/no/such/audit-interpreter"), (second, "/bin/sh")):
+        node = directory / "node"
+        _write_private_text(node, f"#!{interpreter}\n")
+        node.chmod(0o700)
+    henv.env["PATH"] = os.pathsep.join((str(first), str(second), "/usr/bin", "/bin"))
+
+    report = _report(_diagnose(henv, repo, diagnostic, "--host", "pi"))
+
+    assert report["readiness"]["host_binary"] == {"status": "available", "version": "0.85.1"}
+    assert "missing_host_interpreter" not in report["blockers"]
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or os.geteuid() == 0, reason="requires a non-root POSIX user"
+)
+@pytest.mark.parametrize("diagnostic", ["check", "doctor"])
+def test_pi_diagnostics_require_env_chdir_target_to_be_searchable(
+    hermetic_env: HermeticEnv, repo: Path, diagnostic: str
+) -> None:
+    henv = hermetic_env
+    binary = _install_pi_package(henv)
+    binary.write_text("#!/usr/bin/env -S -C locked /bin/sh\n", encoding="utf-8")
+    locked = repo / "locked"
+    locked.mkdir(mode=0o700)
+    args = (diagnostic, "--host", "pi")
+
+    try:
+        locked.chmod(0o600)
+        blocked = _report(_diagnose(henv, repo, *args))
+        assert blocked["readiness"]["host_binary"] == {"status": "unverified", "version": "0.85.1"}
+        assert "missing_host_interpreter" in blocked["blockers"]
+    finally:
+        locked.chmod(0o700)
+
+    repaired = _report(_diagnose(henv, repo, *args))
+    assert repaired["readiness"]["host_binary"] == {"status": "available", "version": "0.85.1"}
+    assert repaired["blockers"] == []
+
+
+@pytest.mark.parametrize("diagnostic", ["check", "doctor"])
+@pytest.mark.parametrize(
+    "option",
+    [
+        pytest.param("--chd .", id="chdir-abbreviation"),
+        pytest.param("--block-signal=TERM", id="block-signal"),
+    ],
+)
+def test_pi_diagnostics_match_installed_env_option_support(
+    hermetic_env: HermeticEnv, repo: Path, diagnostic: str, option: str
+) -> None:
+    henv = hermetic_env
+    binary = _install_pi_package(henv)
+    binary.write_text(f"#!/usr/bin/env -S {option} /bin/sh\n", encoding="utf-8")
+    status = "available"
+    if option == "--block-signal=TERM":
+        native = run(
+            ["/usr/bin/env", "-S", f"{option} /bin/true"],
+            cwd=repo,
+            env=henv.env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=20,
+        )
+        assert native.returncode in (0, 125), native.stderr
+        if native.returncode == 125:
+            status = "unverified"
+
+    report = _report(_diagnose(henv, repo, diagnostic, "--host", "pi"))
+
+    assert report["readiness"]["host_binary"] == {"status": status, "version": "0.85.1"}
+    assert ("missing_host_interpreter" in report["blockers"]) == (status == "unverified")
+
+
 def test_pi_config_observation_is_independent_of_binary_readiness(
     hermetic_env: HermeticEnv, repo: Path, pi_settings: Path
 ) -> None:
@@ -10541,6 +10668,116 @@ def test_diagnostics_recheck_unsearchable_export_directory_after_repair(
     repaired = _report(_diagnose(henv, repo, *args))
     assert repaired["shim"]["status"] == "current"
     assert repaired["readiness"]["host_binary"]["status"] == "available"
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or os.geteuid() == 0, reason="requires a non-root POSIX user"
+)
+@pytest.mark.parametrize("diagnostic", ["check", "doctor"])
+@pytest.mark.parametrize(
+    ("mode", "secret_path"),
+    [
+        pytest.param(0o400, False, id="0400"),
+        pytest.param(0o600, False, id="0600"),
+        pytest.param(0o000, False, id="0000"),
+        pytest.param(0o600, True, id="redacted-path"),
+    ],
+)
+def test_diagnostics_repair_unsearchable_secondary_export_directory(
+    hermetic_env: HermeticEnv, repo: Path, diagnostic: str, mode: int, secret_path: bool
+) -> None:
+    henv = hermetic_env
+    _install_pi_package(henv)
+    other = henv.root / "other launchers"
+    _assert_exit(run_sheba_subprocess(["init"], henv.env, cwd=repo), 0)
+    _assert_exit(run_sheba_subprocess(["export-bin"], henv.env, cwd=repo), 0)
+    _assert_exit(
+        run_sheba_subprocess(["export-bin", "--bin-dir", str(other)], henv.env, cwd=repo), 0
+    )
+    assert stat.S_IMODE(henv.sheba_bin_dir.stat().st_mode) == 0o700
+    if secret_path:
+        # Simulate a legacy manifest because export-bin rejects credential-shaped paths.
+        sensitive = henv.root / "-".join(("sk", "synthetic", "secondarypath000001"))
+        other.rename(sensitive)
+        manifest = henv.sheba_state_dir / "v1" / "shims.json"
+        state = json.loads(manifest.read_bytes())
+        directories = state["directories"]
+        directories[str(sensitive)] = directories.pop(str(other))
+        _write_private_text(manifest, json.dumps(state))
+        other = sensitive
+
+    args = (diagnostic, "--host", "pi")
+    blockers = {"unverifiable_shim_identity", "shim_conflict"}
+    try:
+        other.chmod(mode)
+        result = run_sheba_subprocess([*args, "--json"], henv.env, cwd=repo)
+        report = _report(result)
+        assert report["shim"]["status"] == "current"
+        assert report["shim"]["path"] == str(henv.sheba_bin_dir / "sheba-pi")
+        assert report["readiness"]["host_binary"]["status"] == "unverified"
+        assert blockers <= set(report["blockers"])
+        action = report["next_action"]
+        *repairs, recheck = re.findall(r"`([^`]+)`", action)
+        assert shlex.split(recheck)[1:] == ["check", "--host", "pi"]
+        if secret_path:
+            _assert_no_echo(result, other.name)
+            assert "unsearchable recorded export directory" in action
+            assert "permissions" in action and not repairs
+        else:
+            assert repairs == [f"command -p chmod u+rwx {shlex.quote(str(other))}"]
+    finally:
+        other.chmod(0o700)
+
+    repaired = _report(_diagnose(henv, repo, *args))
+    assert blockers.isdisjoint(repaired["blockers"])
+    assert repaired["readiness"]["host_binary"] == {"status": "available", "version": "0.85.1"}
+    assert repaired["shim"]["status"] == "current"
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or os.geteuid() == 0, reason="requires a non-root POSIX user"
+)
+@pytest.mark.parametrize("diagnostic", ["check", "doctor"])
+@pytest.mark.parametrize(
+    "mode",
+    [
+        pytest.param(0o300, id="0300"),
+        pytest.param(0o100, id="0100"),
+        pytest.param(0o400, id="0400"),
+        pytest.param(0o600, id="0600"),
+        pytest.param(0o000, id="0000"),
+    ],
+)
+def test_zero_config_diagnostics_prioritize_export_directory_conflicts(
+    hermetic_env: HermeticEnv, repo: Path, diagnostic: str, mode: int
+) -> None:
+    henv = hermetic_env
+    _assert_exit(run_sheba_subprocess(["export-bin"], henv.env, cwd=repo), 0)
+    export_dir = henv.sheba_bin_dir
+    shim = export_dir / "sheba-pi"
+    shim.unlink()
+    shim.mkdir()
+    _append_toml(export_dir / "sheba-codex", "# local edit\n")
+
+    try:
+        export_dir.chmod(mode)
+        result = run_sheba_subprocess([diagnostic, "--host", "pi", "--json"], henv.env, cwd=repo)
+        report = _report(result)
+        assert report["declared"] is None
+        assert report["shim"]["status"] == "conflict"
+        assert "shim_conflict" in report["blockers"]
+        action = report["next_action"]
+        repair = f"command -p chmod 0700 {shlex.quote(str(export_dir))}"
+        assert f"`{repair}`" in action
+        assert "sheba init" not in action
+        if mode & stat.S_IXUSR:
+            assert "sheba-pi" in action and "sheba-codex" in action
+            assert "export-bin" in action and "--force" in action
+        else:
+            _, recheck = re.findall(r"`([^`]+)`", action)
+            assert shlex.split(recheck)[1:] == ["check", "--host", "pi"]
+    finally:
+        export_dir.chmod(0o700)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires a POSIX shell")

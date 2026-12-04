@@ -84,13 +84,24 @@ exec "$python" -B -P -c 'import os, sys
 script = sys.argv[1]
 prefix = os.path.dirname(os.path.dirname(script))
 py = f"python{sys.version_info.major}.{sys.version_info.minor}"
+found = False
 for lib in ("lib", "lib64"):
-    for pkgdir in ("site-packages", "dist-packages"):
-        site = os.path.join(prefix, lib, py, pkgdir)
-        if os.path.isdir(os.path.join(site, "sheba")):
-            if site not in sys.path:
-                sys.path.insert(0, site)
+    for py_dir in (py, "python3", ""):
+        for pkgdir in ("site-packages", "dist-packages"):
+            site = (
+                os.path.join(prefix, lib, py_dir, pkgdir)
+                if py_dir
+                else os.path.join(prefix, lib, pkgdir)
+            )
+            if os.path.isdir(os.path.join(site, "sheba")):
+                real_site = os.path.realpath(site)
+                sys.path[:] = [site, *(p for p in sys.path if os.path.realpath(p) != real_site)]
+                found = True
+                break
+        if found:
             break
+    if found:
+        break
 sys.argv = sys.argv[1:]
 from sheba.cli import main
 raise SystemExit(main())' "${bindir%/}/sheba" "$@"

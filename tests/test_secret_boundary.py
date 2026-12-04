@@ -622,6 +622,63 @@ def test_diagnostics_redact_host_version_with_dual_audit(
     assert str(manifest) in result.strace_opens
 
 
+@pytest.mark.parametrize("command", ["check", "doctor"])
+@pytest.mark.parametrize(
+    ("host", "entrypoint", "package_name", "version"),
+    [
+        ("pi", "pi", "@earendil-works/pi-coding-agent", "0.85.1"),
+        ("codex", "bin/codex.js", "@openai/codex", "0.172.0"),
+    ],
+    ids=["pi", "codex"],
+)
+def test_diagnostics_use_package_metadata_without_opening_hardlinked_host(
+    audit_cli: AuditCLI,
+    boundary_env: HermeticEnv,
+    repo: Path,
+    command: str,
+    host: str,
+    entrypoint: str,
+    package_name: str,
+    version: str,
+) -> None:
+    package = boundary_env.root / "host-package"
+    binary = package / entrypoint
+    binary.parent.mkdir(parents=True)
+    shutil.copyfile("/bin/true", binary)
+    binary.chmod(0o555)
+    os.link(binary, package / "binary-backup")
+    info = binary.stat()
+    assert info.st_nlink == 2
+    identity = (info.st_dev, info.st_ino)
+    (boundary_env.root / "tools" / host).symlink_to(binary)
+    manifest = package / "package.json"
+    manifest.write_text(
+        json.dumps({"name": package_name, "version": version, "bin": {host: f"./{entrypoint}"}}),
+        encoding="utf-8",
+    )
+    assert manifest.stat().st_nlink == 1
+
+    result = audit_cli(command, "--host", host, "--json", cwd=repo)
+
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["readiness"]["host_binary"] == {"status": "available", "version": version}
+    assert report["blockers"] == []
+    if not result.strace_available:
+        pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
+    for layer, events in (
+        ("Python audit hook", result.audit_events),
+        ("strace", result.strace_events),
+    ):
+        assert any(event.resolved_path == str(manifest) for event in events), layer
+        opens = [
+            event
+            for event in events
+            if str(binary) in (event.path, event.resolved_path) or event.identity == identity
+        ]
+        assert not opens, f"{layer} opened the host binary: {opens}"
+
+
 _URL_ENV_KEY_SEGMENT = "a1b2c3d4" * 5
 _URL_ENV_KEY = f"https://example.invalid/{_URL_ENV_KEY_SEGMENT}"
 
@@ -1499,6 +1556,67 @@ def test_prefix_wheel_diagnostics_keep_cold_cache(
         assert result.returncode == 0, result.stderr
         assert json.loads(result.stdout)["schema_version"] == 1
         assert not list(boundary_env.root.rglob("*.pyc")), argv
+
+
+@pytest.mark.parametrize("use_userbase", [True, False], ids=["userbase", "no-userbase"])
+def test_prefix_wheel_console_takes_precedence_over_venv_installation(
+    boundary_env: HermeticEnv, repo: Path, sheba_wheel: Path, use_userbase: bool
+) -> None:
+    venv = boundary_env.root / "venv"
+    python = venv / "bin" / "python"
+    prefix = boundary_env.root / "wheel-prefix"
+    _run_wheel_setup(
+        "venv", "--offline", "--system-site-packages", "--python", sys.executable, str(venv)
+    )
+    _install_wheel(sheba_wheel, python, "--prefix", str(prefix), "--link-mode", "copy")
+    (venv_site,) = venv.glob("lib/python*/site-packages")
+    (prefix_site,) = prefix.glob("lib/python*/site-packages")
+    sentinel = venv_site / "sheba"
+    shutil.copytree(prefix_site / "sheba", sentinel)
+    (sentinel / "cli.py").write_text("def main():\n    return 99\n", encoding="utf-8")
+
+    env = boundary_env.env.copy()
+    del env["PYTHONNOUSERSITE"]
+    if use_userbase:
+        env["PYTHONUSERBASE"] = str(prefix)
+
+    # Verify the default import selects the sentinel even when the prefix is on sys.path.
+    probe = subprocess.run(
+        [
+            str(python),
+            "-B",
+            "-P",
+            "-c",
+            "import json, sys; from sheba.cli import main; "
+            "print(json.dumps(sys.path)); raise SystemExit(main())",
+        ],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=20,
+    )
+    assert probe.returncode == 99, probe.stderr
+    paths = json.loads(probe.stdout)
+    if use_userbase:
+        assert paths.index(str(venv_site)) < paths.index(str(prefix_site))
+    else:
+        assert str(prefix_site) not in paths
+
+    result = subprocess.run(
+        [str(prefix / "bin" / "sheba"), "check", "--host", "pi", "--json"],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=20,
+    )
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["schema_version"] == 1
+    assert report["host"] == "pi"
 
 
 def test_user_site_wheel_preserves_bytecode_for_unrelated_scripts(

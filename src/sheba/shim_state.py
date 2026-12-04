@@ -536,9 +536,102 @@ _ENV_S_ESCAPES = {
 }
 _ENV_S_VALID_ESCAPES = frozenset(_ENV_S_ESCAPES) | {"c"}
 _ENV_S_VAR_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-_ENV_LONG_NO_ARG = frozenset({"--ignore-environment", "--debug", "--list-signal-handling"})
-_ENV_LONG_REQ_ARG = frozenset({"--chdir", "--unset", "--split-string", "--argv0"})
-_ENV_LONG_OPT_ARG = frozenset({"--default-signal", "--ignore-signal", "--block-signal"})
+_ENV_OPTION_SPECS: dict[str, str] = {
+    "ignore-environment": "no_arg",
+    "debug": "no_arg",
+    "list-signal-handling": "no_arg",
+    "chdir": "req_arg",
+    "unset": "req_arg",
+    "split-string": "req_arg",
+    "argv0": "req_arg",
+    "default-signal": "opt_arg",
+    "ignore-signal": "opt_arg",
+    "block-signal": "opt_arg",
+    "null": "non_exec",
+    "help": "non_exec",
+    "version": "non_exec",
+}
+_ENV_BASE_GNU_LONGS = frozenset(
+    {"ignore-environment", "debug", "chdir", "unset", "split-string", "null", "help", "version"}
+)
+_ENV_CAP_CACHE: dict[tuple[int, int, int, int], tuple[bool, frozenset[str], frozenset[str]]] = {}
+
+
+def _inspect_env_capabilities(env_path: str) -> tuple[bool, frozenset[str], frozenset[str]]:
+    """Statically inspect supported options of an `env` binary without executing it."""
+    default_gnu = (True, _ENV_BASE_GNU_LONGS, frozenset({"C", "u", "S"}))
+    try:
+        reject_protected_path(env_path)
+        target = realpath_preserving_io(env_path, strict=True)
+        reject_protected_path(target)
+        info = os.lstat(target)
+    except (OSError, PathError, ConflictOrDeniedError) as exc:
+        if isinstance(exc, OSError) and is_io_oserror(exc):
+            raise PathError(
+                "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+            ) from None
+        if isinstance(exc, PathError) and exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
+            raise
+        return default_gnu
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 2 * 1024 * 1024:
+        return default_gnu
+    cache_key = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
+    if (cached := _ENV_CAP_CACHE.get(cache_key)) is not None:
+        return cached
+    try:
+        fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as exc:
+        if is_io_oserror(exc):
+            raise PathError(
+                "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+            ) from None
+        return default_gnu
+    try:
+        opened = os.fstat(fd)
+        if (
+            not stat.S_ISREG(opened.st_mode)
+            or opened.st_nlink != 1
+            or opened.st_size > 2 * 1024 * 1024
+        ):
+            return default_gnu
+        chunks: list[bytes] = []
+        remaining = opened.st_size + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        data = b"".join(chunks)
+    except OSError as exc:
+        if is_io_oserror(exc):
+            raise PathError(
+                "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+            ) from None
+        return default_gnu
+    finally:
+        os.close(fd)
+    if b"GNU coreutils" in data:
+        longs = frozenset(
+            name for name in _ENV_OPTION_SPECS if (b"\x00" + name.encode("ascii") + b"\x00") in data
+        )
+        if not longs:
+            longs = _ENV_BASE_GNU_LONGS
+        short_req = frozenset({"C", "u", "S"} | ({"a"} if "argv0" in longs else set()))
+        result = (True, longs, short_req)
+    else:
+        result = (False, frozenset(), frozenset({"u", "S", "P"}))
+    _ENV_CAP_CACHE[cache_key] = result
+    return result
+
+
+def _resolve_env_long_option(prefix: str, supported_longs: frozenset[str]) -> str | None:
+    if not prefix:
+        return None
+    if prefix in supported_longs:
+        return prefix
+    matches = [name for name in supported_longs if name.startswith(prefix)]
+    return matches[0] if len(matches) == 1 else None
 
 
 def _expand_env_s_var(
@@ -655,7 +748,7 @@ def _split_env_s(payload: str, env: Mapping[str, str]) -> list[str] | None:
     return tokens
 
 
-def missing_shebang_interpreter(
+def _inspect_shebang_status(
     executable: str,
     env: Mapping[str, str],
     *,
@@ -663,37 +756,50 @@ def missing_shebang_interpreter(
     _shebang_depth: int = 0,
     _total_depth: int = 0,
     _seen: frozenset[tuple[int, int]] = frozenset(),
-) -> str | None:
-    """Return a missing script interpreter name without executing the target binary."""
+) -> tuple[str, bool] | None:
+    """Inspect script interpreter readiness without executing: (reason, execvp_continues)."""
     if _shebang_depth > 4 or _total_depth >= 8:
-        return executable
+        return (executable, False)
     try:
         reject_protected_path(executable)
         target = realpath_preserving_io(executable, strict=True)
         reject_protected_path(target)
-        fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        target_info = os.lstat(target)
     except (PathError, ConflictOrDeniedError) as exc:
         if exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
             raise
-        return executable
+        return (executable, False)
     except OSError as exc:
         if is_io_oserror(exc):
             raise PathError(
                 "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
             ) from None
+        return (executable, True)
+    # Never open multiply-linked executables (T071 metadata-only admission boundary).
+    if not stat.S_ISREG(target_info.st_mode) or target_info.st_nlink != 1:
         return None
     try:
+        fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as exc:
+        if is_io_oserror(exc):
+            raise PathError(
+                "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+            ) from None
+        return (executable, False)
+    try:
         file_info = os.fstat(fd)
+        if not stat.S_ISREG(file_info.st_mode) or file_info.st_nlink != 1:
+            return None
         identity = _file_identity(file_info)
         if identity in _seen:
-            return executable
+            return (executable, False)
         header = os.read(fd, 256)
     except OSError as exc:
         if is_io_oserror(exc):
             raise PathError(
                 "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
             ) from None
-        return None
+        return (executable, False)
     finally:
         os.close(fd)
     if not header.startswith(b"#!"):
@@ -702,13 +808,13 @@ def missing_shebang_interpreter(
     # Linux binfmt_script splits on LF and trims only ASCII space/tab (preserving CR).
     line = os.fsdecode(header[2:].split(b"\n", 1)[0]).strip(" \t")
     if not line:
-        return None
+        return (executable, False)
     parts = re.split(r"[ \t]+", line, maxsplit=1)
     interpreter = parts[0]
     interpreter_path = interpreter if os.path.isabs(interpreter) else os.path.join(cwd, interpreter)
     if not is_executable_file(interpreter_path):
-        return interpreter
-    nested_interp = missing_shebang_interpreter(
+        return (interpreter, True)
+    nested_interp = _inspect_shebang_status(
         interpreter_path,
         env,
         cwd=cwd,
@@ -718,11 +824,12 @@ def missing_shebang_interpreter(
     )
     if nested_interp is not None:
         return nested_interp
-    if os.path.basename(interpreter) != "env" or len(parts) < 2:
+    if os.path.basename(interpreter) != "env":
         return None
+    if len(parts) < 2 or not parts[1].strip(" \t"):
+        return (executable, False)
     remainder = parts[1].strip(" \t")
-    if not remainder:
-        return None
+    is_gnu, supported_longs, short_req_flags = _inspect_env_capabilities(interpreter_path)
     # The kernel passes the entire remainder as argv[1]; -S/--split-string expands it in-place.
     env_tokens = [remainder]
     chdir_target: str | None = None
@@ -738,15 +845,23 @@ def missing_shebang_interpreter(
         if token == "-" or not token.startswith("-"):
             break
         if token.startswith("--"):
-            opt, has_eq, arg = token.partition("=")
-            if opt in _ENV_LONG_NO_ARG:
+            if not is_gnu:
+                return (token, False)
+            raw_opt, has_eq, arg = token.partition("=")
+            canonical = _resolve_env_long_option(raw_opt[2:], supported_longs)
+            if canonical is None:
+                return (token, False)
+            spec = _ENV_OPTION_SPECS[canonical]
+            if spec == "non_exec":
+                return (token, False)
+            if spec == "no_arg":
                 if has_eq:
-                    return token
-                if opt == "--ignore-environment":
+                    return (token, False)
+                if canonical == "ignore-environment":
                     child_env = {}
                 index += 1
                 continue
-            if opt in _ENV_LONG_REQ_ARG:
+            if spec == "req_arg":
                 if has_eq:
                     val = arg
                     advance = 1
@@ -754,28 +869,26 @@ def missing_shebang_interpreter(
                     val = env_tokens[index + 1]
                     advance = 2
                 else:
-                    return token
-                if opt == "--chdir":
+                    return (token, False)
+                if canonical == "chdir":
                     chdir_target = val
-                elif opt == "--unset":
+                elif canonical == "unset":
                     if not val or "=" in val:
-                        return token
+                        return (token, False)
                     child_env.pop(val, None)
-                elif opt == "--split-string":
+                elif canonical == "split-string":
                     splits += 1
                     if splits > 8:
-                        return token
+                        return (token, False)
                     expanded_tokens = _split_env_s(val, env)
                     if expanded_tokens is None:
-                        return token
+                        return (token, False)
                     env_tokens[index : index + advance] = expanded_tokens
                     continue
                 index += advance
                 continue
-            if opt in _ENV_LONG_OPT_ARG:
-                index += 1
-                continue
-            return token
+            index += 1
+            continue
         pos = 1
         spliced = False
         while pos < len(token):
@@ -785,7 +898,7 @@ def missing_shebang_interpreter(
                 pos += 1
             elif flag == "v":
                 pos += 1
-            elif flag in ("C", "u", "S", "a"):
+            elif flag in short_req_flags:
                 rest = token[pos + 1 :]
                 if rest:
                     val = rest
@@ -794,20 +907,20 @@ def missing_shebang_interpreter(
                     val = env_tokens[index + 1]
                     advance = 2
                 else:
-                    return token
+                    return (token, False)
                 if flag == "C":
                     chdir_target = val
                 elif flag == "u":
                     if not val or "=" in val:
-                        return token
+                        return (token, False)
                     child_env.pop(val, None)
                 elif flag == "S":
                     splits += 1
                     if splits > 8:
-                        return token
+                        return (token, False)
                     expanded_tokens = _split_env_s(val, env)
                     if expanded_tokens is None:
-                        return token
+                        return (token, False)
                     env_tokens[index : index + advance] = expanded_tokens
                     spliced = True
                     break
@@ -815,7 +928,7 @@ def missing_shebang_interpreter(
                 spliced = True
                 break
             else:
-                return token
+                return (token, False)
         if not spliced:
             index += 1
     # Phase 2: Optional single leading bare "-" implies -i after getopt_long stops.
@@ -831,7 +944,7 @@ def missing_shebang_interpreter(
     effective_cwd = cwd
     if chdir_target is not None:
         if not chdir_target:
-            return "-C"
+            return ("-C", False)
         effective_cwd = (
             chdir_target if os.path.isabs(chdir_target) else os.path.join(cwd, chdir_target)
         )
@@ -842,37 +955,64 @@ def missing_shebang_interpreter(
                 raise PathError(
                     "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
                 ) from None
-            return effective_cwd
-        if not stat.S_ISDIR(dir_info.st_mode):
-            return effective_cwd
+            return (effective_cwd, False)
+        if not stat.S_ISDIR(dir_info.st_mode) or not check_executable_access(effective_cwd):
+            return (effective_cwd, False)
     if index >= len(env_tokens):
-        return None
+        return (executable, False)
     command = env_tokens[index]
     if not command:
-        return remainder
+        return (remainder, False)
     if "/" in command:
-        cmd_path: str | None = (
-            command if os.path.isabs(command) else os.path.join(effective_cwd, command)
-        )
+        cmd_path = command if os.path.isabs(command) else os.path.join(effective_cwd, command)
         if not is_executable_file(cmd_path):
-            return command
+            return (command, False)
+        nested_cmd = _inspect_shebang_status(
+            cmd_path,
+            child_env,
+            cwd=effective_cwd,
+            _shebang_depth=0,
+            _total_depth=_total_depth + 1,
+            _seen=next_seen,
+        )
+        return (nested_cmd[0], False) if nested_cmd is not None else None
+    raw_path = child_env.get("PATH")
+    if raw_path is None:
+        search_dirs = os.defpath.split(os.pathsep)
     else:
-        raw_path = child_env.get("PATH")
-        if raw_path is None:
-            search_dirs = os.defpath.split(os.pathsep)
-        else:
-            search_dirs = [os.path.join(effective_cwd, part) for part in raw_path.split(os.pathsep)]
-        cmd_path = find_executable_in_dirs(command, search_dirs)
-        if cmd_path is None:
-            return command
-    return missing_shebang_interpreter(
-        cmd_path,
-        child_env,
-        cwd=effective_cwd,
-        _shebang_depth=0,
-        _total_depth=_total_depth + 1,
-        _seen=next_seen,
-    )
+        search_dirs = [os.path.join(effective_cwd, part) for part in raw_path.split(os.pathsep)]
+    first_failure: str | None = None
+    for search_dir in search_dirs:
+        candidate = os.path.join(search_dir, command)
+        if not is_executable_file(candidate):
+            continue
+        outcome = _inspect_shebang_status(
+            candidate,
+            child_env,
+            cwd=effective_cwd,
+            _shebang_depth=0,
+            _total_depth=_total_depth + 1,
+            _seen=next_seen,
+        )
+        if outcome is None:
+            return None
+        reason, execvp_continues = outcome
+        if not execvp_continues:
+            return (reason, False)
+        if first_failure is None:
+            first_failure = reason
+    return (first_failure if first_failure is not None else command, False)
+
+
+def missing_shebang_interpreter(
+    executable: str,
+    env: Mapping[str, str],
+    *,
+    cwd: str,
+) -> str | None:
+    """Return a missing script interpreter name without executing the target binary."""
+    outcome = _inspect_shebang_status(executable, env, cwd=cwd)
+    return outcome[0] if outcome is not None else None
 
 
 def _canonical_executable(path: Path | str) -> str | None:
@@ -1155,6 +1295,61 @@ def inspect_sibling_shim_conflicts_readonly(
         allow_repairable_mode=allow_repairable_mode,
     )
     return conflicts
+
+
+def inspect_unsearchable_recorded_shim_dirs_readonly(
+    env: dict[str, str],
+    loaded_config: LoadedConfig | None,
+) -> list[tuple[str, str]]:
+    """Report recorded manifest export directories that cannot be searched to verify shims."""
+    manifest = load_shim_manifest_readonly(resolve_state_dir(env))
+    if manifest is None or not manifest.directories:
+        return []
+    default_dir, _ = resolve_bin_dir(env, None)
+    default_dir_str = str(default_dir)
+    unsearchable: list[tuple[str, str]] = []
+    for directory, records in sorted(manifest.directories.items()):
+        if not records:
+            continue
+        try:
+            info = os.lstat(directory)
+        except (FileNotFoundError, NotADirectoryError, UnicodeEncodeError):
+            continue
+        except OSError as exc:
+            if is_io_oserror(exc):
+                raise PathError(
+                    "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+                ) from None
+            unsearchable.append((directory, ""))
+            continue
+        if not stat.S_ISDIR(info.st_mode):
+            continue
+        mode = stat.S_IMODE(info.st_mode)
+        blocked = (mode & 0o100) == 0
+        if not blocked:
+            for name in records:
+                try:
+                    os.stat(os.path.join(directory, name))
+                except (FileNotFoundError, NotADirectoryError, UnicodeEncodeError):
+                    continue
+                except OSError as exc:
+                    if is_io_oserror(exc):
+                        raise PathError(
+                            "filesystem operation failed",
+                            exit_code=ExitCode.IO_OR_CORRUPT_STATE,
+                        ) from None
+                    blocked = True
+                    break
+        if not blocked:
+            continue
+        if info.st_uid != os.geteuid():
+            repair_mode = ""
+        elif directory == default_dir_str:
+            repair_mode = "00700" if (mode & 0o7000) else "0700"
+        else:
+            repair_mode = "u+rwx,go-w" if (mode & 0o022) else "u+rwx"
+        unsearchable.append((directory, repair_mode))
+    return unsearchable
 
 
 def inspect_shim_status_readonly(

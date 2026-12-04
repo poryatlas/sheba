@@ -541,6 +541,7 @@ def _check(args) -> dict:
     from sheba.shim_state import (
         inspect_shim_status_with_issue_readonly,
         inspect_sibling_shim_conflicts_with_state_readonly,
+        inspect_unsearchable_recorded_shim_dirs_readonly,
         redact_shim_name,
     )
     from sheba.state import BaselineEvaluation, evaluate_baseline_readonly, load_ledger_readonly
@@ -704,8 +705,18 @@ def _check(args) -> dict:
         env, loaded_config, host=host, profile=selected_profile
     )
     raw_shim_path = shim["path"]
+    active_bin_dir = os.path.dirname(raw_shim_path)
     shim["path"] = redact_secret_path(path_to_utf8_surrogateescape(raw_shim_path))
-    if shim["status"] == "conflict":
+    extra_unsearchable_dirs = [
+        (directory, repair_mode)
+        for directory, repair_mode in inspect_unsearchable_recorded_shim_dirs_readonly(
+            env, loaded_config
+        )
+        if directory != active_bin_dir
+    ]
+    if (
+        shim["status"] == "conflict" or extra_unsearchable_dirs
+    ) and "shim_conflict" not in blockers:
         blockers.append("shim_conflict")
 
     sheba_exe, sheba_exe_redacted = _next_action_executable(env)
@@ -713,6 +724,7 @@ def _check(args) -> dict:
     bin_dir_repair_mode: str | None = None
     bin_dir_unsafe = False
     shim_entry_issue: str | None = None
+    repair_extra_unsearchable = False
     if baseline.has_pending:
         action = [sheba_exe, "recover"]
         description = "reconcile the pending native write transaction"
@@ -725,12 +737,6 @@ def _check(args) -> dict:
         action = [sheba_exe, "check"]
         evidence_action = True
         description = "verify runtime selection"
-    elif loaded_config is None:
-        action = [sheba_exe, "init"]
-        description = "create a minimal public sheba.toml"
-    elif shim["status"] in ("missing", "stale"):
-        action = [sheba_exe, "export-bin"]
-        description = "generate host launcher shims"
     elif shim["status"] == "conflict":
         repair_modes = {
             "bin_dir_mode": "0700",
@@ -754,6 +760,16 @@ def _check(args) -> dict:
         else:
             action = [sheba_exe, "export-bin", "--force"]
             description = "replace the conflicting host launcher shim"
+    elif extra_unsearchable_dirs:
+        action = [sheba_exe, "check"]
+        repair_extra_unsearchable = True
+        description = "re-verify host binary and launcher identity"
+    elif loaded_config is None:
+        action = [sheba_exe, "init"]
+        description = "create a minimal public sheba.toml"
+    elif shim["status"] in ("missing", "stale"):
+        action = [sheba_exe, "export-bin"]
+        description = "generate host launcher shims"
     else:
         action = [sheba_exe, "check", "--json"]
         description = "re-verify host configuration state"
@@ -1031,6 +1047,27 @@ def _check(args) -> dict:
             next_action = _format_sibling_action(cmd_clause)
         else:
             next_action = f"Run {cmd_clause} to {description}."
+    elif repair_extra_unsearchable:
+        recheck_clause = _recheck_cmd_clause()
+        chmod_cmds: list[str] = []
+        can_emit_exact = True
+        for directory, repair_mode in extra_unsearchable_dirs:
+            canon_dir = path_to_utf8_surrogateescape(directory)
+            if not repair_mode or redact_secret_path(canon_dir) != canon_dir:
+                can_emit_exact = False
+                break
+            chmod_cmds.append(f"command -p chmod {repair_mode} {quote(canon_dir)}")
+        if can_emit_exact:
+            chmod_joined = " && ".join(chmod_cmds)
+            next_action = (
+                f"Repair unsearchable recorded export directory permissions with "
+                f"`{chmod_joined}`, then run {recheck_clause} to {description}."
+            )
+        else:
+            next_action = (
+                f"Fix permissions on the unsearchable recorded export directory, "
+                f"then run {recheck_clause} to {description}."
+            )
     elif display_cwd != canonical_cwd:
         if evidence_action:
             action.extend(("--evidence", "-"))

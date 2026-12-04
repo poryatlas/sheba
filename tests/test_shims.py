@@ -3281,6 +3281,33 @@ def test_launch_denies_unsearchable_recorded_shim_directory(
     assert not pi_host.capture.exists()
 
 
+@pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="requires non-root POSIX I/O")
+@pytest.mark.parametrize("mode", [0o400, 0o600, 0o000], ids=["0400", "0600", "0000"])
+def test_launch_denies_unsearchable_secondary_recorded_shim_directory(
+    isolated_cli: HermeticEnv, pi_host: FakeHost, mode: int
+) -> None:
+    henv = isolated_cli
+    other = henv.root / "other"
+    _assert_exit(_export(henv), ExitCode.SUCCESS)
+    _assert_exit(_export(henv, "--bin-dir", str(other)), ExitCode.SUCCESS)
+    assert stat.S_IMODE(henv.sheba_bin_dir.stat().st_mode) == 0o700
+    assert {str(henv.sheba_bin_dir), str(other)} <= _manifest(henv)["directories"].keys()
+
+    try:
+        other.chmod(mode)
+        denied = _launch(henv, "pi", "--version")
+    finally:
+        other.chmod(0o700)
+
+    _assert_exit(denied, ExitCode.CONFLICT_OR_DENIED)
+    assert "unreadable recorded shim directory" in denied.stderr
+    assert not pi_host.capture.exists()
+
+    launched = _launch(henv, "pi", "--version")
+    _assert_exit(launched, ExitCode.SUCCESS)
+    assert launched.stdout == f"{pi_host.version}\n"
+
+
 def test_launch_reports_io_error_inspecting_recorded_shim_inode(
     isolated_cli: HermeticEnv, pi_host: FakeHost, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3371,6 +3398,27 @@ def test_launch_finds_pi_in_working_directory_with_empty_path(isolated_cli: Herm
     _assert_exit(launched, ExitCode.SUCCESS)
     assert launched.stdout == f"{version}\n"
     assert json.loads(capture.read_bytes())["argv"] == [str(binary), "--version"]
+
+
+def test_launch_pi_falls_back_after_missing_node_interpreter(isolated_cli: HermeticEnv) -> None:
+    henv = isolated_cli
+    first = henv.root / "first"
+    second = henv.root / "second"
+    first.mkdir()
+    second.mkdir()
+    for executable, script in (
+        (first / "pi", "#!/usr/bin/env node\n"),
+        (first / "node", "#!/no/such/audit-interpreter\n"),
+        (second / "node", "#!/bin/sh\necho fixture-reached\n"),
+    ):
+        executable.write_text(script, encoding="utf-8")
+        executable.chmod(0o700)
+    henv.env["PATH"] = f"{first}:{second}:/usr/bin:/bin"
+
+    launched = _launch(henv, "pi", "--version")
+
+    _assert_exit(launched, ExitCode.SUCCESS)
+    assert launched.stdout == "fixture-reached\n"
 
 
 def test_launch_finds_codex_on_relative_path_from_worktree_with_colon(
