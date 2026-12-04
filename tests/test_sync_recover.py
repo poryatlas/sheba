@@ -15,6 +15,7 @@ import select
 import shutil
 import signal
 import stat
+import struct
 import subprocess
 import sys
 import termios
@@ -2957,6 +2958,101 @@ def test_pi_sync_previews_plain_text_entrypoint(work: _Workspace, pinned_pi_bina
     assert json.loads(committed.stdout)["status"] == "committed"
     assert json.loads(work.target.read_bytes()) == _settings(_NEW)
     _assert_committed(work, _settings(_NEW))
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux ELF PT_INTERP check")
+def test_pi_sync_requires_elf_dynamic_loader(work: _Workspace, pinned_pi_binary: Path) -> None:
+    work.target.write_bytes(b"{}\n")
+    loader = work.env.root / "loader"
+    interpreter = os.fsencode(loader) + b"\0"
+    elf_header = "<16sHHIQQQIHHHHHH"
+    elf_ident = b"\x7fELF\x02\x01\x01".ljust(16, b"\0")
+    # ELF64 ET_EXEC with one program header at offset 64. Admission only reads the headers.
+    executable_header = struct.pack(
+        elf_header, elf_ident, 2, 62, 1, 0, 64, 0, 0, 64, 56, 1, 0, 0, 0
+    )
+    # PT_INTERP points to the pathname immediately after the 56-byte program header.
+    interpreter_header = struct.pack(
+        "<IIQQQQQQ", 3, 4, 120, 0, 0, len(interpreter), len(interpreter), 1
+    )
+    pinned_pi_binary.write_bytes(executable_header + interpreter_header + interpreter)
+    pinned_pi_binary.chmod(0o755)
+    before = work.snapshot(work.env.xdg_state)
+    adapter = PiAdapter()
+    args = ["sync", "--host", "pi", "--yes", "--json"]
+
+    assert not adapter.verify_write_window(str(work.repo), _A, dict(work.env.env))
+    preview = run_sheba_subprocess(args, work.env.env, cwd=work.repo, stdin_text="")
+
+    _assert_exit(preview, ExitCode.CONFLICT_OR_DENIED)
+    assert json.loads(preview.stdout)["status"] == "preview"
+    assert work.target.read_bytes() == b"{}\n"
+    assert not work.ledger.exists()
+    assert work.snapshot(work.env.xdg_state) == before
+
+    # ELF64 ET_DYN with no program headers is sufficient for the loader inspection.
+    loader_header = struct.pack(elf_header, elf_ident, 3, 62, 1, 0, 0, 0, 0, 64, 0, 0, 0, 0, 0)
+    loader.write_bytes(loader_header)
+    loader.chmod(0o755)
+
+    assert adapter.verify_write_window(str(work.repo), _A, dict(work.env.env))
+    committed = run_sheba_subprocess(args, work.env.env, cwd=work.repo, stdin_text="")
+
+    _assert_exit(committed, ExitCode.SUCCESS)
+    assert json.loads(committed.stdout)["status"] == "committed"
+    assert json.loads(work.target.read_bytes()) == _settings(_NEW)
+    _assert_committed(work, _settings(_NEW))
+
+
+def test_pi_sync_admits_shell_interpreter_symlink_named_env(
+    work: _Workspace, pinned_pi_binary: Path
+) -> None:
+    work.target.write_bytes(b"{}\n")
+    interpreter = work.env.root / "tools" / "env"
+    interpreter.symlink_to("/bin/sh")
+    pinned_pi_binary.write_text(f"#!{interpreter}\nexit 0\n", encoding="utf-8")
+
+    assert PiAdapter().verify_write_window(str(work.repo), _A, dict(work.env.env))
+    committed = run_sheba_subprocess(
+        ["sync", "--host", "pi", "--yes", "--json"], work.env.env, cwd=work.repo, stdin_text=""
+    )
+
+    _assert_exit(committed, ExitCode.SUCCESS)
+    assert json.loads(committed.stdout)["status"] == "committed"
+    assert json.loads(work.target.read_bytes()) == _settings(_NEW)
+    _assert_committed(work, _settings(_NEW))
+
+
+@pytest.mark.parametrize("script_count", [5, 6], ids=["five-scripts", "six-scripts"])
+def test_pi_sync_respects_shebang_recursion_limit(
+    work: _Workspace, pinned_pi_binary: Path, script_count: int
+) -> None:
+    work.target.write_bytes(b"{}\n")
+    interpreter = Path("/bin/true")
+    for index in range(script_count - 1, 0, -1):
+        wrapper = work.env.root / "tools" / f"w{index}"
+        wrapper.write_text(f"#!{interpreter}\n", encoding="utf-8")
+        wrapper.chmod(0o755)
+        interpreter = wrapper
+    pinned_pi_binary.write_text(f"#!{interpreter}\n", encoding="utf-8")
+    before = work.snapshot(work.env.xdg_state)
+
+    admitted = script_count == 5
+    assert PiAdapter().verify_write_window(str(work.repo), _A, dict(work.env.env)) is admitted
+    result = run_sheba_subprocess(
+        ["sync", "--host", "pi", "--yes", "--json"], work.env.env, cwd=work.repo, stdin_text=""
+    )
+
+    if admitted:
+        _assert_exit(result, ExitCode.SUCCESS)
+        assert json.loads(result.stdout)["status"] == "committed"
+        assert json.loads(work.target.read_bytes()) == _settings(_NEW)
+        _assert_committed(work, _settings(_NEW))
+    else:
+        _assert_exit(result, ExitCode.CONFLICT_OR_DENIED)
+        assert json.loads(result.stdout)["status"] == "preview"
+        assert not work.ledger.exists()
+        assert work.snapshot(work.env.xdg_state) == before
 
 
 def test_pi_sync_admits_package_with_ancillary_metadata(

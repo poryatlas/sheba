@@ -11,6 +11,7 @@ import re
 import shlex
 import shutil
 import stat
+import struct
 import sys
 import tomllib
 from collections.abc import Iterator
@@ -1725,9 +1726,15 @@ def test_check_reports_pi_0851_readiness(
         pytest.param(
             bytes.fromhex("cf fa ed fe 07 00 00 01 03 00 00 00 02 00 00 00") + bytes(16)
             if sys.platform == "darwin"
-            else b"\x7fELF\x02\x01\x01" + bytes(57),
+            else b"\x7fELF\x02\x01\x01" + bytes(9) + b"\x02\x00" + bytes(46),
             "available",
             id="native-header",
+        ),
+        pytest.param(
+            b"\x7fELF\x02\x01\x01" + bytes(9) + b"\x01\x00" + bytes(46),
+            "unverified",
+            id="elf-relocatable",
+            marks=pytest.mark.skipif(sys.platform != "linux", reason="Linux ELF header check"),
         ),
     ],
 )
@@ -1750,6 +1757,201 @@ def test_diagnostics_verify_host_executable_without_shebang(
 
     report = _report(_diagnose(henv, repo, diagnostic, "--host", host))
     assert report["readiness"]["host_binary"] == {"status": status, "version": version}
+    assert ("missing_host_interpreter" in report["blockers"]) == (status == "unverified")
+
+
+def _elf64_fixture(*, elf_type: int = 2, interpreter: Path | None = None) -> bytes:
+    """Build an ELF64 header and optional PT_INTERP segment for static inspection."""
+    header_format = struct.Struct("<16sHHIQQQI6H")
+    program_format = struct.Struct("<II6Q")
+    header = header_format.pack(
+        b"\x7fELF\x02\x01\x01",
+        elf_type,
+        62,  # EM_X86_64
+        1,  # e_version
+        0,  # e_entry
+        header_format.size if interpreter is not None else 0,  # e_phoff
+        0,  # e_shoff
+        0,  # e_flags
+        header_format.size,
+        program_format.size,
+        int(interpreter is not None),  # e_phnum
+        0,  # e_shentsize
+        0,  # e_shnum
+        0,  # e_shstrndx
+    )
+    if interpreter is None:
+        return header
+
+    payload = os.fsencode(interpreter) + b"\x00"
+    program = program_format.pack(
+        3,  # PT_INTERP
+        4,  # PF_R
+        header_format.size + program_format.size,  # p_offset
+        0,  # p_vaddr
+        0,  # p_paddr
+        len(payload),  # p_filesz
+        len(payload),  # p_memsz
+        1,  # p_align
+    )
+    return header + program + payload
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux ELF PT_INTERP check")
+@pytest.mark.parametrize("diagnostic", ["check", "doctor"])
+@pytest.mark.parametrize(
+    ("loader_kind", "mode", "status"),
+    [
+        pytest.param("elf64", 0o700, "available", id="executable"),
+        pytest.param("missing", None, "unverified", id="missing"),
+        pytest.param("elf64", 0o444, "unverified", id="non-executable"),
+        pytest.param("elf64", 0o111, "available", id="execute-only"),
+        pytest.param("script", 0o700, "unverified", id="script"),
+        pytest.param("elf32", 0o700, "unverified", id="wrong-elf-class"),
+        pytest.param("symlink-loop", None, "unverified", id="symlink-loop"),
+    ],
+)
+def test_pi_diagnostics_verify_elf_dynamic_loader(
+    hermetic_env: HermeticEnv,
+    repo: Path,
+    diagnostic: str,
+    loader_kind: str,
+    mode: int | None,
+    status: str,
+) -> None:
+    henv = hermetic_env
+    binary = _install_pi_package(henv)
+    loader = henv.root / "ld-fixture.so"
+    binary.write_bytes(_elf64_fixture(interpreter=loader))
+    if loader_kind == "symlink-loop":
+        loader.symlink_to(loader.name)
+    elif mode is not None:
+        if loader_kind == "script":
+            contents = b"#!/bin/sh\nexit 0\n"
+        elif loader_kind == "elf32":
+            contents = struct.pack(
+                "<16sHHIIIII6H", b"\x7fELF\x01\x01\x01", 3, 3, 1, 0, 0, 0, 0, 52, 32, 0, 0, 0, 0
+            )
+        else:
+            contents = _elf64_fixture(elf_type=3)
+        loader.write_bytes(contents)
+        loader.chmod(mode)
+
+    try:
+        unreadable = loader if mode == 0o111 else None
+        report = _report(_diagnose(henv, repo, diagnostic, "--host", "pi", unreadable=unreadable))
+        assert report["readiness"]["host_binary"] == {"status": status, "version": "0.85.1"}
+        assert ("missing_host_interpreter" in report["blockers"]) == (status == "unverified")
+    finally:
+        if mode == 0o111:
+            loader.chmod(0o700)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux ELF PT_INTERP check")
+@pytest.mark.parametrize("diagnostic", ["check", "doctor"])
+def test_pi_diagnostics_do_not_open_protected_elf_dynamic_loader(
+    hermetic_env: HermeticEnv, repo: Path, capsys: pytest.CaptureFixture[str], diagnostic: str
+) -> None:
+    henv = hermetic_env
+    binary = _install_pi_package(henv)
+    loader = henv.home / ".netrc"
+    loader.write_bytes(_elf64_fixture(elf_type=3))
+    loader.chmod(0o700)
+    binary.write_bytes(_elf64_fixture(interpreter=loader))
+
+    report = _diagnose_with_closed_name(
+        henv, repo, capsys, diagnostic, "--host", "pi", closed_name=loader.name
+    )
+    assert report["readiness"]["host_binary"] == {"status": "unverified", "version": "0.85.1"}
+    assert "missing_host_interpreter" in report["blockers"]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux ELF PT_INTERP check")
+@pytest.mark.parametrize("diagnostic", ["check", "doctor"])
+def test_pi_diagnostics_find_env_command_after_elf_with_missing_loader(
+    hermetic_env: HermeticEnv, repo: Path, diagnostic: str
+) -> None:
+    henv = hermetic_env
+    binary = _install_pi_package(henv)
+    binary.write_text("#!/usr/bin/env node\n", encoding="utf-8")
+    first = henv.root / "bin" / "node"
+    first.write_bytes(_elf64_fixture(interpreter=henv.root / "missing-loader.so"))
+    first.chmod(0o700)
+    args = (diagnostic, "--host", "pi")
+
+    report = _report(_diagnose(henv, repo, *args))
+    assert report["readiness"]["host_binary"] == {"status": "unverified", "version": "0.85.1"}
+    assert "missing_host_interpreter" in report["blockers"]
+
+    second = henv.root / "fallback-bin" / "node"
+    second.parent.mkdir()
+    second.write_bytes(_elf64_fixture())
+    second.chmod(0o700)
+    henv.env["PATH"] = os.pathsep.join((henv.env["PATH"], str(second.parent)))
+
+    report = _report(_diagnose(henv, repo, *args))
+    assert report["readiness"]["host_binary"] == {"status": "available", "version": "0.85.1"}
+    assert "missing_host_interpreter" not in report["blockers"]
+
+
+@pytest.mark.parametrize("diagnostic", ["check", "doctor"])
+@pytest.mark.parametrize(
+    ("name", "target", "arguments", "status"),
+    [
+        pytest.param("env", "/bin/sh", (), "available", id="shell-named-env"),
+        pytest.param(
+            "env-alias", "/usr/bin/env", ("nonexistent-fixture-cmd",), "unverified", id="env-alias"
+        ),
+    ],
+)
+def test_pi_diagnostics_classify_resolved_env_interpreter(
+    hermetic_env: HermeticEnv,
+    repo: Path,
+    diagnostic: str,
+    name: str,
+    target: str,
+    arguments: tuple[str, ...],
+    status: str,
+) -> None:
+    henv = hermetic_env
+    binary = _install_pi_package(henv)
+    interpreter = henv.root / "bin" / name
+    interpreter.symlink_to(target)
+    shebang = " ".join((str(interpreter), *arguments))
+    binary.write_text(f'#!{shebang}\nprintf "0.85.1\\n"\n', encoding="utf-8")
+
+    report = _report(_diagnose(henv, repo, diagnostic, "--host", "pi"))
+    assert report["readiness"]["host_binary"] == {"status": status, "version": "0.85.1"}
+    assert ("missing_host_interpreter" in report["blockers"]) == (status == "unverified")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux shebang recursion boundary")
+@pytest.mark.parametrize("diagnostic", ["check", "doctor"])
+@pytest.mark.parametrize(
+    ("script_count", "final_interpreter", "status"),
+    [
+        pytest.param(5, "/bin/true", "available", id="five-direct"),
+        pytest.param(5, "/usr/bin/env /bin/true", "available", id="five-via-env"),
+        pytest.param(6, "/bin/true", "unverified", id="six-direct"),
+    ],
+)
+def test_pi_diagnostics_check_shebang_chain_boundary(
+    hermetic_env: HermeticEnv,
+    repo: Path,
+    diagnostic: str,
+    script_count: int,
+    final_interpreter: str,
+    status: str,
+) -> None:
+    henv = hermetic_env
+    binary = _install_pi_package(henv)
+    scripts = [binary, *(henv.root / "bin" / f"w{i}" for i in range(1, script_count))]
+    for script, interpreter in zip(scripts, [*scripts[1:], final_interpreter], strict=True):
+        script.write_text(f"#!{interpreter}\n", encoding="utf-8")
+        script.chmod(0o700)
+
+    report = _report(_diagnose(henv, repo, diagnostic, "--host", "pi"))
+    assert report["readiness"]["host_binary"] == {"status": status, "version": "0.85.1"}
     assert ("missing_host_interpreter" in report["blockers"]) == (status == "unverified")
 
 
@@ -11111,6 +11313,16 @@ def test_diagnostics_report_recorded_shim_symlink_loops(
     assert _next_action_argv(report)[1:] == ["check", "--host", "pi"]
 
 
+def _move_recorded_export_directory(henv: HermeticEnv, directory: Path, target: Path) -> None:
+    # Simulate a legacy manifest because export-bin rejects credential-shaped paths.
+    directory.rename(target)
+    manifest = henv.sheba_state_dir / "v1" / "shims.json"
+    state = json.loads(manifest.read_bytes())
+    directories = state["directories"]
+    directories[str(target)] = directories.pop(str(directory))
+    _write_private_text(manifest, json.dumps(state))
+
+
 @pytest.mark.parametrize("diagnostic", ["check", "doctor"])
 @pytest.mark.parametrize("loop_kind", ["directory", "ancestor", "redacted-directory"])
 def test_diagnostics_report_recorded_export_directory_symlink_loops(
@@ -11126,21 +11338,15 @@ def test_diagnostics_report_recorded_export_directory_symlink_loops(
         run_sheba_subprocess(["export-bin", "--bin-dir", str(secondary)], henv.env, cwd=repo), 0
     )
     if loop_kind == "redacted-directory":
-        # Simulate a legacy manifest because export-bin rejects credential-shaped paths.
         sensitive = henv.root / "-".join(("sk", "synthetic", "loopdirectory000001"))
-        secondary.rename(sensitive)
-        manifest = henv.sheba_state_dir / "v1" / "shims.json"
-        state = json.loads(manifest.read_bytes())
-        directories = state["directories"]
-        directories[str(sensitive)] = directories.pop(str(secondary))
-        _write_private_text(manifest, json.dumps(state))
+        _move_recorded_export_directory(henv, secondary, sensitive)
         loop = secondary = sensitive
 
     args = (diagnostic, "--host", "pi")
     blockers = {"unverifiable_shim_identity", "shim_conflict"}
     saved = henv.root / "saved-export"
     loop.rename(saved)
-    loop.symlink_to(loop.name, target_is_directory=True)
+    loop.symlink_to(secondary, target_is_directory=True)
     try:
         result = _diagnose(henv, repo, *args)
         if loop_kind == "redacted-directory":
@@ -11150,8 +11356,11 @@ def test_diagnostics_report_recorded_export_directory_symlink_loops(
         assert blockers <= set(report["blockers"])
         action = report["next_action"]
         assert "symlink-loop" in action
-        if loop_kind != "redacted-directory":
-            assert str(secondary) in action
+        if loop_kind == "ancestor":
+            repair = f"symlink-loop ancestor {loop} (for recorded export directory {secondary})"
+            assert repair in action
+        elif loop_kind == "directory":
+            assert f"symlink-loop recorded export directory at {secondary}" in action
         assert "chmod" not in action
         assert _next_action_argv(report)[1:] == ["check", "--host", "pi"]
     finally:
@@ -11160,6 +11369,55 @@ def test_diagnostics_report_recorded_export_directory_symlink_loops(
 
     restored = _report(_diagnose(henv, repo, *args))
     assert blockers.isdisjoint(restored["blockers"])
+
+
+@pytest.mark.parametrize("diagnostic", ["check", "doctor"])
+@pytest.mark.parametrize("loop_kind", ["active-directory", "active-ancestor", "active-redacted"])
+def test_diagnostics_report_active_export_directory_symlink_loops(
+    hermetic_env: HermeticEnv, repo: Path, diagnostic: str, loop_kind: str
+) -> None:
+    henv = hermetic_env
+    _install_pi_package(henv)
+    _write_project(repo, "")
+    loop = export_dir = henv.sheba_bin_dir
+    if loop_kind == "active-ancestor":
+        loop = henv.root / "parent"
+        export_dir = loop / "bin"
+        henv.write_host_toml(_CONFIG_V1 + f"\n[export]\nbin_dir = {json.dumps(str(export_dir))}\n")
+    _assert_exit(run_sheba_subprocess(["export-bin"], henv.env, cwd=repo), 0)
+    if loop_kind == "active-redacted":
+        sensitive = henv.root / "-".join(("sk", "synthetic", "activeloop000001"))
+        _move_recorded_export_directory(henv, export_dir, sensitive)
+        loop = export_dir = sensitive
+        henv.write_host_toml(_CONFIG_V1 + f"\n[export]\nbin_dir = {json.dumps(str(export_dir))}\n")
+
+    args = (diagnostic, "--host", "pi")
+    saved = henv.root / "saved-export"
+    loop.rename(saved)
+    loop.symlink_to(loop.name, target_is_directory=True)
+    try:
+        result = _diagnose(henv, repo, *args)
+        if loop_kind == "active-redacted":
+            _assert_no_echo(result, export_dir.name)
+        report = _report(result)
+        assert report["shim"]["status"] == "conflict"
+        assert {"unverifiable_shim_identity", "shim_conflict"} <= set(report["blockers"])
+        action = report["next_action"]
+        assert "symlink-loop" in action
+        if loop_kind == "active-directory":
+            assert f"symlink-loop export directory at {export_dir}" in action
+        elif loop_kind == "active-ancestor":
+            assert f"symlink-loop ancestor {loop} (for export directory {export_dir})" in action
+        assert "export-bin" not in action and "chmod" not in action
+        assert _next_action_argv(report)[1:] == ["check", "--host", "pi"]
+    finally:
+        loop.unlink()
+        saved.rename(loop)
+
+    if loop_kind != "active-redacted":
+        restored = _report(_diagnose(henv, repo, *args))
+        assert restored["shim"]["status"] == "current"
+        assert restored["blockers"] == []
 
 
 @pytest.mark.skipif(

@@ -3370,6 +3370,31 @@ def test_launch_rejects_symlink_loop_in_secondary_shim_directory(
     assert launched.stdout == f"{pi_host.version}\n".encode()
 
 
+def test_launch_rejects_symlink_loop_in_active_shim_directory(
+    isolated_cli: HermeticEnv, pi_host: FakeHost
+) -> None:
+    henv = isolated_cli
+    bin_dir = henv.sheba_bin_dir
+    _assert_exit(_export(henv), ExitCode.SUCCESS)
+    assert "sheba-pi" in _manifest(henv)["directories"][str(bin_dir)]
+
+    saved = bin_dir.rename(bin_dir.with_name("saved-bin"))
+    bin_dir.symlink_to(bin_dir.name, target_is_directory=True)
+    try:
+        denied = _launch(henv, "pi", "--version")
+        _assert_exit(denied, ExitCode.CONFLICT_OR_DENIED)
+        error = _launch_error(henv, "pi", henv.root, ("--version",))
+        assert error.code == "unverifiable_shim_identity"
+        assert not pi_host.capture.exists()
+    finally:
+        bin_dir.unlink()
+        saved.rename(bin_dir)
+
+    launched = _launch(henv, "pi", "--version")
+    _assert_exit(launched, ExitCode.SUCCESS)
+    assert launched.stdout == f"{pi_host.version}\n"
+
+
 def test_launch_reports_io_error_inspecting_recorded_shim_inode(
     isolated_cli: HermeticEnv, pi_host: FakeHost, monkeypatch: pytest.MonkeyPatch
 ) -> None:

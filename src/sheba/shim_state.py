@@ -7,6 +7,7 @@ import json
 import os
 import re
 import stat
+import struct
 import sys
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import suppress
@@ -800,23 +801,169 @@ _MACH_O_MAGICS = (
 )
 
 
+_ELF_MAX_PHDR_BYTES = 65536
+_ELF_MAX_INTERP_BYTES = 4096
+_ENV_MULTICALL_NAMES = frozenset({"busybox", "coreutils", "toybox"})
+
+
+def _is_elf_executable_header(header: bytes) -> bool:
+    if (
+        not header.startswith(b"\x7fELF")
+        or len(header) < 52
+        or header[4] not in (1, 2)
+        or header[5] not in (1, 2)
+        or len(header) < (64 if header[4] == 2 else 52)
+    ):
+        return False
+    endian = "<" if header[5] == 1 else ">"
+    e_type = struct.unpack_from(f"{endian}H", header, 16)[0]
+    return e_type in (2, 3)
+
+
 def _has_native_executable_magic(header: bytes) -> bool:
     if sys.platform == "linux":
-        return (
-            header.startswith(b"\x7fELF")
-            and len(header) >= 52
-            and header[4] in (1, 2)
-            and header[5] in (1, 2)
-            and len(header) >= (64 if header[4] == 2 else 52)
-        )
+        return _is_elf_executable_header(header)
     if sys.platform == "darwin":
         return len(header) >= 28 and header.startswith(_MACH_O_MAGICS)
-    return (
-        header.startswith(b"\x7fELF")
-        and len(header) >= 52
-        and header[4] in (1, 2)
-        and len(header) >= (64 if header[4] == 2 else 52)
-    ) or (len(header) >= 28 and header.startswith(_MACH_O_MAGICS))
+    return _is_elf_executable_header(header) or (
+        len(header) >= 28 and header.startswith(_MACH_O_MAGICS)
+    )
+
+
+def _pread_exact(fd: int, size: int, offset: int) -> bytes | None:
+    chunks: list[bytes] = []
+    remaining = size
+    cursor = offset
+    while remaining > 0:
+        try:
+            chunk = os.pread(fd, remaining, cursor)
+        except OSError as exc:
+            if is_io_oserror(exc):
+                raise PathError(
+                    "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+                ) from None
+            return None
+        if not chunk:
+            return None
+        chunks.append(chunk)
+        remaining -= len(chunk)
+        cursor += len(chunk)
+    return b"".join(chunks)
+
+
+def _inspect_elf_interp(
+    fd: int,
+    header: bytes,
+    file_size: int,
+    *,
+    executable: str,
+    cwd: str,
+) -> tuple[str, bool] | None:
+    """Verify any Linux ELF PT_INTERP dynamic loader via bounded read-only inspection."""
+    if sys.platform != "linux" or not _is_elf_executable_header(header):
+        return None
+    endian = "<" if header[5] == 1 else ">"
+    is_64 = header[4] == 2
+    if is_64:
+        e_phoff = struct.unpack_from(f"{endian}Q", header, 32)[0]
+        e_phentsize, e_phnum = struct.unpack_from(f"{endian}HH", header, 54)
+        expected_phentsize = 56
+    else:
+        e_phoff = struct.unpack_from(f"{endian}I", header, 28)[0]
+        e_phentsize, e_phnum = struct.unpack_from(f"{endian}HH", header, 42)
+        expected_phentsize = 32
+    if e_phnum == 0:
+        return None
+    ph_table_size = e_phnum * e_phentsize
+    if (
+        e_phentsize != expected_phentsize
+        or ph_table_size <= 0
+        or ph_table_size > _ELF_MAX_PHDR_BYTES
+        or e_phoff + ph_table_size > file_size
+    ):
+        return (executable, False)
+    phdrs = _pread_exact(fd, ph_table_size, e_phoff)
+    if phdrs is None:
+        return (executable, False)
+    for offset in range(0, ph_table_size, expected_phentsize):
+        p_type = struct.unpack_from(f"{endian}I", phdrs, offset)[0]
+        if p_type != 3:  # PT_INTERP
+            continue
+        if is_64:
+            p_offset = struct.unpack_from(f"{endian}Q", phdrs, offset + 8)[0]
+            p_filesz = struct.unpack_from(f"{endian}Q", phdrs, offset + 32)[0]
+        else:
+            p_offset = struct.unpack_from(f"{endian}I", phdrs, offset + 4)[0]
+            p_filesz = struct.unpack_from(f"{endian}I", phdrs, offset + 16)[0]
+        if p_filesz < 2 or p_filesz > _ELF_MAX_INTERP_BYTES or p_offset + p_filesz > file_size:
+            return (executable, False)
+        raw_interp = _pread_exact(fd, p_filesz, p_offset)
+        if raw_interp is None or raw_interp[-1] != 0:
+            return (executable, False)
+        interp = os.fsdecode(raw_interp[:-1].split(b"\x00", 1)[0])
+        if not interp:
+            return (executable, False)
+        interp_path = interp if os.path.isabs(interp) else os.path.join(cwd, interp)
+        try:
+            reject_protected_path(interp_path)
+            os.stat(interp_path)
+        except (PathError, ConflictOrDeniedError) as exc:
+            if exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
+                raise
+            return (interp, False)
+        except OSError as exc:
+            if is_io_oserror(exc):
+                raise PathError(
+                    "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+                ) from None
+            return (interp, exc.errno == errno.ENOENT)
+        if not is_executable_file(interp_path):
+            return (interp, False)
+        try:
+            interp_target = realpath_preserving_io(interp_path, strict=True)
+            reject_protected_path(interp_target)
+            interp_info = os.lstat(interp_target)
+        except (PathError, ConflictOrDeniedError) as exc:
+            if exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
+                raise
+            return (interp, False)
+        except OSError as exc:
+            if is_io_oserror(exc):
+                raise PathError(
+                    "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+                ) from None
+            return (interp, exc.errno == errno.ENOENT)
+        # Preserve T071: never open multiply-linked loaders; allow 0111 execute-only loaders.
+        if stat.S_ISREG(interp_info.st_mode) and interp_info.st_nlink == 1:
+            try:
+                ifd = os.open(interp_target, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            except OSError as exc:
+                if is_io_oserror(exc):
+                    raise PathError(
+                        "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+                    ) from None
+                if exc.errno == errno.EACCES:
+                    continue
+                return (interp, False)
+            try:
+                ifile_info = os.fstat(ifd)
+                if stat.S_ISREG(ifile_info.st_mode) and ifile_info.st_nlink == 1:
+                    iheader = os.read(ifd, 64)
+                    if (
+                        not _is_elf_executable_header(iheader)
+                        or iheader[4] != header[4]
+                        or iheader[5] != header[5]
+                    ):
+                        return (interp, False)
+            except OSError as exc:
+                if is_io_oserror(exc):
+                    raise PathError(
+                        "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+                    ) from None
+                return (interp, False)
+            finally:
+                os.close(ifd)
+    return None
 
 
 def _inspect_shebang_status(
@@ -830,7 +977,7 @@ def _inspect_shebang_status(
     _from_env_execvp: bool = False,
 ) -> tuple[str, bool] | None:
     """Inspect script interpreter readiness without executing: (reason, execvp_continues)."""
-    if _shebang_depth > 4 or _total_depth >= 8:
+    if _total_depth >= 16:
         return (executable, False)
     try:
         reject_protected_path(executable)
@@ -858,6 +1005,8 @@ def _inspect_shebang_status(
                 "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
             ) from None
         return (executable, False)
+    elf_outcome: tuple[str, bool] | None = None
+    elf_checked = False
     try:
         file_info = os.fstat(fd)
         if not stat.S_ISREG(file_info.st_mode) or file_info.st_nlink != 1:
@@ -866,6 +1015,11 @@ def _inspect_shebang_status(
         if identity in _seen:
             return (executable, False)
         header = os.read(fd, 256)
+        if header and not header.startswith(b"#!") and _has_native_executable_magic(header):
+            elf_outcome = _inspect_elf_interp(
+                fd, header, file_info.st_size, executable=executable, cwd=cwd
+            )
+            elf_checked = True
     except OSError as exc:
         if is_io_oserror(exc):
             raise PathError(
@@ -879,10 +1033,12 @@ def _inspect_shebang_status(
             return None
         return (executable, False)
     if not header.startswith(b"#!"):
-        if _has_native_executable_magic(header):
-            return None
+        if elf_checked:
+            return elf_outcome
         if _from_env_execvp and b"\x00" not in header and is_executable_file("/bin/sh"):
             return None
+        return (executable, False)
+    if _shebang_depth >= 5:
         return (executable, False)
     next_seen = _seen | {identity}
     # Linux binfmt_script splits on LF and trims only ASCII space/tab (preserving CR).
@@ -920,7 +1076,10 @@ def _inspect_shebang_status(
                 "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
             ) from None
         return (interpreter, True)
-    if os.path.basename(interpreter) != "env" and os.path.basename(resolved_interp) != "env":
+    resolved_interp_name = os.path.basename(resolved_interp)
+    if resolved_interp_name != "env" and not (
+        os.path.basename(interpreter) == "env" and resolved_interp_name in _ENV_MULTICALL_NAMES
+    ):
         return None
     if len(parts) < 2 or not parts[1].strip(" \t"):
         return (executable, False)
@@ -1499,6 +1658,35 @@ def find_unsearchable_ancestor(directory: str) -> tuple[str, str] | None:
     return None
 
 
+def find_looping_path(directory: str) -> str | None:
+    """Locate the first symlink component along directory whose resolution hits ELOOP."""
+    target = Path(directory)
+    for candidate in (*reversed(target.parents), target):
+        try:
+            info = os.lstat(candidate)
+        except OSError as exc:
+            if is_io_oserror(exc):
+                raise PathError(
+                    "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+                ) from None
+            if exc.errno == errno.ELOOP:
+                return str(candidate)
+            return None
+        if not stat.S_ISLNK(info.st_mode):
+            continue
+        try:
+            os.stat(candidate)
+        except OSError as exc:
+            if is_io_oserror(exc):
+                raise PathError(
+                    "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+                ) from None
+            if exc.errno == errno.ELOOP:
+                return str(candidate)
+            return None
+    return None
+
+
 def inspect_unsearchable_recorded_shim_dirs_readonly(
     env: dict[str, str],
     loaded_config: LoadedConfig | None,
@@ -1523,7 +1711,8 @@ def inspect_unsearchable_recorded_shim_dirs_readonly(
                     "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
                 ) from None
             if exc.errno == errno.ELOOP:
-                issues.append(RecordedShimIssue("dir_loop", directory, directory))
+                loop_target = find_looping_path(directory) or directory
+                issues.append(RecordedShimIssue("dir_loop", directory, loop_target))
                 continue
             ancestor = find_unsearchable_ancestor(directory)
             if ancestor is not None:
@@ -1550,7 +1739,8 @@ def inspect_unsearchable_recorded_shim_dirs_readonly(
                         "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
                     ) from None
                 if exc.errno == errno.ELOOP:
-                    issues.append(RecordedShimIssue("dir_loop", directory, directory))
+                    loop_target = find_looping_path(directory) or directory
+                    issues.append(RecordedShimIssue("dir_loop", directory, loop_target))
                 else:
                     ancestor = find_unsearchable_ancestor(directory)
                     if ancestor is not None:

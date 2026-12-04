@@ -542,6 +542,7 @@ def _check(args) -> dict:
         resolve_state_dir,
     )
     from sheba.shim_state import (
+        find_looping_path,
         find_unsearchable_ancestor,
         inspect_shim_status_with_issue_readonly,
         inspect_sibling_shim_conflicts_with_state_readonly,
@@ -956,8 +957,38 @@ def _check(args) -> dict:
         obs_names = ", ".join(obstructed_siblings)
         edit_names = ", ".join(edited_siblings)
         if bin_dir_unsafe:
-            active_ancestor = find_unsearchable_ancestor(active_bin_dir)
-            if active_ancestor is not None:
+            active_loop = find_looping_path(active_bin_dir)
+            active_ancestor = (
+                None if active_loop is not None else find_unsearchable_ancestor(active_bin_dir)
+            )
+            if active_loop is not None:
+                canon_loop = path_to_utf8_surrogateescape(active_loop)
+                loop_redacted = redact_secret_path(canon_loop) != canon_loop
+                recheck_clause = _recheck_cmd_clause()
+                if active_loop != active_bin_dir:
+                    if not loop_redacted and not bin_dir_redacted:
+                        next_action = (
+                            f"Remove or replace the symlink-loop ancestor {canon_loop} "
+                            f"(for export directory {canonical_bin_dir}), then run "
+                            f"{recheck_clause} to inspect existing launchers before exporting."
+                        )
+                    else:
+                        next_action = (
+                            f"Remove or replace the symlink-loop ancestor of the export "
+                            f"directory, then run {recheck_clause} to inspect existing "
+                            f"launchers before exporting."
+                        )
+                elif not loop_redacted:
+                    next_action = (
+                        f"Remove or replace the symlink-loop export directory at {canon_loop}, "
+                        f"then run {recheck_clause} to inspect existing launchers before exporting."
+                    )
+                else:
+                    next_action = (
+                        f"Remove or replace the symlink-loop export directory, then run "
+                        f"{recheck_clause} to inspect existing launchers before exporting."
+                    )
+            elif active_ancestor is not None:
                 anc_path, anc_mode = active_ancestor
                 canon_anc = path_to_utf8_surrogateescape(anc_path)
                 anc_redacted = redact_secret_path(canon_anc) != canon_anc
@@ -1099,7 +1130,18 @@ def _check(args) -> dict:
                         f"`command -p chmod {item.repair_mode} {quote(canon_target)}`"
                     )
             elif item.kind == "dir_loop":
-                if target_redacted:
+                if item.target_path != item.directory:
+                    if dir_redacted or target_redacted:
+                        other_steps.append(
+                            "remove or replace the symlink-loop ancestor of the recorded "
+                            "export directory"
+                        )
+                    else:
+                        other_steps.append(
+                            f"remove or replace the symlink-loop ancestor {canon_target} "
+                            f"(for recorded export directory {canon_dir})"
+                        )
+                elif target_redacted:
                     other_steps.append(
                         "remove or replace the symlink-loop recorded export directory"
                     )
