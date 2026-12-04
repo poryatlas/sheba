@@ -463,11 +463,7 @@ def test_export_through_symlinked_sheba_entry_is_current(isolated_cli: HermeticE
     assert _snapshot(henv.root) == before
 
 
-@pytest.mark.skipif(os.name != "posix", reason="requires a POSIX shell")
-def test_export_prefers_active_wheel_installation_over_path(
-    isolated_cli: HermeticEnv, clone_a: Path
-) -> None:
-    henv = isolated_cli
+def _install_wheel_venvs(henv: HermeticEnv) -> tuple[Path, Path]:
     uv = shutil.which("uv")
     assert uv is not None, "uv is required to build and install the test wheel"
     source = Path(__file__).resolve().parents[1]
@@ -505,6 +501,15 @@ def test_export_prefers_active_wheel_installation_over_path(
             str(wheel),
         )
 
+    return active, unrelated
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires a POSIX shell")
+def test_export_prefers_active_wheel_installation_over_path(
+    isolated_cli: HermeticEnv, clone_a: Path
+) -> None:
+    henv = isolated_cli
+    active, unrelated = _install_wheel_venvs(henv)
     python = active / "bin" / "python"
     console = active / "bin" / "sheba"
     henv.env["PATH"] = f"{unrelated / 'bin'}:/usr/bin:/bin"
@@ -531,6 +536,35 @@ def test_export_prefers_active_wheel_installation_over_path(
 
     run_cli(console, "export-bin")
     assert run_cli(python, "-m", "sheba", "check")["shim"]["status"] == "current"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires a POSIX shell")
+def test_export_next_action_prefers_active_wheel_over_hardlinked_launcher(
+    isolated_cli: HermeticEnv, clone_a: Path
+) -> None:
+    henv = isolated_cli
+    active, unrelated = _install_wheel_venvs(henv)
+    console = active / "bin" / "sheba"
+    path_console = unrelated / "bin" / "sheba"
+    path_console.unlink()
+    os.link(console, path_console)
+    henv.env["PATH"] = f"{path_console.parent}:/usr/bin:/bin"
+    assert shutil.which("sheba", path=henv.env["PATH"]) == str(path_console)
+
+    assert _report(_run(console, henv, "init", "--json", cwd=clone_a))["status"] == "created"
+    initial = _report(
+        _run(console.with_name("python"), henv, "-m", "sheba", "check", "--json", cwd=clone_a)
+    )
+    assert initial["shim"]["status"] == "missing"
+    _, command, _ = initial["next_action"].split("`")
+    assert shlex.split(command) == [str(console), "export-bin"]
+
+    _assert_exit(_run(Path("/bin/sh"), henv, "-c", command, cwd=clone_a), 0)
+    for name in _DEFAULT_SHIMS:
+        script = (henv.sheba_bin_dir / name).read_text(encoding="utf-8")
+        assert shlex.split(script.splitlines()[-1])[:2] == ["exec", str(console)]
+    checked = _report(_run(console, henv, "check", "--json", cwd=clone_a))
+    assert checked["shim"]["status"] == "current"
 
 
 def test_export_reports_io_error_resolving_path_sheba_symlink(
@@ -3794,6 +3828,18 @@ def test_l2_pi_version_probe_blocks_on_missing_interpreter(tmp_path: Path) -> No
     evidence = _HostEvidence("pi")
 
     with pytest.raises(_EvidenceUnavailable, match=r"\bexit 127\b"):
+        _verify_pin(evidence, binary, [], {"PATH": str(tmp_path)}, tmp_path, "0.85.1")
+
+    assert evidence.version is None
+
+
+def test_l2_pi_version_probe_blocks_on_invalid_utf8(tmp_path: Path) -> None:
+    binary = tmp_path / "pi"
+    binary.write_text("#!/bin/sh\nprintf '\\377\\n' >&2\nexit 7\n", encoding="utf-8")
+    binary.chmod(0o700)
+    evidence = _HostEvidence("pi")
+
+    with pytest.raises(_EvidenceUnavailable, match=r"\bexit 7\b"):
         _verify_pin(evidence, binary, [], {"PATH": str(tmp_path)}, tmp_path, "0.85.1")
 
     assert evidence.version is None

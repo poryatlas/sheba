@@ -200,6 +200,7 @@ def _read_evidence(source: str | None) -> dict | None:
     if source != "-":
         raise InvalidInputError("unsupported evidence source", code="invalid_evidence")
     import json
+    import stat
 
     from sheba.safeio import (
         is_io_oserror,
@@ -311,23 +312,26 @@ def _read_evidence(source: str | None) -> dict | None:
     fs_cwd = path_from_utf8_surrogateescape(cwd)
     try:
         try:
-            os.stat(fs_cwd)
+            info = os.stat(fs_cwd)
         except OSError as exc:
             if is_io_oserror(exc):
                 raise PathError(
                     "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
                 ) from None
-            if exc.errno == errno.ENOTDIR:
-                # Impossible POSIX directory traversal (e.g. file/..) cannot match a real cwd.
-                evidence["cwd"] = fs_cwd
-                return evidence
-        evidence["cwd"] = realpath_preserving_io(fs_cwd)
+            # Unresolvable or non-traversable paths (e.g. gone/.., file/..) cannot match a cwd.
+            evidence["cwd"] = None
+            return evidence
+        if not stat.S_ISDIR(info.st_mode):
+            evidence["cwd"] = None
+            return evidence
+        evidence["cwd"] = realpath_preserving_io(fs_cwd, strict=True)
     except OSError as exc:
         if is_io_oserror(exc):
             raise PathError(
                 "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
             ) from None
-        raise InvalidInputError("invalid evidence fields", code="invalid_evidence") from None
+        evidence["cwd"] = None
+        return evidence
     except ValueError:
         raise InvalidInputError("invalid evidence fields", code="invalid_evidence") from None
     return evidence
@@ -465,7 +469,9 @@ def _next_action_executable(env: dict[str, str]) -> tuple[str, bool]:
 
     def _same_executable(left: str, right: str) -> bool:
         try:
-            return os.path.samefile(left, right)
+            return os.path.realpath(left) == os.path.realpath(right) and os.path.samefile(
+                left, right
+            )
         except OSError:
             return False
 
@@ -528,7 +534,11 @@ def _check(args) -> dict:
         redact_secret_path,
         resolve_state_dir,
     )
-    from sheba.shim_state import inspect_shim_status_with_issue_readonly, redact_shim_name
+    from sheba.shim_state import (
+        inspect_shim_status_with_issue_readonly,
+        inspect_sibling_shim_conflicts_readonly,
+        redact_shim_name,
+    )
     from sheba.state import BaselineEvaluation, evaluate_baseline_readonly, load_ledger_readonly
 
     cwd = _resolve_cwd(args.cwd)
@@ -698,6 +708,7 @@ def _check(args) -> dict:
     evidence_action = False
     bin_dir_repair_mode: str | None = None
     bin_dir_unsafe = False
+    shim_entry_issue: str | None = None
     if baseline.has_pending:
         action = [sheba_exe, "recover"]
         description = "reconcile the pending native write transaction"
@@ -731,12 +742,35 @@ def _check(args) -> dict:
             action = [sheba_exe, "export-bin"]
             bin_dir_unsafe = True
             description = "generate host launcher shims after replacing the unsafe export directory"
+        elif shim_issue in ("shim_entry_dir", "shim_entry_unsafe"):
+            action = [sheba_exe, "export-bin"]
+            shim_entry_issue = shim_issue
+            description = "generate host launcher shims"
         else:
             action = [sheba_exe, "export-bin", "--force"]
             description = "replace the conflicting host launcher shim"
     else:
         action = [sheba_exe, "check", "--json"]
         description = "re-verify host configuration state"
+
+    sibling_conflicts: list[tuple[str, str | None]] = []
+    if (
+        action[1] == "export-bin"
+        and not bin_dir_unsafe
+        and shim_entry_issue is None
+        and bin_dir_repair_mode is None
+    ):
+        all_sibling_conflicts = inspect_sibling_shim_conflicts_readonly(
+            env, loaded_config, exclude_name=shim["name"]
+        )
+        if "--force" in action:
+            sibling_conflicts = [
+                (name, kind)
+                for name, kind in all_sibling_conflicts
+                if kind in ("shim_entry_dir", "shim_entry_unsafe")
+            ]
+        else:
+            sibling_conflicts = all_sibling_conflicts
 
     def _append_option(cmd: list[str], flag: str, value: str) -> None:
         if value.startswith("-"):
@@ -762,6 +796,23 @@ def _check(args) -> dict:
     display_cwd = redact_secret_path(canonical_cwd)
     canonical_bin_dir = path_to_utf8_surrogateescape(os.path.dirname(raw_shim_path))
     bin_dir_redacted = redact_secret_path(canonical_bin_dir) != canonical_bin_dir
+    canonical_shim_path = path_to_utf8_surrogateescape(raw_shim_path)
+    shim_path_redacted = redact_secret_path(canonical_shim_path) != canonical_shim_path
+
+    def _format_sibling_action(cmd_clause: str) -> str:
+        names = ", ".join(name for name, _ in sibling_conflicts)
+        if any(kind in ("shim_entry_dir", "shim_entry_unsafe") for _, kind in sibling_conflicts):
+            return (
+                f"Sibling launcher {names} has an obstructing non-file entry blocking "
+                f"directory-wide export; move it aside (preserving any contents), then run "
+                f"{cmd_clause} to {description}."
+            )
+        return (
+            f"Sibling launcher {names} has a conflict blocking directory-wide export; "
+            f"preserve or reconcile its edits before running {cmd_clause} "
+            f"(or pass --force to overwrite conflicting launchers)."
+        )
+
     if bin_dir_unsafe:
         safe_command = join(["sheba", *action[1:]]) if sheba_exe_redacted else join(action)
         next_action = (
@@ -770,6 +821,27 @@ def _check(args) -> dict:
             if display_cwd != canonical_cwd or args.cwd is not None
             else f"Replace or remove the unsafe export directory, then run `{safe_command}` "
             f"to generate host launcher shims."
+        )
+    elif shim_entry_issue is not None:
+        safe_command = join(["sheba", *action[1:]]) if sheba_exe_redacted else join(action)
+        if shim_entry_issue == "shim_entry_dir":
+            lead = (
+                "Move aside the obstructing launcher directory (preserving its contents)"
+                if shim_path_redacted
+                else f"Move aside the obstructing directory at {shim['path']} "
+                f"(preserving its contents)"
+            )
+        else:
+            lead = (
+                "Move or remove the obstructing launcher entry"
+                if shim_path_redacted
+                else f"Move or remove the obstructing entry at {shim['path']}"
+            )
+        next_action = (
+            f"{lead}, then run `{safe_command}` from the target working directory "
+            f"to generate host launcher shims."
+            if display_cwd != canonical_cwd or args.cwd is not None
+            else f"{lead}, then run `{safe_command}` to generate host launcher shims."
         )
     elif display_cwd != canonical_cwd:
         if evidence_action:
@@ -784,6 +856,11 @@ def _check(args) -> dict:
                 f"Fix the export directory permissions ({bin_dir_repair_mode}), then run "
                 f"`{safe_command}` from the target working directory to generate host "
                 f"launcher shims."
+            )
+        elif sibling_conflicts:
+            safe_command = join(["sheba", *action[1:]]) if sheba_exe_redacted else join(action)
+            next_action = _format_sibling_action(
+                f"`{safe_command}` from the target working directory"
             )
         else:
             next_action = (
@@ -841,6 +918,11 @@ def _check(args) -> dict:
                         f"`{safe_command}` from the target working directory with absolute "
                         f"configuration paths to generate host launcher shims."
                     )
+                elif sibling_conflicts:
+                    next_action = _format_sibling_action(
+                        f"`{safe_command}` from the target working directory "
+                        f"with absolute configuration paths"
+                    )
                 else:
                     next_action = (
                         f"Run `{safe_command}` from the target working directory "
@@ -849,7 +931,7 @@ def _check(args) -> dict:
             else:
                 env_prefix = f"{' '.join(relative_env)} " if relative_env else ""
                 repair_prefix = (
-                    f"chmod {bin_dir_repair_mode} {quote(canonical_bin_dir)} && "
+                    f"command -p chmod {bin_dir_repair_mode} {quote(canonical_bin_dir)} && "
                     if bin_dir_repair_mode is not None
                     else ""
                 )
@@ -857,7 +939,10 @@ def _check(args) -> dict:
                     f"(cd {quote(canonical_cwd)} && "
                     f"{repair_prefix}{env_prefix}{join(export_action)})"
                 )
-                next_action = f"Run `{command}` to {description}."
+                if sibling_conflicts:
+                    next_action = _format_sibling_action(f"`{command}`")
+                else:
+                    next_action = f"Run `{command}` to {description}."
         elif bin_dir_repair_mode is not None:
             if bin_dir_redacted or sheba_exe_redacted:
                 safe_command = join(["sheba", *action[1:]])
@@ -866,8 +951,13 @@ def _check(args) -> dict:
                     f"`{safe_command}` to generate host launcher shims."
                 )
             else:
-                command = f"chmod {bin_dir_repair_mode} {quote(canonical_bin_dir)} && {command}"
+                command = (
+                    f"command -p chmod {bin_dir_repair_mode} "
+                    f"{quote(canonical_bin_dir)} && {command}"
+                )
                 next_action = f"Run `{command}` to {description}."
+        elif sibling_conflicts:
+            next_action = _format_sibling_action(f"`{command}`")
         elif evidence_action:
             next_action = f"Supply redacted thread readout via `{command}` to {description}."
         else:

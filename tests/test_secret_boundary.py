@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import encodings
 import json
 import os
 import shlex
@@ -1247,6 +1248,21 @@ def _run_wheel_setup(*argv: str) -> None:
     assert result.returncode == 0, result.stderr
 
 
+def _install_wheel(wheel: Path, python: str | Path, *options: str) -> None:
+    _run_wheel_setup(
+        "pip",
+        "install",
+        "--offline",
+        "--no-build",
+        "--no-deps",
+        "--no-compile",
+        "--python",
+        str(python),
+        *options,
+        str(wheel),
+    )
+
+
 @pytest.fixture
 def sheba_wheel(tmp_path: Path) -> Path:
     wheel_dir = tmp_path / "dist"
@@ -1255,36 +1271,32 @@ def sheba_wheel(tmp_path: Path) -> Path:
     return wheel
 
 
-def test_installed_diagnostics_are_read_only_with_cold_python_cache(
-    boundary_env: HermeticEnv,
-    canaries: CanaryFiles,
-    configured_repo: Path,
-    sheba_wheel: Path,
-) -> None:
-    henv = boundary_env
-    install_root = henv.root / "cold-install"
+@pytest.fixture
+def wheel_venv(boundary_env: HermeticEnv, sheba_wheel: Path) -> Path:
+    install_root = boundary_env.root / "cold-install"
     python = install_root / "bin" / "python"
     _run_wheel_setup("venv", "--python", sys.executable, str(install_root))
     (site_packages,) = install_root.glob("lib/python*/site-packages")
     assert (site_packages / "_virtualenv.pth").is_file()
-    _run_wheel_setup(
-        "pip",
-        "install",
-        "--offline",
-        "--no-build",
-        "--no-deps",
-        "--no-compile",
-        "--link-mode",
-        "copy",
-        "--python",
-        str(python),
-        str(sheba_wheel),
-    )
+    _install_wheel(sheba_wheel, python, "--link-mode", "copy")
     for directory in (install_root, site_packages, site_packages / "sheba"):
         assert directory.stat().st_mode & stat.S_IWUSR and os.access(directory, os.W_OK)
     for cache in list(install_root.rglob("__pycache__")):
         shutil.rmtree(cache)
     assert not list(install_root.rglob("*.pyc"))
+    return install_root
+
+
+def test_installed_diagnostics_are_read_only_with_cold_python_cache(
+    boundary_env: HermeticEnv,
+    canaries: CanaryFiles,
+    configured_repo: Path,
+    wheel_venv: Path,
+) -> None:
+    henv = boundary_env
+    install_root = wheel_venv
+    python = install_root / "bin" / "python"
+    (site_packages,) = install_root.glob("lib/python*/site-packages")
     assert not list(henv.root.rglob("*.pyc"))
     decoy_package = configured_repo / "sheba"
     decoy_package.mkdir()
@@ -1355,6 +1367,100 @@ def test_installed_diagnostics_are_read_only_with_cold_python_cache(
         assert unrelated.stdout == "False\n"
 
 
+@pytest.mark.parametrize("diagnostic", ["check", "doctor"])
+@pytest.mark.parametrize(
+    "flags", [pytest.param(("-B",), id="minus-B"), pytest.param((), id="plain")]
+)
+def test_installed_module_diagnostics_respect_cold_cache_boundary(
+    boundary_env: HermeticEnv,
+    configured_repo: Path,
+    wheel_venv: Path,
+    diagnostic: str,
+    flags: tuple[str, ...],
+) -> None:
+    cache_prefix = boundary_env.root / "cache"
+    assert not cache_prefix.exists()
+    env = boundary_env.env | {"PYTHONPYCACHEPREFIX": str(cache_prefix)}
+    env.pop("PYTHONDONTWRITEBYTECODE", None)
+    # PYTHONWARNINGS imports warnings during startup, before wheel hooks run.
+    env.pop("PYTHONWARNINGS", None)
+
+    result = subprocess.run(
+        [str(wheel_venv / "bin" / "python"), *flags, "-m", "sheba", diagnostic, "--json"],
+        cwd=configured_repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=20,
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["declared"]["model"] == "boundary-model"
+    assert not list(wheel_venv.rglob("*.pyc"))
+    if flags:
+        assert not cache_prefix.exists()
+    else:
+        # CPython imports its encodings package before processing site .pth files.
+        encodings_dir = Path(encodings.__file__).parent
+        bootstrap_cache = cache_prefix / encodings_dir.relative_to(encodings_dir.anchor)
+        assert not [path for path in cache_prefix.rglob("*.pyc") if path.parent != bootstrap_cache]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires a POSIX shell")
+@pytest.mark.parametrize(
+    ("venv_name", "prefix_name", "with_stray_python"),
+    [
+        pytest.param("py-user's env", "ub-quote", False, id="quoted-python"),
+        pytest.param("py-user", "ub-stray", True, id="stray-python3"),
+    ],
+)
+def test_prefix_wheel_console_uses_bound_python(
+    boundary_env: HermeticEnv,
+    repo: Path,
+    sheba_wheel: Path,
+    venv_name: str,
+    prefix_name: str,
+    with_stray_python: bool,
+) -> None:
+    venv = boundary_env.root / venv_name
+    python = venv / "bin" / "python"
+    prefix = boundary_env.root / prefix_name
+    bindir = prefix / "bin"
+    _run_wheel_setup("venv", "--python", sys.executable, str(venv))
+    _install_wheel(sheba_wheel, python, "--prefix", str(prefix))
+    assert (bindir / ".sheba-python").is_file()
+    if with_stray_python:
+        stray = bindir / "python3"
+        stray.write_text("#!/bin/sh\nexit 99\n", encoding="utf-8")
+        stray.chmod(0o700)
+
+    # Identify the running interpreter even when system Python has the same version.
+    (site_packages,) = venv.glob("lib/python*/site-packages")
+    (site_packages / "bound_python.pth").write_text(
+        "import sys; print(sys.executable, file=sys.stderr)\n", encoding="utf-8"
+    )
+    cache_prefix = boundary_env.root / "cache"
+    env = boundary_env.env | {"PATH": "/usr/bin:/bin", "PYTHONPYCACHEPREFIX": str(cache_prefix)}
+    env.pop("PYTHONDONTWRITEBYTECODE", None)
+    assert not cache_prefix.exists()
+    assert not list(boundary_env.root.rglob("*.pyc"))
+
+    result = subprocess.run(
+        [str(bindir / "sheba"), "check", "--json"],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=20,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads(result.stdout)["schema_version"] == 1
+    assert str(python) in result.stderr.splitlines()
+    assert not cache_prefix.exists()
+    assert not list(boundary_env.root.rglob("*.pyc"))
+
+
 @pytest.mark.skipif(os.name != "posix", reason="requires a POSIX shell")
 @pytest.mark.parametrize("diagnostic", ["check", "doctor"])
 def test_user_site_wheel_next_actions_work_without_sheba_on_path(
@@ -1373,19 +1479,7 @@ def test_user_site_wheel_next_actions_work_without_sheba_on_path(
     if shutil.which("sheba", path=env["PATH"]) is not None:
         pytest.skip("requires sheba to be absent from /usr/bin:/bin")
 
-    _run_wheel_setup(
-        "pip",
-        "install",
-        "--offline",
-        "--no-build",
-        "--no-deps",
-        "--no-compile",
-        "--python",
-        base_python,
-        "--prefix",
-        str(userbase),
-        str(sheba_wheel),
-    )
+    _install_wheel(sheba_wheel, base_python, "--prefix", str(userbase))
     console = userbase / "bin" / "sheba"
     assert console.is_file()
     assert not list(userbase.rglob("*.pyc"))

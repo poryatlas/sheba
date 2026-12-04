@@ -22,7 +22,7 @@
 
 ### `sheba check [--host pi|codex] [--profile <name>] [--model <name>] [--entry <label>] [--cwd <dir>] [--evidence -] [--json]`
 - **`sheba doctor [...]`**: Exact read-model alias for `sheba check`.
-- **Zero-Write Guarantee**: Performs zero disk writes, creates zero lock files, and reads host versions strictly via proven zero-write metadata methods (reporting `version: null, status: "unverified"` whenever a write-free version readout is unavailable — never invoking write-capable host `--version` paths).
+- **Zero-Write Guarantee**: Performs zero disk writes, creates zero lock files, and reads host versions strictly via proven zero-write metadata methods (reporting `version: null, status: "unverified"` whenever a write-free version readout is unavailable — never invoking write-capable host `--version` paths). The `sheba` console launcher starts Python with `-B -P` so zero bytecode or `PYTHONPYCACHEPREFIX` cache files are created; direct module invocations (`python -m sheba`) suppress all post-startup virtualenv and Sheba bytecode writes via the wheel's `00_sheba_no_bytecode.pth` guard, and callers requiring strict zero-write module diagnostics under a fresh `PYTHONPYCACHEPREFIX` MUST invoke `python -B -m sheba` (or set `PYTHONDONTWRITEBYTECODE=1`) because CPython compiles stdlib `encodings` in C before `site.py` runs.
 
 **JSON Output Contract (`schema_version: 1`)**:
 ```json

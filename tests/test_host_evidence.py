@@ -214,6 +214,7 @@ def _run(
         input="",
         capture_output=True,
         text=True,
+        errors="replace",
         timeout=_TIMEOUT,
         check=False,
     )
@@ -275,7 +276,7 @@ def _verify_pin(
             env | {"CODEX_HOME": str(probe_home), "PI_OFFLINE": "1"},
             root,
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except (OSError, subprocess.TimeoutExpired, UnicodeError) as exc:
         raise _EvidenceUnavailable(
             f"{evidence.host} binary could not execute --version: {exc}"
         ) from exc

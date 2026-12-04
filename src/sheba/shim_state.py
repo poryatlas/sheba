@@ -516,6 +516,70 @@ def resolve_trusted_host_binary(
     return str(binary)
 
 
+def _split_env_s(payload: str) -> list[str] | None:
+    """Split a GNU coreutils `env -S` argument string."""
+    tokens: list[str] = []
+    current: list[str] = []
+    in_token = False
+    quote: str | None = None
+    escapes = {"_": " ", "t": "\t", "n": "\n", "r": "\r", "f": "\f", "v": "\v"}
+    index = 0
+    length = len(payload)
+    while index < length:
+        char = payload[index]
+        if quote == "'":
+            if char == "'":
+                quote = None
+            elif char == "\\" and index + 1 < length and payload[index + 1] in ("'", "\\"):
+                index += 1
+                current.append(payload[index])
+            else:
+                current.append(char)
+            index += 1
+            continue
+        if quote == '"':
+            if char == '"':
+                quote = None
+            elif char == "\\" and index + 1 < length:
+                index += 1
+                nxt = payload[index]
+                current.append(escapes.get(nxt, nxt))
+            else:
+                current.append(char)
+            index += 1
+            continue
+        if char.isspace():
+            if in_token:
+                tokens.append("".join(current))
+                current = []
+                in_token = False
+            index += 1
+            continue
+        if char == "#" and not in_token:
+            break
+        if char in ("'", '"'):
+            quote = char
+            in_token = True
+            index += 1
+            continue
+        if char == "\\" and index + 1 < length:
+            nxt = payload[index + 1]
+            index += 2
+            if nxt == "c":
+                break
+            current.append(escapes.get(nxt, nxt))
+            in_token = True
+            continue
+        current.append(char)
+        in_token = True
+        index += 1
+    if quote is not None:
+        return None
+    if in_token:
+        tokens.append("".join(current))
+    return tokens
+
+
 def missing_shebang_interpreter(executable: str, env: Mapping[str, str], *, cwd: str) -> str | None:
     """Return a missing script interpreter name without executing the target binary."""
     try:
@@ -552,7 +616,14 @@ def missing_shebang_interpreter(executable: str, env: Mapping[str, str], *, cwd:
     remainder = parts[1].strip()
     if not remainder:
         return None
-    env_tokens = remainder.split()
+    split_match = re.match(r"^(?:-[v]*S|--split-string=)(.*)$", remainder)
+    if split_match is not None:
+        env_tokens = _split_env_s(split_match.group(1))
+        if env_tokens is None:
+            return remainder
+    else:
+        # Without -S/--split-string, the kernel passes the entire remainder as one argv[1].
+        env_tokens = [remainder]
     effective_cwd = cwd
     raw_path: str | None = env.get("PATH")
     index = 0
@@ -564,9 +635,6 @@ def missing_shebang_interpreter(executable: str, env: Mapping[str, str], *, cwd:
         if token.startswith("-"):
             if token in ("-i", "--ignore-environment"):
                 raw_path = None
-                index += 1
-                continue
-            if token == "-S" and index + 1 < len(env_tokens):
                 index += 1
                 continue
             if token in ("-C", "--chdir") and index + 1 < len(env_tokens):
@@ -609,12 +677,10 @@ def missing_shebang_interpreter(executable: str, env: Mapping[str, str], *, cwd:
         return None if is_executable_file(cmd_path) else command
     if raw_path is None:
         search = os.defpath
-    elif raw_path:
+    else:
         search = os.pathsep.join(
             os.path.join(effective_cwd, part) for part in raw_path.split(os.pathsep)
         )
-    else:
-        search = ""
     return None if find_executable_in_path(command, search) is not None else command
 
 
@@ -730,6 +796,20 @@ def _read_existing_shim(
         return None, None
 
 
+def _classify_shim_entry_conflict(dir_fd: int, name: str) -> str | None:
+    """Classify an existing shim entry that failed safe inspection."""
+    try:
+        info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except OSError as exc:
+        reraise_if_io_error(exc)
+        return "shim_entry_unsafe"
+    if stat.S_ISDIR(info.st_mode):
+        return "shim_entry_dir"
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid():
+        return "shim_entry_unsafe"
+    return None
+
+
 def inspect_shim_status_with_issue_readonly(
     env: dict[str, str],
     loaded_config: LoadedConfig | None,
@@ -737,7 +817,7 @@ def inspect_shim_status_with_issue_readonly(
     host: HostId,
     profile: ProfileConfig | None,
 ) -> tuple[dict[str, str], str | None]:
-    """Report an exported shim's status plus any export-directory conflict reason."""
+    """Report an exported shim's status plus any export-directory or entry conflict reason."""
     name = profile.shim_name if profile is not None else f"sheba-{host.value}"
     directory, required_mode = resolve_bin_dir(env, loaded_config)
     if is_credential_shaped_shim_name(name, host) or (
@@ -759,9 +839,15 @@ def inspect_shim_status_with_issue_readonly(
             except PathError as exc:
                 if exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
                     raise
-                return {"name": name, "path": str(directory / name), "status": "conflict"}, None
+                return (
+                    {"name": name, "path": str(directory / name), "status": "conflict"},
+                    _classify_shim_entry_conflict(dir_fd, name),
+                )
             except InvalidInputError:
-                return {"name": name, "path": str(directory / name), "status": "conflict"}, None
+                return (
+                    {"name": name, "path": str(directory / name), "status": "conflict"},
+                    _classify_shim_entry_conflict(dir_fd, name),
+                )
     except FileNotFoundError:
         status = "missing"
     except PathError as exc:
@@ -782,6 +868,8 @@ def inspect_shim_status_with_issue_readonly(
     else:
         if info is None:
             status = "missing"
+        elif info.st_uid != os.geteuid():
+            issue = "shim_entry_unsafe"
         elif record is not None and _owns_shim(record, contents):
             status = "stale"
             with suppress(HostUnavailableError):
@@ -797,6 +885,61 @@ def inspect_shim_status_with_issue_readonly(
                 ):
                     status = "current"
     return {"name": name, "path": str(directory / name), "status": status}, issue
+
+
+def inspect_sibling_shim_conflicts_readonly(
+    env: dict[str, str],
+    loaded_config: LoadedConfig | None,
+    *,
+    exclude_name: str,
+) -> list[tuple[str, str | None]]:
+    """Report conflicting sibling launchers that would block a directory-wide export-bin."""
+    directory, required_mode = resolve_bin_dir(env, loaded_config)
+    targets: dict[str, tuple[HostId, ProfileConfig | None]] = {
+        f"sheba-{host.value}": (host, None) for host in HostId
+    }
+    if loaded_config is not None:
+        for profile in sorted(loaded_config.profiles.values(), key=lambda item: item.name):
+            targets.setdefault(profile.shim_name, (profile.host, profile))
+    manifest = load_shim_manifest_readonly(resolve_state_dir(env))
+    dir_records = manifest.directories.get(str(directory), {}) if manifest else {}
+    conflicts: list[tuple[str, str | None]] = []
+    try:
+        with open_publish_dir(directory, require_exact_mode=required_mode) as dir_fd:
+            for name, (host, profile) in targets.items():
+                if name == exclude_name:
+                    continue
+                if is_credential_shaped_shim_name(name, host) or (
+                    profile is not None and is_credential_shaped_shim_name(profile.name, host)
+                ):
+                    continue
+                try:
+                    _reject_protected_shim_name(name)
+                except InvalidInputError:
+                    continue
+                record = dir_records.get(name)
+                try:
+                    contents, info = _read_existing_shim(dir_fd, name, record)
+                except PathError as exc:
+                    if exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
+                        raise
+                    conflicts.append((name, _classify_shim_entry_conflict(dir_fd, name)))
+                except InvalidInputError:
+                    conflicts.append((name, _classify_shim_entry_conflict(dir_fd, name)))
+                else:
+                    if info is None:
+                        continue
+                    if info.st_uid != os.geteuid():
+                        conflicts.append((name, "shim_entry_unsafe"))
+                    elif not (record is not None and _owns_shim(record, contents)):
+                        conflicts.append((name, None))
+    except FileNotFoundError:
+        return []
+    except (PathError, InvalidInputError) as exc:
+        if isinstance(exc, PathError) and exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
+            raise
+        return []
+    return conflicts
 
 
 def inspect_shim_status_readonly(

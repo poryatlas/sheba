@@ -21,11 +21,7 @@ done
 directory=${script%/*}
 bindir=$(CDPATH= cd -P "${directory:-/}" && pwd -P) || exit 1
 python=
-if [ -f "$bindir/python" ] && [ -x "$bindir/python" ]; then
-    python=$bindir/python
-elif [ -f "$bindir/python3" ] && [ -x "$bindir/python3" ]; then
-    python=$bindir/python3
-elif [ -f "$bindir/.sheba-python" ] && [ -r "$bindir/.sheba-python" ]; then
+if [ -f "$bindir/.sheba-python" ] && [ -r "$bindir/.sheba-python" ]; then
     IFS= read -r first < "$bindir/.sheba-python" || first=
     case $first in
         '#!/bin/sh')
@@ -34,6 +30,34 @@ elif [ -f "$bindir/.sheba-python" ] && [ -r "$bindir/.sheba-python" ]; then
                 "'''exec' '"*"' \"\$0\" \"\$@\"")
                     candidate=${second#"'''exec' '"}
                     candidate=${candidate%"' \"\$0\" \"\$@\""}
+                    unescaped=
+                    while :; do
+                        case $candidate in
+                            *"'\"'\"'"*)
+                                unescaped=${unescaped}${candidate%%"'\"'\"'"*}"'"
+                                candidate=${candidate#*"'\"'\"'"}
+                                ;;
+                            *)
+                                unescaped=${unescaped}${candidate}
+                                break
+                                ;;
+                        esac
+                    done
+                    candidate=$unescaped
+                    unescaped=
+                    while :; do
+                        case $candidate in
+                            *"'\\''"*)
+                                unescaped=${unescaped}${candidate%%"'\\''"*}"'"
+                                candidate=${candidate#*"'\\''"}
+                                ;;
+                            *)
+                                unescaped=${unescaped}${candidate}
+                                break
+                                ;;
+                        esac
+                    done
+                    candidate=$unescaped
                     if [ -f "$candidate" ] && [ -x "$candidate" ]; then
                         python=$candidate
                     fi
@@ -48,7 +72,11 @@ elif [ -f "$bindir/.sheba-python" ] && [ -r "$bindir/.sheba-python" ]; then
             ;;
     esac
 fi
-if [ -z "$python" ]; then
+if [ -z "$python" ] && [ -f "$bindir/python" ] && [ -x "$bindir/python" ]; then
+    python=$bindir/python
+elif [ -z "$python" ] && [ -f "$bindir/python3" ] && [ -x "$bindir/python3" ]; then
+    python=$bindir/python3
+elif [ -z "$python" ]; then
     python=python3
 fi
 

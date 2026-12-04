@@ -1549,16 +1549,48 @@ def test_pi_diagnostics_report_shebang_interpreter_readiness(
 
 
 @pytest.mark.parametrize("diagnostic", ["check", "doctor"])
+def test_pi_diagnostics_search_cwd_for_node_with_empty_path(
+    hermetic_env: HermeticEnv, repo: Path, diagnostic: str
+) -> None:
+    henv = hermetic_env
+    binary = _install_pi_package(henv)
+    binary.write_text("#!/usr/bin/env node\n", encoding="utf-8")
+    henv.write_host_toml(_CONFIG_V1 + f"\n[hosts.pi]\nbinary = {json.dumps(str(binary))}\n")
+    henv.env["PATH"] = ""
+    node = make_fake_host_binary(repo, "node", henv.root / "node-invoked")
+
+    args = (diagnostic, "--host", "pi")
+    report = _report(_diagnose(henv, repo, *args))
+    assert report["readiness"]["host_binary"] == {"status": "available", "version": "0.85.1"}
+    assert "missing_host_interpreter" not in report["blockers"]
+
+    node.unlink()
+    report = _report(_diagnose(henv, repo, *args))
+    assert report["readiness"]["host_binary"] == {"status": "unverified", "version": "0.85.1"}
+    assert "missing_host_interpreter" in report["blockers"]
+
+
+@pytest.mark.parametrize("diagnostic", ["check", "doctor"])
 @pytest.mark.parametrize(
-    ("host", "relative_path"),
+    ("host", "relative_path", "env_arg", "status_with_node"),
     [
-        pytest.param("pi", True, id="pi-relative"),
-        pytest.param("codex", False, id="codex-absolute"),
-        pytest.param("codex", True, id="codex-relative"),
+        pytest.param("pi", True, "node", "available", id="pi-relative"),
+        pytest.param("codex", False, "node", "available", id="codex-absolute"),
+        pytest.param("codex", True, "node", "available", id="codex-relative"),
+        pytest.param("codex", False, '-S "node" --no-warnings', "available", id="codex-env-split"),
+        pytest.param(
+            "codex", False, "node --no-warnings", "unverified", id="codex-env-single-argument"
+        ),
     ],
 )
 def test_diagnostics_resolve_npm_wrapper_node_interpreter(
-    hermetic_env: HermeticEnv, repo: Path, diagnostic: str, host: str, relative_path: bool
+    hermetic_env: HermeticEnv,
+    repo: Path,
+    diagnostic: str,
+    host: str,
+    relative_path: bool,
+    env_arg: str,
+    status_with_node: str,
 ) -> None:
     henv = hermetic_env
     if host == "pi":
@@ -1574,7 +1606,7 @@ def test_diagnostics_resolve_npm_wrapper_node_interpreter(
                 {"name": "@openai/codex", "version": version, "bin": {"codex": "bin/codex.js"}}
             ),
         )
-    _write_private_text(binary, "#!/usr/bin/env node\n")
+    _write_private_text(binary, f"#!/usr/bin/env {env_arg}\n")
     binary.chmod(0o700)
     henv.write_host_toml(_CONFIG_V1 + f"\n[hosts.{host}]\nbinary = {json.dumps(str(binary))}\n")
 
@@ -1600,8 +1632,8 @@ def test_diagnostics_resolve_npm_wrapper_node_interpreter(
     if not relative_path:
         henv.env["PATH"] = os.pathsep.join((str(repo_tools), node_free_path))
     report = _report(_diagnose(henv, caller, *args))
-    assert report["readiness"]["host_binary"] == {"status": "available", "version": version}
-    assert "missing_host_interpreter" not in report["blockers"]
+    assert report["readiness"]["host_binary"] == {"status": status_with_node, "version": version}
+    assert ("missing_host_interpreter" in report["blockers"]) == (status_with_node == "unverified")
 
 
 def test_pi_config_observation_is_independent_of_binary_readiness(
@@ -2066,8 +2098,9 @@ def test_check_propagates_evidence_stdin_read_eio(
     assert _snapshot(henv.root) == before
 
 
-def test_check_propagates_evidence_cwd_realpath_eio(
-    hermetic_env: HermeticEnv, repo: Path, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("operation", ["stat", "realpath"])
+def test_check_propagates_evidence_cwd_resolution_eio(
+    hermetic_env: HermeticEnv, repo: Path, capsys: pytest.CaptureFixture[str], operation: str
 ) -> None:
     from sheba.cli import main
     from sheba.types import ExitCode
@@ -2085,46 +2118,9 @@ def test_check_propagates_evidence_cwd_realpath_eio(
     with (
         patch.dict(os.environ, henv.env, clear=True),
         patch.object(sys, "stdin", io.StringIO(payload)),
-        _inject_file_eio("realpath", evidence_cwd),
+        _inject_file_eio(operation, evidence_cwd),
     ):
         status = main([*args, "--json"])
-    output = capsys.readouterr()
-    assert status == ExitCode.IO_OR_CORRUPT_STATE, output
-    assert not output.out
-
-
-def test_check_propagates_evidence_cwd_fallback_lstat_eio(
-    hermetic_env: HermeticEnv, repo: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    from sheba.cli import main
-    from sheba.types import ExitCode
-
-    henv = hermetic_env
-    missing = repo / "missing"
-    evidence = _evidence(missing / "..") | {"entry": "sheba-pi"}
-    payload = json.dumps(evidence)
-    args = ("check", "--host", "pi", "--evidence", "-", "--cwd", str(repo))
-    report = _report(_diagnose(henv, repo, *args, stdin_text=payload))
-    assert report["runtime_observed"]["status"] == "passed"
-
-    realpath = os.path.realpath
-    with ExitStack() as faults:
-
-        def realpath_with_fallback_fault(path, *, strict=False):
-            try:
-                return realpath(path, strict=strict)
-            except FileNotFoundError:
-                # Arm the lstat fault only after strict evidence resolution has failed.
-                if strict and path == evidence["cwd"]:
-                    faults.enter_context(_inject_file_eio("lstat", repo))
-                raise
-
-        with (
-            patch.dict(os.environ, henv.env, clear=True),
-            patch.object(sys, "stdin", io.StringIO(payload)),
-            patch.object(os.path, "realpath", realpath_with_fallback_fault),
-        ):
-            status = main([*args, "--json"])
     output = capsys.readouterr()
     assert status == ExitCode.IO_OR_CORRUPT_STATE, output
     assert not output.out
@@ -2166,7 +2162,10 @@ def test_realpath_preserving_io_normalizes_symlink_loop_parent(
     result = _diagnose(
         hermetic_env, repo, *_TERMINAL_EVIDENCE_ARGS, "--cwd", str(repo), stdin_text=payload
     )
-    assert _report(result)["runtime_observed"]["status"] == "passed"
+    report = _report(result)
+    assert report["runtime_observed"]["evidence_received"] is False
+    assert report["runtime_observed"]["status"] == "unverified"
+    assert any(blocker.startswith("evidence_mismatch:") for blocker in report["blockers"])
 
     with _inject_file_eio("lstat", loop), pytest.raises(PathError) as error:
         realpath_preserving_io(loop_parent)
@@ -2185,25 +2184,30 @@ def test_check_reports_evidence_mismatch_for_missing_cwd(
     assert any(blocker.startswith("evidence_mismatch:") for blocker in report["blockers"])
 
 
-def test_check_rejects_evidence_cwd_through_regular_file(
-    hermetic_env: HermeticEnv, repo: Path
+@pytest.mark.parametrize("diagnostic", ["check", "doctor"])
+def test_diagnostics_require_resolvable_evidence_cwd(
+    hermetic_env: HermeticEnv, repo: Path, diagnostic: str
 ) -> None:
     ordinary_file = repo / "ordinary-file"
     ordinary_file.touch()
-    subdir = repo / "subdir"
+    subdir = repo / "existing-dir"
     subdir.mkdir()
-    args = ("check", "--cwd", str(repo), "--host", "pi", "--evidence", "-")
+    gone = repo / "gone"
+    assert not gone.exists()
+    args = (diagnostic, "--cwd", str(repo), "--host", "pi", "--evidence", "-")
     evidence = _evidence(subdir / "..") | {"entry": "sheba-pi"}
 
     control = _report(_diagnose(hermetic_env, repo, *args, stdin_text=json.dumps(evidence)))
     assert control["runtime_observed"]["evidence_received"] is True
     assert control["runtime_observed"]["status"] == "passed"
+    assert not any(blocker.startswith("evidence_mismatch:") for blocker in control["blockers"])
 
-    evidence["cwd"] = str(ordinary_file / "..")
-    report = _report(_diagnose(hermetic_env, repo, *args, stdin_text=json.dumps(evidence)))
-    assert report["runtime_observed"]["evidence_received"] is False
-    assert report["runtime_observed"]["status"] == "unverified"
-    assert any(blocker.startswith("evidence_mismatch:") for blocker in report["blockers"])
+    for invalid_parent in (ordinary_file, gone):
+        evidence["cwd"] = str(invalid_parent / "..")
+        report = _report(_diagnose(hermetic_env, repo, *args, stdin_text=json.dumps(evidence)))
+        assert report["runtime_observed"]["evidence_received"] is False, evidence["cwd"]
+        assert report["runtime_observed"]["status"] == "unverified"
+        assert any(blocker.startswith("evidence_mismatch:") for blocker in report["blockers"])
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX stdin descriptors")
@@ -9193,6 +9197,21 @@ def test_us2_host_toml_parse_error_reports_only_redacted_coordinates(
     _assert_no_echo(result, secret, secret_line, _CORP_ORIGIN, _CORP_URL, invalid_line)
 
 
+@pytest.mark.parametrize("diagnostic", ["check", "doctor"])
+def test_diagnostics_report_invalid_host_toml_utf8_coordinates(
+    hermetic_env: HermeticEnv, repo: Path, diagnostic: str
+) -> None:
+    host_toml = hermetic_env.write_host_toml(_CONFIG_V1)
+    host_toml.write_bytes(b'schema_version=1\n[hosts.pi]\nbinary="/opt/\xffpi"\n')
+
+    result = _diagnose(hermetic_env, repo, diagnostic)
+    _assert_exit(result, 2)
+    error = json.loads(result.stderr)["error"]
+    assert error["code"] == "toml_parse_error"
+    assert error["message"] == "local.line.3.column.14"
+    _assert_no_echo(result, "schema_version=1", "[hosts.pi]", 'binary="', "/opt/")
+
+
 @pytest.mark.parametrize("revoke", [False, True], ids=["grant", "revoke"])
 @pytest.mark.parametrize(
     ("override", "target"),
@@ -9569,6 +9588,37 @@ def test_us2_rejects_missing_logical_bindings(
     _assert_exit(_check_config(hermetic_env, repo), 3)
 
 
+@pytest.mark.parametrize(
+    ("native_options", "exit_code", "message"),
+    [
+        pytest.param("", 3, "model requires a provider binding", id="missing-provider"),
+        pytest.param(
+            "\n[models.incomplete.native.pi]\nunlisted_option = true\n",
+            2,
+            "unknown key in Pi native compatibility",
+            id="unknown-native-key",
+        ),
+    ],
+)
+def test_incomplete_default_global_model_prevents_grant_writes(
+    hermetic_env: HermeticEnv, repo: Path, native_options: str, exit_code: int, message: str
+) -> None:
+    henv = hermetic_env
+    henv.write_host_toml(_CONFIG_V1)
+    henv.write_global_config(
+        _CONFIG_V1 + '\n[models.incomplete]\nremote_id = "demo"\n' + native_options
+    )
+
+    before = _snapshot(henv.root)
+    assert _clone_id_file(repo) not in before
+    assert henv.sheba_state_dir / "state.lock" not in before
+    for args in (("check",), ("grant",), ("grant", "--revoke")):
+        result = run_sheba_subprocess([*args, "--json"], henv.env, cwd=repo)
+        _assert_exit(result, exit_code)
+        assert json.loads(result.stderr)["error"]["message"] == message
+        assert _snapshot(henv.root) == before
+
+
 def test_global_model_without_provider_still_rejects_unknown_native_keys(
     hermetic_env: HermeticEnv, repo: Path
 ) -> None:
@@ -9594,6 +9644,24 @@ def test_global_model_without_provider_still_rejects_unknown_native_keys(
     result = _check_config(henv, repo)
     _assert_exit(result, 3)
     assert json.loads(result.stderr)["error"]["message"] == "model requires a provider binding"
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["a-before-b", "b-before-a"])
+def test_profile_shim_name_collision_precedes_missing_binding_in_either_order(
+    hermetic_env: HermeticEnv, repo: Path, reverse: bool
+) -> None:
+    henv = hermetic_env
+    profile_a = '\n[profiles.a]\nhost = "pi"\nshim_name = "pick"\ndefault_model = "missing"\n'
+    profile_b = '\n[profiles.b]\nhost = "codex"\nshim_name = "pick"\n'
+    profiles = profile_b + profile_a if reverse else profile_a + profile_b
+    henv.write_global_config(_CONFIG_V1 + profiles)
+
+    before = _snapshot(henv.root)
+    for args in (("export-bin",), ("export-bin", "--dry-run"), ("check",), ("doctor",)):
+        result = run_sheba_subprocess([*args, "--json"], henv.env, cwd=repo)
+        _assert_exit(result, 2)
+        assert json.loads(result.stderr)["error"]["message"] == "profile shim_name collision"
+        assert _snapshot(henv.root) == before
 
 
 @pytest.mark.parametrize("layer", ["host", "global"])
@@ -10025,6 +10093,61 @@ def test_check_export_next_action_runs_in_explicit_cwd(
     assert _report(_check_config(henv, henv.root, *args))["shim"]["status"] == "current"
 
 
+@pytest.mark.parametrize("diagnostic", ["check", "doctor"])
+@pytest.mark.parametrize("entry", ["directory", "symlink"])
+def test_diagnostics_report_obstructing_shim_entry(
+    hermetic_env: HermeticEnv, repo: Path, diagnostic: str, entry: str
+) -> None:
+    henv = hermetic_env
+    _write_project(repo, "")
+    _assert_exit(run_sheba_subprocess(["export-bin"], henv.env, cwd=repo), 0)
+    shim = henv.sheba_bin_dir / "sheba-pi"
+    shim.unlink()
+    if entry == "directory":
+        shim.mkdir()
+        _write_private_text(shim / "keep.txt", "preserve this file\n")
+    else:
+        shim.symlink_to(repo / "README.md")
+
+    report = _report(_diagnose(henv, repo, diagnostic, "--host", "pi"))
+    assert report["shim"]["status"] == "conflict"
+    action = report["next_action"]
+    assert "obstructing" in action and str(shim) in action
+    assert "export-bin" in action and "--force" not in action
+    if entry == "directory":
+        assert "obstructing directory" in action
+        assert "preserving its contents" in action
+
+
+@pytest.mark.parametrize("diagnostic", ["check", "doctor"])
+@pytest.mark.parametrize("conflict", ["local-edit", "directory"])
+def test_diagnostics_report_sibling_conflict_for_missing_shim(
+    hermetic_env: HermeticEnv, repo: Path, diagnostic: str, conflict: str
+) -> None:
+    henv = hermetic_env
+    _write_project(repo, "")
+    _assert_exit(run_sheba_subprocess(["export-bin"], henv.env, cwd=repo), 0)
+    (henv.sheba_bin_dir / "sheba-pi").unlink()
+    sibling = henv.sheba_bin_dir / "sheba-codex"
+    if conflict == "directory":
+        sibling.unlink()
+        sibling.mkdir()
+        _write_private_text(sibling / "keep.txt", "preserve this file\n")
+    else:
+        _append_toml(sibling, "# local edit\n")
+
+    report = _report(_diagnose(henv, repo, diagnostic, "--host", "pi"))
+    assert report["shim"]["status"] == "missing"
+    action = report["next_action"]
+    assert sibling.name in action and "blocking directory-wide export" in action
+    assert _next_action_argv(report)[1:] == ["export-bin"]
+    if conflict == "directory":
+        assert "obstructing" in action and "preserving any contents" in action
+        assert "--force" not in action
+    else:
+        assert "preserve or reconcile its edits" in action
+
+
 @pytest.mark.skipif(os.name != "posix", reason="requires a POSIX shell")
 @pytest.mark.parametrize("diagnostic", ["check", "doctor"])
 @pytest.mark.parametrize(
@@ -10052,11 +10175,11 @@ def test_diagnostics_export_directory_permission_repair_runs_verbatim(
         pytest.skip("requires a non-root user for owner permission checks")
 
     henv = hermetic_env
-    tools = henv.root / "bin"
+    tools = henv.root / "sheba-bin"
+    tools.mkdir()
     (tools / "sheba").symlink_to(Path(sys.executable).with_name("sheba"))
-    chmod = shutil.which("chmod")
-    assert chmod is not None
-    (tools / "chmod").symlink_to(Path(chmod).resolve())
+    henv.env["PATH"] = str(tools)
+    assert shutil.which("chmod", path=henv.env["PATH"]) is None
 
     export_dir = henv.sheba_bin_dir
     host_config = _CONFIG_V1
@@ -10080,7 +10203,7 @@ def test_diagnostics_export_directory_permission_repair_runs_verbatim(
         action = report["next_action"]
         assert "--force" not in action
         (command,) = re.findall(r"`([^`]+)`", action)
-        assert f"chmod {repair_mode} {shlex.quote(str(export_dir))} && " in command
+        assert f"command -p chmod {repair_mode} {shlex.quote(str(export_dir))} && " in command
         assert "sheba export-bin" in command
         if explicit_cwd:
             assert f"cd {shlex.quote(str(repo))} && " in command

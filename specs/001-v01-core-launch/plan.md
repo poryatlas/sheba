@@ -70,7 +70,7 @@ pyproject.toml                    # Python 3.12+ standalone wheel, zero runtime 
 uv.lock                           # Pinned lockfile for dev dependencies (pytest, ruff)
 src/sheba/
 ├── __init__.py                   # Package version & public metadata
-├── __main__.py                   # `python -m sheba` entrypoint
+├── __main__.py                   # `python -m sheba` entrypoint (use `sheba` or `python -B -m sheba` under fresh `PYTHONPYCACHEPREFIX`)
 ├── types.py                      # Enums, redacted error types, core dataclasses
 ├── safeio.py                     # dir_fd/O_NOFOLLOW/st_nlink==1 data-file I/O, 0600/0700 checks, atomic replace, flock
 ├── tomledit.py                   # Pure-Python span-preserving TOML editor for 0600 host.toml grant/revoke + tomllib diff verification

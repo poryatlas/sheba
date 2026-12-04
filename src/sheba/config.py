@@ -303,7 +303,7 @@ def validate_explicit_config_env(
     machine: MachineConfig | None = None,
     machine_path: Path | None = None,
     check_default: bool = False,
-) -> None:
+) -> TomlTable | None:
     """Validate explicit configuration path overrides before state operations."""
     if "SHEBA_HOST_CONFIG" in env:
         _explicit_file_path(env["SHEBA_HOST_CONFIG"], "SHEBA_HOST_CONFIG")
@@ -322,10 +322,11 @@ def validate_explicit_config_env(
         global_path = (resolve_config_dir(env) / "global" / "config.toml").absolute()
         required = False
     else:
-        return
+        return None
     global_data = _read_config(global_path, SourceLayer.GLOBAL, required=required)
     if global_data is not None:
         _parse_global(global_data, validate_references=False)
+    return global_data
 
 
 def _optional_path(table: TomlTable, key: str) -> str | None:
@@ -1067,8 +1068,15 @@ def _read_config(path: Path, layer: SourceLayer, *, required: bool = False) -> T
             )
             try:
                 contents = data.decode("utf-8")
-            except UnicodeDecodeError:
-                raise InvalidInputError("local.line.1.column.1", code="toml_parse_error") from None
+            except UnicodeDecodeError as exc:
+                prefix = data[: exc.start]
+                line = prefix.count(b"\n") + 1
+                last_nl = prefix.rfind(b"\n")
+                line_bytes = prefix[last_nl + 1 :] if last_nl != -1 else prefix
+                column = len(line_bytes.decode("utf-8")) + 1
+                raise InvalidInputError(
+                    f"local.line.{line}.column.{column}", code="toml_parse_error"
+                ) from None
         else:
             contents, _ = safe_read_text(path.parent, path.name)
     except FileNotFoundError:
@@ -1110,8 +1118,10 @@ def load_machine_config_for_mutation(
     """Read host.toml once, validate machine and active global schemas, then model bindings."""
     data, path = _read_machine_config(env)
     machine = _parse_machine(data, validate_references=False) if data is not None else None
-    validate_explicit_config_env(env, machine=machine, machine_path=path, check_default=True)
-    if _has_missing_model_provider(data):
+    global_data = validate_explicit_config_env(
+        env, machine=machine, machine_path=path, check_default=True
+    )
+    if _has_missing_model_provider(data) or _has_missing_model_provider(global_data):
         raise MissingBindingError("model requires a provider binding")
     return machine, path
 
@@ -1199,12 +1209,17 @@ def _require_plugin_binding(
     return plugin
 
 
-def _validate_references(config: LoadedConfig) -> None:
+def _validate_profile_shim_names(profiles: Mapping[str, ProfileConfig]) -> None:
     shim_names: set[str] = set()
-    for profile in config.profiles.values():
+    for profile in profiles.values():
         if profile.shim_name in shim_names:
             raise InvalidInputError("profile shim_name collision")
         shim_names.add(profile.shim_name)
+
+
+def _validate_references(config: LoadedConfig) -> None:
+    _validate_profile_shim_names(config.profiles)
+    for profile in config.profiles.values():
         if profile.instance_id is not None:
             _require_binding((profile.host, profile.instance_id), config.instances, "instance")
         for plugin_id in (*profile.plugins_enable, *profile.plugins_disable):
@@ -1287,6 +1302,10 @@ def load_config(
         raise InvalidInputError("invalid project configuration directory") from None
     project_data = _read_config(project_path, SourceLayer.PROJECT)
     project = _parse_project(project_data) if project_data is not None else None
+    global_catalog = global_config or GlobalConfig()
+    machine_catalog = machine or MachineConfig()
+    merged_profiles = global_catalog.profiles | machine_catalog.profiles
+    _validate_profile_shim_names(merged_profiles)
     if validate_references and (
         _has_missing_model_provider(machine_data) or _has_missing_model_provider(global_data)
     ):
@@ -1294,8 +1313,6 @@ def load_config(
     if global_config is None and machine is None and project is None:
         return None
 
-    global_catalog = global_config or GlobalConfig()
-    machine_catalog = machine or MachineConfig()
     templates = global_catalog.model_templates
     providers = global_catalog.providers | machine_catalog.providers
     models = global_catalog.models | machine_catalog.models
