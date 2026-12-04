@@ -39,7 +39,7 @@ from conftest import (
     run_cli_with_dual_audit,
     run_sheba_subprocess,
 )
-from sheba import cli, safeio, shims
+from sheba import cli, safeio, shim_state, shims
 from sheba.cli import main
 from sheba.config import load_config
 from sheba.hosts._pi_catalog import PI_BUILTIN_MODEL_DATA_GENERATED_AT
@@ -124,10 +124,11 @@ def _install_sheba(henv: HermeticEnv, directory: Path) -> Path:
 
 
 @pytest.fixture
-def isolated_cli(hermetic_env: HermeticEnv) -> HermeticEnv:
+def isolated_cli(hermetic_env: HermeticEnv, monkeypatch: pytest.MonkeyPatch) -> HermeticEnv:
     henv = hermetic_env
     tools = henv.root / "tools"
     _install_sheba(henv, tools)
+    monkeypatch.setattr(shim_state, "find_installed_sheba_bin", lambda _env=None: None)
     git = shutil.which("git")
     assert git is not None, "Git is required for the shim contract tests"
     (tools / "git").symlink_to(Path(git).resolve())
@@ -462,6 +463,76 @@ def test_export_through_symlinked_sheba_entry_is_current(isolated_cli: HermeticE
     assert _snapshot(henv.root) == before
 
 
+@pytest.mark.skipif(os.name != "posix", reason="requires a POSIX shell")
+def test_export_prefers_active_wheel_installation_over_path(
+    isolated_cli: HermeticEnv, clone_a: Path
+) -> None:
+    henv = isolated_cli
+    uv = shutil.which("uv")
+    assert uv is not None, "uv is required to build and install the test wheel"
+    source = Path(__file__).resolve().parents[1]
+
+    def run_uv(*args: str) -> None:
+        result = subprocess.run(
+            [uv, *args],
+            cwd=source,
+            env=os.environ | {"TMPDIR": str(henv.root)},
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        _assert_exit(result, ExitCode.SUCCESS)
+
+    wheel_dir = henv.root / "dist"
+    run_uv("build", "--wheel", "--offline", "--out-dir", str(wheel_dir))
+    (wheel,) = wheel_dir.glob("sheba-*.whl")
+    active = henv.root / "venv-a"
+    unrelated = henv.root / "venv-b"
+    for venv in (active, unrelated):
+        run_uv("venv", "--offline", "--python", sys.executable, str(venv))
+        run_uv(
+            "pip",
+            "install",
+            "--offline",
+            "--no-build",
+            "--no-deps",
+            "--no-compile",
+            "--link-mode",
+            "copy",
+            "--python",
+            str(venv / "bin" / "python"),
+            str(wheel),
+        )
+
+    python = active / "bin" / "python"
+    console = active / "bin" / "sheba"
+    henv.env["PATH"] = f"{unrelated / 'bin'}:/usr/bin:/bin"
+    assert shutil.which("sheba", path=henv.env["PATH"]) == str(unrelated / "bin" / "sheba")
+
+    def run_cli(executable: Path, *args: str) -> dict[str, Any]:
+        return _report(_run(executable, henv, *args, "--json", cwd=clone_a))
+
+    assert run_cli(python, "-m", "sheba", "init")["status"] == "created"
+    initial = run_cli(python, "-m", "sheba", "check")
+    assert initial["shim"]["status"] == "missing"
+    _, command, _ = initial["next_action"].split("`")
+    assert shlex.split(command) == [str(console), "export-bin"]
+
+    run_cli(python, "-m", "sheba", "export-bin")
+    records = _manifest(henv)["directories"][str(henv.sheba_bin_dir)]
+    assert records.keys() == _DEFAULT_SHIMS.keys()
+    for name, record in records.items():
+        assert record["sheba_bin"] == str(console)
+        script = (henv.sheba_bin_dir / name).read_text(encoding="utf-8")
+        assert shlex.split(script.splitlines()[-1])[:2] == ["exec", str(console)]
+    assert run_cli(console, "check")["shim"]["status"] == "current"
+    assert run_cli(python, "-m", "sheba", "check")["shim"]["status"] == "current"
+
+    run_cli(console, "export-bin")
+    assert run_cli(python, "-m", "sheba", "check")["shim"]["status"] == "current"
+
+
 def test_export_reports_io_error_resolving_path_sheba_symlink(
     isolated_cli: HermeticEnv, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -492,7 +563,7 @@ def test_export_reports_io_error_resolving_path_sheba_symlink(
     assert not henv.sheba_bin_dir.exists()
     assert not _manifest_path(henv).exists()
 
-    _assert_exit(run_sheba_subprocess(["export-bin"], henv.env, henv.root), 0)
+    _assert_exit(_run(linked_sheba, henv, "export-bin"), 0)
     records = _manifest(henv)["directories"][str(henv.sheba_bin_dir)]
     assert {record["sheba_bin"] for record in records.values()} == {str(sheba.resolve())}
 
@@ -658,12 +729,12 @@ def test_export_refreshes_across_filesystem_locales(
     args = ["export-bin", "--bin-dir", str(bin_dir), "--json"]
     env = henv.env | {"PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0"}
 
-    initial = _report(run_sheba_subprocess(args, env | {"LC_ALL": first_locale}, henv.root))
+    initial = _report(_run(launcher, replace(henv, env=env | {"LC_ALL": first_locale}), *args))
     assert {entry["name"]: entry["action"] for entry in initial["entries"]} == dict.fromkeys(
         _DEFAULT_SHIMS, "create"
     )
 
-    refresh = _report(run_sheba_subprocess(args, env | {"LC_ALL": second_locale}, henv.root))
+    refresh = _report(_run(launcher, replace(henv, env=env | {"LC_ALL": second_locale}), *args))
     assert {entry["name"]: entry["action"] for entry in refresh["entries"]} == dict.fromkeys(
         _DEFAULT_SHIMS, "unchanged"
     )
@@ -686,9 +757,7 @@ def test_export_creates_private_state_under_restrictive_umask(isolated_cli: Herm
             "-c",
             'umask 0777; exec "$@"',
             "sh",
-            sys.executable,
-            "-m",
-            "sheba",
+            str(henv.root / "tools" / "sheba"),
             "export-bin",
             *args,
         ],
@@ -2155,11 +2224,13 @@ def test_forced_export_cleans_backup_on_sigterm_at_manifest_rename(
     original = b"#!/bin/sh\n# original user launcher\nexit 7\n"
     target.write_bytes(original)
     target.chmod(0o750)
-    script = """\
+    script = f"""\
 import os
 import signal
 import sys
 from sheba import safeio, shims
+
+sys.argv[0] = {str(henv.root / "tools" / "sheba")!r}
 
 def terminate_after_manifest_replace(frame, event, function):
     if (event == "c_return" and function is os.replace
@@ -12162,8 +12233,16 @@ def test_sc001_day_one_check_init_export_and_check_entry(
 
     after_export = _snapshot(henv.root)
     checked = _report(
-        run_sheba_subprocess(
-            ["check", "--host", "pi", "--entry", "t3:sheba-pi", "--json"], henv.env, cwd=clone_a
+        _run(
+            henv.root / "tools" / "sheba",
+            henv,
+            "check",
+            "--host",
+            "pi",
+            "--entry",
+            "t3:sheba-pi",
+            "--json",
+            cwd=clone_a,
         )
     )
     assert checked["entry"] == "t3:sheba-pi"

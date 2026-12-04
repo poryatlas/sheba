@@ -1548,6 +1548,62 @@ def test_pi_diagnostics_report_shebang_interpreter_readiness(
         assert "missing_host_interpreter" not in report["blockers"]
 
 
+@pytest.mark.parametrize("diagnostic", ["check", "doctor"])
+@pytest.mark.parametrize(
+    ("host", "relative_path"),
+    [
+        pytest.param("pi", True, id="pi-relative"),
+        pytest.param("codex", False, id="codex-absolute"),
+        pytest.param("codex", True, id="codex-relative"),
+    ],
+)
+def test_diagnostics_resolve_npm_wrapper_node_interpreter(
+    hermetic_env: HermeticEnv, repo: Path, diagnostic: str, host: str, relative_path: bool
+) -> None:
+    henv = hermetic_env
+    if host == "pi":
+        binary = _install_pi_package(henv)
+        version = "0.85.1"
+    else:
+        package = henv.root / "codex-package"
+        binary = package / "bin" / "codex.js"
+        version = "0.172.0"
+        _write_private_text(
+            package / "package.json",
+            json.dumps(
+                {"name": "@openai/codex", "version": version, "bin": {"codex": "bin/codex.js"}}
+            ),
+        )
+    _write_private_text(binary, "#!/usr/bin/env node\n")
+    binary.chmod(0o700)
+    henv.write_host_toml(_CONFIG_V1 + f"\n[hosts.{host}]\nbinary = {json.dumps(str(binary))}\n")
+
+    node_free_path = "/usr/bin:/bin"
+    if shutil.which("node", path=node_free_path) is not None:
+        node_free_path = henv.env["PATH"]
+    tools = henv.root / "caller" / "tools"
+    make_fake_host_binary(tools, "node", henv.root / "node-invoked")
+    caller = repo
+    args = (diagnostic, "--host", host)
+    henv.env["PATH"] = node_free_path
+    if relative_path:
+        caller = tools.parent
+        args += ("--cwd", str(repo))
+        henv.env["PATH"] = os.pathsep.join((tools.name, node_free_path))
+
+    report = _report(_diagnose(henv, caller, *args))
+    assert report["readiness"]["host_binary"] == {"status": "unverified", "version": version}
+    assert "missing_host_interpreter" in report["blockers"]
+
+    repo_tools = repo / "tools"
+    tools.rename(repo_tools)
+    if not relative_path:
+        henv.env["PATH"] = os.pathsep.join((str(repo_tools), node_free_path))
+    report = _report(_diagnose(henv, caller, *args))
+    assert report["readiness"]["host_binary"] == {"status": "available", "version": version}
+    assert "missing_host_interpreter" not in report["blockers"]
+
+
 def test_pi_config_observation_is_independent_of_binary_readiness(
     hermetic_env: HermeticEnv, repo: Path, pi_settings: Path
 ) -> None:
@@ -9971,10 +10027,30 @@ def test_check_export_next_action_runs_in_explicit_cwd(
 
 @pytest.mark.skipif(os.name != "posix", reason="requires a POSIX shell")
 @pytest.mark.parametrize("diagnostic", ["check", "doctor"])
-@pytest.mark.parametrize("layout", ["default", "explicit-cwd", "relative-xdg-data", "custom"])
+@pytest.mark.parametrize(
+    ("layout", "mode", "repair_mode", "repaired_mode"),
+    [
+        pytest.param("default", 0o755, "0700", 0o700, id="default"),
+        pytest.param("explicit-cwd", 0o755, "0700", 0o700, id="explicit-cwd"),
+        pytest.param("relative-xdg-data", 0o755, "0700", 0o700, id="relative-xdg-data"),
+        pytest.param("custom", 0o775, "go-w", 0o755, id="custom"),
+        pytest.param("custom", 0o577, "u+rwx,go-w", 0o755, id="custom-0577"),
+        pytest.param("custom", 0o555, "u+rwx", 0o755, id="custom-0555"),
+        pytest.param("custom", 0o000, "u+rwx", 0o700, id="custom-0000"),
+    ],
+)
 def test_diagnostics_export_directory_permission_repair_runs_verbatim(
-    hermetic_env: HermeticEnv, repo: Path, diagnostic: str, layout: str
+    hermetic_env: HermeticEnv,
+    repo: Path,
+    diagnostic: str,
+    layout: str,
+    mode: int,
+    repair_mode: str,
+    repaired_mode: int,
 ) -> None:
+    if os.geteuid() == 0 and mode & 0o700 != 0o700:
+        pytest.skip("requires a non-root user for owner permission checks")
+
     henv = hermetic_env
     tools = henv.root / "bin"
     (tools / "sheba").symlink_to(Path(sys.executable).with_name("sheba"))
@@ -9989,7 +10065,6 @@ def test_diagnostics_export_directory_permission_repair_runs_verbatim(
         host_config += f"\n[export]\nbin_dir = {json.dumps(str(export_dir))}\n"
     henv.write_host_toml(host_config)
     export_dir.mkdir(parents=True)
-    export_dir.chmod(0o775 if layout == "custom" else 0o755)
 
     explicit_cwd = layout in {"explicit-cwd", "relative-xdg-data"}
     caller = henv.root if explicit_cwd else repo
@@ -9997,29 +10072,79 @@ def test_diagnostics_export_directory_permission_repair_runs_verbatim(
     if layout == "relative-xdg-data":
         henv.env["XDG_DATA_HOME"] = henv.xdg_data.name
 
-    report = _report(_diagnose(henv, caller, *args))
-    assert report["shim"]["status"] == "conflict"
-    assert report["shim"]["path"] == str(export_dir / "sheba-pi")
-    action = report["next_action"]
-    assert "--force" not in action
-    (command,) = re.findall(r"`([^`]+)`", action)
-    repair_mode = "go-w" if layout == "custom" else "0700"
-    assert f"chmod {repair_mode} {shlex.quote(str(export_dir))} && " in command
-    assert "sheba export-bin" in command
-    if explicit_cwd:
-        assert f"cd {shlex.quote(str(repo))} && " in command
+    export_dir.chmod(mode)
+    try:
+        report = _report(_diagnose(henv, caller, *args))
+        assert report["shim"]["status"] == "conflict"
+        assert report["shim"]["path"] == str(export_dir / "sheba-pi")
+        action = report["next_action"]
+        assert "--force" not in action
+        (command,) = re.findall(r"`([^`]+)`", action)
+        assert f"chmod {repair_mode} {shlex.quote(str(export_dir))} && " in command
+        assert "sheba export-bin" in command
+        if explicit_cwd:
+            assert f"cd {shlex.quote(str(repo))} && " in command
 
-    result = run(
-        ["/bin/sh", "-c", command],
-        cwd=caller,
-        env=henv.env,
-        capture_output=True,
-        text=True,
-        timeout=20,
-    )
-    _assert_exit(result, 0)
-    assert stat.S_IMODE(export_dir.stat().st_mode) == (0o755 if layout == "custom" else 0o700)
-    assert _report(_diagnose(henv, caller, *args))["shim"] == report["shim"] | {"status": "current"}
+        result = run(
+            ["/bin/sh", "-c", command],
+            cwd=caller,
+            env=henv.env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        _assert_exit(result, 0)
+        assert stat.S_IMODE(export_dir.stat().st_mode) == repaired_mode
+        assert _report(_diagnose(henv, caller, *args))["shim"] == report["shim"] | {
+            "status": "current"
+        }
+    finally:
+        export_dir.chmod(0o700)
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or os.geteuid() == 0, reason="requires a non-root POSIX user"
+)
+@pytest.mark.parametrize("diagnostic", ["check", "doctor"])
+def test_diagnostics_repair_unreadable_managed_shim(
+    hermetic_env: HermeticEnv, repo: Path, diagnostic: str
+) -> None:
+    henv = hermetic_env
+    _write_project(repo, "")
+    _assert_exit(run_sheba_subprocess(["export-bin"], henv.env, cwd=repo), 0)
+    export_dir = henv.sheba_bin_dir
+    directory_before = export_dir.stat()
+    shim = export_dir / "sheba-pi"
+    sibling = export_dir / "keep.txt"
+    sibling.write_text("keep this file\n", encoding="utf-8")
+
+    args = (diagnostic, "--host", "pi")
+    shim.chmod(0o111)
+    try:
+        report = _report(_diagnose(henv, repo, *args, unreadable=shim))
+        assert report["shim"]["status"] == "conflict"
+        action = report["next_action"]
+        assert "unsafe export directory" not in action
+        (command,) = re.findall(r"`([^`]+)`", action)
+        assert "export-bin --force" in command
+
+        result = run(
+            ["/bin/sh", "-c", command],
+            cwd=repo,
+            env=henv.env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        _assert_exit(result, 0)
+        directory_after = export_dir.stat()
+        assert os.path.samestat(directory_before, directory_after)
+        assert stat.S_IMODE(directory_after.st_mode) == 0o700
+        assert sibling.read_text(encoding="utf-8") == "keep this file\n"
+        assert _report(_diagnose(henv, repo, *args))["shim"]["status"] == "current"
+    finally:
+        with suppress(FileNotFoundError):
+            shim.chmod(0o700)
 
 
 @pytest.mark.parametrize("diagnostic", ["check", "doctor"])
@@ -10058,6 +10183,7 @@ def test_diagnostics_redact_export_permission_repair_paths(
         sensitive.mkdir()
         console = Path(sys.executable).with_name("sheba")
         executable = [str(shutil.copy2(console, sensitive / "sheba"))]
+        shutil.copy2(console.with_name(".sheba-python"), sensitive)
     henv.write_host_toml(_CONFIG_V1)
     export_dir.mkdir(parents=True)
     export_dir.chmod(0o755)
@@ -10244,6 +10370,7 @@ def test_diagnostics_redact_secret_shaped_executable_paths(
     executable_dir.mkdir()
     executable = executable_dir / "sheba"
     shutil.copy2(Path(sys.executable).with_name("sheba"), executable)
+    shutil.copy2(Path(sys.executable).with_name(".sheba-python"), executable_dir)
 
     result = run(
         [executable, diagnostic, "--cwd", str(repo), "--json"],

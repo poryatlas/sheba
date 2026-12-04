@@ -1295,21 +1295,30 @@ def test_installed_diagnostics_are_read_only_with_cold_python_cache(
         'raise RuntimeError("worktree package was imported")\n',
         encoding="utf-8",
     )
+    console = install_root / "bin" / "sheba"
+    alias = henv.root / "inspect"
+    alias.symlink_to(console)
+    cache_prefix = henv.root / "cache"
+    assert not cache_prefix.exists()
     env = henv.env.copy()
     env.pop("PYTHONDONTWRITEBYTECODE", None)
     env.pop("PYTHONPYCACHEPREFIX", None)
+    cache_env = env | {"PYTHONPYCACHEPREFIX": str(cache_prefix)}
     before = _snapshot_tree(henv.root, exclude=install_root)
     before_install = _snapshot_tree(install_root)
 
-    for argv, cwd in (
-        ([str(install_root / "bin" / "sheba"), "check"], configured_repo),
-        ([str(python), "-m", "sheba", "check", "--cwd", str(configured_repo)], henv.root),
-        ([str(python), "-m", "sheba", "doctor", "--cwd", str(configured_repo)], henv.root),
+    for argv, cwd, invocation_env in (
+        ([str(console), "check"], configured_repo, env),
+        ([str(console), "check"], configured_repo, cache_env),
+        ([str(console), "doctor"], configured_repo, cache_env),
+        ([str(alias), "check"], configured_repo, env),
+        ([str(python), "-m", "sheba", "check", "--cwd", str(configured_repo)], henv.root, env),
+        ([str(python), "-m", "sheba", "doctor", "--cwd", str(configured_repo)], henv.root, env),
     ):
         result = subprocess.run(
             [*argv, "--host", "pi", "--json"],
             cwd=cwd,
-            env=env,
+            env=invocation_env,
             capture_output=True,
             text=True,
             check=False,
@@ -1319,23 +1328,31 @@ def test_installed_diagnostics_are_read_only_with_cold_python_cache(
         assert result.returncode == 0, result.stderr
         assert json.loads(result.stdout)["declared"]["model"] == "boundary-model"
         _assert_no_echo(result, *canaries.all_tokens)
+        assert not cache_prefix.exists(), argv
         assert not list(install_root.rglob("*.pyc")), argv
         assert not (site_packages / "sheba" / "__pycache__").exists()
         assert _snapshot_tree(install_root) == before_install
         assert _snapshot_tree(henv.root, exclude=install_root) == before
         assert not list(henv.root.rglob("state.lock"))
 
-    unrelated = subprocess.run(
-        [str(python), "-c", "import sys; print(sys.dont_write_bytecode)", "-m", "sheba"],
-        cwd=henv.root,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=20,
-    )
-    assert unrelated.returncode == 0, unrelated.stderr
-    assert unrelated.stdout == "False\n"
+    unrelated_script = henv.root / "other" / "sheba"
+    unrelated_script.parent.mkdir()
+    unrelated_script.write_text('print(__import__("sys").dont_write_bytecode)\n', encoding="utf-8")
+    for argv in (
+        (str(unrelated_script),),
+        ("-c", "import sys; print(sys.dont_write_bytecode)", "-m", "sheba"),
+    ):
+        unrelated = subprocess.run(
+            [str(python), *argv],
+            cwd=henv.root,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=20,
+        )
+        assert unrelated.returncode == 0, unrelated.stderr
+        assert unrelated.stdout == "False\n"
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires a POSIX shell")
@@ -1345,8 +1362,13 @@ def test_user_site_wheel_next_actions_work_without_sheba_on_path(
 ) -> None:
     base_python = os.path.realpath(sys.executable)
     userbase = boundary_env.root / "userbase"
-    env = boundary_env.env | {"PATH": "/usr/bin:/bin", "PYTHONUSERBASE": str(userbase)}
-    for key in ("PYTHONNOUSERSITE", "PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX"):
+    env = boundary_env.env | {"PATH": "/usr/bin:/bin"}
+    for key in (
+        "PYTHONNOUSERSITE",
+        "PYTHONDONTWRITEBYTECODE",
+        "PYTHONPYCACHEPREFIX",
+        "PYTHONUSERBASE",
+    ):
         env.pop(key, None)
     if shutil.which("sheba", path=env["PATH"]) is not None:
         pytest.skip("requires sheba to be absent from /usr/bin:/bin")
@@ -1375,6 +1397,14 @@ def test_user_site_wheel_next_actions_work_without_sheba_on_path(
         assert result.returncode == 0, result.stdout + result.stderr
         assert not list(userbase.rglob("*.pyc")), argv
         return result.stdout
+
+    cache_prefix = boundary_env.root / "cache"
+    assert not cache_prefix.exists()
+    env["PYTHONPYCACHEPREFIX"] = str(cache_prefix)
+    run_installed(str(console), diagnostic, "--json")
+    assert not cache_prefix.exists()
+    del env["PYTHONPYCACHEPREFIX"]
+    env["PYTHONUSERBASE"] = str(userbase)
 
     module = (base_python, "-m", "sheba")
     project = repo / "sheba.toml"

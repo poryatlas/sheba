@@ -7,7 +7,7 @@ import os
 import re
 import stat
 import sys
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import Literal
@@ -516,6 +516,108 @@ def resolve_trusted_host_binary(
     return str(binary)
 
 
+def missing_shebang_interpreter(executable: str, env: Mapping[str, str], *, cwd: str) -> str | None:
+    """Return a missing script interpreter name without executing the target binary."""
+    try:
+        target = realpath_preserving_io(executable, strict=True)
+        fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as exc:
+        if is_io_oserror(exc):
+            raise PathError(
+                "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+            ) from None
+        return None
+    try:
+        header = os.read(fd, 256)
+    except OSError as exc:
+        if is_io_oserror(exc):
+            raise PathError(
+                "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+            ) from None
+        return None
+    finally:
+        os.close(fd)
+    if not header.startswith(b"#!"):
+        return None
+    line = os.fsdecode(header[2:].split(b"\n", 1)[0].rstrip(b"\r")).strip()
+    if not line:
+        return None
+    parts = line.split(None, 1)
+    interpreter = parts[0]
+    interpreter_path = interpreter if os.path.isabs(interpreter) else os.path.join(cwd, interpreter)
+    if not is_executable_file(interpreter_path):
+        return interpreter
+    if os.path.basename(interpreter) != "env" or len(parts) < 2:
+        return None
+    remainder = parts[1].strip()
+    if not remainder:
+        return None
+    env_tokens = remainder.split()
+    effective_cwd = cwd
+    raw_path: str | None = env.get("PATH")
+    index = 0
+    while index < len(env_tokens):
+        token = env_tokens[index]
+        if token == "--":
+            index += 1
+            break
+        if token.startswith("-"):
+            if token in ("-i", "--ignore-environment"):
+                raw_path = None
+                index += 1
+                continue
+            if token == "-S" and index + 1 < len(env_tokens):
+                index += 1
+                continue
+            if token in ("-C", "--chdir") and index + 1 < len(env_tokens):
+                next_dir = env_tokens[index + 1]
+                effective_cwd = (
+                    next_dir if os.path.isabs(next_dir) else os.path.join(effective_cwd, next_dir)
+                )
+                index += 2
+                continue
+            if token.startswith("--chdir="):
+                next_dir = token.split("=", 1)[1]
+                effective_cwd = (
+                    next_dir if os.path.isabs(next_dir) else os.path.join(effective_cwd, next_dir)
+                )
+                index += 1
+                continue
+            if token in ("-u", "--unset") and index + 1 < len(env_tokens):
+                if env_tokens[index + 1] == "PATH":
+                    raw_path = None
+                index += 2
+                continue
+            if token == "--unset=PATH":
+                raw_path = None
+                index += 1
+                continue
+            index += 1
+            continue
+        if "=" in token and not token.startswith("="):
+            key, value = token.split("=", 1)
+            if key == "PATH":
+                raw_path = value
+            index += 1
+            continue
+        break
+    if index >= len(env_tokens):
+        return None
+    command = env_tokens[index]
+    if "/" in command:
+        cmd_path = command if os.path.isabs(command) else os.path.join(effective_cwd, command)
+        return None if is_executable_file(cmd_path) else command
+    if raw_path is None:
+        search = os.defpath
+    elif raw_path:
+        search = os.pathsep.join(
+            os.path.join(effective_cwd, part) for part in raw_path.split(os.pathsep)
+        )
+    else:
+        search = ""
+    return None if find_executable_in_path(command, search) is not None else command
+
+
 def _canonical_executable(path: Path | str) -> str | None:
     try:
         return "/" + realpath_preserving_io(path, strict=True).lstrip("/")
@@ -572,14 +674,14 @@ def resolve_sheba_bin(env: dict[str, str]) -> str:
         resolved = _canonical_executable(invoked)
         if resolved is not None:
             return resolved
-    installed = find_executable_in_path("sheba", env.get("PATH", ""))
-    if installed is not None:
-        resolved = _canonical_executable(installed)
-        if resolved is not None:
-            return resolved
     package_bin = find_installed_sheba_bin(env)
     if package_bin is not None:
         resolved = _canonical_executable(package_bin)
+        if resolved is not None:
+            return resolved
+    installed = find_executable_in_path("sheba", env.get("PATH", ""))
+    if installed is not None:
+        resolved = _canonical_executable(installed)
         if resolved is not None:
             return resolved
     raise HostUnavailableError(
@@ -652,7 +754,14 @@ def inspect_shim_status_with_issue_readonly(
     issue: str | None = None
     try:
         with open_publish_dir(directory, require_exact_mode=required_mode) as dir_fd:
-            contents, info = _read_existing_shim(dir_fd, name, record)
+            try:
+                contents, info = _read_existing_shim(dir_fd, name, record)
+            except PathError as exc:
+                if exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
+                    raise
+                return {"name": name, "path": str(directory / name), "status": "conflict"}, None
+            except InvalidInputError:
+                return {"name": name, "path": str(directory / name), "status": "conflict"}, None
     except FileNotFoundError:
         status = "missing"
     except PathError as exc:
@@ -662,6 +771,10 @@ def inspect_shim_status_with_issue_readonly(
             issue = "bin_dir_mode"
         elif exc.code == "writable_bin_dir_mode":
             issue = "bin_dir_writable"
+        elif exc.code == "unwritable_bin_dir_mode":
+            issue = "bin_dir_unwritable"
+        elif exc.code == "invalid_custom_bin_dir_mode":
+            issue = "bin_dir_custom_mode"
         else:
             issue = "bin_dir_unsafe"
     except InvalidInputError:

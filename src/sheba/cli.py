@@ -481,30 +481,27 @@ def _next_action_executable(env: dict[str, str]) -> tuple[str, bool]:
         first_path_bin = candidate
         break
 
+    from sheba.shim_state import find_installed_sheba_bin
+
     invoked = sys.argv[0] if sys.argv else ""
     invoked_is_sheba = bool(
         invoked and os.path.basename(invoked) == "sheba" and is_executable_file(invoked)
     )
+    active_sheba = invoked if invoked_is_sheba else find_installed_sheba_bin(env)
     if (
         path_entry_is_abs is True
         and first_path_bin is not None
-        and not (invoked_is_sheba and not _same_executable(invoked, first_path_bin))
+        and not (active_sheba is not None and not _same_executable(active_sheba, first_path_bin))
     ):
         return "sheba", False
 
     resolved: str | None = None
-    if invoked_is_sheba:
-        resolved = os.path.abspath(invoked)
+    if active_sheba is not None:
+        resolved = os.path.abspath(active_sheba)
     elif first_path_bin is not None:
         resolved = os.path.abspath(first_path_bin)
     elif (found := find_executable_in_path("sheba", raw_path)) is not None:
         resolved = os.path.abspath(found)
-    else:
-        from sheba.shim_state import find_installed_sheba_bin
-
-        installed = find_installed_sheba_bin(env)
-        if installed is not None:
-            resolved = os.path.abspath(installed)
 
     if resolved is None:
         return "sheba", False
@@ -720,13 +717,15 @@ def _check(args) -> dict:
         action = [sheba_exe, "export-bin"]
         description = "generate host launcher shims"
     elif shim["status"] == "conflict":
-        if shim_issue == "bin_dir_mode":
+        repair_modes = {
+            "bin_dir_mode": "0700",
+            "bin_dir_writable": "go-w",
+            "bin_dir_unwritable": "u+rwx",
+            "bin_dir_custom_mode": "u+rwx,go-w",
+        }
+        if shim_issue in repair_modes:
             action = [sheba_exe, "export-bin"]
-            bin_dir_repair_mode = "0700"
-            description = "repair export directory permissions and generate host launcher shims"
-        elif shim_issue == "bin_dir_writable":
-            action = [sheba_exe, "export-bin"]
-            bin_dir_repair_mode = "go-w"
+            bin_dir_repair_mode = repair_modes[shim_issue]
             description = "repair export directory permissions and generate host launcher shims"
         elif shim_issue == "bin_dir_unsafe":
             action = [sheba_exe, "export-bin"]

@@ -54,6 +54,7 @@ from sheba.safeio import (
 )
 from sheba.shim_state import (
     denied_private_instance_roots,
+    missing_shebang_interpreter,
     path_uses_denied_instance_root,
     read_codex_package_version,
     resolve_trusted_host_binary,
@@ -4029,9 +4030,12 @@ def _observe_binary(
         return "missing", None, ()
     except (InvalidInputError, ConflictOrDeniedError) as exc:
         return "unverified", None, (exc.code,)
-    if not version or not _VERSION.fullmatch(version):
+    valid_version = version if version and _VERSION.fullmatch(version) else None
+    if missing_shebang_interpreter(executable, env, cwd=cwd) is not None:
+        return "unverified", valid_version, ("missing_host_interpreter",)
+    if valid_version is None:
         return "unverified", None, ()
-    return "available", version, ()
+    return "available", valid_version, ()
 
 
 def _split_option(arg: str) -> tuple[str, str | None]:

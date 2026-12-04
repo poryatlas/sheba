@@ -1,26 +1,68 @@
-#!python
-import os
-import sys
+#!/bin/sh
 
-sys.dont_write_bytecode = True
-_script = os.path.realpath(__file__)
-_bindir = os.path.dirname(_script)
-_raw_bindir = os.path.dirname(os.path.abspath(__file__))
-if sys.path and (
-    sys.path[0] in ("", _bindir, _raw_bindir) or os.path.realpath(sys.path[0]) == _bindir
-):
-    sys.path.pop(0)
-_prefix = os.path.dirname(_bindir)
-_py = f"python{sys.version_info.major}.{sys.version_info.minor}"
-for _lib in ("lib", "lib64"):
-    for _pkgdir in ("site-packages", "dist-packages"):
-        _site = os.path.join(_prefix, _lib, _py, _pkgdir)
-        if os.path.isdir(os.path.join(_site, "sheba")):
-            if _site not in sys.path:
-                sys.path.insert(0, _site)
+script=$0
+case $script in
+    */*) ;;
+    *) script=$(command -v "$script") || exit 1 ;;
+esac
+case $script in
+    /*) ;;
+    *) script=./$script ;;
+esac
+
+while [ -L "$script" ]; do
+    link=$(command -p readlink "$script") || exit 1
+    case $link in
+        /*) script=$link ;;
+        *) script=${script%/*}/$link ;;
+    esac
+done
+
+directory=${script%/*}
+bindir=$(CDPATH= cd -P "${directory:-/}" && pwd -P) || exit 1
+python=
+if [ -f "$bindir/python" ] && [ -x "$bindir/python" ]; then
+    python=$bindir/python
+elif [ -f "$bindir/python3" ] && [ -x "$bindir/python3" ]; then
+    python=$bindir/python3
+elif [ -f "$bindir/.sheba-python" ] && [ -r "$bindir/.sheba-python" ]; then
+    IFS= read -r first < "$bindir/.sheba-python" || first=
+    case $first in
+        '#!/bin/sh')
+            { IFS= read -r _; IFS= read -r second; } < "$bindir/.sheba-python" || second=
+            case $second in
+                "'''exec' '"*"' \"\$0\" \"\$@\"")
+                    candidate=${second#"'''exec' '"}
+                    candidate=${candidate%"' \"\$0\" \"\$@\""}
+                    if [ -f "$candidate" ] && [ -x "$candidate" ]; then
+                        python=$candidate
+                    fi
+                    ;;
+            esac
+            ;;
+        '#!'*)
+            candidate=${first#'#!'}
+            if [ -f "$candidate" ] && [ -x "$candidate" ]; then
+                python=$candidate
+            fi
+            ;;
+    esac
+fi
+if [ -z "$python" ]; then
+    python=python3
+fi
+
+exec "$python" -B -P -c 'import os, sys
+script = sys.argv[1]
+prefix = os.path.dirname(os.path.dirname(script))
+py = f"python{sys.version_info.major}.{sys.version_info.minor}"
+for lib in ("lib", "lib64"):
+    for pkgdir in ("site-packages", "dist-packages"):
+        site = os.path.join(prefix, lib, py, pkgdir)
+        if os.path.isdir(os.path.join(site, "sheba")):
+            if site not in sys.path:
+                sys.path.insert(0, site)
             break
-sys.argv[0] = _script
-
-from sheba.cli import main  # noqa: E402
-
-raise SystemExit(main())
+sys.argv = sys.argv[1:]
+from sheba.cli import main
+raise SystemExit(main())' "${bindir%/}/sheba" "$@"

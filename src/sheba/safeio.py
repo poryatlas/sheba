@@ -857,29 +857,59 @@ def ensure_private_dir(path: str | Path, *, mode: int = _PRIVATE_DIR_MODE) -> Pa
         return Path(path)
 
 
+def _check_publish_dir_mode(mode: int, require_exact_mode: int | None) -> None:
+    if require_exact_mode is not None:
+        if mode != require_exact_mode:
+            raise PathError(
+                f"export directory permissions must be {require_exact_mode:04o}",
+                code="invalid_bin_dir_mode",
+            )
+        return
+    group_world_writable = bool(mode & 0o022)
+    owner_missing_rwx = (mode & 0o700) != 0o700
+    if group_world_writable and owner_missing_rwx:
+        raise PathError(
+            "publication directory must grant owner rwx and disallow group/world write",
+            code="invalid_custom_bin_dir_mode",
+        )
+    if group_world_writable:
+        raise PathError(
+            "publication directory is group- or world-writable",
+            code="writable_bin_dir_mode",
+        )
+    if owner_missing_rwx:
+        raise PathError(
+            "publication directory must be readable, writable, and searchable by its owner",
+            code="unwritable_bin_dir_mode",
+        )
+
+
 @contextmanager
 def open_publish_dir(
     path: str | Path, *, create: bool = False, require_exact_mode: int | None = None
 ) -> Iterator[int]:
     """Keep a verified executable publication directory open for relative I/O."""
     reject_protected_path(path)
-    with _redact_os_errors(), _directory_fd(path, create_root=create) as dir_fd:
-        info = os.fstat(dir_fd)
-        if info.st_uid != os.geteuid():
-            raise PathError("publication directory owner does not match the effective user")
-        mode = stat.S_IMODE(info.st_mode)
-        if require_exact_mode is not None:
-            if mode != require_exact_mode:
-                raise PathError(
-                    f"export directory permissions must be {require_exact_mode:04o}",
-                    code="invalid_bin_dir_mode",
-                )
-        elif mode & 0o022:
-            raise PathError(
-                "publication directory is group- or world-writable",
-                code="writable_bin_dir_mode",
-            )
-        yield dir_fd
+    target = Path(path)
+    with _redact_os_errors():
+        try:
+            with _directory_fd(target, create_root=create) as dir_fd:
+                info = os.fstat(dir_fd)
+                if info.st_uid != os.geteuid():
+                    raise PathError("publication directory owner does not match the effective user")
+                _check_publish_dir_mode(stat.S_IMODE(info.st_mode), require_exact_mode)
+                yield dir_fd
+        except PermissionError:
+            if target.name and target.parent != target:
+                try:
+                    with _directory_fd(target.parent) as parent_fd:
+                        leaf = os.stat(target.name, dir_fd=parent_fd, follow_symlinks=False)
+                except (OSError, PathError):
+                    pass
+                else:
+                    if stat.S_ISDIR(leaf.st_mode) and leaf.st_uid == os.geteuid():
+                        _check_publish_dir_mode(stat.S_IMODE(leaf.st_mode), require_exact_mode)
+            raise
 
 
 def check_publish_dir(path: str | Path) -> Path:

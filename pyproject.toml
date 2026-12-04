@@ -24,6 +24,7 @@ packages = ["src/sheba"]
 
 [tool.hatch.build.targets.wheel.shared-scripts]
 "scripts/sheba" = "sheba"
+"scripts/.sheba-python" = ".sheba-python"
 
 [tool.ruff]
 target-version = "py312"
