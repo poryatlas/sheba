@@ -2197,6 +2197,55 @@ def test_pi_diagnostics_check_linux_shebang_trailing_whitespace(
     assert ("missing_host_interpreter" in report["blockers"]) == (status == "unverified")
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux BINPRM_BUF_SIZE=256 NUL rules")
+@pytest.mark.parametrize("diagnostic", ("check", "doctor"))
+@pytest.mark.parametrize(
+    ("shebang", "runner_name", "status"),
+    [
+        pytest.param(
+            b"#!/usr/bin/env".ljust(244) + b"p53-runner \x00",
+            "p53-runner",
+            "available",
+            id="nul-255-bare-runner",
+        ),
+        pytest.param(
+            b"#!/usr/bin/env".ljust(244) + b"p53-runner \x00",
+            "p53-runner ",
+            "unverified",
+            id="nul-255-space-runner",
+        ),
+        pytest.param(
+            b"#!/usr/bin/env".ljust(243) + b"p53-runner \x00\x00",
+            "p53-runner ",
+            "available",
+            id="nul-254-space-runner",
+        ),
+        pytest.param(
+            b"#!/usr/bin/env".ljust(243) + b"p53-runner \x00\x00",
+            "p53-runner",
+            "unverified",
+            id="nul-254-bare-runner",
+        ),
+    ],
+)
+def test_pi_diagnostics_check_linux_shebang_nul_at_buffer_end(
+    hermetic_env: HermeticEnv,
+    repo: Path,
+    diagnostic: str,
+    shebang: bytes,
+    runner_name: str,
+    status: str,
+) -> None:
+    henv = hermetic_env
+    binary = _install_pi_package(henv)
+    (henv.root / "bin" / runner_name).symlink_to("/bin/true")
+    binary.write_bytes(shebang)
+
+    report = _report(_diagnose(henv, repo, diagnostic, "--host", "pi"))
+    assert report["readiness"]["host_binary"] == {"status": status, "version": "0.85.1"}
+    assert ("missing_host_interpreter" in report["blockers"]) == (status == "unverified")
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux BINPRM_BUF_SIZE=256 rules")
 @pytest.mark.parametrize("diagnostic", ["check", "doctor"])
 def test_pi_diagnostics_check_linux_shebang_nul_in_missing_interpreter(

@@ -2999,6 +2999,30 @@ def test_pi_write_window_from_subdirectory_checks_root_lock(
         assert not adapter.verify_write_window(str(sub), _A, env)
 
 
+def test_pi_write_window_from_subdirectory_stays_active_and_releases_root_lock(
+    work: _Workspace, pi_sync_subdir: Path
+) -> None:
+    sub = pi_sync_subdir
+    env = work.env.env | {"PATH": "tools:/usr/bin:/bin"}
+    work.target.write_bytes(b"{}\n")
+    settings_lock = work.target.with_suffix(".json.lock")
+    adapter = PiAdapter()
+
+    assert adapter.verify_write_window(str(sub), _A, env) is True
+    with adapter.acquire_write_window(str(sub), _A, env):
+        assert settings_lock.is_dir()
+        assert not (sub / ".pi").exists()
+        adapter.require_active_write_window()
+    assert not settings_lock.exists()
+
+    committed = run_sheba_subprocess(
+        ["sync", "--host", "pi", "--yes", "--json"], env, cwd=sub, stdin_text=""
+    )
+
+    _assert_exit(committed, ExitCode.SUCCESS)
+    assert json.loads(committed.stdout)["status"] == "committed"
+
+
 @pytest.mark.usefixtures("pinned_pi_binary")
 def test_pi_sync_from_subdirectory_checks_relative_agent_dir(work: _Workspace) -> None:
     sub = work.repo / "sub"
@@ -3213,6 +3237,44 @@ def test_pi_sync_with_trailing_space_in_env_shebang(
     work.target.write_bytes(b"{}\n")
     (work.env.root / "tools" / "p53-runner ").symlink_to("/bin/true")
     pinned_pi_binary.write_bytes(b"#!/usr/bin/env p53-runner " + ending)
+
+    assert_sync(work)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux BINPRM_BUF_SIZE=256 NUL rules")
+@pytest.mark.parametrize(
+    ("shebang", "runner", "assert_sync"),
+    [
+        pytest.param(
+            b"#!/usr/bin/env".ljust(244) + b"p53-runner \0",
+            "p53-runner ",
+            _assert_pi_sync_preview,
+            id="nul-at-255-spaced-runner",
+        ),
+        pytest.param(
+            b"#!/usr/bin/env".ljust(244) + b"p53-runner \0",
+            "p53-runner",
+            _assert_pi_sync_commit,
+            id="nul-at-255-bare-runner",
+        ),
+        pytest.param(
+            b"#!/usr/bin/env".ljust(243) + b"p53-runner \0\0",
+            "p53-runner ",
+            _assert_pi_sync_commit,
+            id="nul-at-254-spaced-runner",
+        ),
+    ],
+)
+def test_pi_sync_with_nul_at_end_of_shebang_buffer(
+    work: _Workspace,
+    pinned_pi_binary: Path,
+    shebang: bytes,
+    runner: str,
+    assert_sync: Callable[[_Workspace], None],
+) -> None:
+    work.target.write_bytes(b"{}\n")
+    (work.env.root / "tools" / runner).symlink_to("/bin/true")
+    pinned_pi_binary.write_bytes(shebang)
 
     assert_sync(work)
 

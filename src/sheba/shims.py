@@ -866,24 +866,43 @@ def _probe_codex_version(
                 else:
                     probe_env["PATH"] = env["PATH"]
                     run_cwd = cwd
+
+            def _run_probe(probe_cwd: str) -> subprocess.CompletedProcess[bytes]:
+                try:
+                    return subprocess.run(
+                        [binary, "--version"],
+                        cwd=probe_cwd,
+                        env=probe_env,
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        check=False,
+                        timeout=5,
+                    )
+                except OSError as exc:
+                    if is_io_oserror(exc, non_io_errnos=_EXEC_NON_IO_ERRNOS):
+                        raise PathError(
+                            "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+                        ) from None
+                    raise
+
             try:
-                result = subprocess.run(
-                    [binary, "--version"],
-                    cwd=run_cwd,
-                    env=probe_env,
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    check=False,
-                    timeout=5,
-                )
+                result = _run_probe(run_cwd)
             except OSError as exc:
-                if is_io_oserror(exc, non_io_errnos=_EXEC_NON_IO_ERRNOS):
-                    raise PathError(
-                        "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+                if (
+                    run_cwd != cwd
+                    and cwd
+                    and exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.EACCES, errno.ELOOP)
+                ):
+                    try:
+                        result = _run_probe(cwd)
+                    except OSError:
+                        raise HostUnavailableError(
+                            "native host binary could not be executed", code="invalid_host_binary"
+                        ) from None
+                else:
+                    raise HostUnavailableError(
+                        "native host binary could not be executed", code="invalid_host_binary"
                     ) from None
-                raise HostUnavailableError(
-                    "native host binary could not be executed", code="invalid_host_binary"
-                ) from None
     except OSError as exc:
         if is_io_oserror(exc, non_io_errnos=_EXEC_NON_IO_ERRNOS):
             raise PathError(

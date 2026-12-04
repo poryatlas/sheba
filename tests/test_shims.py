@@ -12591,6 +12591,73 @@ def test_codex_standalone_launch_omits_unset_path_from_pin_probe(
     assert probe_ran.is_file()
 
 
+@pytest.mark.parametrize(
+    ("version", "exit_code", "error_code"),
+    [
+        pytest.param(_PINNED_CODEX, ExitCode.SUCCESS, None, id="pinned"),
+        pytest.param(
+            "codex-cli 0.174.0",
+            ExitCode.CONFLICT_OR_DENIED,
+            "unsupported_codex_backend",
+            id="wrong-pin",
+        ),
+        pytest.param(None, ExitCode.HOST_UNAVAILABLE, "invalid_host_binary", id="missing"),
+    ],
+)
+def test_codex_pin_probe_with_relative_shebang_interpreter(
+    isolated_cli: HermeticEnv,
+    clone_a: Path,
+    version: str | None,
+    exit_code: ExitCode,
+    error_code: str | None,
+) -> None:
+    henv = isolated_cli
+    launcher = clone_a / "codex"
+    launcher.write_bytes(b"#!./run-codex\n")
+    launcher.chmod(0o700)
+    henv.write_host_toml(_CONFIG_V1 + f"\n[hosts.codex]\nbinary = {json.dumps(str(launcher))}\n")
+    probe_capture = henv.root / "codex-probe.json"
+    if version is not None:
+        native = clone_a / "codex-native"
+        native.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, sys\n"
+            "if sys.argv[1:] == ['--version']:\n"
+            f"    with open({str(probe_capture)!r}, 'w', encoding='utf-8') as log:\n"
+            "        json.dump([os.getcwd(), os.getenv('HOME'), os.getenv('CODEX_HOME')], log)\n"
+            f"print({version!r})\n",
+            encoding="utf-8",
+        )
+        native.chmod(0o700)
+        interpreter = clone_a / "run-codex"
+        interpreter.write_text(
+            f'#!/bin/sh\nshift\nexec {shlex.quote(str(native))} "$@"\n', encoding="utf-8"
+        )
+        interpreter.chmod(0o700)
+
+    args = ("--no-daemon", "--version")
+    result = _launch(henv, "codex", *args, cwd=clone_a)
+
+    _assert_exit(result, exit_code)
+    if error_code is not None:
+        assert not result.stdout
+        error = _launch_error(henv, "codex", clone_a, args)
+        assert error.code == error_code
+        assert error.message in result.stderr
+        return
+
+    assert result.stdout == f"{_PINNED_CODEX}\n"
+    cwd, home, codex_home = json.loads(probe_capture.read_bytes())
+    assert cwd == str(clone_a)
+    assert home and home != henv.env["HOME"]
+    assert codex_home and codex_home != henv.env["CODEX_HOME"]
+
+    standalone = _launch(henv, "codex", "--version", cwd=clone_a)
+
+    _assert_exit(standalone, ExitCode.SUCCESS)
+    assert standalone.stdout == f"{_PINNED_CODEX}\n"
+
+
 def test_codex_launch_reports_io_error_creating_version_probe_directory(
     isolated_cli: HermeticEnv, monkeypatch: pytest.MonkeyPatch
 ) -> None:

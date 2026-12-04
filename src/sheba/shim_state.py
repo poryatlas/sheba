@@ -1042,32 +1042,48 @@ def _inspect_elf_interp(
 
 def _parse_shebang(header: bytes) -> tuple[str, str | None] | None:
     """Parse (interpreter, arg) matching Linux fs/binfmt_script.c (BINPRM_BUF_SIZE=256)."""
-    buf = header[:256]
-    raw_after = buf[2:]
-    nul_idx = raw_after.find(b"\x00")
-    nl_idx = raw_after.find(b"\n")
-    # Linux strchr(buf + 2, '\n') stops at the first NUL byte.
-    has_nl_before_nul = nl_idx != -1 and (nul_idx == -1 or nl_idx < nul_idx)
-    if has_nl_before_nul:
-        line_bytes = raw_after[:nl_idx].rstrip(b" \t")
-        truncated_at_buf_end = False
-    elif nul_idx != -1:
-        # Embedded NUL stops strchr before '\n'; trailing spaces before NUL stay intact.
-        line_bytes = raw_after[:nul_idx]
-        truncated_at_buf_end = False
-    elif sys.platform == "linux" and len(buf) == 256:
-        # Kernel replaces buf[255] with NUL and trims trailing space/tab adjacent to buf[255].
-        truncated_at_buf_end = buf[255] not in (ord(" "), ord("\t"))
-        line_bytes = raw_after[:253].rstrip(b" \t")
-    elif sys.platform == "linux" and len(buf) == 255:
-        # File ends at index 255 (buf[255] is zero-pad); kernel trims space/tab before index 255.
-        line_bytes = raw_after.rstrip(b" \t")
+    if sys.platform != "linux":
+        raw_after = header[2:]
+        nul_idx = raw_after.find(b"\x00")
+        nl_idx = raw_after.find(b"\n")
+        has_nl_before_nul = nl_idx != -1 and (nul_idx == -1 or nl_idx < nul_idx)
+        if has_nl_before_nul:
+            line_bytes = raw_after[:nl_idx].rstrip(b" \t")
+        elif nul_idx != -1:
+            line_bytes = raw_after[:nul_idx]
+        else:
+            line_bytes = raw_after
+        stripped_lead = line_bytes.lstrip(b" \t")
+        if not stripped_lead:
+            return None
+        sep_match = re.search(rb"[ \t]", stripped_lead)
+        if sep_match is None:
+            return (os.fsdecode(stripped_lead), None)
+        return (
+            os.fsdecode(stripped_lead[: sep_match.start()]),
+            os.fsdecode(stripped_lead[sep_match.end() :].lstrip(b" \t")),
+        )
+
+    # Exact Linux fs/binfmt_script.c (BINPRM_BUF_SIZE=256) zero-filled buffer emulation.
+    raw = header[:256]
+    buf = bytearray(256)
+    buf[: len(raw)] = raw
+    last_byte = buf[255]
+    buf[255] = 0
+    first_nul = buf.index(0, 2)
+    nl_pos = buf.find(b"\n", 2, first_nul)
+    if nl_pos != -1:
+        cp = nl_pos
         truncated_at_buf_end = False
     else:
-        # EOF before index 255: zero-pad separates buf_end, leaving trailing space/tab intact.
-        line_bytes = raw_after
-        truncated_at_buf_end = False
-    stripped_lead = line_bytes.lstrip(b" \t")
+        cp = 255
+        truncated_at_buf_end = last_byte not in (0, ord("\n"), ord(" "), ord("\t"))
+    buf[cp] = 0
+    while cp > 2 and buf[cp - 1] in (ord(" "), ord("\t")):
+        cp -= 1
+        buf[cp] = 0
+    end = buf.index(0, 2)
+    stripped_lead = bytes(buf[2:end]).lstrip(b" \t")
     if not stripped_lead:
         return None
     sep_match = re.search(rb"[ \t]", stripped_lead)

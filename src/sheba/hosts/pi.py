@@ -5631,7 +5631,7 @@ class PiAdapter(HostAdapter):
                 try:
                     if not lease_is_current(lock.st_mtime_ns):
                         raise _write_window_unavailable()
-                    with _directory_fd(cwd, (_PROJECT_DIR,)) as live_fd:
+                    with _directory_fd(lock_root, (_PROJECT_DIR,)) as live_fd:
                         if not os.path.samestat(parent, os.fstat(live_fd)):
                             raise _write_window_unavailable()
                     if not _same_lock(lock, stat_lock()) or not lease_is_current(lock.st_mtime_ns):
