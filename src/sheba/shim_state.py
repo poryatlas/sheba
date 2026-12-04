@@ -515,13 +515,46 @@ def resolve_trusted_host_binary(
     return str(binary)
 
 
-def _split_env_s(payload: str) -> list[str] | None:
+_ENV_S_ESCAPES = {
+    "_": " ",
+    "t": "\t",
+    "n": "\n",
+    "r": "\r",
+    "f": "\f",
+    "v": "\v",
+    "#": "#",
+    "$": "$",
+    "'": "'",
+    '"': '"',
+    "\\": "\\",
+}
+_ENV_S_VALID_ESCAPES = frozenset(_ENV_S_ESCAPES) | {"c"}
+_ENV_S_VAR_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_ENV_LONG_NO_ARG = frozenset({"--ignore-environment", "--debug", "--list-signal-handling"})
+_ENV_LONG_REQ_ARG = frozenset({"--chdir", "--unset", "--split-string", "--argv0"})
+_ENV_LONG_OPT_ARG = frozenset({"--default-signal", "--ignore-signal", "--block-signal"})
+
+
+def _expand_env_s_var(
+    payload: str, index: int, env: Mapping[str, str]
+) -> tuple[str | None, int] | None:
+    if index + 1 >= len(payload) or payload[index + 1] != "{":
+        return None
+    end = payload.find("}", index + 2)
+    if end == -1:
+        return None
+    name = payload[index + 2 : end]
+    if _ENV_S_VAR_RE.fullmatch(name) is None:
+        return None
+    return (env.get(name), end + 1)
+
+
+def _split_env_s(payload: str, env: Mapping[str, str]) -> list[str] | None:
     """Split a GNU coreutils `env -S` argument string."""
     tokens: list[str] = []
     current: list[str] = []
     in_token = False
     quote: str | None = None
-    escapes = {"_": " ", "t": "\t", "n": "\n", "r": "\r", "f": "\f", "v": "\v"}
     index = 0
     length = len(payload)
     while index < length:
@@ -529,23 +562,41 @@ def _split_env_s(payload: str) -> list[str] | None:
         if quote == "'":
             if char == "'":
                 quote = None
-            elif char == "\\" and index + 1 < length and payload[index + 1] in ("'", "\\"):
                 index += 1
-                current.append(payload[index])
+            elif char == "\\":
+                if index + 1 >= length:
+                    return None
+                nxt = payload[index + 1]
+                if nxt not in _ENV_S_VALID_ESCAPES:
+                    return None
+                current.append(nxt if nxt in ("'", "\\") else "\\" + nxt)
+                index += 2
             else:
                 current.append(char)
-            index += 1
+                index += 1
             continue
         if quote == '"':
             if char == '"':
                 quote = None
-            elif char == "\\" and index + 1 < length:
                 index += 1
-                nxt = payload[index]
-                current.append(escapes.get(nxt, nxt))
+            elif char == "\\":
+                if index + 1 >= length:
+                    return None
+                nxt = payload[index + 1]
+                if nxt not in _ENV_S_ESCAPES:
+                    return None
+                current.append(_ENV_S_ESCAPES[nxt])
+                index += 2
+            elif char == "$":
+                expanded = _expand_env_s_var(payload, index, env)
+                if expanded is None:
+                    return None
+                value, index = expanded
+                if value is not None:
+                    current.append(value)
             else:
                 current.append(char)
-            index += 1
+                index += 1
             continue
         if char in (" ", "\t"):
             if in_token:
@@ -561,8 +612,12 @@ def _split_env_s(payload: str) -> list[str] | None:
             in_token = True
             index += 1
             continue
-        if char == "\\" and index + 1 < length:
+        if char == "\\":
+            if index + 1 >= length:
+                return None
             nxt = payload[index + 1]
+            if nxt not in _ENV_S_VALID_ESCAPES:
+                return None
             index += 2
             if nxt == "c":
                 break
@@ -572,8 +627,17 @@ def _split_env_s(payload: str) -> list[str] | None:
                     current = []
                     in_token = False
                 continue
-            current.append(escapes.get(nxt, nxt))
+            current.append(_ENV_S_ESCAPES[nxt])
             in_token = True
+            continue
+        if char == "$":
+            expanded = _expand_env_s_var(payload, index, env)
+            if expanded is None:
+                return None
+            value, index = expanded
+            if value is not None:
+                current.append(value)
+                in_token = True
             continue
         current.append(char)
         in_token = True
@@ -622,51 +686,108 @@ def missing_shebang_interpreter(executable: str, env: Mapping[str, str], *, cwd:
     remainder = parts[1].strip(" \t")
     if not remainder:
         return None
-    split_match = re.match(r"^(?:-[v]*S|--split-string=)(.*)$", remainder)
-    if split_match is not None:
-        env_tokens = _split_env_s(split_match.group(1))
-        if env_tokens is None:
-            return remainder
-    else:
-        # Without -S/--split-string, the kernel passes the entire remainder as one argv[1].
-        env_tokens = [remainder]
+    # The kernel passes the entire remainder as argv[1]; -S/--split-string expands it in-place.
+    env_tokens = [remainder]
     effective_cwd = cwd
+    saw_chdir = False
     raw_path: str | None = env.get("PATH")
+    splits = 0
     index = 0
     while index < len(env_tokens):
         token = env_tokens[index]
         if token == "--":
             index += 1
             break
-        if token.startswith("-"):
-            if token in ("-i", "--ignore-environment"):
-                raw_path = None
-                index += 1
-                continue
-            if token in ("-C", "--chdir") and index + 1 < len(env_tokens):
-                next_dir = env_tokens[index + 1]
-                effective_cwd = (
-                    next_dir if os.path.isabs(next_dir) else os.path.join(effective_cwd, next_dir)
-                )
-                index += 2
-                continue
-            if token.startswith("--chdir="):
-                next_dir = token.split("=", 1)[1]
-                effective_cwd = (
-                    next_dir if os.path.isabs(next_dir) else os.path.join(effective_cwd, next_dir)
-                )
-                index += 1
-                continue
-            if token in ("-u", "--unset") and index + 1 < len(env_tokens):
-                if env_tokens[index + 1] == "PATH":
-                    raw_path = None
-                index += 2
-                continue
-            if token == "--unset=PATH":
-                raw_path = None
-                index += 1
-                continue
+        if token == "-":
+            raw_path = None
             index += 1
+            continue
+        if token.startswith("--"):
+            opt, has_eq, arg = token.partition("=")
+            if opt in _ENV_LONG_NO_ARG:
+                if has_eq:
+                    return token
+                if opt == "--ignore-environment":
+                    raw_path = None
+                index += 1
+                continue
+            if opt in _ENV_LONG_REQ_ARG:
+                if has_eq:
+                    val = arg
+                    advance = 1
+                elif index + 1 < len(env_tokens):
+                    val = env_tokens[index + 1]
+                    advance = 2
+                else:
+                    return token
+                if opt == "--chdir":
+                    effective_cwd = val if os.path.isabs(val) else os.path.join(cwd, val)
+                    saw_chdir = True
+                elif opt == "--unset":
+                    if not val or "=" in val:
+                        return token
+                    if val == "PATH":
+                        raw_path = None
+                elif opt == "--split-string":
+                    splits += 1
+                    if splits > 8:
+                        return token
+                    expanded_tokens = _split_env_s(val, env)
+                    if expanded_tokens is None:
+                        return token
+                    env_tokens[index : index + advance] = expanded_tokens
+                    continue
+                index += advance
+                continue
+            if opt in _ENV_LONG_OPT_ARG:
+                index += 1
+                continue
+            return token
+        if token.startswith("-"):
+            pos = 1
+            spliced = False
+            while pos < len(token):
+                flag = token[pos]
+                if flag == "i":
+                    raw_path = None
+                    pos += 1
+                elif flag == "v":
+                    pos += 1
+                elif flag in ("C", "u", "S", "a"):
+                    rest = token[pos + 1 :]
+                    if rest:
+                        val = rest
+                        advance = 1
+                    elif index + 1 < len(env_tokens):
+                        val = env_tokens[index + 1]
+                        advance = 2
+                    else:
+                        return token
+                    if flag == "C":
+                        effective_cwd = val if os.path.isabs(val) else os.path.join(cwd, val)
+                        saw_chdir = True
+                    elif flag == "u":
+                        if not val or "=" in val:
+                            return token
+                        if val == "PATH":
+                            raw_path = None
+                    elif flag == "S":
+                        splits += 1
+                        if splits > 8:
+                            return token
+                        expanded_tokens = _split_env_s(val, env)
+                        if expanded_tokens is None:
+                            return token
+                        env_tokens[index : index + advance] = expanded_tokens
+                        spliced = True
+                        break
+                    index += advance
+                    spliced = True
+                    break
+                else:
+                    return token
+            if not spliced:
+                index += 1
             continue
         if "=" in token and not token.startswith("="):
             key, value = token.split("=", 1)
@@ -675,9 +796,22 @@ def missing_shebang_interpreter(executable: str, env: Mapping[str, str], *, cwd:
             index += 1
             continue
         break
+    if saw_chdir:
+        try:
+            dir_info = os.stat(effective_cwd)
+        except OSError as exc:
+            if is_io_oserror(exc):
+                raise PathError(
+                    "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+                ) from None
+            return effective_cwd
+        if not stat.S_ISDIR(dir_info.st_mode):
+            return effective_cwd
     if index >= len(env_tokens):
         return None
     command = env_tokens[index]
+    if not command:
+        return remainder
     if "/" in command:
         cmd_path = command if os.path.isabs(command) else os.path.join(effective_cwd, command)
         return None if is_executable_file(cmd_path) else command
@@ -899,7 +1033,8 @@ def inspect_sibling_shim_conflicts_readonly(
     env: dict[str, str],
     loaded_config: LoadedConfig | None,
     *,
-    exclude_name: str,
+    exclude_name: str | None = None,
+    allow_repairable_mode: bool = False,
 ) -> list[tuple[str, str | None]]:
     """Report conflicting sibling launchers that would block a directory-wide export-bin."""
     directory, required_mode = resolve_bin_dir(env, loaded_config)
@@ -913,9 +1048,13 @@ def inspect_sibling_shim_conflicts_readonly(
     dir_records = manifest.directories.get(str(directory), {}) if manifest else {}
     conflicts: list[tuple[str, str | None]] = []
     try:
-        with open_publish_dir(directory, require_exact_mode=required_mode) as dir_fd:
+        with open_publish_dir(
+            directory,
+            require_exact_mode=required_mode,
+            check_mode=not allow_repairable_mode,
+        ) as dir_fd:
             for name, (host, profile) in targets.items():
-                if name == exclude_name:
+                if exclude_name is not None and name == exclude_name:
                     continue
                 if is_credential_shaped_shim_name(name, host) or (
                     profile is not None and is_credential_shaped_shim_name(profile.name, host)
@@ -941,7 +1080,7 @@ def inspect_sibling_shim_conflicts_readonly(
                         conflicts.append((name, "shim_entry_unsafe"))
                     elif not (record is not None and _owns_shim(record, contents)):
                         conflicts.append((name, None))
-    except FileNotFoundError:
+    except (FileNotFoundError, PermissionError):
         return []
     except (PathError, InvalidInputError) as exc:
         if isinstance(exc, PathError) and exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:

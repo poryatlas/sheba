@@ -225,7 +225,10 @@ def _offline_prefix(env: dict[str, str], cwd: Path) -> list[str]:
     if sys.platform != "linux" or not Path("/proc/self/environ").is_file() or unshare is None:
         raise _EvidenceUnavailable("isolated launch evidence requires Linux /proc and unshare")
     prefix = [unshare, "--map-root-user", "--net", "--"]
-    probe = _run([*prefix, "/bin/true"], env, cwd)
+    try:
+        probe = _run([*prefix, "/bin/true"], env, cwd)
+    except (OSError, subprocess.TimeoutExpired, UnicodeError) as exc:
+        raise _EvidenceUnavailable(f"cannot isolate host network: {exc}") from exc
     if probe.returncode != 0:
         raise _EvidenceUnavailable(f"cannot isolate host network: {probe.stderr.strip()}")
     return prefix
@@ -241,8 +244,11 @@ def _trace_prefix(
     if detached:
         # Keep the tracee as the Popen child so /proc gives us the native process's environment.
         prefix.append("-D")
-    probe = _run([*prefix, *offline, "/bin/true"], env, cwd)
-    if probe.returncode != 0 or not path.is_file():
+    try:
+        probe = _run([*prefix, *offline, "/bin/true"], env, cwd)
+    except (OSError, subprocess.TimeoutExpired, UnicodeError) as exc:
+        raise _EvidenceUnavailable(f"cannot trace native host processes: {exc}") from exc
+    if probe.returncode != 0 or not path.is_file() or path.stat().st_size == 0:
         raise _EvidenceUnavailable(f"cannot trace native host processes: {probe.stderr.strip()}")
     return prefix
 

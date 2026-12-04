@@ -1549,6 +1549,41 @@ def test_pi_diagnostics_report_shebang_interpreter_readiness(
 
 
 @pytest.mark.parametrize("diagnostic", ["check", "doctor"])
+@pytest.mark.parametrize(
+    ("env_arg", "status"),
+    [
+        pytest.param("-S ${HOME}/bin/node", "available", id="unquoted-home"),
+        pytest.param('-S "${HOME}/bin/node"', "available", id="double-quoted-home"),
+        pytest.param("-iS PATH=${HOME}/bin node", "available", id="bundled-path-assignment"),
+        pytest.param("-S '${HOME}/bin/node'", "unverified", id="single-quoted-home"),
+        pytest.param(r"-S no\de", "unverified", id="invalid-escape"),
+        pytest.param("-S node \\", "unverified", id="trailing-backslash"),
+        pytest.param(r'-S node "\c"', "unverified", id="quoted-stop-escape"),
+        pytest.param("-S node $HOME/bin/node", "unverified", id="unbraced-variable"),
+        pytest.param("-S node ${1BAD}/node", "unverified", id="invalid-variable-name"),
+        pytest.param("-S --unknown-option node", "unverified", id="unknown-long-option"),
+        pytest.param("-S -Z node", "unverified", id="unknown-short-option"),
+        pytest.param("-S -0 node", "unverified", id="null-with-command"),
+        pytest.param("-S -u", "unverified", id="missing-unset-argument"),
+        pytest.param("-S -C /no/such/dir node", "unverified", id="missing-chdir-target"),
+    ],
+)
+def test_pi_diagnostics_validate_env_split_shebang(
+    hermetic_env: HermeticEnv, repo: Path, diagnostic: str, env_arg: str, status: str
+) -> None:
+    henv = hermetic_env
+    binary = _install_pi_package(henv)
+    binary.write_text(f"#!/usr/bin/env {env_arg}\n", encoding="utf-8")
+    # Keep node on PATH so malformed options and arguments must fail during parsing.
+    node = make_fake_host_binary(henv.home / "bin", "node", henv.root / "node-invoked")
+    henv.env["PATH"] = os.pathsep.join((henv.env["PATH"], str(node.parent)))
+
+    report = _report(_diagnose(henv, repo, diagnostic, "--host", "pi"))
+    assert report["readiness"]["host_binary"] == {"status": status, "version": "0.85.1"}
+    assert ("missing_host_interpreter" in report["blockers"]) == (status == "unverified")
+
+
+@pytest.mark.parametrize("diagnostic", ["check", "doctor"])
 def test_pi_diagnostics_search_cwd_for_node_with_empty_path(
     hermetic_env: HermeticEnv, repo: Path, diagnostic: str
 ) -> None:
@@ -10207,6 +10242,52 @@ def test_diagnostics_report_obstructing_shim_entry(
         assert "preserving its contents" in action
 
 
+@pytest.mark.parametrize("diagnostic", ["check", "doctor"])
+@pytest.mark.parametrize(
+    ("entry", "obstruct_sibling"),
+    [
+        pytest.param("directory", False, id="directory"),
+        pytest.param("symlink", False, id="symlink"),
+        pytest.param("directory", True, id="directory-and-sibling-directory"),
+    ],
+)
+def test_diagnostics_disclose_sibling_conflicts_for_obstructing_shim(
+    hermetic_env: HermeticEnv, repo: Path, diagnostic: str, entry: str, obstruct_sibling: bool
+) -> None:
+    henv = hermetic_env
+    _write_project(repo, "")
+    if obstruct_sibling:
+        henv.write_global_config(
+            _CONFIG_V1 + '\n[profiles.extra]\nhost = "pi"\nshim_name = "sheba-pi-extra"\n'
+        )
+    _assert_exit(run_sheba_subprocess(["export-bin"], henv.env, cwd=repo), 0)
+    shim = henv.sheba_bin_dir / "sheba-pi"
+    shim.unlink()
+    if entry == "directory":
+        _write_private_text(shim / "keep.txt", "preserve this file\n")
+    else:
+        shim.symlink_to(repo / "README.md")
+    _append_toml(henv.sheba_bin_dir / "sheba-codex", "# local launcher edit\n")
+    if obstruct_sibling:
+        sibling = henv.sheba_bin_dir / "sheba-pi-extra"
+        sibling.unlink()
+        _write_private_text(sibling / "keep.txt", "preserve this file\n")
+
+    report = _report(_diagnose(henv, repo, diagnostic, "--host", "pi"))
+    assert report["shim"]["status"] == "conflict"
+    action = report["next_action"]
+    obstruction = "directory" if entry == "directory" else "entry"
+    assert f"obstructing {obstruction} at {shim}" in action
+    if entry == "directory":
+        assert "preserving its contents" in action
+    if obstruct_sibling:
+        assert "obstructing sibling launcher sheba-pi-extra" in action
+        assert "preserving any contents" in action
+    assert "sheba-codex" in action and "preserve or reconcile local edits" in action
+    assert "--force after moving" in action
+    assert _next_action_argv(report)[1:] == ["export-bin"]
+
+
 @pytest.mark.skipif(os.name != "posix", reason="requires a POSIX shell")
 @pytest.mark.parametrize("diagnostic", ["check", "doctor"])
 def test_diagnostics_obstruction_repair_preserves_relative_global_config(
@@ -10291,6 +10372,29 @@ def test_diagnostics_disclose_edited_sibling_before_forced_export(
     assert "sheba-codex" in action
     assert "preserve or reconcile its edits before running" in action
     assert _next_action_argv(report)[1:] == ["export-bin", "--force"]
+
+
+@pytest.mark.parametrize("diagnostic", ["check", "doctor"])
+def test_diagnostics_disclose_conflicts_before_export_permission_repair(
+    hermetic_env: HermeticEnv, repo: Path, diagnostic: str
+) -> None:
+    henv = hermetic_env
+    _write_project(repo, "")
+    _assert_exit(run_sheba_subprocess(["export-bin"], henv.env, cwd=repo), 0)
+    export_dir = henv.sheba_bin_dir
+    shim = export_dir / "sheba-pi"
+    shim.unlink()
+    _write_private_text(shim / "keep.txt", "preserve this file\n")
+    _append_toml(export_dir / "sheba-codex", "# local launcher edit\n")
+    export_dir.chmod(0o755)
+
+    report = _report(_diagnose(henv, repo, diagnostic, "--host", "pi"))
+    assert report["shim"]["status"] == "conflict"
+    action = report["next_action"]
+    assert f"command -p chmod 0700 {shlex.quote(str(export_dir))}" in action
+    assert "obstructing launcher sheba-pi" in action and "preserving any contents" in action
+    assert "preserve or reconcile local edits in sheba-codex" in action
+    assert "export-bin" in action and "--force after moving" in action
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires a POSIX shell")

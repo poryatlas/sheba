@@ -295,6 +295,28 @@ def test_positive_control_detects_intentional_canary_open(
     )
 
 
+def test_unstartable_strace_preserves_python_audit_positive_control(
+    audit_cli: AuditCLI,
+    boundary_env: HermeticEnv,
+    canaries: CanaryFiles,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tracer = boundary_env.root / "tools" / "strace"
+    tracer.write_text("#!/no/such/audit-interpreter\n", encoding="utf-8")
+    tracer.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tracer.parent), prepend=os.pathsep)
+
+    result = audit_cli("check", "--host", "pi", "--json", trigger_canary_open=canaries.pi_auth)
+
+    assert result.strace_available is False
+    assert result.strace_blocked_reason is not None
+    assert "strace failed to start" in result.strace_blocked_reason
+    assert result.returncode == 0, result.stderr
+    with pytest.raises(AssertionError, match="Python audit hook opened a protected path") as found:
+        _assert_no_canary_opens(result, canaries, layer="Python audit hook")
+    assert repr(str(canaries.pi_auth)) in str(found.value)
+
+
 def test_descriptor_relative_open_of_unrelated_file_with_same_name(
     audit_cli: AuditCLI, boundary_env: HermeticEnv, canaries: CanaryFiles
 ) -> None:
@@ -1367,6 +1389,42 @@ def test_installed_diagnostics_are_read_only_with_cold_python_cache(
         assert unrelated.stdout == "False\n"
 
 
+@pytest.mark.parametrize(
+    ("argv", "expect_report"),
+    [
+        pytest.param(("-msheba.cli", "doctor"), False, id="attached-module"),
+        pytest.param(
+            ("-uW", "ignore", "-m", "sheba", "check", "--json"), True, id="bundled-warning"
+        ),
+    ],
+)
+def test_installed_module_bundled_flags_keep_cold_cache(
+    boundary_env: HermeticEnv,
+    repo: Path,
+    wheel_venv: Path,
+    argv: tuple[str, ...],
+    expect_report: bool,
+) -> None:
+    env = boundary_env.env.copy()
+    del env["PYTHONDONTWRITEBYTECODE"]
+    assert not list(boundary_env.root.rglob("*.pyc"))
+
+    result = subprocess.run(
+        [str(wheel_venv / "bin" / "python"), *argv],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=20,
+    )
+
+    assert result.returncode == 0, result.stderr
+    if expect_report:
+        assert json.loads(result.stdout)["schema_version"] == 1
+    assert not list(boundary_env.root.rglob("*.pyc"))
+
+
 @pytest.mark.parametrize("diagnostic", ["check", "doctor"])
 @pytest.mark.parametrize(
     "flags", [pytest.param(("-B",), id="minus-B"), pytest.param((), id="plain")]
@@ -1404,6 +1462,43 @@ def test_installed_module_diagnostics_respect_cold_cache_boundary(
         encodings_dir = Path(encodings.__file__).parent
         bootstrap_cache = cache_prefix / encodings_dir.relative_to(encodings_dir.anchor)
         assert not [path for path in cache_prefix.rglob("*.pyc") if path.parent != bootstrap_cache]
+
+
+@pytest.mark.parametrize("layout", ["user-site", "pythonpath"])
+def test_prefix_wheel_diagnostics_keep_cold_cache(
+    boundary_env: HermeticEnv, repo: Path, sheba_wheel: Path, layout: str
+) -> None:
+    venv = boundary_env.root / "cold-venv"
+    python = venv / "bin" / "python"
+    prefix = boundary_env.root / "wheel-prefix"
+    venv_options = ("--system-site-packages",) if layout == "user-site" else ()
+    _run_wheel_setup("venv", "--python", sys.executable, *venv_options, str(venv))
+    _install_wheel(sheba_wheel, python, "--prefix", str(prefix), "--link-mode", "copy")
+    (site_packages,) = prefix.glob("lib/python*/site-packages")
+    assert (site_packages / "sheba" / "cli.py").is_file()
+
+    env = boundary_env.env.copy()
+    del env["PYTHONDONTWRITEBYTECODE"]
+    if layout == "user-site":
+        del env["PYTHONNOUSERSITE"]
+        env["PYTHONUSERBASE"] = str(prefix)
+    else:
+        env["PYTHONPATH"] = str(site_packages)
+    assert not list(boundary_env.root.rglob("*.pyc"))
+
+    for argv in ((str(prefix / "bin" / "sheba"),), (str(python), "-B", "-m", "sheba")):
+        result = subprocess.run(
+            [*argv, "doctor", "--json"],
+            cwd=repo,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=20,
+        )
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout)["schema_version"] == 1
+        assert not list(boundary_env.root.rglob("*.pyc")), argv
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires a POSIX shell")

@@ -759,14 +759,12 @@ def _check(args) -> dict:
         description = "re-verify host configuration state"
 
     sibling_conflicts: list[tuple[str, str | None]] = []
-    if (
-        action[1] == "export-bin"
-        and not bin_dir_unsafe
-        and shim_entry_issue is None
-        and bin_dir_repair_mode is None
-    ):
+    if action[1] == "export-bin" and not bin_dir_unsafe:
         sibling_conflicts = inspect_sibling_shim_conflicts_readonly(
-            env, loaded_config, exclude_name=shim["name"]
+            env,
+            loaded_config,
+            exclude_name=None if bin_dir_repair_mode is not None else shim["name"],
+            allow_repairable_mode=bin_dir_repair_mode is not None,
         )
 
     def _append_option(cmd: list[str], flag: str, value: str) -> None:
@@ -796,15 +794,16 @@ def _check(args) -> dict:
     canonical_shim_path = path_to_utf8_surrogateescape(raw_shim_path)
     shim_path_redacted = redact_secret_path(canonical_shim_path) != canonical_shim_path
 
-    def _export_cmd_clause() -> tuple[str, bool]:
+    def _export_cmd_clause(*, include_chmod: bool = True) -> tuple[str, bool]:
         """Return (command_clause, repair_is_redacted) for export-bin guidance."""
+        effective_chmod = bin_dir_repair_mode if include_chmod else None
         if display_cwd != canonical_cwd:
             safe_command = join(["sheba", *action[1:]]) if sheba_exe_redacted else join(action)
             return f"`{safe_command}` from the target working directory", True
         if args.cwd is not None:
             relative_env: list[str] = []
             redacted_override = sheba_exe_redacted or (
-                bin_dir_repair_mode is not None and bin_dir_redacted
+                effective_chmod is not None and bin_dir_redacted
             )
             export_action = list(action)
             configured_bin_dir = (
@@ -847,48 +846,74 @@ def _check(args) -> dict:
                 ), True
             env_prefix = f"{' '.join(relative_env)} " if relative_env else ""
             repair_prefix = (
-                f"command -p chmod {bin_dir_repair_mode} {quote(canonical_bin_dir)} && "
-                if bin_dir_repair_mode is not None
+                f"command -p chmod {effective_chmod} {quote(canonical_bin_dir)} && "
+                if effective_chmod is not None
                 else ""
             )
             command = (
                 f"(cd {quote(canonical_cwd)} && {repair_prefix}{env_prefix}{join(export_action)})"
             )
             return f"`{command}`", False
-        if bin_dir_repair_mode is not None:
+        if effective_chmod is not None:
             if bin_dir_redacted or sheba_exe_redacted:
                 safe_command = join(["sheba", *action[1:]])
                 return f"`{safe_command}`", True
             command = (
-                f"command -p chmod {bin_dir_repair_mode} {quote(canonical_bin_dir)} && "
-                f"{join(action)}"
+                f"command -p chmod {effective_chmod} {quote(canonical_bin_dir)} && {join(action)}"
             )
             return f"`{command}`", False
         safe_command = join(["sheba", *action[1:]]) if sheba_exe_redacted else join(action)
         return f"`{safe_command}`", sheba_exe_redacted
 
+    obstructed_siblings = [
+        redact_shim_name(name)
+        for name, kind in sibling_conflicts
+        if kind in ("shim_entry_dir", "shim_entry_unsafe")
+    ]
+    edited_siblings = [
+        redact_shim_name(name)
+        for name, kind in sibling_conflicts
+        if kind not in ("shim_entry_dir", "shim_entry_unsafe")
+    ]
+
     def _format_sibling_action(cmd_clause: str) -> str:
-        names = ", ".join(name for name, _ in sibling_conflicts)
-        if any(kind in ("shim_entry_dir", "shim_entry_unsafe") for _, kind in sibling_conflicts):
+        obs_names = ", ".join(obstructed_siblings)
+        edit_names = ", ".join(edited_siblings)
+        if obstructed_siblings and edited_siblings:
+            if "--force" in action:
+                return (
+                    f"Move aside obstructing sibling launcher {obs_names} "
+                    f"(preserving any contents) and preserve or reconcile local edits in "
+                    f"sibling launcher {edit_names} before running {cmd_clause} to {description}."
+                )
             return (
-                f"Sibling launcher {names} has an obstructing non-file entry blocking "
+                f"Move aside obstructing sibling launcher {obs_names} (preserving any contents) "
+                f"and preserve or reconcile local edits in sibling launcher {edit_names} before "
+                f"running {cmd_clause} (or pass --force after moving obstructing entries aside "
+                f"to overwrite conflicting launchers)."
+            )
+        if obstructed_siblings:
+            return (
+                f"Sibling launcher {obs_names} has an obstructing non-file entry blocking "
                 f"directory-wide export; move it aside (preserving any contents), then run "
                 f"{cmd_clause} to {description}."
             )
         if "--force" in action:
             return (
-                f"Sibling launcher {names} also has local edits that a directory-wide forced "
+                f"Sibling launcher {edit_names} also has local edits that a directory-wide forced "
                 f"export will overwrite; preserve or reconcile its edits before running "
                 f"{cmd_clause} to {description}."
             )
         return (
-            f"Sibling launcher {names} has a conflict blocking directory-wide export; "
+            f"Sibling launcher {edit_names} has a conflict blocking directory-wide export; "
             f"preserve or reconcile its edits before running {cmd_clause} "
             f"(or pass --force to overwrite conflicting launchers)."
         )
 
     if action[1] == "export-bin":
         cmd_clause, repair_redacted = _export_cmd_clause()
+        obs_names = ", ".join(obstructed_siblings)
+        edit_names = ", ".join(edited_siblings)
         if bin_dir_unsafe:
             next_action = (
                 f"Replace or remove the unsafe export directory, then run {cmd_clause} "
@@ -908,12 +933,65 @@ def _check(args) -> dict:
                     if shim_path_redacted
                     else f"Move or remove the obstructing entry at {shim['path']}"
                 )
-            next_action = f"{lead}, then run {cmd_clause} to generate host launcher shims."
-        elif bin_dir_repair_mode is not None and repair_redacted:
-            next_action = (
-                f"Fix the export directory permissions ({bin_dir_repair_mode}), then run "
-                f"{cmd_clause} to generate host launcher shims."
-            )
+            if obstructed_siblings and edited_siblings:
+                next_action = (
+                    f"{lead}, move aside obstructing sibling launcher {obs_names} "
+                    f"(preserving any contents), and preserve or reconcile local edits in "
+                    f"sibling launcher {edit_names} before running {cmd_clause} "
+                    f"(or pass --force after moving obstructing entries aside to overwrite "
+                    f"conflicting launchers)."
+                )
+            elif obstructed_siblings:
+                next_action = (
+                    f"{lead} and obstructing sibling launcher {obs_names} "
+                    f"(preserving any contents), then run {cmd_clause} "
+                    f"to generate host launcher shims."
+                )
+            elif edited_siblings:
+                next_action = (
+                    f"{lead}, and preserve or reconcile local edits in sibling launcher "
+                    f"{edit_names} before running {cmd_clause} "
+                    f"(or pass --force after moving the obstructing entry aside to overwrite "
+                    f"conflicting launchers)."
+                )
+            else:
+                next_action = f"{lead}, then run {cmd_clause} to generate host launcher shims."
+        elif bin_dir_repair_mode is not None:
+            if sibling_conflicts:
+                export_only_clause, _ = _export_cmd_clause(include_chmod=False)
+                perm_step = (
+                    f"Fix the export directory permissions ({bin_dir_repair_mode})"
+                    if bin_dir_redacted or repair_redacted
+                    else f"Repair export directory permissions with "
+                    f"`command -p chmod {bin_dir_repair_mode} {quote(canonical_bin_dir)}`"
+                )
+                if obstructed_siblings and edited_siblings:
+                    next_action = (
+                        f"{perm_step}, move aside obstructing launcher {obs_names} "
+                        f"(preserving any contents), and preserve or reconcile local edits in "
+                        f"{edit_names} before running {export_only_clause} "
+                        f"(or pass --force after moving obstructing entries aside to overwrite "
+                        f"conflicting launchers)."
+                    )
+                elif obstructed_siblings:
+                    next_action = (
+                        f"{perm_step} and move aside obstructing launcher {obs_names} "
+                        f"(preserving any contents), then run {export_only_clause} "
+                        f"to generate host launcher shims."
+                    )
+                else:
+                    next_action = (
+                        f"{perm_step} and preserve or reconcile local edits in {edit_names} "
+                        f"before running {export_only_clause} "
+                        f"(or pass --force to overwrite conflicting launchers)."
+                    )
+            elif repair_redacted:
+                next_action = (
+                    f"Fix the export directory permissions ({bin_dir_repair_mode}), then run "
+                    f"{cmd_clause} to generate host launcher shims."
+                )
+            else:
+                next_action = f"Run {cmd_clause} to {description}."
         elif sibling_conflicts:
             next_action = _format_sibling_action(cmd_clause)
         else:

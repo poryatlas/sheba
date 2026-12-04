@@ -725,13 +725,19 @@ def run_cli_with_dual_audit(
                 "--",
                 *py_cmd,
             ]
-            proc = subprocess.run(cmd, **run_options)
-            strace_available = strace_log.exists() and strace_log.stat().st_size > 0
-            if not strace_available:
-                strace_blocked_reason = "strace produced no trace output (ptrace restricted)"
+            try:
+                proc = subprocess.run(cmd, **run_options)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                strace_blocked_reason = f"strace failed to start: {exc}"
+            else:
+                strace_available = strace_log.exists() and strace_log.stat().st_size > 0
+                if not strace_available:
+                    strace_blocked_reason = "strace produced no trace output (ptrace restricted)"
         else:
             strace_blocked_reason = "strace binary not installed"
         if not strace_available:
+            stream.seek(0)
+            stream.truncate(0)
             proc = subprocess.run(py_cmd, **run_options)
 
     audit_events: list[OpenEvent] = []

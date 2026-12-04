@@ -887,7 +887,11 @@ def _check_publish_dir_mode(mode: int, require_exact_mode: int | None) -> None:
 
 @contextmanager
 def open_publish_dir(
-    path: str | Path, *, create: bool = False, require_exact_mode: int | None = None
+    path: str | Path,
+    *,
+    create: bool = False,
+    require_exact_mode: int | None = None,
+    check_mode: bool = True,
 ) -> Iterator[int]:
     """Keep a verified executable publication directory open for relative I/O."""
     reject_protected_path(path)
@@ -898,10 +902,11 @@ def open_publish_dir(
                 info = os.fstat(dir_fd)
                 if info.st_uid != os.geteuid():
                     raise PathError("publication directory owner does not match the effective user")
-                _check_publish_dir_mode(stat.S_IMODE(info.st_mode), require_exact_mode)
+                if check_mode:
+                    _check_publish_dir_mode(stat.S_IMODE(info.st_mode), require_exact_mode)
                 yield dir_fd
         except PermissionError:
-            if target.name and target.parent != target:
+            if check_mode and target.name and target.parent != target:
                 try:
                     with _directory_fd(target.parent) as parent_fd:
                         leaf = os.stat(target.name, dir_fd=parent_fd, follow_symlinks=False)

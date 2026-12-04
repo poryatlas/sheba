@@ -59,7 +59,13 @@ from sheba.types import (
     ShebaError,
     StateIOError,
 )
-from test_host_evidence import _EvidenceUnavailable, _HostEvidence, _verify_pin
+from test_host_evidence import (
+    _EvidenceUnavailable,
+    _HostEvidence,
+    _offline_prefix,
+    _trace_prefix,
+    _verify_pin,
+)
 
 _CONFIG_V1 = "schema_version = 1\n"
 _MARKER = "# managed-by: sheba export-bin"
@@ -3891,6 +3897,34 @@ def test_l2_pi_version_probe_blocks_on_invalid_utf8(tmp_path: Path) -> None:
         _verify_pin(evidence, binary, [], {"PATH": str(tmp_path)}, tmp_path, "0.85.1")
 
     assert evidence.version is None
+
+
+def test_l2_strace_probe_blocks_on_missing_interpreter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binary = tmp_path / "strace"
+    binary.write_text("#!/no/such/audit-interpreter\n", encoding="utf-8")
+    binary.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path))
+
+    with pytest.raises(_EvidenceUnavailable, match="cannot trace native host processes"):
+        _trace_prefix(tmp_path / "trace.log", [], {"PATH": str(tmp_path)}, tmp_path)
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or not Path("/proc/self/environ").is_file(),
+    reason="requires Linux /proc",
+)
+def test_l2_unshare_probe_blocks_on_missing_interpreter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binary = tmp_path / "unshare"
+    binary.write_text("#!/no/such/audit-interpreter\n", encoding="utf-8")
+    binary.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path))
+
+    with pytest.raises(_EvidenceUnavailable, match="cannot isolate host network"):
+        _offline_prefix({"PATH": str(tmp_path)}, tmp_path)
 
 
 def test_l2_pi_version_probe_records_matching_version(tmp_path: Path) -> None:
@@ -12165,6 +12199,61 @@ codex_home = {json.dumps(str(henv.codex_public_home))}
         assert failures == 1
         assert status == ExitCode.IO_OR_CORRUPT_STATE, capsys.readouterr()
         handoff.assert_not_called()
+
+
+@pytest.mark.parametrize("path", ["tools:/usr/bin:/bin", ""], ids=["relative", "empty"])
+def test_codex_standalone_launch_resolves_pin_probe_path(
+    isolated_cli: HermeticEnv, clone_a: Path, path: str
+) -> None:
+    henv = isolated_cli
+    bin_dir = clone_a / "tools" if path else clone_a
+    capture = henv.root / "codex-capture.json"
+    native = make_fake_host_binary(
+        bin_dir,
+        "codex-native",
+        capture,
+        version_text=_PINNED_CODEX,
+        extra_stdout=f"{_PINNED_CODEX}\n",
+    )
+    wrapper = bin_dir / "codex"
+    wrapper.write_text('#!/bin/sh\nexec codex-native "$@"\n', encoding="utf-8")
+    wrapper.chmod(0o700)
+    henv.env["PATH"] = path
+
+    result = _launch(henv, "codex", "--no-daemon", "--version", cwd=clone_a)
+
+    _assert_exit(result, ExitCode.SUCCESS)
+    assert result.stdout == f"{_PINNED_CODEX}\n"
+    assert json.loads(capture.read_bytes())["argv"] == [str(native), "--no-daemon", "--version"]
+
+
+def test_codex_standalone_launch_omits_unset_path_from_pin_probe(
+    isolated_cli: HermeticEnv, clone_a: Path
+) -> None:
+    henv = isolated_cli
+    binary = henv.root / "tools" / "codex"
+    probe_ran = henv.root / "codex-pin-probe-ran"
+    binary.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        "from pathlib import Path\n"
+        "if sys.argv[1:] == ['--version']:\n"
+        "    assert 'PATH' not in os.environ\n"
+        f"    Path({str(probe_ran)!r}).touch()\n"
+        "else:\n"
+        "    assert sys.argv[1:] == ['--no-daemon', '--version']\n"
+        f"print({_PINNED_CODEX!r})\n",
+        encoding="utf-8",
+    )
+    binary.chmod(0o700)
+    henv.write_host_toml(_CONFIG_V1 + f"\n[hosts.codex]\nbinary = {json.dumps(str(binary))}\n")
+    del henv.env["PATH"]
+
+    result = _launch(henv, "codex", "--no-daemon", "--version", cwd=clone_a)
+
+    _assert_exit(result, ExitCode.SUCCESS)
+    assert result.stdout == f"{_PINNED_CODEX}\n"
+    assert probe_ran.is_file()
 
 
 def test_codex_launch_reports_io_error_creating_version_probe_directory(

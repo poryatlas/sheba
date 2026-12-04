@@ -825,7 +825,16 @@ def _probe_env(env: dict[str, str]) -> dict[str, str]:
     }
 
 
-def _probe_codex_version(binary: str, pinned_version: str, env: dict[str, str]) -> bool:
+def _resolve_probe_path(raw_path: str, cwd: str) -> str:
+    return os.pathsep.join(
+        cwd if not part else (part if os.path.isabs(part) else os.path.join(cwd, part))
+        for part in raw_path.split(os.pathsep)
+    )
+
+
+def _probe_codex_version(
+    binary: str, pinned_version: str, env: dict[str, str], *, cwd: str
+) -> bool:
     import subprocess
     import tempfile
 
@@ -834,18 +843,20 @@ def _probe_codex_version(binary: str, pinned_version: str, env: dict[str, str]) 
         with tempfile.TemporaryDirectory(
             prefix="sheba-codex-probe-", dir=env.get("TMPDIR") or None
         ) as root:
+            probe_env = {
+                "HOME": root,
+                "CODEX_HOME": root,
+                "XDG_CONFIG_HOME": root,
+                "XDG_STATE_HOME": root,
+                "TMPDIR": root,
+                "LC_ALL": "C",
+            }
+            if "PATH" in env:
+                probe_env["PATH"] = _resolve_probe_path(env["PATH"], cwd)
             result = subprocess.run(
                 [binary, "--version"],
                 cwd=root,
-                env={
-                    "PATH": env.get("PATH", ""),
-                    "HOME": root,
-                    "CODEX_HOME": root,
-                    "XDG_CONFIG_HOME": root,
-                    "XDG_STATE_HOME": root,
-                    "TMPDIR": root,
-                    "LC_ALL": "C",
-                },
+                env=probe_env,
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 check=False,
@@ -867,13 +878,14 @@ def _require_codex_pin(
     pinned_version: str | None,
     env: dict[str, str],
     *,
+    cwd: str,
     backend: str,
     denied_roots: Sequence[str],
 ) -> None:
     if pinned_version is not None:
         version = read_codex_package_version(binary, denied_roots=denied_roots)
         if version == pinned_version or (
-            version is None and _probe_codex_version(binary, pinned_version, env)
+            version is None and _probe_codex_version(binary, pinned_version, env, cwd=cwd)
         ):
             return
     raise ConflictOrDeniedError(
@@ -1050,6 +1062,7 @@ def launch_host(
             real_binary,
             adapter.capability().pinned_version,
             env,
+            cwd=projection.effective_cwd,
             backend=backend,
             denied_roots=denied_roots,
         )
