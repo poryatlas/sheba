@@ -12562,6 +12562,49 @@ def test_codex_standalone_launch_resolves_pin_probe_path_from_worktree_with_colo
     assert launch == [["--no-daemon", "--version"], str(cwd)]
 
 
+@pytest.mark.parametrize("relative_path", [False, True], ids=["absolute", "relative"])
+def test_codex_pin_probe_uses_temp_cwd_with_colon_in_tmpdir(
+    isolated_cli: HermeticEnv, clone_a: Path, relative_path: bool
+) -> None:
+    henv = isolated_cli
+    tmp_alt = henv.root / "tmp:alt"
+    tmp_alt.mkdir()
+    henv.env["TMPDIR"] = str(tmp_alt)
+    tools = clone_a / "tools"
+    path_entry = "tools" if relative_path else str(tools)
+    henv.env["PATH"] = f"{path_entry}:/usr/bin:/bin"
+    make_fake_host_binary(
+        tools, "codex-native", version_text=_PINNED_CODEX, extra_stdout=f"{_PINNED_CODEX}\n"
+    )
+    capture = henv.root / "codex-cwds"
+    wrapper = tools / "codex"
+    wrapper.write_text(
+        "#!/bin/sh\n"
+        "set -e\n"
+        f"pwd >> {shlex.quote(str(capture))}\n"
+        'if [ "$#" -eq 1 ] && [ "$1" = "--version" ]; then\n'
+        "    scratch=$(mktemp ./probe-write.XXXXXX)\n"
+        '    rm -- "$scratch"\n'
+        "fi\n"
+        'exec codex-native "$@"\n',
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o700)
+    henv.write_host_toml(_CONFIG_V1 + f"\n[hosts.codex]\nbinary = {json.dumps(str(wrapper))}\n")
+
+    clone_a.chmod(0o555)
+    try:
+        result = _launch(henv, "codex", "--no-daemon", "--version", cwd=clone_a)
+    finally:
+        clone_a.chmod(0o700)
+
+    _assert_exit(result, ExitCode.SUCCESS)
+    assert result.stdout == f"{_PINNED_CODEX}\n"
+    probe_dir, launch_dir = capture.read_text(encoding="utf-8").splitlines()
+    assert probe_dir != str(clone_a)
+    assert launch_dir == str(clone_a)
+
+
 def test_codex_standalone_launch_omits_unset_path_from_pin_probe(
     isolated_cli: HermeticEnv, clone_a: Path
 ) -> None:
@@ -12659,11 +12702,19 @@ def test_codex_pin_probe_with_relative_shebang_interpreter(
 
 
 @pytest.mark.parametrize(
-    ("shebang", "runner_dir"),
+    ("shebang", "runner_path", "path"),
     [
-        pytest.param("#!/usr/bin/env ./run-codex", ".", id="env"),
-        pytest.param("#!/usr/bin/env -S ./run-codex", ".", id="env-split"),
-        pytest.param("#!/usr/bin/env -S -C ./sub ./run-codex", "sub", id="env-chdir"),
+        pytest.param("#!/usr/bin/env ./run-codex", "run-codex", None, id="env"),
+        pytest.param("#!/usr/bin/env -S ./run-codex", "run-codex", None, id="env-split"),
+        pytest.param(
+            "#!/usr/bin/env -S -C ./sub ./run-codex", "sub/run-codex", None, id="env-chdir"
+        ),
+        pytest.param(
+            "#!/usr/bin/env -S -C ./sub runner",
+            "sub/runner",
+            ".:/usr/bin:/bin",
+            id="env-chdir-relative-path",
+        ),
     ],
 )
 @pytest.mark.parametrize(
@@ -12675,15 +12726,22 @@ def test_codex_pin_probe_with_relative_shebang_interpreter(
     ],
 )
 def test_codex_pin_probe_retries_relative_env_command(
-    isolated_cli: HermeticEnv, clone_a: Path, shebang: str, runner_dir: str, version: str | None
+    isolated_cli: HermeticEnv,
+    clone_a: Path,
+    shebang: str,
+    runner_path: str,
+    path: str | None,
+    version: str | None,
 ) -> None:
     henv = isolated_cli
+    if path is not None:
+        henv.env["PATH"] = path
     launcher = clone_a / "codex"
     launcher.write_text(f"{shebang}\n", encoding="utf-8")
     launcher.chmod(0o700)
     henv.write_host_toml(_CONFIG_V1 + f"\n[hosts.codex]\nbinary = {json.dumps(str(launcher))}\n")
-    runner_cwd = clone_a / runner_dir
-    runner_cwd.mkdir(exist_ok=True)
+    runner = clone_a / runner_path
+    runner.parent.mkdir(exist_ok=True)
     probe_capture = henv.root / "codex-probe.json"
     if version is not None:
         native = clone_a / "codex-native"
@@ -12692,14 +12750,14 @@ def test_codex_pin_probe_retries_relative_env_command(
             "import json, os, sys\n"
             "if sys.argv[1:] == ['--version']:\n"
             f"    with open({str(probe_capture)!r}, 'w', encoding='utf-8') as log:\n"
-            "        json.dump([os.getcwd(), os.getenv('HOME'), os.getenv('CODEX_HOME')], log)\n"
+            "        json.dump([os.getcwd(), os.getenv('HOME'), os.getenv('CODEX_HOME'), "
+            "os.getenv('PATH')], log)\n"
             "else:\n"
             "    assert sys.argv[1:] == ['--no-daemon', '--version']\n"
             f"print({version!r})\n",
             encoding="utf-8",
         )
         native.chmod(0o700)
-        runner = runner_cwd / "run-codex"
         runner.write_text(
             f'#!/bin/sh\nshift\nexec {shlex.quote(str(native))} "$@"\n', encoding="utf-8"
         )
@@ -12713,10 +12771,11 @@ def test_codex_pin_probe_retries_relative_env_command(
     expected_exit = ExitCode.SUCCESS if version == _PINNED_CODEX else ExitCode.CONFLICT_OR_DENIED
     _assert_exit(result, expected_exit)
     if version is not None:
-        cwd, home, codex_home = json.loads(probe_capture.read_bytes())
-        assert cwd == str(runner_cwd)
+        cwd, home, codex_home, probe_path = json.loads(probe_capture.read_bytes())
+        assert cwd == str(runner.parent)
         assert home and home != henv.env["HOME"]
         assert codex_home and codex_home != henv.env["CODEX_HOME"]
+        assert probe_path == henv.env["PATH"]
 
     if version == _PINNED_CODEX:
         assert result.stdout == f"{_PINNED_CODEX}\n".encode()

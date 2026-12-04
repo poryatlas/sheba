@@ -2278,6 +2278,34 @@ def test_pi_diagnostics_check_linux_shebang_early_nul(
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux BINPRM_BUF_SIZE=256 rules")
+@pytest.mark.parametrize("diagnostic", ("check", "doctor"))
+@pytest.mark.parametrize(
+    ("shebang", "status"),
+    [
+        pytest.param(b"#!/bin/true".ljust(255) + b"x\n", "available", id="space-padded-255"),
+        pytest.param(
+            b"#!/bin/true" + b"\t" * (255 - len(b"#!/bin/true")) + b"x\n",
+            "available",
+            id="tab-padded-255",
+        ),
+        pytest.param(b"#!/bin/true".ljust(254) + b"x\n", "available", id="space-padded-254"),
+        pytest.param(b"#!/usr/bin/env".ljust(255) + b"x\n", "unverified", id="env-command-at-255"),
+    ],
+)
+def test_pi_diagnostics_check_linux_shebang_padded_argument_boundary(
+    hermetic_env: HermeticEnv, repo: Path, diagnostic: str, shebang: bytes, status: str
+) -> None:
+    # The env control would resolve x if the argument at byte 255 were retained.
+    (hermetic_env.root / "bin" / "x").symlink_to("/bin/true")
+    binary = _install_pi_package(hermetic_env)
+    binary.write_bytes(shebang)
+
+    report = _report(_diagnose(hermetic_env, repo, diagnostic, "--host", "pi"))
+    assert report["readiness"]["host_binary"] == {"status": status, "version": "0.85.1"}
+    assert ("missing_host_interpreter" in report["blockers"]) == (status == "unverified")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux BINPRM_BUF_SIZE=256 rules")
 @pytest.mark.parametrize("diagnostic", ["check", "doctor"])
 def test_pi_diagnostics_check_linux_shebang_nul_in_missing_interpreter(
     hermetic_env: HermeticEnv, repo: Path, diagnostic: str

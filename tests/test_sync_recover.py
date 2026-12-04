@@ -3290,6 +3290,16 @@ def test_pi_sync_with_early_nul_in_full_shebang_buffer(
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux BINPRM_BUF_SIZE=256 rules")
+def test_pi_sync_with_shebang_argument_at_end_of_kernel_buffer(
+    work: _Workspace, pinned_pi_binary: Path
+) -> None:
+    work.target.write_bytes(b"{}\n")
+    pinned_pi_binary.write_bytes(b"#!/bin/true".ljust(255) + b"x\n")
+
+    _assert_pi_sync_commit(work)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux BINPRM_BUF_SIZE=256 rules")
 def test_pi_sync_requires_shebang_terminator_in_kernel_buffer(
     work: _Workspace, pinned_pi_binary: Path
 ) -> None:

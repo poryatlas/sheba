@@ -825,12 +825,14 @@ def _probe_env(env: dict[str, str]) -> dict[str, str]:
     }
 
 
-def _resolve_probe_path(raw_path: str, cwd: str, alias_root: str) -> str:
+def _resolve_probe_path(raw_path: str, cwd: str, alias_root: str) -> str | None:
     resolved_entries: list[str] = []
     alias_index = 0
     for part in raw_path.split(os.pathsep):
         resolved = cwd if not part else (part if os.path.isabs(part) else os.path.join(cwd, part))
         if os.pathsep in resolved:
+            if os.pathsep in alias_root:
+                return None
             alias = os.path.join(alias_root, f"path-{alias_index}")
             alias_index += 1
             os.symlink(resolved, alias)
@@ -861,18 +863,24 @@ def _probe_codex_version(
                 "LC_ALL": "C",
             }
             if "PATH" in env:
-                if os.pathsep not in root:
-                    probe_env["PATH"] = _resolve_probe_path(env["PATH"], cwd, root)
+                resolved_path = _resolve_probe_path(env["PATH"], cwd, root)
+                if resolved_path is not None:
+                    probe_env["PATH"] = resolved_path
                 else:
                     probe_env["PATH"] = env["PATH"]
                     run_cwd = cwd
+            retry_env = dict(probe_env)
+            if "PATH" in env:
+                retry_env["PATH"] = env["PATH"]
 
-            def _run_probe(probe_cwd: str) -> subprocess.CompletedProcess[bytes]:
+            def _run_probe(
+                probe_cwd: str, run_env: dict[str, str]
+            ) -> subprocess.CompletedProcess[bytes]:
                 try:
                     return subprocess.run(
                         [binary, "--version"],
                         cwd=probe_cwd,
-                        env=probe_env,
+                        env=run_env,
                         stdin=subprocess.DEVNULL,
                         capture_output=True,
                         check=False,
@@ -886,7 +894,7 @@ def _probe_codex_version(
                     raise
 
             try:
-                result = _run_probe(run_cwd)
+                result = _run_probe(run_cwd, probe_env)
             except OSError as exc:
                 if (
                     run_cwd != cwd
@@ -894,7 +902,7 @@ def _probe_codex_version(
                     and exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.EACCES, errno.ELOOP)
                 ):
                     try:
-                        result = _run_probe(cwd)
+                        result = _run_probe(cwd, retry_env)
                     except OSError:
                         raise HostUnavailableError(
                             "native host binary could not be executed", code="invalid_host_binary"
@@ -906,7 +914,7 @@ def _probe_codex_version(
             else:
                 if result.returncode != 0 and run_cwd != cwd and cwd:
                     try:
-                        result = _run_probe(cwd)
+                        result = _run_probe(cwd, retry_env)
                     except OSError:
                         raise HostUnavailableError(
                             "native host binary could not be executed", code="invalid_host_binary"
