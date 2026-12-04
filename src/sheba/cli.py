@@ -201,7 +201,11 @@ def _read_evidence(source: str | None) -> dict | None:
         raise InvalidInputError("unsupported evidence source", code="invalid_evidence")
     import json
 
-    from sheba.safeio import is_io_oserror, realpath_preserving_io
+    from sheba.safeio import (
+        is_io_oserror,
+        path_from_utf8_surrogateescape,
+        realpath_preserving_io,
+    )
 
     raw_bytes: bytes | None = None
     raw_text: str | None = None
@@ -304,9 +308,10 @@ def _read_evidence(source: str | None) -> dict | None:
     ):
         raise InvalidInputError("invalid evidence fields", code="invalid_evidence")
 
+    fs_cwd = path_from_utf8_surrogateescape(cwd)
     try:
         try:
-            os.stat(cwd)
+            os.stat(fs_cwd)
         except OSError as exc:
             if is_io_oserror(exc):
                 raise PathError(
@@ -314,8 +319,9 @@ def _read_evidence(source: str | None) -> dict | None:
                 ) from None
             if exc.errno == errno.ENOTDIR:
                 # Impossible POSIX directory traversal (e.g. file/..) cannot match a real cwd.
+                evidence["cwd"] = fs_cwd
                 return evidence
-        evidence["cwd"] = realpath_preserving_io(cwd)
+        evidence["cwd"] = realpath_preserving_io(fs_cwd)
     except OSError as exc:
         if is_io_oserror(exc):
             raise PathError(
@@ -337,7 +343,11 @@ def _runtime_readout(
     expected_provider: str | None,
     expected_model: str | None,
 ) -> tuple[dict[str, object], str | None]:
-    from sheba.safeio import redact_secret_component, redact_secret_path
+    from sheba.safeio import (
+        path_to_utf8_surrogateescape,
+        redact_secret_component,
+        redact_secret_path,
+    )
 
     blocker = None
     if evidence is not None and (evidence["entry"], evidence["host"], evidence["cwd"]) != (
@@ -371,7 +381,11 @@ def _runtime_readout(
         "status": status,
         "evidence_received": evidence is not None,
         "session_id": redact_secret_component(session_id) if session_id is not None else None,
-        "cwd": redact_secret_path(observed_cwd) if observed_cwd is not None else None,
+        "cwd": (
+            redact_secret_path(path_to_utf8_surrogateescape(observed_cwd))
+            if observed_cwd is not None
+            else None
+        ),
         "provider": redact_secret_component(provider) if provider is not None else None,
         "model": redact_secret_component(model) if model is not None else None,
         "evidence_source": "stdin" if evidence is not None else None,
@@ -660,8 +674,11 @@ def _check(args) -> dict:
             and redact_secret_component(args.entry) == args.entry
         ):
             _append_option(action, "--entry", args.entry)
-    display_cwd = redact_secret_path(cwd)
-    if display_cwd != cwd:
+    from sheba.safeio import path_to_utf8_surrogateescape
+
+    canonical_cwd = path_to_utf8_surrogateescape(cwd)
+    display_cwd = redact_secret_path(canonical_cwd)
+    if display_cwd != canonical_cwd:
         if evidence_action:
             action.extend(("--evidence", "-"))
             next_action = (
@@ -674,13 +691,38 @@ def _check(args) -> dict:
             )
     else:
         if action[1] != "export-bin" and args.cwd is not None:
-            _append_option(action, "--cwd", cwd)
+            _append_option(action, "--cwd", canonical_cwd)
         if evidence_action:
             action.extend(("--evidence", "-"))
         command = join(action)
         if action[1] == "export-bin" and args.cwd is not None:
-            command = f"(cd {quote(cwd)} && {command})"
-        if evidence_action:
+            relative_env: list[str] = []
+            redacted_override = False
+            for var in (
+                "SHEBA_HOST_CONFIG",
+                "SHEBA_GLOBAL_CONFIG",
+                "SHEBA_GLOBAL_DIR",
+                "XDG_CONFIG_HOME",
+                "XDG_STATE_HOME",
+                "XDG_DATA_HOME",
+            ):
+                raw_val = env.get(var)
+                if raw_val and not os.path.isabs(raw_val):
+                    abs_val = path_to_utf8_surrogateescape(os.path.abspath(raw_val))
+                    if redact_secret_path(abs_val) != abs_val:
+                        redacted_override = True
+                        break
+                    relative_env.append(f"{var}={quote(abs_val)}")
+            if redacted_override:
+                next_action = (
+                    f"Run `{command}` from the target working directory "
+                    f"with absolute configuration paths to {description}."
+                )
+            else:
+                env_prefix = f"{' '.join(relative_env)} " if relative_env else ""
+                command = f"(cd {quote(canonical_cwd)} && {env_prefix}{command})"
+                next_action = f"Run `{command}` to {description}."
+        elif evidence_action:
             next_action = f"Supply redacted thread readout via `{command}` to {description}."
         else:
             next_action = f"Run `{command}` to {description}."
@@ -783,7 +825,11 @@ def _print_check(report: dict) -> None:
 
 def _init(cwd: str | None) -> dict[str, object]:
     from sheba.git_identity import resolve_worktree_identity
-    from sheba.safeio import exclusive_create_bytes, redact_secret_path
+    from sheba.safeio import (
+        exclusive_create_bytes,
+        path_to_utf8_surrogateescape,
+        redact_secret_path,
+    )
 
     cwd_real = _resolve_cwd(cwd)
     identity = resolve_worktree_identity(cwd_real)
@@ -793,13 +839,15 @@ def _init(cwd: str | None) -> dict[str, object]:
     return {
         "schema_version": 1,
         "status": status,
-        "path": redact_secret_path(os.path.join(root, _PROJECT_CONFIG)),
+        "path": redact_secret_path(
+            path_to_utf8_surrogateescape(os.path.join(root, _PROJECT_CONFIG))
+        ),
     }
 
 
 def _grant(args) -> dict[str, object]:
     from sheba.policy import _redact_scope, grant_clone, revoke_clone
-    from sheba.safeio import redact_secret_path
+    from sheba.safeio import path_to_utf8_surrogateescape, redact_secret_path
 
     cwd = _resolve_cwd(args.cwd)
     env = _environment()
@@ -808,7 +856,9 @@ def _grant(args) -> dict[str, object]:
         "schema_version": 1,
         "status": result.status,
         "clone_id": result.clone_id,
-        "common_dir_realpath": redact_secret_path(result.common_dir_realpath),
+        "common_dir_realpath": redact_secret_path(
+            path_to_utf8_surrogateescape(result.common_dir_realpath)
+        ),
         "scopes": [_redact_scope(scope) for scope in result.scopes],
         "granted_at": result.granted_at,
     }
@@ -925,7 +975,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "export-bin":
             from dataclasses import asdict
 
-            from sheba.safeio import redact_secret_path
+            from sheba.safeio import path_to_utf8_surrogateescape, redact_secret_path
             from sheba.shim_state import redact_shim_name
             from sheba.shims import export_shims
 
@@ -939,9 +989,10 @@ def main(argv: list[str] | None = None) -> int:
                     force=args.force,
                 )
             )
-            report["bin_dir"] = redact_secret_path(report["bin_dir"])
+            format_path = path_to_utf8_surrogateescape if args.json else (lambda value: value)
+            report["bin_dir"] = redact_secret_path(format_path(report["bin_dir"]))
             for entry in report["entries"]:
-                entry["path"] = redact_secret_path(entry["path"])
+                entry["path"] = redact_secret_path(format_path(entry["path"]))
             if "pruned" in report:
                 report["pruned"] = [redact_shim_name(name) for name in report["pruned"]]
         elif args.command == "init":

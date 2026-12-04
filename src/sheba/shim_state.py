@@ -16,11 +16,12 @@ from sheba.safeio import (
     check_executable_access,
     contains_secret_component,
     find_executable_in_path,
+    is_canonical_utf8_posix_path,
     is_executable_file,
     is_io_oserror,
-    is_os_representable_path,
     is_protected_segment,
     open_publish_dir,
+    path_from_utf8_surrogateescape,
     realpath_preserving_io,
     reject_path_interpolation,
     reject_protected_path,
@@ -74,7 +75,7 @@ def _validate_recorded_path(path: object) -> str:
         not isinstance(path, str)
         or not path.startswith("/")
         or path.startswith("//")
-        or not is_os_representable_path(path)
+        or not is_canonical_utf8_posix_path(path)
         or os.path.normpath(path) != path
     ):
         raise _corrupt_manifest()
@@ -82,7 +83,7 @@ def _validate_recorded_path(path: object) -> str:
         reject_protected_path(path)
     except PathError:
         raise _corrupt_manifest() from None
-    return path
+    return path_from_utf8_surrogateescape(path)
 
 
 def _reject_protected_shim_name(name: str) -> None:
@@ -143,7 +144,7 @@ def parse_shim_manifest(raw_bytes: bytes) -> ShimManifest:
     directories = {}
     for directory, entries in data["directories"].items():
         directory = _validate_recorded_path(directory)
-        if not isinstance(entries, dict):
+        if directory in directories or not isinstance(entries, dict):
             raise _corrupt_manifest()
         directories[directory] = {
             name: _parse_record(name, record) for name, record in entries.items()

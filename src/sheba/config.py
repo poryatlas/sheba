@@ -7,6 +7,7 @@ import os
 import re
 import tomllib
 from collections.abc import Mapping
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path, PureWindowsPath
 from unicodedata import bidirectional, category, combining, normalize
@@ -282,9 +283,18 @@ def _enum[T: str](value: object, enum: type[T], field: str) -> T:
 
 def _path(value: object, field: str, *, canonical: bool = False) -> str:
     value = reject_path_interpolation(_text(value, field))
+    with suppress(UnicodeEncodeError):
+        value = os.fsdecode(value.encode("utf-8", errors="strict"))
     if canonical and (Path(value).anchor != "/" or os.path.normpath(value) != value):
         raise InvalidInputError(f"{field} must be a canonical absolute path")
     return value
+
+
+def _explicit_file_path(value: object, field: str) -> Path:
+    raw = _path(value, field)
+    if raw.endswith("/") or raw == "." or raw.endswith("/."):
+        raise InvalidInputError(f"{field} must refer to a file")
+    return Path(raw).absolute()
 
 
 def _optional_path(table: TomlTable, key: str) -> str | None:
@@ -1028,10 +1038,10 @@ def _read_config(path: Path, layer: SourceLayer, *, required: bool = False) -> T
 def _read_machine_config(env: Mapping[str, str]) -> tuple[TomlTable | None, Path]:
     explicit = "SHEBA_HOST_CONFIG" in env
     path = (
-        Path(_path(env["SHEBA_HOST_CONFIG"], "SHEBA_HOST_CONFIG"))
+        _explicit_file_path(env["SHEBA_HOST_CONFIG"], "SHEBA_HOST_CONFIG")
         if explicit
-        else resolve_config_dir(env) / "host.toml"
-    ).absolute()
+        else (resolve_config_dir(env) / "host.toml").absolute()
+    )
     return _read_config(path, SourceLayer.MACHINE, required=explicit), path
 
 
@@ -1173,7 +1183,7 @@ def load_config(
     """Load the three layers and resolve references against the merged catalogs."""
     machine, machine_path = load_machine_config(env, validate_references=validate_references)
     if "SHEBA_GLOBAL_CONFIG" in env:
-        global_path = Path(_path(env["SHEBA_GLOBAL_CONFIG"], "SHEBA_GLOBAL_CONFIG"))
+        global_path = _explicit_file_path(env["SHEBA_GLOBAL_CONFIG"], "SHEBA_GLOBAL_CONFIG")
         explicit_global = True
     elif "SHEBA_GLOBAL_DIR" in env:
         global_path = Path(_path(env["SHEBA_GLOBAL_DIR"], "SHEBA_GLOBAL_DIR")) / "config.toml"

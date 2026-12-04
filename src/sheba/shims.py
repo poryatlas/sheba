@@ -28,6 +28,7 @@ from sheba.safeio import (
     is_host_env_value_usable,
     is_io_oserror,
     open_publish_dir,
+    path_to_utf8_surrogateescape,
     reject_protected_path,
     reject_secret_persisted_paths,
     resolve_existing_dir,
@@ -103,7 +104,19 @@ class _PrunedExportResult(ExportResult):
 
 
 def serialize_shim_manifest(manifest: ShimManifest) -> bytes:
-    return (json.dumps(asdict(manifest), sort_keys=True, indent=2) + "\n").encode("utf-8")
+    payload = {
+        "schema_version": manifest.schema_version,
+        "directories": {
+            path_to_utf8_surrogateescape(directory): {
+                name: asdict(
+                    replace(record, sheba_bin=path_to_utf8_surrogateescape(record.sheba_bin))
+                )
+                for name, record in records.items()
+            }
+            for directory, records in manifest.directories.items()
+        },
+    }
+    return (json.dumps(payload, sort_keys=True, indent=2) + "\n").encode("utf-8")
 
 
 def _validate_manifest_persisted_paths(manifest: ShimManifest) -> None:

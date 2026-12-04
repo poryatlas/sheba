@@ -25,13 +25,15 @@ from sheba.safeio import (
     contains_secret_component,
     has_secret_path_component,
     inspect_interrupted_staged_link,
+    is_canonical_utf8_posix_path,
     is_io_oserror,
     is_nonblocking_stream,
-    is_os_representable_path,
     is_protected_segment,
     normalize_json_sha256,
     parse_native_toml,
     path_exists_preserving_io,
+    path_from_utf8_surrogateescape,
+    path_to_utf8_surrogateescape,
     redact_secret_component,
     replace_staged_file,
     reraise_if_io_error,
@@ -93,8 +95,15 @@ class BaselineEvaluation:
 
 
 def compute_target_key(worktree_root: str, git_dir: str, relative_path: str) -> str:
-    """Hash the canonical identity tuple using the ledger's stored representation."""
-    identity = json.dumps([worktree_root, git_dir, relative_path], separators=(",", ":"))
+    """Hash the canonical identity tuple using the ledger's locale-independent representation."""
+    identity = json.dumps(
+        [
+            path_to_utf8_surrogateescape(worktree_root),
+            path_to_utf8_surrogateescape(git_dir),
+            path_to_utf8_surrogateescape(relative_path),
+        ],
+        separators=(",", ":"),
+    )
     return sha256_bytes(identity.encode("utf-8"))
 
 
@@ -192,7 +201,7 @@ def _parse_pending(data: object, target_key: str) -> PendingIntent | None:
         expected_digest=data["expected_digest"],
         staged_dev=data["staged_dev"],
         staged_ino=data["staged_ino"],
-        temp_name=data["temp_name"],
+        temp_name=path_from_utf8_surrogateescape(data["temp_name"]),
         next_fields=_parse_fields(data["next_fields"]),
     )
 
@@ -203,7 +212,7 @@ def _is_canonical_absolute_path(path: object) -> bool:
         isinstance(path, str)
         and path.startswith("/")
         and not path.startswith("//")
-        and is_os_representable_path(path)
+        and is_canonical_utf8_posix_path(path)
         and os.path.normpath(path) == path
     )
 
@@ -211,7 +220,7 @@ def _is_canonical_absolute_path(path: object) -> bool:
 def _is_safe_relative_path(path: object) -> bool:
     return (
         isinstance(path, str)
-        and is_os_representable_path(path)
+        and is_canonical_utf8_posix_path(path)
         and "\\" not in path
         and not PureWindowsPath(path).drive
         and all(part not in ("", ".", "..") for part in path.split("/"))
@@ -251,15 +260,20 @@ def _parse_target(key: str, data: object) -> LedgerTarget:
         or (target_dev is not None and type(target_dev) is not int)
         or (target_ino is not None and type(target_ino) is not int)
         or (target_dev is None) != (target_ino is None)
-        or key != compute_target_key(worktree_root, git_dir, relative_path)
     ):
+        raise _corrupt_ledger()
+
+    live_root = path_from_utf8_surrogateescape(worktree_root)
+    live_git_dir = path_from_utf8_surrogateescape(git_dir)
+    live_relative = path_from_utf8_surrogateescape(relative_path)
+    if key != compute_target_key(live_root, live_git_dir, live_relative):
         raise _corrupt_ledger()
 
     return LedgerTarget(
         target_key=key,
-        worktree_root=worktree_root,
-        git_dir=git_dir,
-        relative_path=relative_path,
+        worktree_root=live_root,
+        git_dir=live_git_dir,
+        relative_path=live_relative,
         target_dev=target_dev,
         target_ino=target_ino,
         fields=_parse_fields(data["fields"]),
@@ -463,8 +477,24 @@ def save_ledger_locked(
 ) -> None:
     """Validate and atomically save the v1 ledger while state.lock is held."""
     _validate_ledger_persisted_paths(ledger)
+    serialized_targets = {}
+    for key, entry in ledger.items():
+        pending = (
+            replace(entry.pending, temp_name=path_to_utf8_surrogateescape(entry.pending.temp_name))
+            if entry.pending is not None
+            else None
+        )
+        serialized_targets[key] = asdict(
+            replace(
+                entry,
+                worktree_root=path_to_utf8_surrogateescape(entry.worktree_root),
+                git_dir=path_to_utf8_surrogateescape(entry.git_dir),
+                relative_path=path_to_utf8_surrogateescape(entry.relative_path),
+                pending=pending,
+            )
+        )
     serialized = json.dumps(
-        {"schema_version": 1, "targets": {key: asdict(entry) for key, entry in ledger.items()}},
+        {"schema_version": 1, "targets": serialized_targets},
         sort_keys=True,
         separators=(",", ":"),
     )
@@ -1556,21 +1586,28 @@ def _read_confirmation_line() -> str:
     stdin_buffer = getattr(sys.stdin, "buffer", None)
     try:
         if stdin_buffer is not None:
+            import codecs
+
             is_nonblocking_stream(stdin_buffer)
-            byte_chunks: list[bytes] = []
-            while len(byte_chunks) < 65536:
+            encoding = getattr(sys.stdin, "encoding", None) or "utf-8"
+            decoder = codecs.getincrementaldecoder(encoding)(errors="replace")
+            chars: list[str] = []
+            read_bytes = 0
+            while read_bytes < 65536:
                 chunk = stdin_buffer.read(1)
                 if chunk is None:
                     raise StateIOError("failed to read confirmation input", code="input_io_error")
                 if not chunk:
+                    chars.append(decoder.decode(b"", final=True))
                     break
-                byte_chunks.append(chunk)
-                if chunk == b"\n":
-                    break
-            raw = b"".join(byte_chunks)
-            if not raw.endswith(b"\n"):
-                return ""
-            return raw.decode(getattr(sys.stdin, "encoding", None) or "utf-8", errors="replace")
+                read_bytes += len(chunk)
+                piece = decoder.decode(chunk, final=False)
+                if piece:
+                    chars.append(piece)
+                    if "\n" in piece:
+                        break
+            line = "".join(chars)
+            return line if line.endswith("\n") else ""
         nonblocking = is_nonblocking_stream(sys.stdin)
         text_chunks: list[str] = []
         while True:

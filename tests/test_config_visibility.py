@@ -48,6 +48,7 @@ _EVIDENCE_JSON_CANARY = "-".join(("sk", "secret", "evidence", "leak", "9999"))
 _EVIDENCE_KEY_CANARY = "-".join(("sk", "secret", "key", "8888"))
 _EVIDENCE_REASON_CANARY = "-".join(("sk", "secret", "reason", "7777"))
 _CAPABILITY_STATES = {"passed", "failed", "unmet", "unverified"}
+_ASCII_LOCALE = {"LC_ALL": "C", "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0"}
 
 
 @pytest.fixture
@@ -1852,6 +1853,48 @@ def test_check_stdin_evidence_utf8(
         assert result.returncode == 2, result.stdout + result.stderr
         assert not result.stdout
         assert json.loads(result.stderr)["error"]["code"] == "invalid_evidence"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX locale handling")
+def test_check_matches_utf8_evidence_cwd_across_locales(
+    hermetic_env: HermeticEnv, repo: Path
+) -> None:
+    henv = hermetic_env
+    worktree = henv.root / "café"
+    _add_detached_worktree(henv, repo, worktree)
+    cwd = str(worktree.resolve())
+    payload = json.dumps(
+        {
+            "schema_version": 1,
+            "entry": "terminal",
+            "host": "pi",
+            "session_id": "p37",
+            "cwd": cwd,
+            "provider": "demo",
+            "model": "demo",
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+
+    before = _snapshot(henv.root)
+    for env in (henv.env, henv.env | _ASCII_LOCALE):
+        result = run(
+            [Path(sys.executable).with_name("sheba"), *_TERMINAL_EVIDENCE_ARGS, "--json"],
+            env=env,
+            cwd=worktree,
+            input=payload,
+            capture_output=True,
+            check=False,
+        )
+        assert result.returncode == 0, (env["LC_ALL"], result.stderr)
+        report = json.loads(result.stdout)
+        assert report["declared"] is None
+        assert report["effective_cwd"] == cwd
+        runtime = report["runtime_observed"]
+        assert runtime["evidence_received"] is True
+        assert runtime["status"] == "passed"
+        assert runtime["cwd"] == cwd
+        assert _snapshot(henv.root) == before
 
 
 @pytest.mark.parametrize("field", ["session_id", "entry", "provider", "model", "cwd"])
@@ -8983,6 +9026,31 @@ def test_us2_rejects_broken_explicit_global_dir(
     _assert_exit(_check_config(hermetic_env, repo), 2)
 
 
+@pytest.mark.parametrize(
+    "suffix", [pytest.param("/", id="slash"), pytest.param("/.", id="slash-dot")]
+)
+def test_explicit_config_file_overrides_reject_directory_suffixes(
+    hermetic_env: HermeticEnv, repo: Path, suffix: str
+) -> None:
+    henv = hermetic_env
+    host_toml = henv.write_host_toml(_CONFIG_V1)
+    global_toml = henv.write_global_config(_CONFIG_V1)
+    henv.env.update(SHEBA_HOST_CONFIG=str(host_toml), SHEBA_GLOBAL_CONFIG=str(global_toml))
+    _assert_exit(_check_config(henv, repo), 0)
+
+    original = host_toml.read_bytes()
+    with patch.dict(henv.env, SHEBA_HOST_CONFIG=f"{host_toml}{suffix}"):
+        _assert_exit(_check_config(henv, repo), 2)
+        _assert_exit(_grant(henv, repo), 2)
+    assert host_toml.read_bytes() == original
+    assert not _clone_id_file(repo).exists()
+
+    with patch.dict(henv.env, SHEBA_GLOBAL_CONFIG=f"{global_toml}{suffix}"):
+        _assert_exit(_check_config(henv, repo), 2)
+
+    _granted_clone(_grant(henv, repo), repo)
+
+
 def test_check_propagates_project_discovery_realpath_eio_outside_git(
     hermetic_env: HermeticEnv, repo: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -9524,6 +9592,44 @@ def test_check_export_next_action_runs_in_explicit_cwd(
     assert _report(_check_config(henv, henv.root, *args))["shim"]["status"] == "current"
 
 
+@pytest.mark.skipif(os.name != "posix", reason="requires a POSIX shell")
+@pytest.mark.parametrize("diagnostic", ["check", "doctor"])
+def test_diagnostics_export_next_action_preserves_relative_global_config(
+    hermetic_env: HermeticEnv, repo: Path, diagnostic: str
+) -> None:
+    henv = hermetic_env
+    (henv.root / "bin" / "sheba").symlink_to(Path(sys.executable).with_name("sheba"))
+    catalog = henv.root / "catalog.toml"
+    content = _CONFIG_V1 + '\n[profiles.catalog]\nhost = "pi"\nshim_name = "pi-catalog"\n'
+    args = (diagnostic, "--cwd", str(repo))
+    _write_private_text(catalog, content)
+    henv.env["SHEBA_GLOBAL_CONFIG"] = catalog.name
+
+    credential = "-".join(("sk", "synthetic", "catalogpath00001"))
+    sensitive_caller = henv.root / credential
+    _write_private_text(sensitive_caller / catalog.name, content)
+    redacted = _diagnose(henv, sensitive_caller, *args)
+    _assert_no_echo(redacted, credential)
+    assert _next_action_argv(_report(redacted)) == ["sheba", "export-bin"]
+
+    report = _report(_diagnose(henv, henv.root, *args))
+    assert report["shim"]["status"] == "missing"
+    (command,) = re.findall(r"`([^`]+)`", report["next_action"])
+    assert command.startswith(f"(cd {shlex.quote(str(repo.resolve()))} && ")
+    assert f"SHEBA_GLOBAL_CONFIG={shlex.quote(str(catalog))}" in command
+
+    result = run(
+        ["/bin/sh", "-c", command],
+        cwd=henv.root,
+        env=henv.env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    _assert_exit(result, 0)
+    assert (henv.sheba_bin_dir / "pi-catalog").is_file()
+
+
 @pytest.mark.parametrize("omitted", ["model", "provider"])
 def test_us2_omitted_machine_visibility_requires_a_grant(
     hermetic_env: HermeticEnv, repo: Path, public_catalog: None, omitted: str
@@ -10057,6 +10163,42 @@ def _add_detached_worktree(henv: HermeticEnv, repo: Path, worktree: Path) -> Non
         check=True,
         capture_output=True,
     )
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX locale handling")
+def test_grant_and_revoke_utf8_clone_under_ascii_locale(
+    hermetic_env: HermeticEnv, repo: Path, private_catalog: Path
+) -> None:
+    henv, host_toml = hermetic_env, private_catalog
+    clone = henv.root / "café"
+    run(
+        ["git", "clone", "-q", str(repo), str(clone)], env=henv.env, check=True, capture_output=True
+    )
+    ascii_env = replace(henv, env=henv.env | _ASCII_LOCALE)
+    selection = ("--host", "pi", *_CORP_SELECTION)
+    _assert_exit(_check_config(ascii_env, clone, *selection), 4)
+
+    grant_args = ["grant", "--json"]
+    clone_id = _granted_clone(run_sheba_subprocess(grant_args, ascii_env.env, cwd=clone), clone)
+    persisted_path = str((clone / ".git").resolve())
+    granted = _load_host_toml(host_toml)
+    assert granted["clone_identities"][clone_id]["common_dir_realpath"] == persisted_path
+    assert granted["grants"][clone_id]["common_dir_realpath"] == persisted_path
+
+    granted_bytes = host_toml.read_bytes()
+    repeat = run_sheba_subprocess(grant_args, ascii_env.env, cwd=clone)
+    assert _granted_clone(repeat, clone, status="unchanged") == clone_id
+    assert host_toml.read_bytes() == granted_bytes
+    for locale_env in (ascii_env, henv):
+        result = _check_config(locale_env, clone, *selection)
+        declared = _declared(result, "corp", "corp-fast")
+        assert declared["grant"]["clone_id"] == clone_id
+
+    revoked = _report(
+        run_sheba_subprocess(["grant", "--revoke", "--json"], ascii_env.env, cwd=clone)
+    )
+    assert (revoked["status"], revoked["clone_id"]) == ("revoked", clone_id)
+    _assert_exit(_check_config(ascii_env, clone, *selection), 4)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX byte paths")

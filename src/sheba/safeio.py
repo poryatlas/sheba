@@ -278,15 +278,36 @@ def is_os_representable_path(path: object) -> bool:
     return True
 
 
+def is_canonical_utf8_posix_path(path: object) -> bool:
+    """Return True when path is a NUL-free canonical UTF-8+surrogateescape POSIX path."""
+    if not isinstance(path, str) or "\0" in path:
+        return False
+    try:
+        raw = path.encode("utf-8", errors="surrogateescape")
+    except UnicodeEncodeError:
+        return False
+    return raw.decode("utf-8", errors="surrogateescape") == path
+
+
+def path_to_utf8_surrogateescape(path: str | Path) -> str:
+    """Convert a live OS path string into locale-independent UTF-8+surrogateescape form."""
+    return os.fsencode(path).decode("utf-8", errors="surrogateescape")
+
+
+def path_from_utf8_surrogateescape(canonical: str) -> str:
+    """Convert a locale-independent UTF-8+surrogateescape path into the process fsencoding."""
+    return os.fsdecode(canonical.encode("utf-8", errors="surrogateescape"))
+
+
 def encode_toml_path(path: str) -> str:
     """Encode an OS path as valid UTF-8 TOML text, using fsbytes:<hex> only for non-UTF-8 bytes."""
     if not is_os_representable_path(path):
         raise InvalidInputError("path cannot be represented by the filesystem")
+    raw_bytes = os.fsencode(path)
     try:
-        path.encode("utf-8", errors="strict")
-    except UnicodeEncodeError:
-        return _TOML_FSBYTES_PREFIX + os.fsencode(path).hex()
-    return path
+        return raw_bytes.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        return _TOML_FSBYTES_PREFIX + raw_bytes.hex()
 
 
 def decode_toml_path(value: str, field: str, *, canonical: bool = False) -> str:
@@ -307,13 +328,21 @@ def decode_toml_path(value: str, field: str, *, canonical: bool = False) -> str:
             pass
         else:
             raise InvalidInputError(f"{field} must use plain UTF-8 text when representable")
-        value = os.fsdecode(raw_bytes)
-    value = reject_path_interpolation(value)
-    if not is_os_representable_path(value):
+        decoded = os.fsdecode(raw_bytes)
+    else:
+        if "\0" in value:
+            raise InvalidInputError(f"{field} cannot contain NUL bytes")
+        try:
+            raw_bytes = value.encode("utf-8", errors="strict")
+        except UnicodeEncodeError:
+            raise InvalidInputError(f"{field} must be valid UTF-8") from None
+        decoded = os.fsdecode(raw_bytes)
+    decoded = reject_path_interpolation(decoded)
+    if not is_os_representable_path(decoded):
         raise InvalidInputError(f"{field} cannot be represented by the filesystem")
-    if canonical and (Path(value).anchor != "/" or os.path.normpath(value) != value):
+    if canonical and (Path(decoded).anchor != "/" or os.path.normpath(decoded) != decoded):
         raise InvalidInputError(f"{field} must be a canonical absolute path")
-    return value
+    return decoded
 
 
 @cache
@@ -700,17 +729,44 @@ def _mkdir_at(dir_fd: int, name: str) -> None:
         os.mkdir(name, _PRIVATE_DIR_MODE, dir_fd=dir_fd)
     except FileExistsError:
         return
-    info = _directory_stat_at(dir_fd, name)
-    _check_permissions(info, require_owner=True, required_mode=None)
-    if stat.S_IMODE(info.st_mode) != _PRIVATE_DIR_MODE:
-        # Set the exact private mode on the new directory, including under a setgid parent.
-        child_fd = os.open(name, _DIRECTORY_FLAGS, dir_fd=dir_fd)
-        try:
-            child_info = os.fstat(child_fd)
-            _check_permissions(child_info, require_owner=True, required_mode=None)
-            os.fchmod(child_fd, _PRIVATE_DIR_MODE)
-        finally:
-            os.close(child_fd)
+    try:
+        info = _directory_stat_at(dir_fd, name)
+        _check_permissions(info, require_owner=True, required_mode=None)
+        if stat.S_IMODE(info.st_mode) != _PRIVATE_DIR_MODE:
+            # Set the exact private mode on the new directory, including under a setgid parent
+            # or restrictive umask (e.g. 0777 stripping owner read bits before open).
+            try:
+                child_fd = os.open(name, _DIRECTORY_FLAGS, dir_fd=dir_fd)
+            except PermissionError:
+                opath_flag = getattr(os, "O_PATH", 0)
+                if opath_flag:
+                    path_fd = os.open(
+                        name, opath_flag | os.O_DIRECTORY | _NOFOLLOW_FLAGS, dir_fd=dir_fd
+                    )
+                    try:
+                        path_info = os.fstat(path_fd)
+                        _check_permissions(path_info, require_owner=True, required_mode=None)
+                        if not os.path.samestat(info, path_info):
+                            raise PathError("directory changed during creation")
+                        os.chmod(f"/proc/self/fd/{path_fd}", _PRIVATE_DIR_MODE)
+                    finally:
+                        os.close(path_fd)
+                else:
+                    os.chmod(name, _PRIVATE_DIR_MODE, dir_fd=dir_fd)
+                child_fd = os.open(name, _DIRECTORY_FLAGS, dir_fd=dir_fd)
+            try:
+                child_info = os.fstat(child_fd)
+                _check_permissions(child_info, require_owner=True, required_mode=None)
+                if not os.path.samestat(info, child_info):
+                    raise PathError("directory changed during creation")
+                if stat.S_IMODE(child_info.st_mode) != _PRIVATE_DIR_MODE:
+                    os.fchmod(child_fd, _PRIVATE_DIR_MODE)
+            finally:
+                os.close(child_fd)
+    except BaseException:
+        with suppress(OSError):
+            os.rmdir(name, dir_fd=dir_fd)
+        raise
 
 
 def _open_child_directory(

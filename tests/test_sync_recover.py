@@ -2999,22 +2999,40 @@ def test_sync_requires_confirmation_with_unavailable_interactive_stdin(
 @pytest.mark.usefixtures("pinned_pi_binary")
 @pytest.mark.parametrize("unbuffered", [False, True], ids=["buffered", "unbuffered"])
 @pytest.mark.parametrize(
-    ("reply", "exit_code", "error_code"),
+    ("encoding", "reply", "exit_code", "error_code"),
     [
-        pytest.param(b"y", ExitCode.IO_OR_CORRUPT_STATE, "input_io_error", id="partial"),
+        pytest.param("utf-8", b"y", ExitCode.IO_OR_CORRUPT_STATE, "input_io_error", id="partial"),
         pytest.param(
-            b"yesterday\n", ExitCode.CONFLICT_OR_DENIED, "confirmation_declined", id="declined"
+            "utf-8",
+            b"yesterday\n",
+            ExitCode.CONFLICT_OR_DENIED,
+            "confirmation_declined",
+            id="declined",
         ),
-        pytest.param(b"y\n", ExitCode.SUCCESS, None, id="confirmed"),
+        pytest.param("utf-8", b"y\n", ExitCode.SUCCESS, None, id="confirmed"),
+        pytest.param("utf-16-le", "y\n".encode("utf-16-le"), ExitCode.SUCCESS, None, id="utf16"),
+        pytest.param("utf-32-le", "y\n".encode("utf-32-le"), ExitCode.SUCCESS, None, id="utf32"),
+        pytest.param(
+            "utf-16-le",
+            b"\x79\x00\x0a",
+            ExitCode.IO_OR_CORRUPT_STATE,
+            "input_io_error",
+            id="partial-utf16-newline",
+        ),
     ],
 )
 def test_sync_nonblocking_pty_requires_complete_confirmation_line(
-    work: _Workspace, unbuffered: bool, reply: bytes, exit_code: ExitCode, error_code: str | None
+    work: _Workspace,
+    unbuffered: bool,
+    encoding: str,
+    reply: bytes,
+    exit_code: ExitCode,
+    error_code: str | None,
 ) -> None:
     assert not work.target.exists() and not work.ledger.exists()
     before = work.snapshot(work.env.xdg_state)
     args = ["sync", "--host", "pi", "--cwd", str(work.repo), "--json"]
-    env = work.env.env.copy()
+    env = work.env.env | {"PYTHONIOENCODING": encoding}
     if unbuffered:
         env["PYTHONUNBUFFERED"] = "1"
 
@@ -3048,7 +3066,9 @@ def test_sync_nonblocking_pty_requires_complete_confirmation_line(
             assert select.select([slave], [], [], 5)[0]
             assert os.read(slave, 16) == suffix
 
-    _, prompt, error = result.stderr.partition(b"Apply native settings changes? [y/N] ")
+    _, prompt, error = result.stderr.decode(encoding).partition(
+        "Apply native settings changes? [y/N] "
+    )
     assert prompt
     if error_code is not None:
         assert not result.stdout
@@ -3057,7 +3077,7 @@ def test_sync_nonblocking_pty_requires_complete_confirmation_line(
         assert work.snapshot(work.env.xdg_state) == before
     else:
         assert not error
-        assert json.loads(result.stdout)["status"] == "committed"
+        assert json.loads(result.stdout.decode(encoding))["status"] == "committed"
         assert json.loads(work.target.read_bytes()) == _settings(_NEW)
         _assert_committed(work, _settings(_NEW))
 
@@ -3350,6 +3370,68 @@ def test_claim_invalidation_vs_corrupt_ledger(work: _Workspace, cli: CLI, fault:
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX byte paths")
+@pytest.mark.usefixtures("pinned_pi_binary")
+@pytest.mark.parametrize(
+    ("first_locale", "second_locale"),
+    [
+        pytest.param("C", "C.UTF-8", id="ascii-to-utf8"),
+        pytest.param("C.UTF-8", "C", id="utf8-to-ascii"),
+    ],
+)
+def test_recover_pending_transaction_across_filesystem_locales(
+    work: _Workspace, first_locale: str, second_locale: str
+) -> None:
+    work.repo = work.repo.rename(work.repo.with_name("café"))
+    first_env = work.env.env | {
+        "LC_ALL": first_locale,
+        "PYTHONUTF8": "0",
+        "PYTHONCOERCECLOCALE": "0",
+    }
+    second_env = first_env | {"LC_ALL": second_locale}
+    # The real sync has persisted its intent and staged the file when publication starts.
+    interrupt_sync = """
+import errno
+from unittest.mock import patch
+from sheba.cli import main
+
+with patch("sheba.state.replace_staged_file", side_effect=OSError(errno.EIO, "injected failure")):
+    raise SystemExit(main())
+"""
+    interrupted = subprocess.run(
+        [sys.executable, "-c", interrupt_sync, "sync", "--host", "pi", "--yes", "--json"],
+        cwd=work.repo,
+        env=first_env,
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert interrupted.returncode == ExitCode.IO_OR_CORRUPT_STATE, interrupted
+    assert json.loads(interrupted.stderr)["error"]["code"] == "filesystem_error"
+    ((target_key, record),) = json.loads(work.ledger.read_bytes())["targets"].items()
+    staged = work.target.with_name(record["pending"]["temp_name"])
+    assert staged.name.startswith(".sheba-tmp-")
+    assert json.loads(staged.read_bytes()) == _settings(_NEW)
+    assert not work.target.exists()
+
+    before = work.snapshot(work.env.xdg_state)
+    for env in (first_env, second_env):
+        report = run_sheba_subprocess(["check", "--host", "pi", "--json"], env, cwd=work.repo)
+        assert report.returncode == ExitCode.SUCCESS, report
+        assert json.loads(report.stdout)["on_disk"]["baseline_status"] == "pending", env["LC_ALL"]
+        assert work.snapshot(work.env.xdg_state) == before
+
+    recovered = run_sheba_subprocess(
+        ["recover", "--host", "pi", "--json"], second_env, cwd=work.repo
+    )
+    assert recovered.returncode == ExitCode.SUCCESS, recovered
+    assert json.loads(recovered.stdout)["status"] == "rolled_back"
+    assert not work.target.exists() and not staged.exists()
+    assert json.loads(work.ledger.read_bytes())["targets"] == {
+        target_key: record | {"pending": None}
+    }
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX byte paths")
 @pytest.mark.parametrize(
     ("suffix", "exit_code"),
     [
@@ -3362,12 +3444,14 @@ def test_recover_validates_persisted_path_encoding(
 ) -> None:
     worktree_root = str(work.repo.with_name("previous-worktree" + suffix))
     git_dir = str(Path(worktree_root) / ".git")
+    # Build the persisted key directly so even an unrepresentable path reaches the reader.
+    identity = json.dumps([worktree_root, git_dir, _A], separators=(",", ":"))
     work.save(
         replace(
             work.entry({}),
             worktree_root=worktree_root,
             git_dir=git_dir,
-            target_key=state.compute_target_key(worktree_root, git_dir, _A),
+            target_key=_sha256(identity.encode("utf-8")),
         )
     )
     before = work.snapshot(work.env.xdg_state)

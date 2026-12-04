@@ -635,6 +635,114 @@ def test_export_preserves_raw_posix_path_bytes(
     )
 
 
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX byte paths")
+@pytest.mark.parametrize(
+    ("first_locale", "second_locale"),
+    [
+        pytest.param("C.UTF-8", "C", id="utf8-to-ascii"),
+        pytest.param("C", "C.UTF-8", id="ascii-to-utf8"),
+    ],
+)
+def test_export_refreshes_across_filesystem_locales(
+    isolated_cli: HermeticEnv, first_locale: str, second_locale: str
+) -> None:
+    henv = isolated_cli
+    bin_dir = henv.root / "café"
+    # Exercise both the export directory key and the recorded executable path.
+    launcher = henv.root / "tools" / "sheba"
+    sheba_bin = henv.root / "exécutables" / "sheba"
+    sheba_bin.parent.mkdir()
+    launcher.rename(sheba_bin)
+    launcher.symlink_to(sheba_bin)
+    args = ["export-bin", "--bin-dir", str(bin_dir), "--json"]
+    env = henv.env | {"PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0"}
+
+    initial = _report(run_sheba_subprocess(args, env | {"LC_ALL": first_locale}, henv.root))
+    assert {entry["name"]: entry["action"] for entry in initial["entries"]} == dict.fromkeys(
+        _DEFAULT_SHIMS, "create"
+    )
+
+    refresh = _report(run_sheba_subprocess(args, env | {"LC_ALL": second_locale}, henv.root))
+    assert {entry["name"]: entry["action"] for entry in refresh["entries"]} == dict.fromkeys(
+        _DEFAULT_SHIMS, "unchanged"
+    )
+    ((recorded_dir, records),) = _manifest(henv)["directories"].items()
+    assert recorded_dir == str(bin_dir)
+    assert records.keys() == _DEFAULT_SHIMS.keys()
+    assert {record["sheba_bin"] for record in records.values()} == {str(sheba_bin)}
+
+
+@pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="requires non-root POSIX I/O")
+def test_export_creates_private_state_under_restrictive_umask(isolated_cli: HermeticEnv) -> None:
+    henv = isolated_cli
+    henv.xdg_state.rmdir()
+    bin_dir = henv.root / "export-bin"
+    args = ("--bin-dir", str(bin_dir), "--json")
+
+    result = subprocess.run(
+        [
+            "/bin/sh",
+            "-c",
+            'umask 0777; exec "$@"',
+            "sh",
+            sys.executable,
+            "-m",
+            "sheba",
+            "export-bin",
+            *args,
+        ],
+        cwd=henv.root,
+        env=henv.env,
+        capture_output=True,
+        timeout=20,
+        check=False,
+    )
+
+    assert {entry["name"]: entry["action"] for entry in _report(result)["entries"]} == (
+        dict.fromkeys(_DEFAULT_SHIMS, "create")
+    )
+    assert stat.S_IMODE(henv.sheba_state_dir.stat().st_mode) == 0o700
+    retry = _report(_export(henv, *args))
+    assert {entry["name"]: entry["action"] for entry in retry["entries"]} == dict.fromkeys(
+        _DEFAULT_SHIMS, "unchanged"
+    )
+
+
+@pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="requires non-root POSIX I/O")
+def test_mkdir_removes_new_directory_when_chmod_fails(
+    isolated_cli: HermeticEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    henv = isolated_cli
+    state_dir = henv.sheba_state_dir
+    parent_fd = os.open(henv.xdg_state, os.O_RDONLY | os.O_DIRECTORY)
+
+    def fail_chmod(target: str, mode: int, *, dir_fd: int | None = None) -> None:
+        assert mode == 0o700
+        if dir_fd is None:
+            assert target.startswith("/proc/self/fd/")
+            assert os.path.samestat(os.stat(target), state_dir.stat())
+        else:
+            assert (target, dir_fd) == (state_dir.name, parent_fd)
+        assert stat.S_IMODE(state_dir.stat().st_mode) == 0
+        raise OSError(errno.EIO, "injected directory chmod failure")
+
+    try:
+        with monkeypatch.context() as fault:
+            fault.setattr(os, "chmod", fail_chmod)
+            previous_umask = os.umask(0o777)
+            try:
+                with pytest.raises(OSError, match="injected directory chmod failure"):
+                    safeio._mkdir_at(parent_fd, state_dir.name)
+            finally:
+                os.umask(previous_umask)
+    finally:
+        os.close(parent_fd)
+
+    assert not state_dir.exists()
+    _assert_exit(_export(henv, "--json"), ExitCode.SUCCESS)
+    assert stat.S_IMODE(state_dir.stat().st_mode) == 0o700
+
+
 @pytest.mark.parametrize("dry_run", [False, True], ids=["write", "dry-run"])
 def test_export_refuses_an_unrecorded_file_unless_forced(
     isolated_cli: HermeticEnv, dry_run: bool
@@ -2538,6 +2646,7 @@ def test_export_refuses_corrupt_manifest(
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX byte paths")
+@pytest.mark.parametrize("locale", ["C.UTF-8", "C"], ids=["utf8", "ascii"])
 @pytest.mark.parametrize("dry_run", [False, True], ids=["write", "dry-run"])
 @pytest.mark.parametrize(
     ("suffix", "exit_code"),
@@ -2547,9 +2656,10 @@ def test_export_refuses_corrupt_manifest(
     ],
 )
 def test_export_validates_persisted_directory_encoding(
-    isolated_cli: HermeticEnv, dry_run: bool, suffix: str, exit_code: ExitCode
+    isolated_cli: HermeticEnv, locale: str, dry_run: bool, suffix: str, exit_code: ExitCode
 ) -> None:
     henv = isolated_cli
+    henv.env.update(LC_ALL=locale, PYTHONUTF8="0", PYTHONCOERCECLOCALE="0")
     _assert_exit(_export(henv), ExitCode.SUCCESS)
     manifest = _manifest(henv)
     directories = manifest["directories"]
