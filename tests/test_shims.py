@@ -4282,6 +4282,42 @@ def test_standalone_probes_bypass_project_and_grant_checks_with_minimal_env(
     assert capture["env"] == {**expected_env, "LC_ALL": "C"}
 
 
+@pytest.mark.parametrize("home_is_set", [False, True], ids=["unset-home", "custom-home"])
+@pytest.mark.parametrize(
+    "host_args",
+    [("--version",), ("--offline", "--version")],
+    ids=["standalone", "ordinary"],
+)
+def test_pi_launch_preserves_home(
+    isolated_cli: HermeticEnv, clone_a: Path, home_is_set: bool, host_args: tuple[str, ...]
+) -> None:
+    henv = isolated_cli
+    binary = henv.root / "tools" / "pi"
+    binary.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        f"assert sys.argv[1:] == {list(host_args)!r}\n"
+        "home = os.environ.get('HOME')\n"
+        "print(f'HOME=set:{home}' if home is not None else 'HOME=unset')\n",
+        encoding="utf-8",
+    )
+    binary.chmod(0o700)
+    if home_is_set:
+        custom_home = henv.root / "custom-home"
+        custom_home.mkdir()
+        henv.env["HOME"] = str(custom_home)
+        expected = f"HOME=set:{custom_home}\n".encode()
+    else:
+        del henv.env["HOME"]
+        expected = b"HOME=unset\n"
+
+    sheba = henv.root / "tools" / "sheba"
+    result = _run(sheba, henv, "_launch", "--host", "pi", "--", *host_args, cwd=clone_a)
+
+    _assert_exit(result, ExitCode.SUCCESS)
+    assert result.stdout == expected
+
+
 @pytest.mark.parametrize("host", ["pi", "codex"])
 def test_standalone_probes_bypass_invalid_unrelated_grant(
     isolated_cli: HermeticEnv, clone_a: Path, clone_b: Path, host: str
@@ -12632,6 +12668,56 @@ def test_codex_standalone_launch_omits_unset_path_from_pin_probe(
     _assert_exit(result, ExitCode.SUCCESS)
     assert result.stdout == f"{_PINNED_CODEX}\n"
     assert probe_ran.is_file()
+
+
+@pytest.mark.parametrize("home_is_set", [False, True], ids=["unset-home", "custom-home"])
+def test_codex_launch_preserves_home_and_isolates_pin_probe(
+    isolated_cli: HermeticEnv, clone_a: Path, home_is_set: bool
+) -> None:
+    henv = isolated_cli
+    binary = henv.root / "tools" / "codex"
+    capture = henv.root / "codex-version-homes.jsonl"
+    binary.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        "home = os.environ.get('HOME')\n"
+        "if sys.argv[1:] == ['--version']:\n"
+        f"    with open({str(capture)!r}, 'a', encoding='utf-8') as log:\n"
+        "        log.write(json.dumps(home) + '\\n')\n"
+        f"    print({_PINNED_CODEX!r})\n"
+        "else:\n"
+        "    assert sys.argv[1:] == ['--no-daemon', '--version']\n"
+        "    print(f'HOME=set:{home}' if home is not None else 'HOME=unset')\n",
+        encoding="utf-8",
+    )
+    binary.chmod(0o700)
+    assert not binary.with_name("package.json").exists()
+    henv.write_host_toml(_CONFIG_V1 + f"\n[hosts.codex]\nbinary = {json.dumps(str(binary))}\n")
+    custom_home = henv.root / "custom-home"
+    if home_is_set:
+        custom_home.mkdir()
+        henv.env["HOME"] = str(custom_home)
+        expected = f"HOME=set:{custom_home}\n".encode()
+    else:
+        del henv.env["HOME"]
+        expected = b"HOME=unset\n"
+
+    sheba = henv.root / "tools" / "sheba"
+    launch_args = ("_launch", "--host", "codex", "--")
+    standalone = _run(sheba, henv, *launch_args, "--version", cwd=clone_a)
+
+    _assert_exit(standalone, ExitCode.SUCCESS)
+    assert standalone.stdout == f"{_PINNED_CODEX}\n".encode()
+    assert capture.read_text(encoding="utf-8").splitlines() == [json.dumps(henv.env.get("HOME"))]
+
+    ordinary = _run(sheba, henv, *launch_args, "--no-daemon", "--version", cwd=clone_a)
+
+    _assert_exit(ordinary, ExitCode.SUCCESS)
+    assert ordinary.stdout == expected
+    _, probe_home = map(json.loads, capture.read_text(encoding="utf-8").splitlines())
+    assert probe_home
+    assert Path(probe_home) not in (Path.home(), custom_home)
+    assert Path(probe_home).parent == henv.root
 
 
 @pytest.mark.parametrize(

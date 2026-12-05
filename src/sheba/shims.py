@@ -33,6 +33,7 @@ from sheba.safeio import (
     reject_protected_path,
     reject_secret_persisted_paths,
     resolve_existing_dir,
+    resolve_home_dir,
     resolve_state_dir,
     restore_backup_at,
     restore_unlinked_backup_at,
@@ -268,7 +269,7 @@ def export_shims(
     if configured_bin_dir is None and config is not None and config.machine_config is not None:
         configured_bin_dir = config.machine_config.export_bin_dir
     if configured_bin_dir is None:
-        configured_bin_dir = env.get("XDG_DATA_HOME") or env["HOME"]
+        configured_bin_dir = env.get("XDG_DATA_HOME") or resolve_home_dir(env)
     state_dir = resolve_state_dir(env)
     reject_secret_persisted_paths(state_dir.absolute())
 

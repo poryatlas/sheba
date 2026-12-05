@@ -13,7 +13,7 @@ import signal
 import stat
 import sys
 import tomllib
-from collections.abc import Callable, Collection, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from functools import cache
@@ -534,9 +534,16 @@ def resolve_existing_dir(path: str | Path) -> str:
     return resolved
 
 
+def resolve_home_dir(env: Mapping[str, str]) -> str:
+    """Return caller HOME when set, else the process home directory."""
+    if "HOME" in env:
+        return env["HOME"]
+    return str(Path.home())
+
+
 def resolve_state_dir(env: dict[str, str]) -> Path:
     """Find the Sheba state root without touching the filesystem."""
-    state_home = env.get("XDG_STATE_HOME") or os.path.join(env["HOME"], ".local", "state")
+    state_home = env.get("XDG_STATE_HOME") or os.path.join(resolve_home_dir(env), ".local", "state")
     return Path(state_home) / "sheba"
 
 

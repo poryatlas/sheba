@@ -31,6 +31,7 @@ from sheba.safeio import (
     reject_protected_path,
     reraise_if_io_error,
     resolve_configured_binary,
+    resolve_home_dir,
     resolve_state_dir,
     safe_read_bytes,
     safe_read_bytes_at,
@@ -185,7 +186,9 @@ def load_shim_manifest_readonly(state_dir: str | Path) -> ShimManifest | None:
 
 def _resolve_bin_dir(env: dict[str, str], configured: str | None) -> Path:
     if configured is None:
-        data_home = env.get("XDG_DATA_HOME") or os.path.join(env["HOME"], ".local", "share")
+        data_home = env.get("XDG_DATA_HOME") or os.path.join(
+            resolve_home_dir(env), ".local", "share"
+        )
         configured = os.path.join(data_home, "sheba", "bin")
     if not configured:
         raise InvalidInputError("export directory must be non-empty", code="invalid_bin_dir")

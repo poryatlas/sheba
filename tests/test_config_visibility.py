@@ -2521,6 +2521,50 @@ exit 1
 
 @pytest.mark.usefixtures("gnu_env_split")
 @pytest.mark.parametrize("diagnostic", ["check", "doctor"])
+def test_pi_diagnostics_preserve_unset_home_for_interpreter(
+    hermetic_env: HermeticEnv, repo: Path, diagnostic: str
+) -> None:
+    henv = hermetic_env
+    binary = _install_pi_package(
+        henv, entrypoint="bin/pi", package_name="@mariozechner/pi-coding-agent"
+    )
+    binary.write_text("#!/usr/bin/env -S ${HOME}/bin/sh\n", encoding="utf-8")
+    henv.write_host_toml(_CONFIG_V1 + f"\n[hosts.pi]\nbinary = {json.dumps(str(binary))}\n")
+
+    del henv.env["HOME"]
+    _assert_exit(run_sheba_subprocess(["export-bin"], henv.env, cwd=repo), 0)
+    args = (diagnostic, "--host", "pi")
+    available = _report(_diagnose(henv, repo, *args))
+    assert available["readiness"]["host_binary"] == {"status": "available", "version": "0.85.1"}
+    assert available["blockers"] == []
+    assert available["shim"]["status"] == "current"
+
+    henv.env["HOME"] = str(henv.root / "missing-home")
+    unverified = _report(_diagnose(henv, repo, *args))
+    assert unverified["readiness"]["host_binary"] == {"status": "unverified", "version": "0.85.1"}
+    assert "missing_host_interpreter" in unverified["blockers"]
+
+
+def test_internal_paths_fall_back_to_process_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sheba import safeio, shim_state
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    home = Path.home()
+    env: dict[str, str] = {}
+    assert safeio.resolve_state_dir(env) == home / ".local" / "state" / "sheba"
+    assert shim_state.resolve_bin_dir(env, None)[0] == home / ".local" / "share" / "sheba" / "bin"
+    assert env == {}
+
+    for home_override in ("", "/custom"):
+        override_env = {"HOME": home_override}
+        assert safeio.resolve_home_dir(override_env) == home_override
+        assert override_env == {"HOME": home_override}
+
+
+@pytest.mark.usefixtures("gnu_env_split")
+@pytest.mark.parametrize("diagnostic", ["check", "doctor"])
 def test_pi_diagnostics_scrub_unauthorized_interpreter_env_var(
     hermetic_env: HermeticEnv, repo: Path, public_catalog: None, diagnostic: str
 ) -> None:

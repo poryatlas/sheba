@@ -157,12 +157,7 @@ def _resolve_cwd(cwd: str | None) -> str:
 
 
 def _environment() -> dict[str, str]:
-    env = dict(os.environ)
-    if "HOME" not in env:
-        from pathlib import Path
-
-        env["HOME"] = str(Path.home())
-    return env
+    return dict(os.environ)
 
 
 def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
