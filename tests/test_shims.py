@@ -4318,6 +4318,52 @@ def test_pi_launch_preserves_home(
     assert result.stdout == expected
 
 
+@pytest.mark.parametrize(
+    ("host", "mode", "version"),
+    [
+        pytest.param("pi", "--offline", "pi 0.85.1", id="pi"),
+        pytest.param("codex", "--no-daemon", _PINNED_CODEX, id="codex"),
+    ],
+)
+@pytest.mark.parametrize(
+    "lc_ctype", ["C", None, "", "en_US.UTF-8"], ids=["C", "unset", "empty", "utf8"]
+)
+def test_console_script_preserves_lc_ctype_on_ordinary_launch(
+    hermetic_env: HermeticEnv, host: str, mode: str, version: str, lc_ctype: str | None
+) -> None:
+    henv = hermetic_env
+    henv.env.update(
+        PATH=os.pathsep.join((str(Path(sys.executable).parent), os.defpath)),
+        LANG="C",
+        TMPDIR=str(henv.root),
+    )
+    for key in ("LC_ALL", "LC_CTYPE", "PYTHONCOERCECLOCALE"):
+        henv.env.pop(key, None)
+    if lc_ctype is not None:
+        henv.env["LC_CTYPE"] = lc_ctype
+
+    # A shell host observes the handoff without Python's locale coercion.
+    binary = henv.root / host
+    binary.write_text(
+        "#!/bin/sh\n"
+        'if [ "$#" -eq 1 ] && [ "$1" = "--version" ]; then\n'
+        f"    printf '%s\\n' '{version}'\n"
+        "    exit\n"
+        "fi\n"
+        'printf "%s\\n" "${LC_CTYPE-unset}"\n',
+        encoding="utf-8",
+    )
+    binary.chmod(0o700)
+    henv.write_host_toml(_CONFIG_V1 + f"\n[hosts.{host}]\nbinary = {json.dumps(str(binary))}\n")
+
+    sheba = Path(__file__).resolve().parents[1] / "scripts" / "sheba"
+    result = _run(sheba, henv, "_launch", "--host", host, "--", mode, "--version")
+
+    _assert_exit(result, ExitCode.SUCCESS)
+    expected = "unset" if lc_ctype is None else lc_ctype
+    assert result.stdout == f"{expected}\n".encode()
+
+
 @pytest.mark.parametrize("host", ["pi", "codex"])
 def test_standalone_probes_bypass_invalid_unrelated_grant(
     isolated_cli: HermeticEnv, clone_a: Path, clone_b: Path, host: str
@@ -12973,6 +13019,50 @@ def test_codex_pin_probe_retries_shell_wrapper_after_empty_version(
 
     _assert_exit(result, ExitCode.SUCCESS)
     assert result.stdout == f"{_PINNED_CODEX}\n"
+
+
+@pytest.mark.parametrize(
+    ("tmpdir", "probe_parent"),
+    [
+        pytest.param("tmp", "work/tmp", id="effective-cwd"),
+        pytest.param("init_tmp", "init_tmp", id="caller-cwd-fallback"),
+        pytest.param("missing", None, id="system-fallback"),
+    ],
+)
+def test_codex_pin_probe_resolves_relative_tmpdir_after_chdir(
+    isolated_cli: HermeticEnv, clone_a: Path, tmpdir: str, probe_parent: str | None
+) -> None:
+    henv = isolated_cli
+    work = clone_a / "work"
+    work.mkdir()
+    if probe_parent is not None:
+        (clone_a / probe_parent).mkdir()
+    henv.env["TMPDIR"] = tmpdir
+
+    binary = henv.root / "tools" / "codex"
+    capture = henv.root / "codex-probe-tmpdir"
+    binary.write_text(
+        "#!/bin/sh\n"
+        'if [ "$#" -eq 1 ] && [ "$1" = "--version" ]; then\n'
+        f"    printf '%s' \"$TMPDIR\" > {shlex.quote(str(capture))}\n"
+        "fi\n"
+        f"printf '%s\\n' '{_PINNED_CODEX}'\n",
+        encoding="utf-8",
+    )
+    binary.chmod(0o700)
+    assert not binary.with_name("package.json").exists()
+    henv.write_host_toml(_CONFIG_V1 + f"\n[hosts.codex]\nbinary = {json.dumps(str(binary))}\n")
+
+    result = _launch(henv, "codex", "-C", "work", "--no-daemon", "--version", cwd=clone_a)
+
+    _assert_exit(result, ExitCode.SUCCESS)
+    assert result.stdout == f"{_PINNED_CODEX}\n"
+    probe_dir = Path(capture.read_text(encoding="utf-8"))
+    assert probe_dir.name.startswith("sheba-codex-probe-")
+    if probe_parent is None:
+        assert probe_dir.parent not in (clone_a / tmpdir, work / tmpdir)
+    else:
+        assert probe_dir.parent == clone_a / probe_parent
 
 
 def test_codex_launch_reports_io_error_creating_version_probe_directory(

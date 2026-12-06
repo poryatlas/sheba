@@ -2461,6 +2461,49 @@ def gnu_env_split() -> None:
 
 
 @pytest.mark.usefixtures("gnu_env_split")
+@pytest.mark.parametrize("whitespace", ("\r", "\v", "\f"), ids=("cr", "vt", "ff"))
+def test_pi_diagnostics_accept_env_split_leading_whitespace(
+    hermetic_env: HermeticEnv, repo: Path, whitespace: str
+) -> None:
+    binary = _install_pi_package(hermetic_env, entrypoint="pi")
+    binary.write_text(
+        f"#!/usr/bin/env -S {whitespace}/bin/sh\nprintf 'pi 0.85.1\\n'\n",
+        encoding="utf-8",
+    )
+
+    for diagnostic in ("check", "doctor"):
+        report = _report(_diagnose(hermetic_env, repo, diagnostic, "--host", "pi"))
+        assert report["readiness"]["host_binary"] == {"status": "available", "version": "0.85.1"}
+        assert report["blockers"] == []
+
+    launched = run(
+        [str(binary), "--version"],
+        cwd=repo,
+        env=hermetic_env.env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=20,
+    )
+    _assert_exit(launched, 0)
+    assert launched.stdout == "pi 0.85.1\n"
+
+
+@pytest.mark.usefixtures("gnu_env_split")
+@pytest.mark.parametrize("whitespace", ("\r", "\v", "\f"), ids=("cr", "vt", "ff"))
+def test_pi_diagnostics_preserve_env_split_whitespace_after_assignment(
+    hermetic_env: HermeticEnv, repo: Path, whitespace: str
+) -> None:
+    binary = _install_pi_package(hermetic_env, entrypoint="pi")
+    binary.write_text(f"#!/usr/bin/env -S FOO=1 {whitespace}/bin/sh\n", encoding="utf-8")
+
+    for diagnostic in ("check", "doctor"):
+        report = _report(_diagnose(hermetic_env, repo, diagnostic, "--host", "pi"))
+        assert report["readiness"]["host_binary"] == {"status": "unverified", "version": "0.85.1"}
+        assert "missing_host_interpreter" in report["blockers"]
+
+
+@pytest.mark.usefixtures("gnu_env_split")
 def test_pi_diagnostics_use_configured_agent_dir_for_interpreter(
     hermetic_env: HermeticEnv, repo: Path
 ) -> None:

@@ -6,8 +6,8 @@ import errno
 import json
 import os
 import stat
-from collections.abc import Collection, Sequence
-from contextlib import ExitStack, suppress
+from collections.abc import Collection, Iterator, Sequence
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import asdict, dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -844,15 +844,68 @@ def _resolve_probe_path(raw_path: str, cwd: str, alias_root: str) -> str | None:
     return os.pathsep.join(resolved_entries)
 
 
+@contextmanager
+def _open_probe_tempdir(
+    env_tmpdir: str | None, cwd: str, *, needs_colon_free: bool
+) -> Iterator[str]:
+    import tempfile
+
+    candidates: list[str | None] = []
+    if env_tmpdir:
+        if os.path.isabs(env_tmpdir):
+            resolved_candidates = [env_tmpdir]
+        else:
+            resolved_candidates = []
+            if cwd:
+                resolved_candidates.append(os.path.join(cwd, env_tmpdir))
+            initial_candidate = os.path.abspath(env_tmpdir)
+            if initial_candidate not in resolved_candidates:
+                resolved_candidates.append(initial_candidate)
+        system_fallbacks = [
+            directory
+            for directory in ("/tmp", "/var/tmp", "/usr/tmp")
+            if directory not in resolved_candidates
+        ]
+        if needs_colon_free:
+            candidates.extend(d for d in resolved_candidates if os.pathsep not in d)
+            candidates.extend(d for d in system_fallbacks if os.pathsep not in d)
+            candidates.extend(d for d in resolved_candidates if os.pathsep in d)
+            candidates.extend(d for d in system_fallbacks if os.pathsep in d)
+        else:
+            candidates.extend(resolved_candidates)
+            candidates.extend(system_fallbacks)
+    else:
+        candidates.append(None)
+
+    last_error: OSError | None = None
+    for candidate in candidates:
+        try:
+            tempdir = tempfile.TemporaryDirectory(prefix="sheba-codex-probe-", dir=candidate)
+        except OSError as exc:
+            if is_io_oserror(exc, non_io_errnos=_EXEC_NON_IO_ERRNOS):
+                raise
+            last_error = exc
+            continue
+        with tempdir as root:
+            yield root
+            return
+    if last_error is not None:
+        raise last_error
+    raise OSError(errno.ENOENT, "temporary directory unavailable")
+
+
 def _probe_codex_version(
     binary: str, pinned_version: str, env: dict[str, str], *, cwd: str
 ) -> bool:
     import subprocess
-    import tempfile
 
     expected = pinned_version.encode("ascii")
     env_tmpdir = env.get("TMPDIR") or None
-    probe_dir = env_tmpdir if env_tmpdir and os.pathsep not in env_tmpdir else None
+    needs_colon_free = "PATH" in env and any(
+        os.pathsep
+        in (cwd if not part else (part if os.path.isabs(part) else os.path.join(cwd, part)))
+        for part in env["PATH"].split(os.pathsep)
+    )
 
     def _matches_pin(proc: subprocess.CompletedProcess[bytes]) -> bool:
         return proc.returncode == 0 and proc.stdout.strip() in (
@@ -861,7 +914,7 @@ def _probe_codex_version(
         )
 
     try:
-        with tempfile.TemporaryDirectory(prefix="sheba-codex-probe-", dir=probe_dir) as root:
+        with _open_probe_tempdir(env_tmpdir, cwd, needs_colon_free=needs_colon_free) as root:
             run_cwd = root
             probe_env = {
                 "HOME": root,

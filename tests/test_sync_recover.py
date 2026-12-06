@@ -3277,6 +3277,40 @@ def test_pi_sync_with_trailing_space_in_env_shebang(
     assert_sync(work)
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux shebang argument rules")
+@pytest.mark.parametrize(
+    ("payload", "assert_sync"),
+    [
+        pytest.param(b"\r/bin/sh", _assert_pi_sync_commit, id="leading-cr"),
+        pytest.param(b"\v/bin/sh", _assert_pi_sync_commit, id="leading-vt"),
+        pytest.param(b"\f/bin/sh", _assert_pi_sync_commit, id="leading-ff"),
+        pytest.param(b"FOO=1 \r/bin/sh", _assert_pi_sync_preview, id="cr-after-assignment"),
+    ],
+)
+def test_pi_sync_with_gnu_env_split_string_whitespace(
+    work: _Workspace,
+    pinned_pi_binary: Path,
+    payload: bytes,
+    assert_sync: Callable[[_Workspace], None],
+) -> None:
+    if not os.access("/usr/bin/env", os.X_OK):
+        pytest.skip("requires /usr/bin/env")
+    probe = subprocess.run(
+        ["/usr/bin/env", "-S", "--version"],
+        env=work.env.env,
+        capture_output=True,
+        check=False,
+        timeout=5,
+    )
+    if probe.returncode != 0 or b"GNU coreutils" not in probe.stdout:
+        pytest.skip("requires GNU env with -S support")
+
+    work.target.write_bytes(b"{}\n")
+    pinned_pi_binary.write_bytes(b"#!/usr/bin/env -S " + payload + b"\n")
+
+    assert_sync(work)
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux BINPRM_BUF_SIZE=256 NUL rules")
 @pytest.mark.parametrize(
     ("shebang", "runner", "assert_sync"),

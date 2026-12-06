@@ -710,6 +710,9 @@ def _split_env_s(payload: str, env: Mapping[str, str]) -> list[str] | None:
     quote: str | None = None
     index = 0
     length = len(payload)
+    # GNU coreutils env.c skips leading C isspace() before token splitting.
+    while index < length and payload[index] in (" ", "\t", "\n", "\v", "\f", "\r"):
+        index += 1
     while index < length:
         char = payload[index]
         if quote == "'":

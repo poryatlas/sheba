@@ -81,9 +81,21 @@ elif [ -z "$python" ]; then
     python=python3
 fi
 
+if [ "${LC_CTYPE+x}" ]; then
+    sheba_lc_ctype_state=set
+    sheba_lc_ctype_value=$LC_CTYPE
+else
+    sheba_lc_ctype_state=unset
+    sheba_lc_ctype_value=
+fi
+
 exec "$python" -B -P -c 'import os, sys
 script = sys.argv[1]
 logical_dir = sys.argv[2]
+if sys.argv[3] == "unset":
+    os.environ.pop("LC_CTYPE", None)
+else:
+    os.environ["LC_CTYPE"] = sys.argv[4]
 prefixes = []
 for base in (logical_dir, os.path.dirname(script)):
     parent = os.path.dirname(base)
@@ -113,6 +125,6 @@ for prefix in prefixes:
             break
     if found:
         break
-sys.argv = [script, *sys.argv[3:]]
+sys.argv = [script, *sys.argv[5:]]
 from sheba.cli import main
-raise SystemExit(main())' "${bindir%/}/sheba" "${logical_dir%/}" "$@"
+raise SystemExit(main())' "${bindir%/}/sheba" "${logical_dir%/}" "$sheba_lc_ctype_state" "$sheba_lc_ctype_value" "$@"
