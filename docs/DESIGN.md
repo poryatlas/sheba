@@ -127,17 +127,19 @@ Shipped under `skills/` and managed via Sheba's `skill` registry:
 ## 5. Multiplexer Bridge (`MuxAdapter`) & AI Diff Review Contract (`ReviewBridge`, `v0.3`)
 
 ### 5.1 Multiplexer Selection Criteria & Pluggable `MuxAdapter`
-Before locking long-term defaults or implementing secondary backends, `v0.3` evaluates **`tmux`**, **`zellij`**, and **`wezterm`** against four measurable criteria:
+Before locking long-term defaults or implementing secondary backends, `v0.3` evaluates **`rex`**, **`tmux`**, **`zellij`**, and **`wezterm`** against four measurable criteria:
 
 1. **AI Operability**: Deterministic, non-interactive CLI/IPC control for creating, targeting, focusing, querying, and closing panes/windows and launching commands without brittle keystroke scraping.
 2. **Performance & Responsiveness**: Fast pane creation, Neovim startup handoff, and low latency under high-volume streaming output.
 3. **Low Resource Overhead**: Minimal idle and active CPU/RAM usage across persistent multi-worktree sessions, including headless/SSH Linux servers without GPU/GUI dependencies.
-4. **Portability & No-`sudo` Ergonomics**: Reliable behavior on Linux/macOS terminals and remote SSH sessions.
+4. **Portability, Remote Access & No-`sudo` Ergonomics**: Reliable behavior on Linux/macOS terminals, pure-SSH jumpboxes, and cross-device remote reattachment (such as Rex's built-in Tailscale/SSH client-server model).
 
 **Implementation Strategy**:
-- Ship **`tmux`** first behind a strict **`MuxAdapter`** backend interface with capability flags reserving clean plugin slots for **`zellij`** and **`wezterm`** (zero tmux-specific flags leaked above the adapter layer).
-- **Core Operations**: `status()`, `open_pane(argv, cwd, split, size, title, focus)`, `open_window(argv, cwd, title, focus)`, `open_editor(path, line, col, target_mode)`, `run_visible(argv, cwd, title, wait)`, `focus(pane_id)`, `close(pane_id)`.
-- **Security**: Always pass `argv` lists directly (never shell-interpolated strings) and validate target paths stay inside authorized roots.
+- Ship **`rex`** (cross-device / Tailscale-capable preferred backend where installed) and **`tmux`** (universal open-source / pure-SSH baseline) as dual first-class `v0.3` **`MuxAdapter`** backends behind a strict backend interface with independent capability flags (`wait_exit_code`, `structured_capture`, `remote_server`), reserving clean plugin slots for **`zellij`** and **`wezterm`** (zero backend-specific flags leaked above the adapter layer).
+- **Explicit Backend Selection (No Silent Fallback)**: A configured backend (`host.toml` `[mux].backend` or explicit CLI `--backend`) is strictly respected — if unavailable, Sheba fails closed with actionable guidance instead of silently falling back across backends. When unset, Sheba follows the active mux session context if present or defaults deterministically to `tmux`, reporting the chosen backend and provenance in `sheba mux status`.
+- **Core Operations**: `status()` (metadata-only; no scrollback reads), `open_pane(argv, cwd, split, size, title, focus)`, `open_window(argv, cwd, title, focus)`, `open_editor(path, line, col, target_mode)`, `run_visible(argv, cwd, title, wait)`, `focus(pane_id)`, `close(pane_id)`.
+- **Target Ownership, Version Pinning & Remote/Tailscale Boundary**: `pane_id` binds `(backend, server_instance, session, native_id)` (mapped internally to Rex `block` IDs). `sheba mux` connects only to an explicit machine-private local Unix socket on the worktree host and authorizes strictly against that host's final `cwd` and Git worktree identity. Tailscale enablement, pairing, authentication, and keys remain 100% owned by the user and Rex (zero Sheba opens of Tailscale credentials; Sheba never auto-enables `rex server tailscale on`; attaching from another device changes display only and never transfers grants). Because Rex is proprietary and evolves rapidly, Sheba pins and records Rex CLI and Server versions separately.
+- **Security & Host-Local Editor Execution**: Always pass literal `argv` lists directly (e.g., `rex run --shell=none -- <argv...>`; never shell-interpolated strings), report child non-zero exit, spawn failure, and daemon disconnect separately, and validate target paths stay inside authorized roots. `sheba mux open` and `ReviewBridge v1` always start Neovim on the **worktree host** rather than forwarding files via client-side `rex open`.
 
 ### 5.2 Neovim AI Diff Review Plugin Interface (`ReviewBridge v1`)
 To let the user author a dedicated Neovim AI diff review plugin independently or alongside Sheba, `ReviewBridge v1` defines a clean, injection-free contract:
@@ -201,7 +203,7 @@ To let the user author a dedicated Neovim AI diff review plugin independently or
    }
    ```
    - **Result Verification**: Before accepting `result_path`, Sheba safe-opens it (`dir_fd` + `O_NOFOLLOW`, `st_nlink == 1`, inside the `0700` review dir) and validates `schema_version == 1`, exact `session_id` match, valid `status` (`"submitted"` | `"cancelled"`), and worktree-contained comment paths. Corrupt, mismatched, or symlinked result files fail closed (`exit 6`).
-   - **No-Result Pane Exit**: If the Neovim/mux pane closes cleanly without creating `result_path`, `sheba review --wait --json` exits `0` and emits a deterministic `ReviewResult v1` object with `"status": "cancelled"`, `"reason": "closed_without_result"`, `"summary": null`, and `"comments": []`.
+   - **No-Result Pane Exit**: Only when the host-local Neovim/mux pane process exits cleanly without creating `result_path` (never merely because a remote client disconnects), `sheba review --wait --json` exits `0` and emits a deterministic `ReviewResult v1` object with `"status": "cancelled"`, `"reason": "closed_without_result"`, `"summary": null`, and `"comments": []`.
 
 ---
 
@@ -275,10 +277,10 @@ When `sheba sync` writes to a shared mutable native host file (as opposed to She
 
 ### Status Vocabularies & Evidence Ladder (`L0`–`L3`)
 Two status vocabularies stay **strictly separate**:
-- **Test Execution Status** (per run): `PASS`, `FAIL`, `BLOCKED` (missing prerequisite such as OS tracer, tmux, nvim, or host binary), `NOT RUN`.
+- **Test Execution Status** (per run): `PASS`, `FAIL`, `BLOCKED` (missing prerequisite such as OS tracer, rex, tmux, nvim, or host binary), `NOT RUN`.
 - **Capability Evidence State** (per `Host@Version x Instance x Entry x Scope x Capability`): `passed`, `failed`, `unmet` (host empirically lacks native support), `unverified` (missing, invalidated, `BLOCKED`, or `NOT RUN`).
 
-Evidence tiers: **`L0`** (offline deterministic unit/contract tests), **`L1`** (offline hermetic fault-injection, dual-layer zero-secret-open audit hook + OS tracer + positive control bounded up to `execve` for `_launch`, crash recovery, shim `execve` tests), **`L2`** (isolated real-host / real-tmux / real-nvim tests at pinned versions, zero real credentials), and **`L3`** (real terminal + T3 Code dual-entry evidence). Lower tiers never vouch for higher tiers; terminal runs never vouch for T3 Code threads.
+Evidence tiers: **`L0`** (offline deterministic unit/contract tests), **`L1`** (offline hermetic fault-injection, dual-layer zero-secret-open audit hook + OS tracer + positive control bounded up to `execve` for `_launch`, crash recovery, shim `execve` tests), **`L2`** (isolated real-host / real-rex / real-tmux / real-nvim tests at pinned versions, zero real credentials), and **`L3`** (real terminal + T3 Code dual-entry evidence). Lower tiers never vouch for higher tiers; terminal runs never vouch for T3 Code threads.
 
 ### Core `pytest` Suites
 
@@ -289,7 +291,7 @@ Evidence tiers: **`L0`** (offline deterministic unit/contract tests), **`L1`** (
 | `tests/test_sync_recover.py` | `L0`/`L1` | 3-way `(B, C, D)` matrix, credential-reference projection guard, byte-preserving edits, multi-instance endpoint mismatch block, active write-window check + in-lock re-read abort (`exit 4`), `claim`/`release` ledger-only + blocked by `pending`, inode-change invalidation, 4-boundary crash + 3-rule `recover`, zero `.bak.*` litter. | `v0.1` (write-capable targets), `v0.2` |
 | `tests/test_secret_boundary.py` | `L1` | Isolated `HOME`/`XDG`, synthetic canaries, Python audit hook + OS tracer (+ positive control): zero readable opens on credentials/sessions across `check`/`doctor`/`init`/`import`/`sync`/`export-bin`/`_launch` (bounded up to successful `execve`), `0644 host.toml` rejection (`exit 2`), symlink/hardlink/escape rejection, zero lock-file creation during read-only `check`/`doctor`. | `v0.1`–`v0.4` |
 | `tests/test_resources.py` | `L0`/`L1` | Unified `skill`/`mcp`/`rule` registry, flat profile presets, honest byte-footprint reporting (`unknown` for dynamic MCP schemas), `LICENSE`-preserving safe skill collection (no hardlinks/symlinks/escapes), revocable grant-scoped projection (zero private content in Git-tracked or shared configs), full `grant A -> enable -> revoke -> launch A/B` lifecycle, bundled workflow skills validation, `import --dry-run`, `model set --scope project`, static `completion`. | `v0.2` |
-| `tests/test_mux_review.py` | `L0`/`L2` | `MuxAdapter` contract (`tmux` integration + mock compliance for `zellij`/`wezterm`), `ReviewBridge v1` injection-free `nvim -c 'lua ...' --` + `vim.env` handoff verifying the plugin entrypoint is actually invoked (incl. runtime path with quotes & `|`), `submitted` round-trip, `closed_without_result` handling, invalid/mismatched `ReviewResult` rejection (`exit 6`). | `v0.3` |
+| `tests/test_mux_review.py` | `L0`/`L2` | `MuxAdapter` contract (isolated foreground `rex` local Unix-socket server & real `tmux` server integration + mock compliance for `zellij`/`wezterm`, explicit backend selection with zero silent fallback, literal `argv` / quoted-`|` safety, distinct child-exit vs. spawn-failure vs. disconnect reporting), `ReviewBridge v1` host-local injection-free `nvim -c 'lua ...' --` + `vim.env` handoff verifying the plugin entrypoint is actually invoked (incl. runtime path with quotes & `|`), `submitted` round-trip, clean-exit `closed_without_result` handling (unaffected by remote client disconnect), invalid/mismatched `ReviewResult` rejection (`exit 6`). | `v0.3` |
 | `tests/test_host_evidence.py` | `L2` | Pinned isolated host suites (`Pi`, `Codex` in `v0.1` split into required launch/plugin-toggle checks + per-target write-window checks + authorized clone A and unauthorized clone B sequentially entering the **same started `codex app-server` instance**; `dsh`, `agy` in `v0.2` recording `projected`/`enumerated`/`selected` per `host x resource`). | `v0.1`, `v0.2` |
 | `tests/test_nvim_client.py` | `L1`/`L2` | Headless Neovim `0.10+` tests for `sheba.nvim` JSON parsing, view rendering, command dispatch, `:checkhealth sheba`, and in-process `ReviewBridge` handoff. | `v0.4` |
 
@@ -309,7 +311,7 @@ sheba/
 │   ├── cli.py                   # CLI entrypoints (check, sync, export-bin, grant, ...)
 │   ├── hosts/                   # HostAdapter implementations (base, pi, codex; v0.2 dsh, agy)
 │   ├── resources/               # v0.2 unified skill / mcp / rule registry & revocable projection
-│   ├── mux/                     # v0.3 MuxAdapter (base, tmux; zellij/wezterm interfaces)
+│   ├── mux/                     # v0.3 MuxAdapter (base, rex, tmux; zellij/wezterm interfaces)
 │   └── review/                  # v0.3 ReviewBridge v1 protocol for Neovim AI diff review
 ├── skills/                      # v0.2 bundled workflow skills (multi-model-collab, etc.)
 ├── clients/nvim/                # v0.4 sheba.nvim Lua management frontend (Neovim 0.10+)

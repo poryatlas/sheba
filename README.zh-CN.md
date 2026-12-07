@@ -34,7 +34,7 @@ Sheba 提供一套离线优先、不修改上游宿主二进制、不向 Git 泄
 - **多宿主配置、默认模型与插件管理（`v0.1`–`v0.2`）**：`v0.1` 率先支持 **Pi** 与 **Codex**，`v0.2` 扩展至 **dsh** 与 **agy**；优先通过启动期投影生效，共享原生文件写入按 `host@version × target` 独立验收开放并带三向漂移保护。
 - **导出 T3 Code 可直接调用的启动器（`v0.1`–`v0.2`）**：通过 `sheba export-bin` 同时导出默认宿主入口（`v0.1`：`sheba-pi`、`sheba-codex`；`v0.2`：`sheba-dsh`、`sheba-agy`）与命名 profile 入口（如 `pi-corp`、`codex-fast`），输出可直接填入 T3 Code 的绝对路径，并以 `execve` 透明拉起原生宿主。
 - **统一 `skill` / `mcp` / `rule` 与内置协作技能（`v0.2`）**：单一规范注册表、可撤销的私有授权隔离投影、平铺 preset、诚实字节占用报告，以及内置多模型协作（`multi-model-collab`）、对抗评审与 AI diff review 技能。
-- **可插拔终端复用器桥接与 AI Diff Review 接口（`v0.3`）**：先围绕“AI 可操作、高性能、低资源开销”完成多路复用器选型评估，优先落地 `tmux` 并预留 `zellij`/`wezterm` 接口；通过零注入 `ReviewBridge v1` 契约对接自研 Neovim AI diff review 插件。
+- **可插拔终端复用器桥接与 AI Diff Review 接口（`v0.3`）**：先围绕“AI 可操作、高性能、低资源开销与远程接续”完成多路复用器选型评估，首批并行落地 `rex`（跨设备/内置 Tailscale 首选）与 `tmux`（开源/纯 SSH 基线）双一等后端（显式选择、不静默回退）并预留 `zellij`/`wezterm` 接口；通过零注入 `ReviewBridge v1` 契约对接自研 Neovim AI diff review 插件。
 - **Neovim 交互式管理前端（`v0.4`）**：基于 `sheba --json` 构建轻量 `sheba.nvim`（`0.10+`）管理界面，不重复实现配置核心逻辑，不做独立全屏 TUI。
 - **零秘密打开与诚实证据边界**：Git 仓库与导出启动器零明文密钥，默认永不读取 `auth.json`/钥匙串/`sessions/`，测试执行状态与能力实证状态严格分离。
 
@@ -92,7 +92,7 @@ sheba check --host pi --entry t3:sheba-pi --json
 
 - **`v0.1`**：三层配置 + 防复制授权 + 最终态门禁、`check`/`doctor`/`init`、Pi & Codex 启动器导出（`sheba export-bin`），以及按 `host@version × target` 独立开放的安全原生写。
 - **`v0.2`**：统一 `skill` / `mcp` / `rule` 可撤销投影、`dsh` & `agy` 适配器和启动器、只读 `import --dry-run`、`model set`、静态 `completion` 及内置多模型协作等工作流技能。
-- **`v0.3`**：多路复用器选型评估、可插拔 `MuxAdapter`（先 `tmux`，预留 `zellij`/`wezterm` 接口）与面向自研 Neovim AI diff review 插件的 `ReviewBridge v1` 契约。
+- **`v0.3`**：多路复用器选型评估、可插拔 `MuxAdapter`（`rex` 与 `tmux` 双一等后端，预留 `zellij`/`wezterm` 接口）与面向自研 Neovim AI diff review 插件的 `ReviewBridge v1` 契约。
 - **`v0.4`**：基于 `sheba --json` 消费同一能力与错误模型的 `sheba.nvim`（`0.10+`）交互式管理前端。
 - **`Future`（可能支持，暂未确定）**：候选方向包括 `sheba check --ci`、固定 commit SHA 的 `sheba skill add <repo>@<sha>`、`zellij`/`wezterm`、worktree-mux 绑定、命名代理、`prompt`/`hook`/`subagent`、实验性 OSC 7501、显式 `sheba run` 与 OS 加固（均尚未排期承诺）。
 
