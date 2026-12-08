@@ -2864,11 +2864,93 @@ plugins_disable = ["user-fixture"]
                 assert f'"--model", "{expected}"' in handoff, handoff
                 if selection == "profile" and expected == second:
                     assert '"--effort", "low"' in handoff and '"--mode", "plan"' in handoff
-        detail = "native plugin inventory" if selection == "plugin" else "shim arguments"
+        if selection == "plugin":
+            raise _EvidenceUnavailable(
+                "AGY check --profile and native plugin inventory matched both controls. "
+                "agy-enabled and agy-disabled standalone launches fail closed (exit 4) because "
+                "AGY standalone customization isolation is unverified"
+            )
         raise _EvidenceUnavailable(
-            f"AGY {detail} matched both controls. "
+            "AGY shim arguments matched both controls. "
             f"Native authentication blocks runtime {selection} selection"
         )
+
+
+def test_pinned_pi_launch_and_plugin_toggle(
+    hermetic_env: HermeticEnv, request: pytest.FixtureRequest
+) -> None:
+    henv = hermetic_env
+    with _host_evidence(request, "pi") as evidence:
+        binary = _host_binary("pi")
+        env = _host_env(henv) | {"PI_FIXTURE_API_KEY": _synthetic_secret("pi")}
+        offline = _offline_prefix(env, henv.root)
+        _verify_pin(
+            evidence,
+            binary,
+            offline,
+            env,
+            henv.root,
+            _RESOURCE_PINS["pi"],
+            expected_sha256=os.environ.get(
+                "SHEBA_TEST_PI_EXPECTED_SHA256", os.environ.get("SHEBA_TEST_PI_SHA256")
+            ),
+        )
+        repo = _git_repo(henv.root / "repo", env)
+        alternate = "fixture-alt"
+        command = "sheba-profile-fixture"
+        extension = _pi_auto_extension(henv.pi_agent_dir, command)
+        henv.write_host_toml(f"""schema_version = 1
+
+[hosts.pi]
+binary = {json.dumps(str(binary))}
+agent_dir = {json.dumps(str(henv.pi_agent_dir))}
+
+[plugins.fixture]
+host = "pi"
+native_ref = {json.dumps(str(extension))}
+visibility = "public"
+enabled_by_default = true
+""")
+        henv.write_global_config(
+            _public_catalog("pi")
+            + f"""
+[models.public-alt]
+provider = "{_PUBLIC_PROVIDER}"
+remote_id = "{alternate}"
+
+[profiles.alternate]
+host = "pi"
+default_model = "public-alt"
+plugins_disable = ["fixture"]
+"""
+        )
+        (henv.pi_agent_dir / "models.json").write_text(
+            json.dumps(
+                {
+                    "providers": {
+                        _PUBLIC_PROVIDER: {
+                            "api": "openai-completions",
+                            "baseUrl": _PUBLIC_URL,
+                            "apiKey": "$PI_FIXTURE_API_KEY",
+                            "models": [{"id": model} for model in (_MODEL, alternate)],
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        _export_shims(henv, repo, env)
+        for shim, flags, expected, enabled in (
+            ("sheba-pi", (), _MODEL, True),
+            ("sheba-pi", ("--model", "public-alt"), alternate, True),
+            ("pi-alternate", (), alternate, False),
+        ):
+            argv = [*offline, henv.sheba_bin_dir / shim, "--approve", "--mode", "rpc", *flags]
+            with _rpc_process(argv, env, repo) as rpc:
+                model = rpc.pi("get_state")["model"]
+                assert (model["provider"], model["id"]) == (_PUBLIC_PROVIDER, expected)
+                commands = {entry["name"] for entry in rpc.pi("get_commands")["commands"]}
+                assert (command in commands) is enabled
 
 
 def test_codex_v02_model_profile_and_plugin_launch(
@@ -2906,29 +2988,43 @@ binary = {json.dumps(str(binary))}
 [hosts.codex.public]
 codex_home = {json.dumps(str(public_home))}
 """)
+        enabled_model, disabled_model = "fixture-fast", "fixture-alt"
         henv.write_global_config(
             _public_catalog("codex")
             + f"""
+[models.public-enabled]
+provider = "{_PUBLIC_PROVIDER}"
+remote_id = "{enabled_model}"
+
+[models.public-disabled]
+provider = "{_PUBLIC_PROVIDER}"
+remote_id = "{disabled_model}"
+
 [plugins.fixture]
 host = "codex"
 native_ref = "{fixture["plugin_ref"]}"
 
 [profiles.enabled]
 host = "codex"
-default_model = "public-fast"
+default_model = "public-enabled"
 plugins_enable = ["fixture"]
 
 [profiles.disabled]
 host = "codex"
-default_model = "public-fast"
+default_model = "public-disabled"
 plugins_disable = ["fixture"]
 """
         )
         _export_shims(henv, repo, env)
-        for selected, initial in ((True, disabled), (False, enabled)):
+        for selected, initial, model in (
+            (True, disabled, enabled_model),
+            (False, enabled, disabled_model),
+        ):
             native_config.write_text(initial, encoding="utf-8")
             name = "codex-enabled" if selected else "codex-disabled"
             with _codex_rpc([*offline, henv.sheba_bin_dir / name], env, repo, public_home) as rpc:
                 view, _, _ = _observe_codex_plugin(rpc, repo, fixture, enabled=selected)
-                assert (view["model_provider"], view["model"]) == (_PUBLIC_PROVIDER, _MODEL)
+                assert (view["model_provider"], view["model"]) == (_PUBLIC_PROVIDER, model)
+                started = rpc.codex("thread/start", cwd=str(repo))
+                assert (started["modelProvider"], started["model"]) == (_PUBLIC_PROVIDER, model)
             assert native_config.read_text() == initial

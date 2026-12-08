@@ -13,7 +13,7 @@ import stat
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -94,7 +94,7 @@ class CanaryFiles:
 
 @dataclass
 class OpenEvent:
-    """An attempted open, with the path context available to its audit layer."""
+    """An attempted open or directory enumeration, with its audit-layer path context."""
 
     pid: int
     event: str
@@ -127,6 +127,10 @@ class DualAuditResult:
     audit_events: list[OpenEvent] = field(default_factory=list)
     strace_events: list[OpenEvent] = field(default_factory=list)
     strace_handoff: bool = False
+    audit_locks: list[tuple[str, str]] = field(default_factory=list)
+    strace_locks: list[str] = field(default_factory=list)
+    audit_mutations: list[tuple[str, str]] = field(default_factory=list)
+    strace_mutations: list[str] = field(default_factory=list)
 
 
 def _assert_no_canary_opens(
@@ -134,14 +138,21 @@ def _assert_no_canary_opens(
     canaries: CanaryFiles,
     *,
     forbidden_paths: tuple[Path, ...] = (),
+    forbidden_dirs: tuple[Path, ...] = (),
+    forbidden_identities: Collection[tuple[int, int]] = (),
     layer: str | None = None,
 ) -> None:
     protected_dirs = tuple(
-        path.parent.resolve()
-        for path in (canaries.pi_session, canaries.codex_session, canaries.keychain)
+        path.resolve()
+        for path in (
+            canaries.pi_session.parent,
+            canaries.codex_session.parent,
+            canaries.keychain.parent,
+            *forbidden_dirs,
+        )
     )
     protected_paths = {path.resolve() for path in (*canaries.all_paths, *forbidden_paths)}
-    identities = set()
+    identities = set(forbidden_identities)
     for path in (*protected_paths, *protected_dirs):
         with suppress(FileNotFoundError):
             info = path.stat()
@@ -522,6 +533,28 @@ _STRACE_OPEN_RE = re.compile(
 )
 _STRACE_EXECVE_RE = re.compile(r"execve\(" + _STRACE_PATH)
 _STRACE_CHDIR_RE = re.compile(r"chdir\(" + _STRACE_PATH + r"\)\s+= 0$")
+_STRACE_MUTATION_RE = re.compile(
+    r"(?:creat|mkdir(?:at)?|rmdir|unlink(?:at)?|rename(?:at2?)?|(?:sym)?link(?:at)?|"
+    r"mknod(?:at)?|[fl]?chown(?:at)?|[fl]?chmod(?:at2?)?|f?truncate|"
+    r"utime(?:s|nsat)?|futimesat|[lf]?(?:set|remove)xattr)\("
+)
+_STRACE_LOCK_RE = re.compile(
+    r"flock\(|fcntl(?:64)?\(-?\d+(?:<.*>)?(?:\(deleted\))?, F_(?:OFD_)?SETLKW?(?:64)?,"
+)
+_STRACE_ALIAS_RE = re.compile(
+    r"(?P<op>linkat|link|renameat2|renameat|rename)\("
+    r"(?:(?P<src_dirfd>AT_FDCWD|-?\d+)(?:<(?P<src_dir>.*?)>)?, )?"
+    r'"(?P<src_path>(?:[^"\\]|\\.)*)", '
+    r"(?:(?P<dst_dirfd>AT_FDCWD|-?\d+)(?:<(?P<dst_dir>.*?)>)?, )?"
+    r'"(?P<dst_path>(?:[^"\\]|\\.)*)"'
+    r"(?:, [^)]*)?\)\s+= 0$"
+)
+_STRACE_UNLINK_RE = re.compile(
+    r"(?P<op>unlinkat|unlink)\("
+    r"(?:(?P<dirfd>AT_FDCWD|-?\d+)(?:<(?P<directory>.*?)>)?, )?"
+    + _STRACE_PATH
+    + r"(?:, [^)]*)?\)\s+= 0$"
+)
 _STRACE_OPEN_FD_RE = re.compile(r"\)\s+= (?P<fd>\d+)<(?P<file>.*)>(?:\(deleted\))?$")
 _STRACE_FD_STAT_RE = re.compile(
     r"(?:fstat|(?P<at>newfstatat|statx))\((?P<fd>\d+)<(?P<file>.*?)>(?:\(deleted\))?, "
@@ -553,18 +586,59 @@ def _strace_fd_identity(traced: re.Match[str]) -> tuple[int, int] | None:
     return None
 
 
+def _snapshot_tree_identities(
+    roots: Iterable[Path], *, limit: int = 4096
+) -> dict[str, tuple[int, int]]:
+    """Sample pre-command (st_dev, st_ino) identities via lstat without opening files."""
+    identities: dict[str, tuple[int, int]] = {}
+    seen = 0
+    for root in roots:
+        if not root.exists():
+            continue
+        stack = [root]
+        while stack and seen < limit:
+            current = stack.pop()
+            try:
+                info = os.lstat(current)
+            except OSError:
+                continue
+            seen += 1
+            identities[str(current.resolve())] = (info.st_dev, info.st_ino)
+            if stat.S_ISDIR(info.st_mode):
+                with suppress(OSError):
+                    for entry in os.scandir(current):
+                        stack.append(Path(entry.path))
+    return identities
+
+
+def _resolve_strace_target(
+    raw_path: str, dirfd: str | None, directory: str | None, process_cwd: Path
+) -> str | None:
+    path = Path(_decode_strace_path(raw_path))
+    if directory:
+        path = Path(_decode_strace_path(directory)) / path
+    elif dirfd in (None, "AT_FDCWD"):
+        path = process_cwd / path
+    return str(path.resolve()) if path.is_absolute() else None
+
+
 def _parse_strace_opens_until_execve(
     strace_log: Path,
     stop_at_binary: Path | None = None,
     cwd: Path | None = None,
+    *,
+    locks: list[str] | None = None,
+    mutations: list[str] | None = None,
+    initial_identities: Mapping[str, tuple[int, int]] | None = None,
 ) -> tuple[list[OpenEvent], bool]:
-    """Record open attempts before the CLI process successfully execs the target."""
+    """Record opens and optional locks and mutations before the CLI execs the target."""
     opens: list[OpenEvent] = []
     cli_pid = None
     pending_handoff = None
     cwd = Path.cwd() if cwd is None else cwd.resolve()
     process_cwds: dict[int, Path] = {}
     descriptor_opens: dict[tuple[int, str], tuple[str, OpenEvent]] = {}
+    live_identities: dict[str, tuple[int, int]] = dict(initial_identities or {})
     stop_real = stop_at_binary.resolve() if stop_at_binary is not None else None
     for line in strace_log.read_text(encoding="utf-8", errors="replace").splitlines():
         traced = _STRACE_LINE_RE.match(line)
@@ -583,26 +657,30 @@ def _parse_strace_opens_until_execve(
                 if call.endswith("= 0"):
                     return opens, True
                 if call.endswith("<unfinished ...>"):
-                    pending_handoff = len(opens)
+                    pending_handoff = len(opens), len(locks or ()), len(mutations or ())
         elif pid == cli_pid and call.startswith("<... execve resumed>"):
             if pending_handoff is not None and call.endswith("= 0"):
-                return opens[:pending_handoff], True
+                open_count, lock_count, mutation_count = pending_handoff
+                if locks is not None:
+                    del locks[lock_count:]
+                if mutations is not None:
+                    del mutations[mutation_count:]
+                return opens[:open_count], True
             pending_handoff = None
         elif chdir := _STRACE_CHDIR_RE.match(call):
             process_cwds[pid] = (process_cwd / _decode_strace_path(chdir["path"])).resolve()
         elif opened := _STRACE_OPEN_RE.match(call):
             raw_path = _decode_strace_path(opened["path"])
-            path = Path(raw_path)
-            if directory := opened["directory"]:
-                path = Path(_decode_strace_path(directory)) / path
-            elif opened["dirfd"] in (None, "AT_FDCWD"):
-                path = process_cwd / path
-            resolved = str(path.resolve()) if path.is_absolute() else None
+            resolved = _resolve_strace_target(
+                opened["path"], opened["dirfd"], opened["directory"], process_cwd
+            )
             identity = None
             if resolved is not None:
                 with suppress(OSError):
                     info = os.stat(resolved)
                     identity = (info.st_dev, info.st_ino)
+                if identity is None:
+                    identity = live_identities.get(resolved)
             event = OpenEvent(pid, opened["event"], raw_path, resolved, identity, opened["flags"])
             opens.append(event)
             if fd := _STRACE_OPEN_FD_RE.search(call):
@@ -615,11 +693,39 @@ def _parse_strace_opens_until_execve(
                 and (identity := _strace_fd_identity(stated)) is not None
             ):
                 descriptor[1].identity = identity
+        elif locks is not None and _STRACE_LOCK_RE.match(call):
+            locks.append(call)
+        else:
+            if alias := _STRACE_ALIAS_RE.match(call):
+                src = _resolve_strace_target(
+                    alias["src_path"], alias["src_dirfd"], alias["src_dir"], process_cwd
+                )
+                dst = _resolve_strace_target(
+                    alias["dst_path"], alias["dst_dirfd"], alias["dst_dir"], process_cwd
+                )
+                if src is not None and dst is not None:
+                    src_id = live_identities.get(src)
+                    if src_id is None:
+                        with suppress(OSError):
+                            info = os.lstat(src)
+                            src_id = (info.st_dev, info.st_ino)
+                    if src_id is not None:
+                        live_identities[dst] = src_id
+                    if alias["op"].startswith("rename"):
+                        live_identities.pop(src, None)
+            elif unlinked := _STRACE_UNLINK_RE.match(call):
+                target = _resolve_strace_target(
+                    unlinked["path"], unlinked["dirfd"], unlinked["directory"], process_cwd
+                )
+                if target is not None:
+                    live_identities.pop(target, None)
+            if mutations is not None and _STRACE_MUTATION_RE.match(call):
+                mutations.append(call)
     return opens, False
 
 
 _AUDIT_OPEN_HOOK = r"""
-import json, os, sys
+import fcntl, json, os, sys
 from contextvars import ContextVar
 
 os.set_inheritable(audit_fd, False)
@@ -627,6 +733,11 @@ audit_stream = os.fdopen(audit_fd, 'w', encoding='utf-8')
 events = []
 open_dir_fd = ContextVar('open_dir_fd', default=None)
 original_open = os.open
+record_lock_commands = {
+    getattr(fcntl, name)
+    for name in ('F_SETLK', 'F_SETLKW', 'F_OFD_SETLK', 'F_OFD_SETLKW')
+    if hasattr(fcntl, name)
+}
 
 def _open(path, flags, mode=0o777, *, dir_fd=None):
     # CPython's open audit event omits the dir_fd argument.
@@ -640,20 +751,27 @@ def _flush():
     audit_stream.seek(0)
     for event in events:
         audit_stream.write(json.dumps(event) + '\n')
-    audit_stream.truncate()
     audit_stream.flush()
 
+def _resolve_path(path, dir_fd):
+    if dir_fd is not None and not os.path.isabs(path):
+        path = os.path.join(os.readlink(f'/proc/self/fd/{dir_fd}'), path)
+    return os.path.realpath(path)
+
 def _hook(event, args):
-    if event == 'open' and isinstance(args[0], (str, bytes, os.PathLike)):
-        raw_path, mode, flags = args
+    if event in {'open', 'os.scandir', 'os.listdir'}:
+        raw_path = args[0]
+        if not isinstance(raw_path, (str, bytes, os.PathLike)):
+            return  # Descriptor-based enumeration uses a separately audited directory open.
+        if event == 'open':
+            _, mode, flags = args
+            dir_fd = open_dir_fd.get()
+        else:
+            mode, flags, dir_fd = None, os.O_RDONLY | os.O_DIRECTORY, None
         path = os.fsdecode(raw_path)
-        dir_fd = open_dir_fd.get()
         resolved = identity = None
         try:
-            candidate = path
-            if dir_fd is not None and not os.path.isabs(path):
-                candidate = os.path.join(os.readlink(f'/proc/self/fd/{dir_fd}'), path)
-            resolved = os.path.realpath(candidate)
+            resolved = _resolve_path(path, dir_fd)
         except (OSError, ValueError):
             pass
         try:
@@ -664,6 +782,20 @@ def _hook(event, args):
             pass
         events.append(dict(pid=os.getpid(), event=event, path=path, resolved_path=resolved,
                            identity=identity, mode=mode, flags=flags))
+    elif event in {'os.remove', 'os.rmdir'}:
+        path, dir_fd = args
+        path = os.fsdecode(path)
+        try:
+            path = _resolve_path(path, None if dir_fd == -1 else dir_fd)
+        except (OSError, ValueError):
+            pass
+        events.append(dict(event=event, path=path))
+    elif event in {'os.mkdir', 'os.rename', 'os.link', 'os.symlink', 'os.chmod', 'os.chown',
+                   'os.truncate', 'os.utime', 'os.setxattr', 'os.removexattr'} or (
+        event in {'fcntl.flock', 'fcntl.lockf'}
+        or (event == 'fcntl.fcntl' and args[1] in record_lock_commands)
+    ):
+        events.append(dict(event=event, path=str(args[0])))
     elif event == 'os.exec':
         _flush()
 
@@ -707,23 +839,34 @@ raise SystemExit(rc)
 )
 
 
-def _parse_audit_events(lines: Iterable[str]) -> list[OpenEvent]:
+def _parse_audit_events(
+    lines: Iterable[str],
+    *,
+    locks: list[tuple[str, str]] | None = None,
+    mutations: list[tuple[str, str]] | None = None,
+) -> list[OpenEvent]:
     audit_events = []
     for line in lines:
         record = json.loads(line)
+        if record["event"].startswith("fcntl."):
+            if locks is not None:
+                locks.append((record["event"], record["path"]))
+            continue
+        if record["event"] not in {"open", "os.scandir", "os.listdir"}:
+            if mutations is not None:
+                mutations.append((record["event"], record["path"]))
+            continue
         identity = record["identity"]
         record["identity"] = tuple(identity) if identity is not None else None
         audit_events.append(OpenEvent(**record))
     return audit_events
 
 
-@pytest.fixture
-def audited_sheba_entrypoint(tmp_path: Path):
-    """Run the installed launcher with an audit hook registered during Python startup."""
+def _installed_audit_command(
+    audit_dir: Path, audit_fd: int, args: list[str], env: dict[str, str]
+) -> tuple[list[str], dict[str, str]]:
     launcher = Path(sys.executable).with_name("sheba")
     assert launcher.is_file() and os.access(launcher, os.X_OK), "installed Sheba launcher required"
-    audit_dir = tmp_path / "startup-audit"
-    audit_dir.mkdir()
     (audit_dir / "sitecustomize.py").write_text(
         "import atexit, os\n"
         "audit_fd = int(os.environ.pop('SHEBA_TEST_AUDIT_FD'))\n"
@@ -731,20 +874,29 @@ def audited_sheba_entrypoint(tmp_path: Path):
         + "\natexit.register(_flush)\n",
         encoding="utf-8",
     )
+    child_env = env | {
+        "PYTHONPATH": str(audit_dir),
+        "PYTHONNOUSERSITE": "1",
+        "SHEBA_TEST_AUDIT_FD": str(audit_fd),
+    }
+    child_env.pop("PYTHONDONTWRITEBYTECODE", None)
+    return [str(launcher), *args], child_env
+
+
+@pytest.fixture
+def audited_sheba_entrypoint(tmp_path: Path):
+    """Run the installed launcher with an audit hook registered during Python startup."""
+    audit_dir = tmp_path / "startup-audit"
+    audit_dir.mkdir()
 
     def invoke(
         args: list[str], env: dict[str, str], *, cwd: Path
     ) -> tuple[subprocess.CompletedProcess[str], list[OpenEvent]]:
         # The parent opens the transport. The launcher controls its own bytecode policy.
         with (audit_dir / "opens.jsonl").open("w+", encoding="utf-8") as stream:
-            child_env = env | {
-                "PYTHONPATH": str(audit_dir),
-                "PYTHONNOUSERSITE": "1",
-                "SHEBA_TEST_AUDIT_FD": str(stream.fileno()),
-            }
-            child_env.pop("PYTHONDONTWRITEBYTECODE", None)
+            cmd, child_env = _installed_audit_command(audit_dir, stream.fileno(), args, env)
             result = subprocess.run(
-                [str(launcher), *args],
+                cmd,
                 cwd=cwd,
                 env=child_env,
                 capture_output=True,
@@ -771,6 +923,7 @@ def run_cli_with_dual_audit(
     unlink_trigger: bool = False,
     trigger_fstat: bool = False,
     subprocess_setup: str = "",
+    installed_console: bool = False,
 ) -> DualAuditResult:
     """Run Sheba CLI under in-process Python audit hook + OS-level strace."""
     base_dir = log_dir if log_dir is not None else Path(env["XDG_STATE_HOME"])
@@ -782,19 +935,26 @@ def run_cli_with_dual_audit(
     strace_bin = shutil.which("strace")
     strace_available = False
     strace_blocked_reason: str | None = None
+    initial_identities = _snapshot_tree_identities(
+        [Path(env[key]) for key in ("XDG_STATE_HOME", "HOME") if key in env and env[key]]
+    )
 
     # Open the audit transport in the test process so it does not count as a CLI write.
     with audit_log.open("w", encoding="utf-8") as stream:
-        bootstrap = (
-            f"audit_fd = {stream.fileno()}\n"
-            f"cli_args = {args!r}\n"
-            f"canary_trigger = {canary_trigger!r}\n"
-            f"trigger_dir_fd = {trigger_dir_fd!r}\n"
-            f"unlink_trigger = {unlink_trigger!r}\n"
-            f"trigger_fstat = {trigger_fstat!r}\n"
-            f"subprocess_setup = {subprocess_setup!r}\n" + _AUDIT_BOOTSTRAP
-        )
-        py_cmd = [sys.executable, "-c", bootstrap]
+        if installed_console:
+            assert canary_trigger is None and not subprocess_setup
+            cli_cmd, env = _installed_audit_command(base_dir, stream.fileno(), args, env)
+        else:
+            bootstrap = (
+                f"audit_fd = {stream.fileno()}\n"
+                f"cli_args = {args!r}\n"
+                f"canary_trigger = {canary_trigger!r}\n"
+                f"trigger_dir_fd = {trigger_dir_fd!r}\n"
+                f"unlink_trigger = {unlink_trigger!r}\n"
+                f"trigger_fstat = {trigger_fstat!r}\n"
+                f"subprocess_setup = {subprocess_setup!r}\n" + _AUDIT_BOOTSTRAP
+            )
+            cli_cmd = [sys.executable, "-c", bootstrap]
         run_options = dict(
             cwd=cwd,
             env=env,
@@ -810,14 +970,15 @@ def run_cli_with_dual_audit(
                 "-f",
                 "-y",
                 "-e",
-                "trace=file,openat,openat2,execve,fstat,newfstatat,statx",
+                "trace=file,openat,openat2,execve,fstat,newfstatat,statx,fchmod,fchown,ftruncate,"
+                "flock,fcntl,setxattr,lsetxattr,fsetxattr,removexattr,lremovexattr,fremovexattr",
                 # Decode inode metadata while keeping execve's environment abbreviated.
                 "-e",
                 "abbrev=!fstat,newfstatat,statx",
                 "-o",
                 str(strace_log),
                 "--",
-                *py_cmd,
+                *cli_cmd,
             ]
             try:
                 proc = subprocess.run(cmd, **run_options)
@@ -832,11 +993,23 @@ def run_cli_with_dual_audit(
         if not strace_available:
             stream.seek(0)
             stream.truncate(0)
-            proc = subprocess.run(py_cmd, **run_options)
+            proc = subprocess.run(cli_cmd, **run_options)
 
-    audit_events = _parse_audit_events(audit_log.read_text(encoding="utf-8").splitlines())
+    audit_locks: list[tuple[str, str]] = []
+    strace_locks: list[str] = []
+    audit_mutations: list[tuple[str, str]] = []
+    strace_mutations: list[str] = []
+    with audit_log.open(encoding="utf-8") as stream:
+        audit_events = _parse_audit_events(stream, locks=audit_locks, mutations=audit_mutations)
     strace_events, strace_handoff = (
-        _parse_strace_opens_until_execve(strace_log, stop_at_binary=stop_at_binary, cwd=cwd)
+        _parse_strace_opens_until_execve(
+            strace_log,
+            stop_at_binary=stop_at_binary,
+            cwd=cwd,
+            locks=strace_locks,
+            mutations=strace_mutations,
+            initial_identities=initial_identities,
+        )
         if strace_available
         else ([], False)
     )
@@ -851,6 +1024,10 @@ def run_cli_with_dual_audit(
         audit_events=audit_events,
         strace_events=strace_events,
         strace_handoff=strace_handoff,
+        audit_locks=audit_locks,
+        strace_locks=strace_locks,
+        audit_mutations=audit_mutations,
+        strace_mutations=strace_mutations,
     )
 
 

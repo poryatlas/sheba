@@ -51,7 +51,7 @@ def commit_exists(rev: str) -> bool:
     )
 
 
-FORBIDDEN_DIRS = frozenset(("sessions", "tmp", "temp", "scratch"))
+FORBIDDEN_DIRS = frozenset(("sessions", "projected", "tmp", "temp", "scratch"))
 FORBIDDEN_PATTERNS = (
     "host.toml",
     "host.*.toml",
@@ -754,16 +754,17 @@ def main() -> int:
                 parts = [seg.lower() for seg in rel.split("/")]
                 dir_parts = parts[:-1]
                 base = parts[-1]
-                # Block Sheba runtime state (`v1/ledger.json`, `v1/shims.json`, and rotated variants)
+                # Block Sheba runtime state (`v1/{ledger,shims,projections}.json` and rotated variants)
                 # and runtime review bridge payloads (`reviews/*.request.json`, `reviews/*.result.json`)
                 # strictly on adjacent path segments at any depth.
                 is_runtime_state = any(
                     (
                         parts[i] == "v1"
                         and (
-                            parts[i + 1] in ("ledger.json", "shims.json")
+                            parts[i + 1] in ("ledger.json", "shims.json", "projections.json")
                             or fnmatch.fnmatchcase(parts[i + 1], "ledger.*.json")
                             or fnmatch.fnmatchcase(parts[i + 1], "shims.*.json")
+                            or fnmatch.fnmatchcase(parts[i + 1], "projections.*.json")
                         )
                     )
                     or (

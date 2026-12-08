@@ -174,10 +174,10 @@
 
 **Purpose**: Prove dual-layer `L1` zero-secret-open across all 13 `v0.2` CLI commands, execute full `v0.1` + `v0.2` test suites and `quickstart.md` walkthroughs, measure warm latencies, align user-facing documentation honestly, and record the final separated Merge-Gate / Release-Gate / Write-Admission evidence ledger.
 
-- [ ] T050 Expand `tests/test_secret_boundary.py` (depends on `T028`, `T037`, `T044`, `T049`) to run dual-layer `L1` auditing (in-process CLI subprocess `sys.addaudithook` + `strace -f -e trace=file,openat,openat2,execve`, each with explicit positive controls) across ALL 13 `v0.2` CLI commands (`check`, `doctor`, `init`, `grant`, `export-bin`, `_launch` projected & resource-free up to `os.execve`, `claim`, `release`, `sync`, `recover`, `import --dry-run` & refusal without `--dry-run`, `model set`, `completion`), placing protected canary filenames inside skill traversal fixtures, placing **BOTH user-owned `~/.codex/sessions/` AND a live sibling Codex generation's `<gen>/native/sessions/` directory** directly under `tests/conftest.py`'s exact protected-directory + protected-file oracle across BOTH `sys.addaudithook` AND `strace` — asserting strictly **`open() == 0` INCLUDING ZERO `O_DIRECTORY` opens** on user `~/.codex/sessions/` AND live sibling `<gen>/native/sessions/` during every command (explicitly including a second projected `_launch` pre-`execve`, `grant`, `grant --revoke` on another clone, `sync`, AND **parameterized malformed `v1/projections.json` fixtures (`C32`/`E30`) placing `"native/sessions/entry.jsonl"` EITHER in `outputs[].relative_path` OR ONLY in `pending_narrow.affected_outputs` with clean `outputs[]`** asserting decode-time `exit 6` `corrupt_projection_index`, zero unlinks, and — scoping the dual-layer `sys.addaudithook` + `strace` oracle to projection paths `projected/`, `<gen>/native/sessions/`, and `~/.codex/sessions/` distinct from legitimate index reads of `v1/projections.json` — strictly zero projection-directory opens including zero `O_DIRECTORY` opens on `projected/` and `sessions/`!) — AND separately auditing explicitly **retiring** disposable `<gen>/native/sessions/` during mixed narrowing (`grant --scope` retiring a Codex-populated disposable generation via `safe_remove_owned_projection_tree`), `grant --revoke`, and `sync`, asserting ONLY `O_RDONLY | O_DIRECTORY | O_NOFOLLOW` directory enumeration for POSIX `unlinkat`/`rmdir` on that retiring disposable subdir with strictly **`0` regular-file opens** on any transcript file inside `native/sessions/` and strictly **`0` opens** on user `~/.codex/sessions/` and surviving live sibling `native/sessions/`, `open() == 0` on credentials/sessions everywhere, zero canary leaks across `stdout`/`stderr`/JSON/shims/`v1/projections.json`, and zero writes/locks/bytecode/extraction dirs during read-only commands (logging `BLOCKED`/`unverified` if `strace` is absent)
-- [ ] T051 Run full offline verification across all six `v0.2` suites (`uv run --frozen --offline pytest -q tests/test_config_visibility.py tests/test_shims.py tests/test_resources.py tests/test_sync_recover.py tests/test_secret_boundary.py tests/test_host_evidence.py`), execute the offline wheel install and Scenarios A (through `T003`'s hermetic sandbox fixture binding the fake Codex binary + test-only Codex capability fixture so production defaults stay strictly fail-closed while real pinned Codex `0.174.0` remains in `L2`), B (using the injected `UNMET` offline fixture for the runtime `exit 5` gate, and verifying the real Pi `0.85.1` gate only when pinned `L2` non-support evidence exists), and C from [quickstart.md](quickstart.md), and record warm local-SSD p50 latency diagnostics (`sheba _launch`, `sheba check --json`, `sheba completion zsh`) against [plan.md](plan.md) (depends on `T050`)
-- [ ] T052 Extend `.github/scripts/verify_repo.py` and `.gitignore` to block committed `v1/projections.json`, `v1/projections.*.json`, and `projected/` runtime state (matching `host.toml`/`v1/ledger.json`/`v1/shims.json` guardrails, `E21.3`), align user-facing `v0.2` command docs, examples, and honest capability status notes in `README.md` and `README.zh-CN.md` (keeping any `BLOCKED`/`unverified`/`unmet` host capabilities honestly labeled; depends on `T051`), then verify `uv run --frozen --offline ruff format --check .`, `uv run --frozen --offline ruff check .`, `uv run --offline --no-project --locked --no-build --script .github/scripts/verify_repo.py`, and `git diff --check` all pass
-- [ ] T053 Record the final sanitized gate evidence summary (separating **Merge Gate**, all 12 **`v0.2` Release Gate** `host x resource` cells broken down by required `v0.2` `entry_mode` — `Pi`: `standalone`+`rpc`; `Codex`: `standalone`+`app-server`; `AGY`: `acp`+`standalone`; `dsh`: `standalone` in `v0.2` (`C39`: any newly discovered `dsh` daemon mode is recorded strictly in `evidence_notes` as out-of-scope / fail-closed `unverified` without expanding the closed 4-value `entry_mode` enum, authorizing `v0.2` projection, or blocking release once `("dsh", "standalone")` passes) — AND explicitly recording BOTH `stdio` AND `streamable-http` MCP transport outcomes (`HostResourceEvidence.mcp_transport`) for every MCP-capable `(host, entry_mode)` plus model/profile/plugin + dual-layer `L1` positive controls, and independent **Per-Target Native Write Admission**, applying the uniform per-cell & per-transport release rule across all four hosts (`Pi`, `Codex`, `dsh`, `agy`): missing/unpinned binary or tracer logs `BLOCKED`/`unverified` and blocks release — including absent standalone `dsh` or any unexercised MCP transport — failures on supported native surfaces log `FAIL`/`failed` and block release, and once pinned, any cell/transport affirmatively proven to lack native support qualifies as `PASS`/`unmet` with the runtime `exit 5` guard; depends on `T052`) in `specs/002-v02-resources-hosts/tasks.md`, then re-verify `uv run --offline --no-project --locked --no-build --script .github/scripts/verify_repo.py` and `git diff --check` pass on the final committed state
+- [X] T050 Expand `tests/test_secret_boundary.py` (depends on `T028`, `T037`, `T044`, `T049`) to run dual-layer `L1` auditing (in-process CLI subprocess `sys.addaudithook` + `strace -f -e trace=file,openat,openat2,execve`, each with explicit positive controls) across ALL 13 `v0.2` CLI commands (`check`, `doctor`, `init`, `grant`, `export-bin`, `_launch` projected & resource-free up to `os.execve`, `claim`, `release`, `sync`, `recover`, `import --dry-run` & refusal without `--dry-run`, `model set`, `completion`), placing protected canary filenames inside skill traversal fixtures, placing **BOTH user-owned `~/.codex/sessions/` AND a live sibling Codex generation's `<gen>/native/sessions/` directory** directly under `tests/conftest.py`'s exact protected-directory + protected-file oracle across BOTH `sys.addaudithook` AND `strace` — asserting strictly **`open() == 0` INCLUDING ZERO `O_DIRECTORY` opens** on user `~/.codex/sessions/` AND live sibling `<gen>/native/sessions/` during every command (explicitly including a second projected `_launch` pre-`execve`, `grant`, `grant --revoke` on another clone, `sync`, AND **parameterized malformed `v1/projections.json` fixtures (`C32`/`E30`) placing `"native/sessions/entry.jsonl"` EITHER in `outputs[].relative_path` OR ONLY in `pending_narrow.affected_outputs` with clean `outputs[]`** asserting decode-time `exit 6` `corrupt_projection_index`, zero unlinks, and — scoping the dual-layer `sys.addaudithook` + `strace` oracle to projection paths `projected/`, `<gen>/native/sessions/`, and `~/.codex/sessions/` distinct from legitimate index reads of `v1/projections.json` — strictly zero projection-directory opens including zero `O_DIRECTORY` opens on `projected/` and `sessions/`!) — AND separately auditing explicitly **retiring** disposable `<gen>/native/sessions/` during mixed narrowing (`grant --scope` retiring a Codex-populated disposable generation via `safe_remove_owned_projection_tree`), `grant --revoke`, and `sync`, asserting ONLY `O_RDONLY | O_DIRECTORY | O_NOFOLLOW` directory enumeration for POSIX `unlinkat`/`rmdir` on that retiring disposable subdir with strictly **`0` regular-file opens** on any transcript file inside `native/sessions/` and strictly **`0` opens** on user `~/.codex/sessions/` and surviving live sibling `native/sessions/`, `open() == 0` on credentials/sessions everywhere, zero canary leaks across `stdout`/`stderr`/JSON/shims/`v1/projections.json`, and zero writes/locks/bytecode/extraction dirs during read-only commands (logging `BLOCKED`/`unverified` if `strace` is absent)
+- [X] T051 Run full offline verification across all six `v0.2` suites (`uv run --frozen --offline pytest -q tests/test_config_visibility.py tests/test_shims.py tests/test_resources.py tests/test_sync_recover.py tests/test_secret_boundary.py tests/test_host_evidence.py`), execute the offline wheel install and Scenarios A (through `T003`'s hermetic sandbox fixture binding the fake Codex binary + test-only Codex capability fixture so production defaults stay strictly fail-closed while real pinned Codex `0.174.0` remains in `L2`), B (using the injected `UNMET` offline fixture for the runtime `exit 5` gate, and verifying the real Pi `0.85.1` gate only when pinned `L2` non-support evidence exists), and C from [quickstart.md](quickstart.md), and record warm local-SSD p50 latency diagnostics (`sheba _launch`, `sheba check --json`, `sheba completion zsh`) against [plan.md](plan.md) (depends on `T050`)
+- [X] T052 Extend `.github/scripts/verify_repo.py` and `.gitignore` to block committed `v1/projections.json`, `v1/projections.*.json`, and `projected/` runtime state (matching `host.toml`/`v1/ledger.json`/`v1/shims.json` guardrails, `E21.3`), align user-facing `v0.2` command docs, examples, and honest capability status notes in `README.md` and `README.zh-CN.md` (keeping any `BLOCKED`/`unverified`/`unmet` host capabilities honestly labeled; depends on `T051`), then verify `uv run --frozen --offline ruff format --check .`, `uv run --frozen --offline ruff check .`, `uv run --offline --no-project --locked --no-build --script .github/scripts/verify_repo.py`, and `git diff --check` all pass
+- [X] T053 Record the final sanitized gate evidence summary (separating **Merge Gate**, all 12 **`v0.2` Release Gate** `host x resource` cells broken down by required `v0.2` `entry_mode` — `Pi`: `standalone`+`rpc`; `Codex`: `standalone`+`app-server`; `AGY`: `acp`+`standalone`; `dsh`: `standalone` in `v0.2` (`C39`: any newly discovered `dsh` daemon mode is recorded strictly in `evidence_notes` as out-of-scope / fail-closed `unverified` without expanding the closed 4-value `entry_mode` enum, authorizing `v0.2` projection, or blocking release once `("dsh", "standalone")` passes) — AND explicitly recording BOTH `stdio` AND `streamable-http` MCP transport outcomes (`HostResourceEvidence.mcp_transport`) for every MCP-capable `(host, entry_mode)` plus model/profile/plugin + dual-layer `L1` positive controls, and independent **Per-Target Native Write Admission**, applying the uniform per-cell & per-transport release rule across all four hosts (`Pi`, `Codex`, `dsh`, `agy`): missing/unpinned binary or tracer logs `BLOCKED`/`unverified` and blocks release — including absent standalone `dsh` or any unexercised MCP transport — failures on supported native surfaces log `FAIL`/`failed` and block release, and once pinned, any cell/transport affirmatively proven to lack native support qualifies as `PASS`/`unmet` with the runtime `exit 5` guard; depends on `T052`) in `specs/002-v02-resources-hosts/tasks.md`, then re-verify `uv run --offline --no-project --locked --no-build --script .github/scripts/verify_repo.py` and `git diff --check` pass on the final committed state
 
 ---
 
@@ -261,3 +261,103 @@ T048 [P] [US5] skills/ai-diff-review/{SKILL.md,LICENSE}
 - **Four-Host Control Plane Increment (`T029`–`T037`, US3)**: Completes `Pi 0.85.1`, `Codex 0.172.0`/`0.174.0`, `AGY 1.5.25`, `dsh`, 4-host `export-bin`, and the 12-cell `L2` matrix (recording `dsh` honestly as `BLOCKED`/`unverified` if standalone binary remains absent).
 - **Daily Ergonomics & Bundled Skills (`T038`–`T049`, US4 + US5)**: Ships `import --dry-run`, `model set --scope project`, static `completion`, and wheel-bundled first-party workflow skills.
 - **Cross-Cutting Verification (`T050`–`T053`, Polish)**: Proves dual-layer `L1` zero-secret-open across all 13 commands, verifies offline wheel & `quickstart.md` scenarios, aligns docs, and records separated Merge-Gate / Release-Gate / Write-Admission verdicts.
+
+---
+
+## Final Gate Evidence Summary
+
+### Merge Gate
+
+**PASS.** The six offline suites ran with `uv run --frozen --offline pytest`. Isolated batches covered every collected configuration, shim, and secret-boundary case.
+
+| Suite | Passed | Failed | Blocked skips |
+| --- | ---: | ---: | ---: |
+| `test_config_visibility.py` | 1,876 | 0 | 0 |
+| `test_shims.py` | 1,819 | 0 | 0 |
+| `test_resources.py` | 163 | 0 | 0 |
+| `test_sync_recover.py` | 685 | 0 | 0 |
+| `test_secret_boundary.py` | 483 | 0 | 0 |
+| `test_host_evidence.py` | 34 | 0 | 19 |
+| **Total** | **5,060** | **0** | **19** |
+
+The 19 `L2` skips record `BLOCKED` / `unverified` for 11 AGY probes, seven `dsh` probes, and one optional Codex `0.172.0` regression with an unavailable pin.
+
+- **Dual-layer `L1`**. Python `sys.addaudithook` and `strace 5.18` passed across all 13 CLI commands, including both launch paths up to `execve`. Positive controls detected credential opens and directory and transcript opens in user and live projected sessions. Each layer also detected pathname-based `scandir` and `listdir`, a transient hard-link open of a retiring transcript by its saved inode, a record lock on a read-only descriptor, and an xattr mutation attempt. Both malformed-index cases returned `exit 6` before projection opens or unlinks. Narrowing, revocation, and sync used `O_RDONLY | O_DIRECTORY | O_NOFOLLOW` to enumerate the retiring disposable session directory for unlinking. User and surviving session directories and every transcript stayed closed. Installed-console read-only cases, including `export-bin --dry-run`, left filesystem snapshots unchanged and recorded zero write-capable file opens, locks, or mutations. Canary values stayed out of command output, shims, and the projection index.
+- **Offline wheel**. The copied installation cataloged all three inactive bundled skills from an unrelated directory, preserved single-link files and licenses, and left the isolated filesystem unchanged.
+- **Scenario A**. Linked worktrees and overlapping selections stayed isolated. Scope withdrawal retired the mixed writable projection. A held native fixture got `ENOENT` on a late transcript open and `EACCES` on directory recreation. The state-separated fixture rejected writes after the swap and the final live commit. Crash replay, full revocation, and manual-edit sync cleanup passed.
+- **Scenario B**. Bounded skill collection, attribution and byte preservation, the shared-target fence, and read-only previews passed. The injected gates returned `5` for `unmet` and `4` for `unverified`, and host filtering allowed the launch. The pinned Pi run confirmed `exit 5` for both MCP transports.
+- **Scenario C**. Import refusal and sanitized partial dry-run output passed. Project model edits preserved comments, reported shadowing, rejected unauthorized models, and repeated as no-ops. Static completion passed for zsh, bash, and fish.
+- **Repository hygiene**. `ruff format --check`, `ruff check`, `git diff --check`, and locked `verify_repo.py` passed. A temporary Git tree validated working Markdown links and anchors, rejected the runtime paths, and accepted ordinary test and spec references.
+
+The installed launcher was benchmarked on local NVMe storage after the suite jobs finished. Each median uses 20 timed calls after five warm-ups in an isolated 50-file Git repository with three configuration layers. The resource-free launch handed off to an immediate-exit host fixture. All three latency diagnostics exceeded their targets.
+
+| Command | Warm p50 | Target |
+| --- | ---: | --- |
+| `sheba _launch` | 469.69 ms | `< 50 ms` in the plan, `< 80 ms` requested |
+| `sheba check --json` | 508.00 ms | `< 150 ms` |
+| `sheba completion zsh` | 265.40 ms | `< 30 ms` |
+
+### v0.2 Release Gate
+
+**BLOCKED.** AGY requires native authentication for isolated runtime selection. The available `dsh` candidate is an incompatible wrapper. A pinned unmodified standalone binary is required.
+
+The 12 host × resource cells expand to 28 probes across the required entry modes and both MCP transports. Each required probe needs `PASS` / `passed`, or affirmative native non-support with `PASS` / `unmet` and the runtime `exit 5` guard. Supported-surface failures (`FAIL` / `failed`) and missing pins, probes, or tracing (`BLOCKED` / `unverified`) block release.
+
+| Host | Pinned version | Binary SHA-256 |
+| --- | --- | --- |
+| Pi | `0.85.1` | `e6d7fcf36a239cf3746e67ddf4222081ac01a601b85a3ee688bdfe9c161d754c` |
+| Codex | `0.174.0` | `3ad531ae35b6619a9a6545d8d337aefb6efe9a63c7595da813a2c1e837944c1f` |
+| AGY | `1.5.25` | `f3eb9b40b736feb411c086e41f2bb314af91470c60d4fe1973125482f983e449` |
+| dsh | — | — |
+
+| Host | `entry_mode` | Resource | `mcp_transport` | `projected` | `enumerated` | `selected` | `ExecutionStatus` | `CapabilityState` | `unmet_reason` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Pi | `standalone` | `skill` | — | `passed` | `passed` | `passed` | `PASS` | `passed` | — |
+| Pi | `standalone` | `mcp` | `stdio` | `unmet` | `unmet` | `unmet` | `PASS` | `unmet` | `missing_resource_surface` |
+| Pi | `standalone` | `mcp` | `streamable-http` | `unmet` | `unmet` | `unmet` | `PASS` | `unmet` | `missing_resource_surface` |
+| Pi | `standalone` | `rule` | — | `passed` | `passed` | `passed` | `PASS` | `passed` | — |
+| Pi | `rpc` | `skill` | — | `passed` | `passed` | `passed` | `PASS` | `passed` | — |
+| Pi | `rpc` | `mcp` | `stdio` | `unmet` | `unmet` | `unmet` | `PASS` | `unmet` | `missing_resource_surface` |
+| Pi | `rpc` | `mcp` | `streamable-http` | `unmet` | `unmet` | `unmet` | `PASS` | `unmet` | `missing_resource_surface` |
+| Pi | `rpc` | `rule` | — | `passed` | `passed` | `passed` | `PASS` | `passed` | — |
+| Codex | `standalone` | `skill` | — | `passed` | `passed` | `passed` | `PASS` | `passed` | — |
+| Codex | `standalone` | `mcp` | `stdio` | `passed` | `passed` | `passed` | `PASS` | `passed` | — |
+| Codex | `standalone` | `mcp` | `streamable-http` | `passed` | `passed` | `passed` | `PASS` | `passed` | — |
+| Codex | `standalone` | `rule` | — | `passed` | `passed` | `passed` | `PASS` | `passed` | — |
+| Codex | `app-server` | `skill` | — | `passed` | `passed` | `passed` | `PASS` | `passed` | — |
+| Codex | `app-server` | `mcp` | `stdio` | `passed` | `passed` | `passed` | `PASS` | `passed` | — |
+| Codex | `app-server` | `mcp` | `streamable-http` | `passed` | `passed` | `passed` | `PASS` | `passed` | — |
+| Codex | `app-server` | `rule` | — | `passed` | `passed` | `passed` | `PASS` | `passed` | — |
+| AGY | `standalone` | `skill` | — | `passed` | `unverified` | `unverified` | `BLOCKED` | `unverified` | — |
+| AGY | `standalone` | `mcp` | `stdio` | `passed` | `passed` | `unverified` | `BLOCKED` | `unverified` | — |
+| AGY | `standalone` | `mcp` | `streamable-http` | `passed` | `passed` | `unverified` | `BLOCKED` | `unverified` | — |
+| AGY | `standalone` | `rule` | — | `passed` | `unverified` | `unverified` | `BLOCKED` | `unverified` | — |
+| AGY | `acp` | `skill` | — | `passed` | `unverified` | `unverified` | `BLOCKED` | `unverified` | — |
+| AGY | `acp` | `mcp` | `stdio` | `passed` | `unverified` | `unverified` | `BLOCKED` | `unverified` | — |
+| AGY | `acp` | `mcp` | `streamable-http` | `passed` | `unverified` | `unverified` | `BLOCKED` | `unverified` | — |
+| AGY | `acp` | `rule` | — | `passed` | `unverified` | `unverified` | `BLOCKED` | `unverified` | — |
+| dsh | `standalone` | `skill` | — | `unverified` | `unverified` | `unverified` | `BLOCKED` | `unverified` | — |
+| dsh | `standalone` | `mcp` | `stdio` | `unverified` | `unverified` | `unverified` | `BLOCKED` | `unverified` | — |
+| dsh | `standalone` | `mcp` | `streamable-http` | `unverified` | `unverified` | `unverified` | `BLOCKED` | `unverified` | — |
+| dsh | `standalone` | `rule` | — | `unverified` | `unverified` | `unverified` | `BLOCKED` | `unverified` | — |
+
+Pi's pinned help, discovery, and provider tool inventory confirmed the missing MCP surface. An explicit MCP request exited `5` for both transports in both modes. Codex passed all eight probes, including enabled and disabled controls and separate nonce-bearing MCP fixtures. AGY's standalone MCP inventory was observable for both transports. Authentication blocked AGY runtime selection in both required modes.
+
+| Host | Model, profile, and plugin evidence | `ExecutionStatus` | `CapabilityState` |
+| --- | --- | --- | --- |
+| Pi `0.85.1` | RPC `get_state` verified the default model and explicit `--model` override through `sheba-pi`, and the alternate model through `pi-alternate`. RPC `get_commands` showed the fixture extension in both default-shim launches and omitted it in the named profile. [test_pinned_pi_launch_and_plugin_toggle](../../tests/test_host_evidence.py) | `PASS` | `passed` |
+| Codex `0.174.0` | `config/read` and `thread/start` returned `fixture-fast` for `codex-enabled` and `fixture-alt` for `codex-disabled`. The thread requests passed only `cwd`. `plugin/list` and `skills/list` confirmed the plugin controls. [test_codex_v02_model_profile_and_plugin_launch](../../tests/test_host_evidence.py) | `PASS` | `passed` |
+| AGY model and profile | AGY shim arguments matched both controls. Native authentication blocks runtime model and profile selection. | `BLOCKED` | `unverified` |
+| AGY plugin | AGY `check --profile` and native plugin inventory matched both controls. `agy-enabled` and `agy-disabled` standalone launches fail closed (exit 4) because AGY standalone customization isolation is unverified. | `BLOCKED` | `unverified` |
+| dsh | Model, profile, and plugin probes require a pinned standalone binary. | `BLOCKED` | `unverified` |
+
+### Per-Target Native Write Admission
+
+| Host | Observed version | `target_relpath` | Target ID | Admission and evidence |
+| --- | --- | --- | --- | --- |
+| Pi | `0.85.1` | `.pi/settings.json` | `project_settings` | Admitted. `PASS` / `passed` for the exclusive write window, state-changing sync, and native reload. |
+| Pi | `0.85.1` | `.pi/models.json` | `project_models` | Unadmitted. No verified write window for this target. |
+| Codex | `0.174.0` | `config.toml` | `user_config` | Unadmitted. No verified write window for this target. |
+| AGY | `1.5.25` | `config/mcp_config.json` | `user_mcp_config` | Unadmitted. No verified write window for this target. |
+| AGY | `1.5.25` | `config/config.json` | `user_plugins` | Unadmitted. This target requires a verified write window for the configuration and plugin package tree. |
+| dsh | — | — | — | Unadmitted. A pinned standalone binary and registered native target are absent. |
