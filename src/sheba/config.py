@@ -39,6 +39,7 @@ from sheba.types import (
     VALID_PROTOCOLS,
     VALID_REASONING_EFFORTS,
     VALID_SCOPE_PREFIXES,
+    AgyModelNativeCompat,
     ArgPrecedence,
     CloneGrant,
     CloneIdentityRecord,
@@ -597,48 +598,61 @@ def _optional_codex_native_profile(table: TomlTable, key: str) -> str | None:
     return value
 
 
-def _native_compat(table: TomlTable) -> dict[HostId, PiModelNativeCompat | CodexModelNativeCompat]:
-    native = _table(table.get("native", {}), "model native compatibility", {"pi", "codex"})
-    result: dict[HostId, PiModelNativeCompat | CodexModelNativeCompat] = {}
-    if "pi" in native:
-        pi = _table(
-            native["pi"],
-            "Pi native compatibility",
-            {"disabled_thinking_levels", "thinking_level_map", "max_tokens_field"},
-        )
-        levels = _table(
-            pi.get("thinking_level_map", {}), "thinking_level_map", set(VALID_PI_THINKING_LEVELS)
-        )
-        result[HostId.PI] = PiModelNativeCompat(
-            disabled_thinking_levels=tuple(
-                _choice(value, VALID_PI_THINKING_LEVELS, "disabled_thinking_levels")
-                for value in _list(pi, "disabled_thinking_levels")
-            ),
-            thinking_level_map={
-                level: _choice(value, VALID_PI_THINKING_LEVELS, "thinking_level_map")
-                for level, value in levels.items()
-            },
-            max_tokens_field=(
-                _choice(pi["max_tokens_field"], VALID_PI_MAX_TOKENS_FIELDS, "max_tokens_field")
-                if "max_tokens_field" in pi
-                else None
-            ),
-        )
-    if "codex" in native:
-        codex = _table(
-            native["codex"], "Codex native compatibility", {"reasoning_effort", "native_profile"}
-        )
-        result[HostId.CODEX] = CodexModelNativeCompat(
-            reasoning_effort=(
-                _choice(
-                    codex["reasoning_effort"], VALID_CODEX_REASONING_EFFORTS, "reasoning_effort"
-                )
-                if "reasoning_effort" in codex
-                else None
-            ),
-            native_profile=_optional_codex_native_profile(codex, "native_profile"),
-        )
-    return result
+def _pi_native_compat(value: object) -> PiModelNativeCompat:
+    table = _table(
+        value,
+        "Pi native compatibility",
+        {"disabled_thinking_levels", "thinking_level_map", "max_tokens_field"},
+    )
+    levels = _table(
+        table.get("thinking_level_map", {}), "thinking_level_map", set(VALID_PI_THINKING_LEVELS)
+    )
+    return PiModelNativeCompat(
+        disabled_thinking_levels=tuple(
+            _choice(level, VALID_PI_THINKING_LEVELS, "disabled_thinking_levels")
+            for level in _list(table, "disabled_thinking_levels")
+        ),
+        thinking_level_map={
+            level: _choice(target, VALID_PI_THINKING_LEVELS, "thinking_level_map")
+            for level, target in levels.items()
+        },
+        max_tokens_field=(
+            _choice(table["max_tokens_field"], VALID_PI_MAX_TOKENS_FIELDS, "max_tokens_field")
+            if "max_tokens_field" in table
+            else None
+        ),
+    )
+
+
+def _codex_native_compat(value: object) -> CodexModelNativeCompat:
+    table = _table(value, "Codex native compatibility", {"reasoning_effort", "native_profile"})
+    return CodexModelNativeCompat(
+        reasoning_effort=(
+            _choice(table["reasoning_effort"], VALID_CODEX_REASONING_EFFORTS, "reasoning_effort")
+            if "reasoning_effort" in table
+            else None
+        ),
+        native_profile=_optional_codex_native_profile(table, "native_profile"),
+    )
+
+
+_NATIVE_COMPAT_READERS = {
+    HostId.PI: _pi_native_compat,
+    HostId.CODEX: _codex_native_compat,
+}
+
+
+def _native_compat(
+    table: TomlTable,
+) -> dict[HostId, PiModelNativeCompat | CodexModelNativeCompat | AgyModelNativeCompat]:
+    native = _table(
+        table.get("native", {}),
+        "model native compatibility",
+        {host.value for host in _NATIVE_COMPAT_READERS},
+    )
+    return {
+        HostId(host): _NATIVE_COMPAT_READERS[HostId(host)](value) for host, value in native.items()
+    }
 
 
 def _parse_models(data: TomlTable, layer: SourceLayer) -> tuple[dict[str, ModelBinding], bool]:
@@ -762,7 +776,7 @@ def _parse_project(data: TomlTable) -> ProjectConfig:
         "sheba.toml",
         {"schema_version", "default_host", "default_profile", "default_model", "hosts"},
     )
-    hosts = _table(data.get("hosts", {}), "project hosts", {"pi", "codex"})
+    hosts = _table(data.get("hosts", {}), "project hosts", {host.value for host in HostId})
     return ProjectConfig(
         schema_version=_schema_version(data, required=True),
         default_host=_enum(data["default_host"], HostId, "default_host")
@@ -823,11 +837,16 @@ def _host_binary(table: TomlTable) -> str | None:
 
 def _machine_hosts(data: TomlTable) -> dict[HostId, HostHostConfig]:
     hosts = {}
-    for key, value in _table(data.get("hosts", {}), "machine hosts", {"pi", "codex"}).items():
+    host_fields = {
+        HostId.PI: {"agent_dir", "offline"},
+        HostId.CODEX: {"codex_home", "public"},
+        HostId.DSH: set(),
+        HostId.AGY: set(),
+    }
+    host_tables = _table(data.get("hosts", {}), "machine hosts", {host.value for host in HostId})
+    for key, value in host_tables.items():
         host = HostId(key)
-        keys = {"binary", "instances"} | (
-            {"agent_dir", "offline"} if host is HostId.PI else {"codex_home", "public"}
-        )
+        keys = {"binary", "instances"} | host_fields[host]
         table = _table(value, "machine host", keys)
         binary = _host_binary(table)
         instances = {}

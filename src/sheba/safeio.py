@@ -13,20 +13,46 @@ import signal
 import stat
 import sys
 import tomllib
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
 
-from sheba.types import ExitCode, HostId, InvalidInputError, LockBusyError, PathError, StateIOError
+from sheba.types import (
+    ConflictOrDeniedError,
+    ExitCode,
+    HostId,
+    InvalidInputError,
+    LockBusyError,
+    PathError,
+    ProjectionGeneration,
+    ProjectionGenerationState,
+    ProjectionNamespaceKind,
+    StateIOError,
+)
 
 _PRIVATE_DIR_MODE = 0o700
 _PRIVATE_FILE_MODE = 0o600
 _MAX_READ_BYTES = 4 * 1024 * 1024
 MAX_DATA_FILE_BYTES = _MAX_READ_BYTES
+MAX_SKILL_PACKAGE_BYTES = 16 * 1024 * 1024
+MAX_SKILL_FILES = 256
+MAX_SKILL_ENTRIES = 512
+MAX_SKILL_DEPTH = 16
 _NOFOLLOW_FLAGS = os.O_NOFOLLOW | os.O_CLOEXEC
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW_FLAGS
+_PROJECTION_NAMESPACE_PATTERN = r"(?:g-[0-9a-f]{16}/wt-[0-9a-f]{16}|w-[0-9a-f]{16}|public)"
+_PROJECTION_HOST_PATTERN = "|".join(host.value for host in HostId)
+_PROJECTION_GENERATION_PATTERN = (
+    rf"{_PROJECTION_NAMESPACE_PATTERN}/(?:{_PROJECTION_HOST_PATTERN})/"
+    r"prof-(?:default|[0-9a-f]{16})/gen_[0-9a-f]{16,32}"
+)
+_PROJECTION_GENERATION_RE = re.compile(rf"{_PROJECTION_GENERATION_PATTERN}(?:\.staging)?")
+_PROJECTION_PATH_RE = re.compile(
+    rf"(?:^|/)projected/(?:{_PROJECTION_GENERATION_RE.pattern}|[gw]-[0-9a-f]{{16}})(?:/|$)"
+)
+_PROJECTION_ITEM_SUBTREE_RE = re.compile(r"items/(it_[0-9a-f]{16})")
 _RENAME_NOREPLACE = 1
 _RENAME_EXCL = 4
 _SECRET_TOKEN_PATTERN = (
@@ -56,6 +82,15 @@ RUST_TRIM_CHARS = (
     "\t\n\x0b\x0c\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006"
     "\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
 )
+_HOST_ENV_TRIM_CHARS = {
+    HostId.PI: JS_TRIM_CHARS,
+    HostId.CODEX: RUST_TRIM_CHARS,
+    None: RUST_TRIM_CHARS,
+}
+_NATIVE_ROOT_ENV_VARS = {
+    HostId.PI: "PI_CODING_AGENT_DIR",
+    HostId.CODEX: "CODEX_HOME",
+}
 _PROTECTED_SEGMENTS = {
     "auth.json",
     "sessions",
@@ -547,6 +582,90 @@ def resolve_state_dir(env: dict[str, str]) -> Path:
     return Path(state_home) / "sheba"
 
 
+def is_inside_any_git_worktree(path: str | Path) -> bool:
+    """Conservatively recognize Git worktrees from metadata, including absent descendants."""
+    lexical = Path(os.path.abspath(path))
+    canonical = Path(realpath_preserving_io(path))
+    with _redact_os_errors():
+        for root in dict.fromkeys((lexical, *lexical.parents, canonical, *canonical.parents)):
+            marker = root / ".git"
+            try:
+                info = os.lstat(marker)
+                if not stat.S_ISDIR(info.st_mode):
+                    return True  # Includes linked-worktree gitfiles without reading their bytes.
+                for name in ("HEAD", "objects", "refs"):
+                    with suppress(FileNotFoundError, NotADirectoryError):
+                        os.lstat(marker / name)
+                        return True
+            except PermissionError:
+                return True
+            except OSError as exc:
+                if is_io_oserror(exc):
+                    raise
+    return False
+
+
+def paths_overlap_projection_root(
+    candidates: Iterable[str | Path | None], env: dict[str, str]
+) -> bool:
+    """Recognize both the current projection root and roots belonging to other state homes."""
+    projected = resolve_state_dir(env) / "projected"
+    reject_protected_path(projected)
+    lexical_root = Path(os.path.abspath(projected))
+    canonical_root = None
+
+    def overlaps(path: Path, root: Path) -> bool:
+        return path.is_relative_to(root) or root.is_relative_to(path)
+
+    def exists(path: Path) -> bool:
+        try:
+            os.lstat(path)
+        except OSError as exc:
+            if is_io_oserror(exc):
+                raise
+            return False
+        return True
+
+    def has_state_marker(base: Path) -> bool:
+        return exists(base / "v1" / "projections.json") or exists(base / "state.lock")
+
+    with _redact_os_errors():
+        for candidate in candidates:
+            if candidate is None or candidate == "":
+                continue
+            lexical = Path(os.path.abspath(candidate))
+            # A known lexical overlap needs no filesystem metadata.
+            if overlaps(lexical, lexical_root) or _PROJECTION_PATH_RE.search(lexical.as_posix()):
+                return True
+            canonical = Path(realpath_preserving_io(candidate))
+            if overlaps(canonical, lexical_root) or _PROJECTION_PATH_RE.search(
+                canonical.as_posix()
+            ):
+                return True
+            if canonical_root is None:
+                canonical_root = Path(realpath_preserving_io(projected))
+            for path in dict.fromkeys((lexical, canonical)):
+                if overlaps(path, canonical_root):
+                    return True
+                if any(
+                    ancestor.name == "projected" and has_state_marker(ancestor.parent)
+                    for ancestor in (path, *path.parents)
+                ):
+                    return True
+                if any(
+                    exists(base / "projected") and has_state_marker(base)
+                    for base in (path, path / "sheba")
+                ):
+                    return True
+            try:
+                if os.path.samefile(candidate, projected):
+                    return True
+            except OSError as exc:
+                if is_io_oserror(exc):
+                    raise
+    return False
+
+
 def find_executable_in_dirs(name: str, directories: Sequence[str]) -> str | None:
     """Find a POSIX executable across explicit directory paths without re-splitting on pathsep."""
     directory, basename = os.path.split(name)
@@ -633,9 +752,12 @@ def is_host_env_value_usable(host: HostId | None, value: str | None) -> bool:
         return False
     with suppress(UnicodeEncodeError):
         value = path_to_utf8_surrogateescape(value)
-    if host is HostId.PI:
-        return bool(value.strip(JS_TRIM_CHARS))
-    return bool(value.strip(RUST_TRIM_CHARS))
+    return bool(value.strip(_HOST_ENV_TRIM_CHARS.get(host)))
+
+
+def native_root_env_var(host: HostId) -> str | None:
+    """Return a host's verified ambient root variable, if it has one."""
+    return _NATIVE_ROOT_ENV_VARS.get(host)
 
 
 def redact_secret_path(path: str) -> str:
@@ -739,7 +861,7 @@ def _check_permissions(
 
 
 def _directory_stat_at(dir_fd: int, name: str) -> os.stat_result:
-    info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    info = os.lstat(name, dir_fd=dir_fd)
     if not stat.S_ISDIR(info.st_mode):
         raise PathError("expected a directory without symlinks")
     return info
@@ -791,18 +913,84 @@ def _mkdir_at(dir_fd: int, name: str) -> None:
 
 
 def _open_child_directory(
-    dir_fd: int, name: str, *, create: bool, required_mode: int | None
+    dir_fd: int,
+    name: str,
+    *,
+    create: bool,
+    required_mode: int | None,
+    empty_bootstrap_is_missing: bool = False,
 ) -> int:
-    if create:
-        try:
-            _directory_stat_at(dir_fd, name)
-        except FileNotFoundError:
-            _mkdir_at(dir_fd, name)
+    try:
+        info = _directory_stat_at(dir_fd, name)
+    except FileNotFoundError:
+        if not create:
+            raise
+        _mkdir_at(dir_fd, name)
+        info = _directory_stat_at(dir_fd, name)
+    repair = False
     if required_mode is not None:
         # Inspect metadata first so an unreadable private directory still reports its mode/owner.
-        info = _directory_stat_at(dir_fd, name)
-        _check_permissions(info, require_owner=True, required_mode=required_mode)
-    return os.open(name, _DIRECTORY_FLAGS, dir_fd=dir_fd)
+        if (
+            required_mode == _PRIVATE_DIR_MODE
+            and (create or empty_bootstrap_is_missing)
+            and _is_empty_setgid_bootstrap_dir(dir_fd, name, info)
+        ):
+            if not create:
+                raise FileNotFoundError(errno.ENOENT, "state directory bootstrap is empty")
+            repair = True
+        else:
+            _check_permissions(info, require_owner=True, required_mode=required_mode)
+    fd = _open_verified_directory_at(dir_fd, name, info)
+    try:
+        if repair and stat.S_IMODE(os.fstat(fd).st_mode) != _PRIVATE_DIR_MODE:
+            _check_permissions(
+                os.fstat(fd), require_owner=True, required_mode=_PRIVATE_DIR_MODE | stat.S_ISGID
+            )
+            # Verify emptiness on the same descriptor that receives the mode change.
+            with os.scandir(fd) as entries:
+                if next(entries, None) is not None:
+                    raise InvalidInputError("setgid directory bootstrap is not empty")
+            os.fchmod(fd, _PRIVATE_DIR_MODE)
+        if required_mode is not None:
+            _check_permissions(os.fstat(fd), require_owner=True, required_mode=required_mode)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _open_verified_directory_at(dir_fd: int, name: str, expected: os.stat_result) -> int:
+    fd = os.open(name, _DIRECTORY_FLAGS, dir_fd=dir_fd)
+    try:
+        if not os.path.samestat(expected, os.fstat(fd)):
+            raise PathError("directory changed during open")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _is_empty_setgid_bootstrap_dir(parent_fd: int, name: str, info: os.stat_result) -> bool:
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != os.geteuid()
+        or stat.S_IMODE(info.st_mode) != (_PRIVATE_DIR_MODE | stat.S_ISGID)
+        or not os.fstat(parent_fd).st_mode & stat.S_ISGID
+    ):
+        return False
+    fd = os.open(name, _DIRECTORY_FLAGS, dir_fd=parent_fd)
+    try:
+        current = os.fstat(fd)
+        if (
+            not os.path.samestat(info, current)
+            or current.st_uid != info.st_uid
+            or current.st_mode != info.st_mode
+        ):
+            return False
+        with os.scandir(fd) as entries:
+            return next(entries, None) is None
+    finally:
+        os.close(fd)
 
 
 @contextmanager
@@ -813,6 +1001,7 @@ def _directory_fd(
     required_mode: int | None = None,
     create_root: bool = False,
     create_parents: bool = False,
+    empty_bootstrap_is_missing: bool = False,
 ) -> Iterator[int]:
     reject_protected_path(root, *relative_dirs)
     raw_root = os.fspath(root)
@@ -827,11 +1016,15 @@ def _directory_fd(
         for index, part in enumerate(root_parts + relative_dirs, start=1):
             mode = required_mode if index == len(root_parts) else None
             create = create_root if index <= len(root_parts) else create_parents
-            child_fd = _open_child_directory(dir_fd, part, create=create, required_mode=mode)
+            child_fd = _open_child_directory(
+                dir_fd,
+                part,
+                create=create,
+                required_mode=mode,
+                empty_bootstrap_is_missing=empty_bootstrap_is_missing,
+            )
             dir_fd, previous_fd = child_fd, dir_fd
             os.close(previous_fd)
-            if mode is not None:
-                _check_permissions(os.fstat(dir_fd), require_owner=True, required_mode=mode)
         yield dir_fd
     finally:
         os.close(dir_fd)
@@ -844,11 +1037,16 @@ def _parent_fd(
     *,
     require_root_mode: int | None = None,
     create_parents: bool = False,
+    empty_bootstrap_is_missing: bool = False,
 ) -> Iterator[tuple[int, str]]:
     reject_protected_path(root, relpath)
     parts = _relative_parts(relpath)
     with _directory_fd(
-        root, parts[:-1], required_mode=require_root_mode, create_parents=create_parents
+        root,
+        parts[:-1],
+        required_mode=require_root_mode,
+        create_parents=create_parents,
+        empty_bootstrap_is_missing=empty_bootstrap_is_missing,
     ) as dir_fd:
         yield dir_fd, parts[-1]
 
@@ -860,12 +1058,26 @@ def check_private_dir(path: str | Path) -> Path:
         return Path(path)
 
 
+@contextmanager
+def scoped_private_umask() -> Iterator[None]:
+    """Use owner-only creation in the single-threaded CLI and restore the caller's mask."""
+    orig_umask = os.umask(0o077)
+    try:
+        yield
+    finally:
+        os.umask(orig_umask)
+
+
 def ensure_private_dir(path: str | Path, *, mode: int = _PRIVATE_DIR_MODE) -> Path:
     """Create missing directories securely and verify the final directory."""
     reject_protected_path(path)
     if mode != _PRIVATE_DIR_MODE:
         raise InvalidInputError("private directories require mode 0700")
-    with _redact_os_errors(), _directory_fd(path, required_mode=mode, create_root=True):
+    with (
+        _redact_os_errors(),
+        scoped_private_umask(),
+        _directory_fd(path, required_mode=mode, create_root=True),
+    ):
         return Path(path)
 
 
@@ -1004,10 +1216,12 @@ def _regular_file_fd(
     *,
     require_owner: bool = False,
     required_mode: int | None = None,
+    expected_stat: os.stat_result | None = None,
 ) -> Iterator[tuple[int, os.stat_result]]:
     # Reject known unsafe files before any open, then verify the pinned inode before reading it.
-    expected = _stat_file_at(dir_fd, name)
+    expected = expected_stat if expected_stat is not None else _stat_file_at(dir_fd, name)
     if expected is not None:
+        _check_regular_file(expected)
         _check_permissions(expected, require_owner=require_owner, required_mode=required_mode)
     create = bool(flags & os.O_CREAT)
     open_flags = flags | os.O_CLOEXEC | os.O_NONBLOCK
@@ -1015,19 +1229,18 @@ def _regular_file_fd(
     if hasattr(os, "O_PATH") and not create:
         path_fd = os.open(name, os.O_PATH | _NOFOLLOW_FLAGS, dir_fd=dir_fd)
         try:
-            expected = os.fstat(path_fd)
-            _check_regular_file(expected)
-            _check_permissions(expected, require_owner=require_owner, required_mode=required_mode)
+            pinned = os.fstat(path_fd)
+            _check_regular_file(pinned)
+            _check_permissions(pinned, require_owner=require_owner, required_mode=required_mode)
+            if expected is not None and not os.path.samestat(expected, pinned):
+                raise PathError("file changed during open", exit_code=ExitCode.CONFLICT_OR_DENIED)
+            expected = pinned
             try:
                 fd = os.open(f"/proc/self/fd/{path_fd}", open_flags)
             except OSError as exc:
                 if exc.errno not in (errno.ENOENT, errno.EACCES):
                     raise
-                expected = _stat_file_at(dir_fd, name)
-                if expected is not None:
-                    _check_permissions(
-                        expected, require_owner=require_owner, required_mode=required_mode
-                    )
+                # Keep the pinned identity through the direct-open fallback.
         finally:
             os.close(path_fd)
     if fd is None:
@@ -1060,7 +1273,9 @@ def safe_read_bytes(
         raise InvalidInputError("read size limit must be nonnegative")
     with (
         _redact_os_errors(),
-        _parent_fd(root, relpath, require_root_mode=require_root_mode) as (
+        _parent_fd(
+            root, relpath, require_root_mode=require_root_mode, empty_bootstrap_is_missing=True
+        ) as (
             dir_fd,
             name,
         ),
@@ -1107,6 +1322,65 @@ def _read_file_contents(fd: int, info: os.stat_result, max_bytes: int) -> bytes:
     if len(data) == max_bytes and os.fstat(fd).st_size > max_bytes:
         raise PathError("file exceeds the read size limit", code="file_too_large")
     return bytes(data)
+
+
+def safe_read_skill_tree(
+    root: str | Path, relpath: str
+) -> tuple[tuple[str, bytes, os.stat_result], ...]:
+    """Read bounded package files under a confined root in UTF-8 path order."""
+    files: list[tuple[str, bytes, os.stat_result]] = []
+    entries_seen = 0
+    bytes_read = 0
+
+    def visit(dir_fd: int, parents: tuple[str, ...]) -> None:
+        nonlocal entries_seen, bytes_read
+        with os.scandir(dir_fd) as entries:
+            for entry in entries:
+                entries_seen += 1
+                if entries_seen > MAX_SKILL_ENTRIES:
+                    raise PathError("skill package exceeds its entry limit")
+                raw_name = entry.name
+                try:
+                    utf8_name = os.fsencode(raw_name).decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    raise PathError("skill package contains a non-UTF-8 entry name") from exc
+                if utf8_name.startswith(".") or is_protected_segment(utf8_name):
+                    raise PathError("skill package contains a hidden or protected entry")
+                parts = (*parents, utf8_name)
+                info = os.lstat(raw_name, dir_fd=dir_fd)
+                if stat.S_ISDIR(info.st_mode):
+                    if len(parts) > MAX_SKILL_DEPTH:
+                        raise PathError("skill package exceeds its nesting limit")
+                    child_fd = _open_verified_directory_at(dir_fd, raw_name, info)
+                    try:
+                        visit(child_fd, parts)
+                    finally:
+                        os.close(child_fd)
+                else:
+                    _check_regular_file(info)
+                    if len(files) == MAX_SKILL_FILES:
+                        raise PathError("skill package exceeds its file count limit")
+                    limit = min(MAX_DATA_FILE_BYTES, MAX_SKILL_PACKAGE_BYTES - bytes_read)
+                    if info.st_size > limit:
+                        raise PathError(
+                            "skill package exceeds its byte limit", code="file_too_large"
+                        )
+                    with _regular_file_fd(dir_fd, raw_name, os.O_RDONLY, expected_stat=info) as (
+                        fd,
+                        opened,
+                    ):
+                        data = _read_file_contents(fd, opened, limit)
+                    files.append(("/".join(parts), data, opened))
+                    bytes_read += len(data)
+
+    try:
+        with _redact_os_errors(), _directory_fd(root, _relative_parts(relpath)) as dir_fd:
+            visit(dir_fd, ())
+    except PathError as exc:
+        if exc.exit_code is ExitCode.CONFLICT_OR_DENIED:
+            raise PathError(exc.message, code=exc.code) from None
+        raise
+    return tuple(sorted(files, key=lambda entry: entry[0].encode("utf-8")))
 
 
 def safe_read_text(
@@ -1877,24 +2151,24 @@ def atomic_write_bytes(
     _check_filename(temp_name)
     if temp_name == relpath.rsplit("/", 1)[-1]:
         raise PathError("temporary name must differ from the target name")
-    with (
-        _redact_os_errors(),
-        _parent_fd(root, relpath, create_parents=create_parents) as parent,
-    ):
-        dir_fd, name = parent
-        _stat_file_at(dir_fd, name)
-        with _staged_file(dir_fd, temp_name, data, mode) as info:
-            if on_staged is not None:
-                on_staged(info)
-            _publish_staged_at(
-                dir_fd,
-                temp_name,
-                name,
-                _identity(info),
-                before_replace=before_replace,
-                on_committed=(None if on_committed is None else lambda: on_committed(info)),
+    with _redact_os_errors(), ExitStack() as stack:
+        with scoped_private_umask() if create_parents else nullcontext():
+            dir_fd, name = stack.enter_context(
+                _parent_fd(root, relpath, create_parents=create_parents)
             )
-            return info
+            _stat_file_at(dir_fd, name)
+            info = stack.enter_context(_staged_file(dir_fd, temp_name, data, mode))
+        if on_staged is not None:
+            on_staged(info)
+        _publish_staged_at(
+            dir_fd,
+            temp_name,
+            name,
+            _identity(info),
+            before_replace=before_replace,
+            on_committed=(None if on_committed is None else lambda: on_committed(info)),
+        )
+        return info
 
 
 def stage_temp_file(
@@ -2085,7 +2359,9 @@ def try_acquire_existing_state_lock(state_dir: str | Path) -> Iterator[int | Non
         with _redact_os_errors():
             try:
                 dir_fd = stack.enter_context(
-                    _directory_fd(state_dir, required_mode=_PRIVATE_DIR_MODE, create_root=False)
+                    _directory_fd(
+                        state_dir, required_mode=_PRIVATE_DIR_MODE, empty_bootstrap_is_missing=True
+                    )
                 )
                 fd, info = stack.enter_context(_regular_file_fd(dir_fd, "state.lock", os.O_RDWR))
             except FileNotFoundError:
@@ -2118,12 +2394,13 @@ def acquire_state_lock(state_dir: str | Path) -> Iterator[int]:
     reject_protected_path(state_dir)
     with ExitStack() as stack:
         with _redact_os_errors():
-            dir_fd = stack.enter_context(
-                _directory_fd(state_dir, required_mode=_PRIVATE_DIR_MODE, create_root=True)
-            )
-            fd, info = stack.enter_context(
-                _regular_file_fd(dir_fd, "state.lock", os.O_RDWR | os.O_CREAT)
-            )
+            with scoped_private_umask():
+                dir_fd = stack.enter_context(
+                    _directory_fd(state_dir, required_mode=_PRIVATE_DIR_MODE, create_root=True)
+                )
+                fd, info = stack.enter_context(
+                    _regular_file_fd(dir_fd, "state.lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC)
+                )
             if info.st_uid != os.geteuid():
                 raise PathError("state lock owner does not match the effective user")
             try:
@@ -2143,6 +2420,285 @@ def acquire_state_lock(state_dir: str | Path) -> Iterator[int]:
         finally:
             with _redact_os_errors():
                 fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+class ActiveHostWriterContentionError(ConflictOrDeniedError):
+    def __init__(self) -> None:
+        super().__init__(
+            "active host wrote to a retiring projection", code="active_host_writer_contention"
+        )
+
+
+def _corrupt_projection_path() -> StateIOError:
+    return StateIOError("unsafe or unowned projection path", code="corrupt_projection_index")
+
+
+@contextmanager
+def _projection_removal_errors() -> Iterator[None]:
+    try:
+        yield
+    except FileNotFoundError:
+        raise
+    except (OSError, PathError, InvalidInputError, RecursionError, ValueError):
+        raise _corrupt_projection_path() from None
+
+
+def _check_projection_dir(info: os.stat_result, modes: Collection[int] | None) -> None:
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != os.geteuid()
+        or (modes is not None and stat.S_IMODE(info.st_mode) not in modes)
+    ):
+        raise _corrupt_projection_path()
+
+
+def _open_and_normalize_owned_dir_fd(parent_fd: int, name: str) -> int:
+    """Open an owned retiring directory and normalize it through an identity-bound descriptor."""
+    if "/" in name or name in ("", ".", ".."):
+        raise _corrupt_projection_path()
+    with _projection_removal_errors():
+        info = os.lstat(name, dir_fd=parent_fd)
+        _check_projection_dir(info, None)
+        try:
+            fd = _open_verified_directory_at(parent_fd, name, info)
+        except PermissionError:
+            path_flag = getattr(os, "O_PATH", None)
+            if path_flag is None:
+                raise _corrupt_projection_path() from None
+            path_fd = os.open(name, path_flag | os.O_DIRECTORY | _NOFOLLOW_FLAGS, dir_fd=parent_fd)
+            try:
+                pinned = os.fstat(path_fd)
+                _check_projection_dir(pinned, None)
+                proc_path = f"/proc/self/fd/{path_fd}"
+                if not os.path.samestat(info, pinned):
+                    raise _corrupt_projection_path()
+                try:
+                    if not os.path.samestat(pinned, os.stat(proc_path)):
+                        raise _corrupt_projection_path()
+                    os.chmod(proc_path, _PRIVATE_DIR_MODE)
+                except OSError:
+                    raise _corrupt_projection_path() from None
+            finally:
+                os.close(path_fd)
+            fd = _open_verified_directory_at(parent_fd, name, info)
+        try:
+            opened = os.fstat(fd)
+            _check_projection_dir(opened, None)
+            if stat.S_IMODE(opened.st_mode) != _PRIVATE_DIR_MODE:
+                os.fchmod(fd, _PRIVATE_DIR_MODE)
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
+
+def canonical_rel_gen_dir(generation: ProjectionGeneration) -> str:
+    """Return an indexed generation's closed non-staging path relative to projected/."""
+    namespace = generation.namespace_dir
+    kind = generation.namespace_kind
+    if kind is ProjectionNamespaceKind.GRANT and re.fullmatch(r"g-[0-9a-f]{16}", namespace):
+        namespace = f"{namespace}/{generation.worktree_key}"
+    elif kind is ProjectionNamespaceKind.WORKTREE and re.fullmatch(r"w-[0-9a-f]{16}", namespace):
+        pass
+    elif kind is not ProjectionNamespaceKind.PUBLIC or namespace != "public":
+        raise _corrupt_projection_path()
+    path = f"{namespace}/{generation.host}/{generation.profile_key}/{generation.generation}"
+    if path.endswith(".staging") or not _PROJECTION_GENERATION_RE.fullmatch(path):
+        raise _corrupt_projection_path()
+    return path
+
+
+_MANAGED_PROJECTION_DIR_MODES = (0o500, 0o700)
+_WRITABLE_PROJECTION_FILE_MODES = (0o600, 0o700)
+_READ_ONLY_PROJECTION_FILE_MODES = (0o400, 0o500)
+_TRANSITIONAL_PROJECTION_FILE_MODES = (0o400, 0o500, 0o600, 0o700)
+
+
+def _open_owned_projection_dir(parent_fd: int, name: str) -> int:
+    info = os.lstat(name, dir_fd=parent_fd)
+    _check_projection_dir(info, _MANAGED_PROJECTION_DIR_MODES)
+    fd = _open_verified_directory_at(parent_fd, name, info)
+    try:
+        _check_projection_dir(os.fstat(fd), _MANAGED_PROJECTION_DIR_MODES)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+@contextmanager
+def _projection_parent_fd(projected_root: str | Path, parts: tuple[str, ...]) -> Iterator[int]:
+    with (
+        _directory_fd(projected_root, required_mode=_PRIVATE_DIR_MODE) as dir_fd,
+        ExitStack() as stack,
+    ):
+        for part in parts:
+            dir_fd = _open_owned_projection_dir(dir_fd, part)
+            stack.callback(os.close, dir_fd)
+        yield dir_fd
+
+
+def _remove_projection_tree_at(
+    parent_fd: int,
+    name: str,
+    *,
+    file_modes: Collection[int] | None,
+    writable_native: bool = False,
+) -> None:
+    writer_can_contend = writable_native or file_modes is None
+
+    def remove_dir(
+        parent: int, leaf: str, modes: Collection[int] | None, *, mutable_native: bool = False
+    ) -> None:
+        with suppress(FileNotFoundError):
+            if mutable_native or modes is None:
+                fd = _open_and_normalize_owned_dir_fd(parent, leaf)
+            else:
+                fd = _open_owned_projection_dir(parent, leaf)
+            try:
+                info = os.fstat(fd)
+                if stat.S_IMODE(info.st_mode) != _PRIVATE_DIR_MODE:
+                    os.fchmod(fd, _PRIVATE_DIR_MODE)
+                with os.scandir(fd) as entries:
+                    for entry in entries:
+                        with suppress(FileNotFoundError):
+                            child = os.lstat(entry.name, dir_fd=fd)
+                            child_modes = (
+                                None if mutable_native and entry.name == "native" else modes
+                            )
+                            if stat.S_ISDIR(child.st_mode):
+                                remove_dir(fd, entry.name, child_modes)
+                            elif (
+                                not stat.S_ISREG(child.st_mode)
+                                or child.st_nlink != 1
+                                or child.st_uid != os.geteuid()
+                                or (
+                                    child_modes is not None
+                                    and stat.S_IMODE(child.st_mode) not in child_modes
+                                )
+                            ):
+                                raise _corrupt_projection_path()
+                            else:
+                                os.unlink(entry.name, dir_fd=fd)
+                if not os.path.samestat(info, os.lstat(leaf, dir_fd=parent)):
+                    raise _corrupt_projection_path()
+                try:
+                    os.rmdir(leaf, dir_fd=parent)
+                except OSError as exc:
+                    if writer_can_contend and exc.errno in (errno.ENOTEMPTY, errno.EEXIST):
+                        raise ActiveHostWriterContentionError() from None
+                    raise
+            finally:
+                os.close(fd)
+
+    remove_dir(parent_fd, name, file_modes, mutable_native=writable_native)
+
+
+def safe_remove_owned_projection_tree(
+    projected_root: str | Path,
+    rel_gen_dir: str,
+    *,
+    generation: ProjectionGeneration | None = None,
+    retired_tombstones: Collection[str] | None = None,
+) -> None:
+    """Unlink a whole generation authorized by a locked index record or tombstone."""
+    if (
+        (generation is None) == (retired_tombstones is None)
+        or not isinstance(rel_gen_dir, str)
+        or not _PROJECTION_GENERATION_RE.fullmatch(rel_gen_dir)
+    ):
+        raise _corrupt_projection_path()
+    staging = rel_gen_dir.endswith(".staging")
+    writable_native = False
+    if generation is not None:
+        expected_path = canonical_rel_gen_dir(generation)
+        if staging:
+            allowed = generation.state is ProjectionGenerationState.PREPARING
+            expected_path += ".staging"
+        else:
+            allowed = (
+                generation.state is ProjectionGenerationState.PREPARING
+                or generation.state is ProjectionGenerationState.RETIRING
+            )
+        if not allowed or rel_gen_dir != expected_path:
+            raise _corrupt_projection_path()
+        writable_native = (
+            generation.state is ProjectionGenerationState.RETIRING
+            and generation.host_writable_native is True
+        )
+        if generation.state is ProjectionGenerationState.PREPARING or (
+            generation.state is ProjectionGenerationState.RETIRING
+            and generation.host_writable_native is False
+        ):
+            file_modes: Collection[int] | None = _TRANSITIONAL_PROJECTION_FILE_MODES
+        else:
+            file_modes = _WRITABLE_PROJECTION_FILE_MODES
+    else:
+        if (
+            staging
+            or isinstance(retired_tombstones, (str, bytes))
+            or rel_gen_dir not in retired_tombstones
+        ):
+            raise _corrupt_projection_path()
+        file_modes = None
+    parts = _relative_parts(rel_gen_dir)
+    with (
+        _projection_removal_errors(),
+        suppress(FileNotFoundError),
+        _projection_parent_fd(projected_root, parts[:-1]) as profile_fd,
+    ):
+        try:
+            os.lstat(parts[-1], dir_fd=profile_fd)
+            if stat.S_IMODE(os.fstat(profile_fd).st_mode) == 0o500:
+                os.fchmod(profile_fd, _PRIVATE_DIR_MODE)
+            _remove_projection_tree_at(
+                profile_fd, parts[-1], file_modes=file_modes, writable_native=writable_native
+            )
+        finally:
+            if stat.S_IMODE(os.fstat(profile_fd).st_mode) != 0o500:
+                os.fchmod(profile_fd, 0o500)
+
+
+def safe_remove_owned_projection_subtree(
+    projected_root: str | Path, generation: ProjectionGeneration, rel_subtree: str
+) -> None:
+    """Unlink only a disposable narrowing subtree authorized by the locked generation."""
+    pending = generation.pending_narrow
+    if (
+        generation.state is not ProjectionGenerationState.NARROWING
+        or generation.host_writable_native is not False
+        or pending is None
+    ):
+        raise _corrupt_projection_path()
+    item = _PROJECTION_ITEM_SUBTREE_RE.fullmatch(rel_subtree)
+    if rel_subtree not in ("native", "native.narrowing") and (
+        item is None
+        or item[1] not in pending.removed_item_keys
+        or item[1] in pending.retained_item_keys
+    ):
+        raise _corrupt_projection_path()
+    relpath = f"{canonical_rel_gen_dir(generation)}/{rel_subtree}"
+    parts = _relative_parts(relpath)
+    with (
+        _projection_removal_errors(),
+        suppress(FileNotFoundError),
+        _projection_parent_fd(projected_root, parts[:-1]) as parent_fd,
+    ):
+        original_mode = stat.S_IMODE(os.fstat(parent_fd).st_mode)
+        final_mode = 0o500 if item is not None else original_mode
+        try:
+            os.lstat(parts[-1], dir_fd=parent_fd)
+            if original_mode == 0o500:
+                os.fchmod(parent_fd, _PRIVATE_DIR_MODE)
+            subtree_file_modes = (
+                _TRANSITIONAL_PROJECTION_FILE_MODES
+                if rel_subtree in ("native", "native.narrowing")
+                else _READ_ONLY_PROJECTION_FILE_MODES
+            )
+            _remove_projection_tree_at(parent_fd, parts[-1], file_modes=subtree_file_modes)
+        finally:
+            if stat.S_IMODE(os.fstat(parent_fd).st_mode) != final_mode:
+                os.fchmod(parent_fd, final_mode)
 
 
 def sha256_bytes(data: bytes) -> str:

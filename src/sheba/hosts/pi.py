@@ -39,6 +39,7 @@ from sheba.hosts.base import (
     NativeObservation,
     NativeReadiness,
     ParsedHostArgs,
+    guard_native_roots,
     validate_host_adapter_capability,
 )
 from sheba.jsonedit import parse_json_object
@@ -4649,13 +4650,13 @@ class PiAdapter(HostAdapter):
             instances, authorized_instance=authorized_instance
         )
         worktree_root = _worktree_root(cwd)
+        project_roots = (
+            _local_path(_PROJECT_DIR, cwd, home),
+            os.path.join(worktree_root, _PROJECT_DIR),
+        )
+        guard_native_roots((ambient, agent_dir, *project_roots), env)
         if path_uses_denied_instance_root(
-            (
-                ambient,
-                agent_dir,
-                _local_path(_PROJECT_DIR, cwd, home),
-                _local_path(_PROJECT_DIR, worktree_root, home),
-            ),
+            (ambient, agent_dir, *project_roots),
             denied_roots,
             check_overlap=True,
         ):
@@ -4824,13 +4825,13 @@ class PiAdapter(HostAdapter):
         )
         ambient = _local_path(env.get("PI_CODING_AGENT_DIR") or default_agent_dir, cwd, home)
         denied_roots = denied_private_instance_roots(instances, authorized_instance=instance)
+        project_roots = (
+            _local_path(_PROJECT_DIR, cwd, home),
+            _local_path(_PROJECT_DIR, _worktree_root(cwd), home),
+        )
+        guard_native_roots((ambient, agent_dir, *project_roots), env)
         if denied_roots and path_uses_denied_instance_root(
-            (
-                ambient,
-                agent_dir,
-                _local_path(_PROJECT_DIR, cwd, home),
-                _local_path(_PROJECT_DIR, _worktree_root(cwd), home),
-            ),
+            (ambient, agent_dir, *project_roots),
             denied_roots,
             check_overlap=True,
         ):
@@ -5143,13 +5144,13 @@ class PiAdapter(HostAdapter):
             )
         ambient = _local_path(env.get("PI_CODING_AGENT_DIR") or default_agent_dir, cwd, home)
         denied_roots = denied_private_instance_roots(instances, authorized_instance=instance)
+        project_roots = (
+            _local_path(_PROJECT_DIR, cwd, home),
+            _local_path(_PROJECT_DIR, _worktree_root(cwd), home),
+        )
+        guard_native_roots((ambient, effective_agent_dir, *project_roots), env)
         if denied_roots and path_uses_denied_instance_root(
-            (
-                ambient,
-                effective_agent_dir,
-                _local_path(_PROJECT_DIR, cwd, home),
-                _local_path(_PROJECT_DIR, _worktree_root(cwd), home),
-            ),
+            (ambient, effective_agent_dir, *project_roots),
             denied_roots,
             check_overlap=True,
         ):
@@ -5445,6 +5446,7 @@ class PiAdapter(HostAdapter):
                 reason="affected Pi instance root is not authorized",
                 models_json_digests={},
             )
+        guard_native_roots((root for root, _ in instance_roots), env)
 
         digests = {}
         registry_digests = {}

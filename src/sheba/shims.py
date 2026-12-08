@@ -45,6 +45,7 @@ from sheba.safeio import (
 )
 from sheba.shim_state import (
     _MANIFEST_PATH,
+    DEFAULT_SHIM_HOSTS,
     _classify_shim_entry_conflict,
     _denied_machine_instance_roots,
     _file_identity,
@@ -247,7 +248,7 @@ def export_shims(
     """Plan or publish shims, limiting manifest changes to the selected directory."""
     config = _load_worktree_config(cwd, env)
     desired: dict[str, tuple[HostId, str | None]] = {
-        f"sheba-{host.value}": (host, None) for host in HostId
+        f"sheba-{host.value}": (host, None) for host in DEFAULT_SHIM_HOSTS
     }
     if config is not None:
         for profile in sorted(config.profiles.values(), key=lambda item: item.name):
@@ -895,11 +896,15 @@ def _open_probe_tempdir(
 
 
 def _probe_codex_version(
-    binary: str, pinned_version: str, env: dict[str, str], *, cwd: str
+    binary: str, accepted_versions: tuple[str, ...], env: dict[str, str], *, cwd: str
 ) -> bool:
     import subprocess
 
-    expected = pinned_version.encode("ascii")
+    expected = {
+        f"{prefix}{version}".encode("ascii")
+        for version in accepted_versions
+        for prefix in ("", "codex-cli ")
+    }
     env_tmpdir = env.get("TMPDIR") or None
     needs_colon_free = "PATH" in env and any(
         os.pathsep
@@ -908,10 +913,7 @@ def _probe_codex_version(
     )
 
     def _matches_pin(proc: subprocess.CompletedProcess[bytes]) -> bool:
-        return proc.returncode == 0 and proc.stdout.strip() in (
-            expected,
-            b"codex-cli " + expected,
-        )
+        return proc.returncode == 0 and proc.stdout.strip() in expected
 
     try:
         with _open_probe_tempdir(env_tmpdir, cwd, needs_colon_free=needs_colon_free) as root:
@@ -997,17 +999,17 @@ def _probe_codex_version(
 
 def _require_codex_pin(
     binary: str,
-    pinned_version: str | None,
+    accepted_versions: tuple[str, ...],
     env: dict[str, str],
     *,
     cwd: str,
     backend: str,
     denied_roots: Sequence[str],
 ) -> None:
-    if pinned_version is not None:
+    if accepted_versions:
         version = read_codex_package_version(binary, denied_roots=denied_roots)
-        if version == pinned_version or (
-            version is None and _probe_codex_version(binary, pinned_version, env, cwd=cwd)
+        if version in accepted_versions or (
+            version is None and _probe_codex_version(binary, accepted_versions, env, cwd=cwd)
         ):
             return
     raise ConflictOrDeniedError(
@@ -1109,16 +1111,18 @@ def launch_host(
             "--oss and --local-provider are disallowed by Sheba policy",
             code="unmanaged_provider_override",
         )
-    if adapter.host_id is HostId.CODEX and parsed.subcommand_kind == "fail_closed_unverified":
+    if parsed.subcommand_kind == "fail_closed_unverified":
+        host_name = "Codex" if adapter.host_id is HostId.CODEX else adapter.host_id.value
         raise ConflictOrDeniedError(
-            "Codex backend mode lacks verified isolation and is blocked by Sheba",
-            code="unsupported_codex_backend",
+            f"{host_name} backend mode lacks verified isolation and is blocked by Sheba",
+            code=f"unsupported_{adapter.host_id.value}_backend",
         )
 
     config = _load_worktree_config(parsed.effective_cwd, env)
     public_only = (
-        adapter.host_id is HostId.CODEX and parsed.subcommand_kind == "spawned_reused_daemon"
-    ) or parsed.has_unverifiable_session_workspace
+        parsed.subcommand_kind == "spawned_reused_daemon"
+        or parsed.has_unverifiable_session_workspace
+    )
     resolution = resolve_effective(
         config,
         effective_cwd=parsed.effective_cwd,
@@ -1183,7 +1187,7 @@ def launch_host(
         )
         _require_codex_pin(
             real_binary,
-            adapter.capability().pinned_version,
+            adapter.capability().accepted_launch_versions,
             env,
             cwd=projection.effective_cwd,
             backend=backend,

@@ -24,6 +24,7 @@ from sheba.safeio import (
     is_executable_file,
     is_io_oserror,
     is_protected_segment,
+    native_root_env_var,
     open_publish_dir,
     path_from_utf8_surrogateescape,
     realpath_preserving_io,
@@ -60,6 +61,8 @@ from sheba.types import (
 
 _MANIFEST_PATH = "v1/shims.json"
 _MARKER_LINE = SHIM_MARKER.encode("utf-8")
+# Phase 5 adds default shims for the newly recognized host IDs.
+DEFAULT_SHIM_HOSTS = (HostId.PI, HostId.CODEX)
 _PI_PACKAGES = ("@earendil-works/pi-coding-agent", "@mariozechner/pi-coding-agent")
 _PI_VERSION_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?")
 
@@ -116,19 +119,20 @@ def _parse_record(name: str, data: object) -> ShimRecord:
         "sheba_bin",
     }:
         raise _corrupt_manifest()
-    profile, digest = data["profile"], data["sha256"]
+    host, profile, digest = data["host"], data["profile"], data["sha256"]
     if (
         is_protected_segment(name)
         or not ID_RE.fullmatch(name)
         or data["name"] != name
-        or data["host"] not in ("pi", "codex")
+        or not isinstance(host, str)
+        or host not in HostId
         or (profile is not None and (not isinstance(profile, str) or not ID_RE.fullmatch(profile)))
         or not isinstance(digest, str)
         or not HEX64_RE.fullmatch(digest)
     ):
         raise _corrupt_manifest()
     sheba_bin = _validate_recorded_path(data["sheba_bin"])
-    return ShimRecord(name, HostId(data["host"]), profile, digest, sheba_bin)
+    return ShimRecord(name, HostId(host), profile, digest, sheba_bin)
 
 
 def _reject_json_constant(token: str) -> None:
@@ -428,13 +432,20 @@ def _reject_credential_alias(
 ) -> None:
     # Check named credential inodes without enumerating protected directories.
     home = Path(cwd, env.get("HOME") or Path.home())
-    native_roots = {home / ".pi/agent", home / ".codex"}
-    for variable in ("PI_CODING_AGENT_DIR", "CODEX_HOME"):
-        if root := env.get(variable):
+    native_roots = {home / ".pi/agent", home / ".codex", home / ".gemini"}
+    for host_id in HostId:
+        variable = native_root_env_var(host_id)
+        if variable is not None and (root := env.get(variable)):
             native_roots.add(Path(cwd, root))
     if machine is not None:
         for host in machine.hosts.values():
-            for root in (host.agent_dir, host.codex_home, host.public_codex_home):
+            for root in (
+                host.agent_dir,
+                host.codex_home,
+                host.public_codex_home,
+                host.root_dir,
+                host.public_root_dir,
+            ):
                 if root is not None:
                     native_roots.add(Path(cwd, root))
             native_roots.update(Path(instance.root_dir) for instance in host.instances.values())
@@ -474,6 +485,16 @@ def _read_binary_header(binary: Path, info: os.stat_result) -> bytes:
         return os.read(fd, 4096)
     finally:
         os.close(fd)
+
+
+def read_host_package_version(
+    host: HostId, binary_path: str, *, denied_roots: Sequence[str] = ()
+) -> str | None:
+    """Read known host package metadata without falling back to another host's reader."""
+    reader = {HostId.PI: read_pi_package_version, HostId.CODEX: read_codex_package_version}.get(
+        host
+    )
+    return reader(binary_path, denied_roots=denied_roots) if reader is not None else None
 
 
 def resolve_trusted_host_binary(
@@ -544,13 +565,10 @@ def resolve_trusted_host_binary(
                 raise _shim_loop()
         else:
             _reject_credential_alias(info, cwd, env, machine)
-            read_package_version = (
-                read_pi_package_version if host is HostId.PI else read_codex_package_version
-            )
             root_owned = info.st_uid == 0 and os.geteuid() != 0
             if stat.S_IMODE(info.st_mode) & 0o022 or (
                 not root_owned
-                and read_package_version(str(binary), denied_roots=denied_roots) is None
+                and read_host_package_version(host, str(binary), denied_roots=denied_roots) is None
             ):
                 raise ConflictOrDeniedError(
                     "multiply-linked host binary cannot be verified safely",
@@ -1919,7 +1937,7 @@ def inspect_sibling_shim_conflicts_with_state_readonly(
     """Report conflicting launchers plus whether the export directory could not be inspected."""
     directory, required_mode = resolve_bin_dir(env, loaded_config)
     targets: dict[str, tuple[HostId, ProfileConfig | None]] = {
-        f"sheba-{host.value}": (host, None) for host in HostId
+        f"sheba-{host.value}": (host, None) for host in DEFAULT_SHIM_HOSTS
     }
     if loaded_config is not None:
         for profile in sorted(loaded_config.profiles.values(), key=lambda item: item.name):

@@ -281,7 +281,8 @@ def _read_evidence(source: str | None) -> dict | None:
     if (
         type(evidence["schema_version"]) is not int
         or evidence["schema_version"] != 1
-        or evidence["host"] not in (HostId.PI, HostId.CODEX)
+        or not isinstance(evidence["host"], str)
+        or evidence["host"] not in HostId
         or not _valid_evidence_label(evidence["entry"])
         or not _valid_evidence_label(session_id)
         or len(session_id) == 0
@@ -529,6 +530,7 @@ def _check(args) -> dict:
     from sheba.policy import resolve_effective
     from sheba.safeio import (
         is_host_env_value_usable,
+        native_root_env_var,
         path_to_utf8_surrogateescape,
         redact_env_var_name,
         redact_host_version,
@@ -589,8 +591,8 @@ def _check(args) -> dict:
         observation = observe(cwd, env, loaded_config, **observe_kwargs)
     else:
         observation_env = env
-        if authorized_instance is not None:
-            instance_var = "PI_CODING_AGENT_DIR" if host is HostId.PI else "CODEX_HOME"
+        instance_var = native_root_env_var(host)
+        if authorized_instance is not None and instance_var is not None:
             observation_env = env | {instance_var: authorized_instance.root_dir}
         observation = observe(cwd, observation_env, loaded_config)
     ledger = load_ledger_readonly(resolve_state_dir(env))
@@ -654,12 +656,12 @@ def _check(args) -> dict:
         blockers.append("runtime_mismatch")
     if observation.host_binary_status == "missing":
         blockers.append("missing_host_binary")
-    pinned_version = adapter.capability().pinned_version
+    accepted_versions = adapter.capability().accepted_launch_versions
     if (
         host is HostId.CODEX
-        and pinned_version is not None
+        and accepted_versions
         and observation.host_binary_status == "available"
-        and observation.host_binary_version != pinned_version
+        and observation.host_binary_version not in accepted_versions
     ):
         blockers.append("unsupported_codex_backend")
 

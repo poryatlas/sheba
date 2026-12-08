@@ -30,6 +30,7 @@ import pytest
 from conftest import (
     DualAuditResult,
     HermeticEnv,
+    SkillTreeFactory,
     _assert_no_canary_opens,
     create_canary_files,
     create_codex_fixture_marketplace,
@@ -54,6 +55,7 @@ from sheba.types import (
     ConflictOrDeniedError,
     ExitCode,
     HostId,
+    HostUnavailableError,
     InvalidInputError,
     MissingBindingError,
     PathError,
@@ -13244,3 +13246,788 @@ def test_sc001_day_one_check_init_export_and_check_entry(
     }
     assert _snapshot(henv.root) == after_export
     assert not pi_host.capture.exists()
+
+
+@pytest.mark.parametrize("host", ["dsh", "agy"])
+def test_phase2_adapters_are_explicitly_unavailable(
+    host: str, hermetic_env: HermeticEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sheba.hosts import get_adapter
+
+    with pytest.raises(HostUnavailableError) as exc:
+        get_adapter(host)
+    assert exc.value.code == "missing_host_adapter"
+    assert host in str(exc.value)
+
+    monkeypatch.setattr(shims, "_resolve_native_binary", Mock(side_effect=AssertionError))
+    with pytest.raises(HostUnavailableError):
+        launch_host(host, None, ["--version"], hermetic_env.env, hermetic_env.root)
+
+
+@pytest.mark.parametrize("hosts", [("pi", "codex"), ("dsh", "agy")])
+def test_phase2_manifest_decodes_same_record_schema_for_each_host(
+    hosts: tuple[str, str], tmp_path: Path
+) -> None:
+    records = {
+        f"sheba-{host}": {
+            "name": f"sheba-{host}",
+            "host": host,
+            "profile": None,
+            "sha256": "a" * 64,
+            "sheba_bin": str(tmp_path / "sheba"),
+        }
+        for host in hosts
+    }
+    path = str(tmp_path / "bin")
+    raw = json.dumps({"schema_version": 1, "directories": {path: records}}).encode()
+    decoded = shim_state.parse_shim_manifest(raw)
+    assert [record.host.value for record in decoded.directories[path].values()] == list(hosts)
+    assert json.loads(shims.serialize_shim_manifest(decoded)) == json.loads(raw)
+
+
+@pytest.mark.parametrize("host", ["pi", "codex", "dsh", "agy"])
+def test_phase2_trusted_binary_lookup_uses_only_own_version_reader(
+    host: str, hermetic_env: HermeticEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sheba.types import HostHostConfig, MachineConfig
+
+    henv = hermetic_env
+    binary = henv.root / host
+    binary.write_bytes(b"#!/bin/sh\nexit 0\n")
+    binary.chmod(0o700)
+    os.link(binary, henv.root / "hardlink")
+    readers = {"pi": Mock(return_value="0.85.1"), "codex": Mock(return_value="0.172.0")}
+    monkeypatch.setattr(shim_state, "read_pi_package_version", readers["pi"])
+    monkeypatch.setattr(shim_state, "read_codex_package_version", readers["codex"])
+    host_id = HostId(host)
+    machine = MachineConfig(hosts={host_id: HostHostConfig(binary=str(binary))})
+
+    if host in readers:
+        path = shim_state.resolve_trusted_host_binary(
+            host_id, host, str(henv.root), henv.env, machine
+        )
+        assert path == str(binary.resolve())
+    else:
+        with pytest.raises(ConflictOrDeniedError) as exc:
+            shim_state.resolve_trusted_host_binary(host_id, host, str(henv.root), henv.env, machine)
+        assert exc.value.code == "ambiguous_host_binary"
+    assert {name: reader.call_count for name, reader in readers.items()} == {
+        name: int(name == host) for name in readers
+    }
+
+
+def test_phase2_scoped_private_umask_restores_after_error() -> None:
+    previous = os.umask(0o777)
+    try:
+        with pytest.raises(RuntimeError), safeio.scoped_private_umask():
+            assert os.umask(0o077) == 0o077
+            raise RuntimeError
+        assert os.umask(0o777) == 0o777
+    finally:
+        os.umask(previous)
+
+
+def test_phase2_private_state_is_born_under_private_umask(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original_open, original_mkdir = os.open, os.mkdir
+
+    def open_private(path: str, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+        fd = original_open(path, flags, mode, dir_fd=dir_fd)
+        if flags & os.O_CREAT and path in {"state.lock", ".phase2-temp"}:
+            assert stat.S_IMODE(os.fstat(fd).st_mode) == 0o600
+            assert flags & os.O_CLOEXEC
+        return fd
+
+    def mkdir_private(path: str, mode: int = 0o777, *, dir_fd: int | None = None) -> None:
+        original_mkdir(path, mode, dir_fd=dir_fd)
+        if path in {"sheba", "v1", "elsewhere"}:
+            assert stat.S_IMODE(os.lstat(path, dir_fd=dir_fd).st_mode) == 0o700
+
+    monkeypatch.setattr(os, "open", open_private)
+    monkeypatch.setattr(os, "mkdir", mkdir_private)
+    state_dir = tmp_path / "sheba"
+    previous = os.umask(0o777)
+    try:
+        with acquire_state_lock(state_dir) as fd:
+            assert os.get_inheritable(fd) is False
+            assert os.umask(0o777) == 0o777
+            safeio.atomic_write_bytes(
+                state_dir, "v1/manifest.json", b"{}", create_parents=True, temp_name=".phase2-temp"
+            )
+            assert os.umask(0o777) == 0o777
+        safeio.ensure_private_dir(tmp_path / "elsewhere")
+        assert os.umask(0o777) == 0o777
+    finally:
+        os.umask(previous)
+
+
+@pytest.mark.parametrize(
+    ("parent_mode", "child_mode", "populated", "recoverable"),
+    [
+        (0o2700, 0o2700, False, True),
+        (0o700, 0o2700, False, False),
+        (0o2700, 0o2700, True, False),
+        (0o2700, 0o2750, False, False),
+        (0o2700, 0o2755, False, False),
+    ],
+)
+def test_phase2_interrupted_setgid_state_bootstrap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    parent_mode: int,
+    child_mode: int,
+    populated: bool,
+    recoverable: bool,
+) -> None:
+    tmp_path.chmod(parent_mode)
+    state_dir = tmp_path / "sheba"
+    state_dir.mkdir()
+    state_dir.chmod(child_mode)
+    if populated:
+        (state_dir / "unexpected").touch()
+    assert stat.S_IMODE(state_dir.stat().st_mode) == child_mode
+
+    with monkeypatch.context() as readonly:
+        readonly.setattr(os, "fchmod", Mock(side_effect=AssertionError("read-only probe")))
+        with pytest.raises(InvalidInputError) as exc:
+            safeio.check_private_dir(state_dir)
+        assert exc.value.exit_code == 2
+        if recoverable:
+            with safeio.try_acquire_existing_state_lock(state_dir) as fd:
+                assert fd is None
+            with pytest.raises(FileNotFoundError):
+                safeio.safe_read_bytes(state_dir, "v1/manifest.json", require_root_mode=0o700)
+        else:
+            with (
+                pytest.raises(InvalidInputError),
+                safeio.try_acquire_existing_state_lock(state_dir),
+            ):
+                pytest.fail("accepted unsafe root")
+            with pytest.raises(InvalidInputError):
+                safeio.safe_read_bytes(state_dir, "v1/manifest.json", require_root_mode=0o700)
+    assert stat.S_IMODE(state_dir.stat().st_mode) == child_mode
+    assert not (state_dir / "state.lock").exists()
+    if recoverable:
+        with acquire_state_lock(state_dir):
+            assert stat.S_IMODE(state_dir.stat().st_mode) == 0o700
+            assert stat.S_IMODE((state_dir / "state.lock").stat().st_mode) == 0o600
+    else:
+        with pytest.raises(InvalidInputError):
+            safeio.ensure_private_dir(state_dir)
+        with pytest.raises(InvalidInputError), acquire_state_lock(state_dir):
+            pytest.fail("accepted unsafe root")
+
+
+def test_phase2_owned_dir_normalization_uses_fchmod(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owned = tmp_path / "owned"
+    owned.mkdir()
+    owned.chmod(0o755)
+    parent_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        monkeypatch.setattr(os, "chmod", Mock(side_effect=AssertionError("path chmod")))
+        fd = safeio._open_and_normalize_owned_dir_fd(parent_fd, owned.name)
+        try:
+            assert os.path.samestat(os.fstat(fd), owned.stat())
+            assert stat.S_IMODE(os.fstat(fd).st_mode) == 0o700
+        finally:
+            os.close(fd)
+    finally:
+        os.close(parent_fd)
+
+
+@pytest.mark.parametrize("fd_chmod_available", [True, False])
+def test_phase2_unreadable_owned_dir_requires_fd_bound_normalization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fd_chmod_available: bool
+) -> None:
+    if fd_chmod_available and (not hasattr(os, "O_PATH") or not Path("/proc/self/fd").is_dir()):
+        pytest.skip("requires Linux O_PATH and procfs")
+    owned = tmp_path / "owned"
+    owned.mkdir()
+    owned.chmod(0)
+    parent_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    original_open, original_chmod = os.open, os.chmod
+    opath = getattr(os, "O_PATH", 0)
+
+    def open_dir(path: str, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+        if path == owned.name and not flags & opath and stat.S_IMODE(owned.stat().st_mode) == 0:
+            raise PermissionError(errno.EACCES, "unreadable")
+        return original_open(path, flags, mode, dir_fd=dir_fd)
+
+    def chmod_fd_path(path: str, mode: int) -> None:
+        assert fd_chmod_available
+        assert path.startswith("/proc/self/fd/")
+        assert os.path.samestat(os.stat(path), owned.stat())
+        original_chmod(path, mode)
+
+    try:
+        with monkeypatch.context() as fault:
+            fault.setattr(os, "open", open_dir)
+            fault.setattr(os, "chmod", chmod_fd_path)
+            if fd_chmod_available:
+                fd = safeio._open_and_normalize_owned_dir_fd(parent_fd, owned.name)
+                try:
+                    assert stat.S_IMODE(os.fstat(fd).st_mode) == 0o700
+                finally:
+                    os.close(fd)
+            else:
+                fault.delattr(os, "O_PATH", raising=False)
+                with pytest.raises(StateIOError) as exc:
+                    safeio._open_and_normalize_owned_dir_fd(parent_fd, owned.name)
+                assert exc.value.code == "corrupt_projection_index"
+                assert stat.S_IMODE(owned.stat().st_mode) == 0
+    finally:
+        os.close(parent_fd)
+        owned.chmod(0o700)
+
+
+@pytest.mark.parametrize(
+    "unsafe_entry",
+    [".env", "sessions", "auth.json", "fifo", "symlink", "symlink-dir", "hardlink", "non-utf8"],
+)
+def test_phase2_skill_tree_rejects_unsafe_entries(
+    skill_tree_factory: SkillTreeFactory, unsafe_entry: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = skill_tree_factory.unsafe(unsafe_entry)
+    original_open = os.open
+    unsafe_names = {
+        "auth.json",
+        "sessions",
+        ".env",
+        "pipe",
+        "link.md",
+        "link-dir",
+        "linked-license",
+    }
+    if unsafe_entry == "hardlink":
+        unsafe_names.add("LICENSE")
+
+    def reject_unsafe_open(
+        path: str, flags: int, mode: int = 0o777, *, dir_fd: int | None = None
+    ) -> int:
+        assert path not in unsafe_names
+        return original_open(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", reject_unsafe_open)
+    with pytest.raises(PathError) as exc:
+        safeio.safe_read_skill_tree(root.parent, root.name)
+    assert exc.value.exit_code == 2
+
+
+@pytest.mark.parametrize(
+    "limit", ["file-size", "package-size", "file-count", "entry-count", "depth"]
+)
+def test_phase2_skill_tree_enforces_inclusive_bounds(
+    skill_tree_factory: SkillTreeFactory, limit: str
+) -> None:
+    within = skill_tree_factory.boundary(limit)
+    entries = safeio.safe_read_skill_tree(within.parent, within.name)
+    assert [name for name, _, _ in entries] == sorted(name for name, _, _ in entries)
+    over = skill_tree_factory.boundary(limit, over=True)
+    with pytest.raises(PathError) as exc:
+        safeio.safe_read_skill_tree(over.parent, over.name)
+    assert exc.value.exit_code == 2
+
+
+def test_phase2_skill_tree_stops_streaming_at_entry_513(
+    skill_tree_factory: SkillTreeFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = skill_tree_factory.wide_shallow()
+    real_scandir = os.scandir
+    visited = 0
+
+    class BoundedScandir:
+        def __init__(self, fd: int) -> None:
+            assert isinstance(fd, int)
+            self.entries = real_scandir(fd)
+
+        def __enter__(self) -> BoundedScandir:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            self.entries.close()
+
+        def __iter__(self) -> BoundedScandir:
+            return self
+
+        def __next__(self) -> os.DirEntry[str]:
+            nonlocal visited
+            entry = next(self.entries)
+            visited += 1
+            assert visited <= 513
+            return entry
+
+    monkeypatch.setattr(os, "scandir", BoundedScandir)
+    with pytest.raises(PathError):
+        safeio.safe_read_skill_tree(root.parent, root.name)
+    assert visited == 513
+
+
+def _phase2_projection_record() -> Any:
+    from sheba import types as t
+
+    return t.ProjectionGeneration(
+        generation="gen_" + "1" * 16,
+        namespace_kind=t.ProjectionNamespaceKind.GRANT,
+        namespace_dir="g-" + "2" * 16,
+        clone_id="4" * 32,
+        common_dir_realpath="/repo/.git",
+        common_dir_dev=1,
+        common_dir_ino=2,
+        worktree_key="wt-" + "3" * 16,
+        host=t.HostId.CODEX,
+        host_version="0.174.0",
+        entry_mode="standalone",
+        renderer_format_version=1,
+        profile_key="prof-default",
+        selection_digest="a" * 64,
+        host_writable_native=False,
+        state=t.ProjectionGenerationState.RETIRING,
+        pending_narrow=None,
+        items=(),
+        outputs=(),
+    )
+
+
+def _phase2_projection_path(gen: Any) -> str:
+    return f"{gen.namespace_dir}/{gen.worktree_key}/{gen.host}/{gen.profile_key}/{gen.generation}"
+
+
+def _phase2_directory_opens_only(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    original_open = os.open
+    opened: list[str] = []
+
+    def open_dir(path: str, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+        assert flags & os.O_DIRECTORY and flags & os.O_NOFOLLOW
+        opened.append(os.fspath(path))
+        return original_open(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", open_dir)
+    return opened
+
+
+def test_phase2_whole_projection_removal_requires_exactly_one_authorization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sheba.types import ProjectionGenerationState
+
+    gen = _phase2_projection_record()
+    root = tmp_path / "projected"
+    rel = _phase2_projection_path(gen)
+    tree = root / rel
+    (tree / "native").mkdir(parents=True, mode=0o700)
+    root.chmod(0o700)
+    for prefix in (tree, *tree.parents):
+        if prefix == root:
+            break
+        prefix.chmod(0o700)
+    payload = tree / "native" / "config.toml"
+    payload.write_bytes(b"data")
+    payload.chmod(0o400)
+
+    opened = _phase2_directory_opens_only(monkeypatch)
+    for path, authorization in (
+        (rel, {}),
+        (rel, {"generation": gen, "retired_tombstones": (rel,)}),
+        (rel, {"retired_tombstones": ()}),
+        (rel, {"retired_tombstones": f"prefix/{rel}/suffix"}),
+        (rel + ".staging", {"retired_tombstones": (rel + ".staging",)}),
+        (rel + "/native", {"generation": gen}),
+        (rel, {"generation": replace(gen, state=ProjectionGenerationState.LIVE)}),
+    ):
+        with pytest.raises(StateIOError) as exc:
+            safeio.safe_remove_owned_projection_tree(root, path, **authorization)
+        assert exc.value.code == "corrupt_projection_index"
+        assert payload.exists()
+        assert opened == []
+    safeio.safe_remove_owned_projection_tree(root, rel, generation=gen)
+    assert not tree.exists()
+    assert stat.S_IMODE(tree.parent.stat().st_mode) == 0o500
+
+
+def test_phase2_writable_retirement_contention_reseals_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gen = replace(_phase2_projection_record(), host_writable_native=True)
+    root = tmp_path / "projected"
+    rel = _phase2_projection_path(gen)
+    tree = root / rel
+    sessions = tree / "native" / "sessions"
+    sessions.mkdir(parents=True)
+    root.chmod(0o700)
+    for prefix in tree.parents:
+        if prefix == root:
+            break
+        prefix.chmod(0o700)
+    transcript = sessions / "synthetic.jsonl"
+    transcript.write_bytes(b"synthetic\n")
+    original_rmdir = os.rmdir
+
+    def contended_rmdir(path: str, *, dir_fd: int | None = None) -> None:
+        if path == "sessions":
+            raise OSError(errno.ENOTEMPTY, "injected writer contention")
+        original_rmdir(path, dir_fd=dir_fd)
+
+    opened = _phase2_directory_opens_only(monkeypatch)
+    with monkeypatch.context() as fault:
+        fault.setattr(os, "rmdir", contended_rmdir)
+        with pytest.raises(safeio.ActiveHostWriterContentionError) as exc:
+            safeio.safe_remove_owned_projection_tree(root, rel, generation=gen)
+        assert exc.value.code == "active_host_writer_contention"
+        assert exc.value.exit_code == 4
+    assert not transcript.exists()
+    assert "sessions" in opened
+    assert stat.S_IMODE(tree.parent.stat().st_mode) == 0o500
+    safeio.safe_remove_owned_projection_tree(root, rel, retired_tombstones=(rel,))
+    assert not tree.exists()
+    assert stat.S_IMODE(tree.parent.stat().st_mode) == 0o500
+
+
+def test_phase2_subtree_removal_only_allows_narrowing_targets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sheba.types import PendingNarrowIntent, ProjectionGenerationState
+
+    keep, remove = "it_" + "a" * 16, "it_" + "b" * 16
+    gen = replace(
+        _phase2_projection_record(),
+        state=ProjectionGenerationState.NARROWING,
+        pending_narrow=PendingNarrowIntent((keep,), (remove,), ()),
+    )
+    root = tmp_path / "projected"
+    tree = root / _phase2_projection_path(gen)
+    for rel in ("native", "native.narrowing", f"items/{keep}", f"items/{remove}"):
+        sub = tree / rel
+        sub.mkdir(parents=True, mode=0o700)
+        payload = sub / "data"
+        payload.write_bytes(b"data")
+        payload.chmod(0o400)
+        sub.chmod(0o500)
+    for path in (tree / "items", tree, *tree.parents):
+        path.chmod(0o700)
+        if path == root:
+            break
+    (tree / "items").chmod(0o500)
+
+    opened = _phase2_directory_opens_only(monkeypatch)
+    for record, rel in (
+        (gen, "items"),
+        (gen, f"items/{keep}"),
+        (gen, f"items/{remove}/data"),
+        (replace(gen, state=ProjectionGenerationState.LIVE), "native"),
+        (replace(gen, pending_narrow=None), "native"),
+        (replace(gen, generation=gen.generation + ".staging"), "native"),
+        (replace(gen, host_writable_native=True), "native"),
+    ):
+        with pytest.raises(StateIOError):
+            safeio.safe_remove_owned_projection_subtree(root, record, rel)
+        assert opened == []
+    for rel in ("native", "native.narrowing", f"items/{remove}"):
+        safeio.safe_remove_owned_projection_subtree(root, gen, rel)
+        assert not (tree / rel).exists()
+    assert (tree / "items" / keep / "data").exists()
+    assert keep not in opened
+    assert stat.S_IMODE((tree / "items").stat().st_mode) == 0o500
+
+
+def test_phase2_git_worktree_detection_uses_both_ancestor_chains_without_opening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stray = tmp_path / "stray"
+    (stray / ".git").mkdir(parents=True)
+    outer = tmp_path / "outer"
+    (outer / ".git" / "objects").mkdir(parents=True)
+    inner = outer / "inner"
+    (inner / ".git").mkdir(parents=True)
+    linked = tmp_path / "linked"
+    linked.mkdir()
+    (linked / ".git").write_bytes(b"gitdir: ../outer/.git/worktrees/linked\n")
+    alias = tmp_path / "alias"
+    alias.symlink_to(inner, target_is_directory=True)
+    link_out = outer / "leave"
+    link_out.symlink_to(stray, target_is_directory=True)
+    loop = outer / "loop"
+    loop.symlink_to(loop.name)
+    binary = inner / "binary"
+    binary.touch()
+
+    monkeypatch.setattr(os, "open", Mock(side_effect=AssertionError("opened metadata")))
+    for path in (
+        outer,
+        binary,
+        inner / "missing",
+        linked,
+        alias / "missing",
+        link_out / "missing",
+        loop / "missing",
+    ):
+        assert safeio.is_inside_any_git_worktree(path), path
+    assert not safeio.is_inside_any_git_worktree(stray / "missing")
+
+
+def test_phase2_projected_root_overlap_three_checks_are_zero_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_home = tmp_path / "local-state"
+    env = {"HOME": str(tmp_path / "home"), "XDG_STATE_HOME": str(state_home)}
+    current = state_home / "sheba" / "projected"
+    foreign = tmp_path / "foreign-state" / "sheba"
+    (foreign / "projected").mkdir(parents=True)
+    (foreign / "state.lock").touch()
+    foreign_link = tmp_path / "foreign-link"
+    foreign_link.symlink_to(foreign / "projected", target_is_directory=True)
+    grammar = tmp_path / "unmarked" / "projected"
+
+    monkeypatch.setattr(os, "open", Mock(side_effect=AssertionError("opened metadata")))
+    for path in (
+        current,
+        current.parent,
+        current / "missing",
+        foreign_link / "missing",
+        foreign,
+        foreign.parent,
+        foreign / "projected" / "prefix",
+        grammar / "g-0123456789abcdef",
+        grammar / "w-0123456789abcdef" / "other",
+        grammar / "public" / "agy" / "prof-default" / ("gen_" + "a" * 16 + ".staging"),
+    ):
+        assert safeio.paths_overlap_projection_root((None, path), env), path
+    for path in (
+        tmp_path / "home" / ".codex",
+        current.parent / "unrelated",
+        foreign / "sibling",
+        foreign.parent / "sibling",
+        grammar / "public" / "other",
+        grammar / "w-0123456789abcdeg",
+    ):
+        assert not safeio.paths_overlap_projection_root((path,), env), path
+
+
+def test_phase2_projected_root_grammar_can_deny_without_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = {"XDG_STATE_HOME": str(tmp_path / "state")}
+    candidate = tmp_path / "foreign" / "projected" / "w-0123456789abcdef" / "native"
+    monkeypatch.setattr(os, "lstat", Mock(side_effect=AssertionError("inspected metadata")))
+    assert safeio.paths_overlap_projection_root((candidate,), env)
+
+
+def test_phase2_interrupted_transitional_projection_cleanup_modes(tmp_path: Path) -> None:
+    from sheba.types import PendingNarrowIntent, ProjectionGenerationState
+
+    # PREPARING (.staging and <gen>) and read-only RETIRING allow 0400/0500/0600/0700 files.
+    for idx, (state, suffix, writable) in enumerate(
+        (
+            (ProjectionGenerationState.PREPARING, ".staging", False),
+            (ProjectionGenerationState.PREPARING, "", True),
+            (ProjectionGenerationState.RETIRING, "", False),
+        )
+    ):
+        root = tmp_path / f"case-{idx}" / "projected"
+        gen = replace(_phase2_projection_record(), state=state, host_writable_native=writable)
+        rel = _phase2_projection_path(gen) + suffix
+        tree = root / rel
+        sub = tree / "native"
+        sub.mkdir(parents=True, exist_ok=True)
+        for path in (tree, *tree.parents):
+            path.chmod(0o700)
+            if path == root:
+                break
+        sub.chmod(0o700)
+        for mode in (0o400, 0o500, 0o600, 0o700):
+            leaf = sub / f"f-{mode:o}"
+            leaf.write_bytes(b"payload")
+            leaf.chmod(mode)
+        safeio.safe_remove_owned_projection_tree(root, rel, generation=gen)
+        assert not tree.exists()
+        assert stat.S_IMODE(tree.parent.stat().st_mode) == 0o500
+
+    # Narrowing native/ and native.narrowing/ accept 0600/0700; items/<removed> stays 0400/0500.
+    root = tmp_path / "narrow" / "projected"
+    keep, remove = "it_" + "a" * 16, "it_" + "b" * 16
+    narrow = replace(
+        _phase2_projection_record(),
+        state=ProjectionGenerationState.NARROWING,
+        host_writable_native=False,
+        pending_narrow=PendingNarrowIntent((keep,), (remove,), ()),
+    )
+    tree = root / _phase2_projection_path(narrow)
+    for rel, mode in (
+        ("native", 0o600),
+        ("native.narrowing", 0o600),
+        (f"items/{remove}", 0o600),
+    ):
+        sub = tree / rel
+        sub.mkdir(parents=True, exist_ok=True)
+        sub.chmod(0o700)
+        leaf = sub / "data"
+        leaf.write_bytes(b"payload")
+        leaf.chmod(mode)
+    for path in (tree / "items", tree, *tree.parents):
+        path.chmod(0o700)
+        if path == root:
+            break
+    safeio.safe_remove_owned_projection_subtree(root, narrow, "native")
+    safeio.safe_remove_owned_projection_subtree(root, narrow, "native.narrowing")
+    assert not (tree / "native").exists()
+    assert not (tree / "native.narrowing").exists()
+    with pytest.raises(StateIOError):
+        safeio.safe_remove_owned_projection_subtree(root, narrow, f"items/{remove}")
+    assert (tree / "items" / remove / "data").exists()
+
+
+@pytest.mark.parametrize("host_name", ["pi", "codex"])
+def test_phase2_projected_root_precedes_private_instance_denial(
+    v02_env: HermeticEnv, host_name: str
+) -> None:
+    from sheba.hosts import get_adapter
+    from sheba.types import EffectiveResolution, HostId
+
+    host_id = HostId(host_name)
+    projected_native = (
+        v02_env.xdg_state
+        / "sheba"
+        / "projected"
+        / "g-0123456789abcdef"
+        / "wt-0123456789abcdef"
+        / host_name
+        / "prof-default"
+        / "gen_0123456789abcdef"
+        / "native"
+    )
+    projected_native.mkdir(parents=True)
+    v02_env.write_host_toml(
+        "schema_version = 1\n\n"
+        f"[hosts.{host_name}.instances.corp]\n"
+        f"root_dir = {json.dumps(str(projected_native))}\n"
+        'visibility = "granted-projects"\n'
+    )
+    env = dict(v02_env.env)
+    if host_id is HostId.PI:
+        env["PI_CODING_AGENT_DIR"] = str(projected_native)
+    else:
+        env["CODEX_HOME"] = str(projected_native)
+    loaded = load_config(env=env, cwd=v02_env.root)
+    assert loaded is not None
+    assert (host_id, "corp") in loaded.instances
+    adapter = get_adapter(host_id)
+    with pytest.raises(ConflictOrDeniedError) as obs_exc:
+        adapter.observe_readonly(str(v02_env.root), env, loaded)
+    assert obs_exc.value.code == "projected_root_reuse_denied"
+    resolution = EffectiveResolution(
+        host=host_id,
+        effective_cwd=str(v02_env.root),
+        subcommand="interactive",
+        provider=None,
+        model=None,
+        instance=None,
+        plugins_enabled=(),
+        plugins_disabled=(),
+        provenance={},
+        env_vars_to_scrub=frozenset(),
+        authorization_verdict="allowed",
+    )
+    with pytest.raises(ConflictOrDeniedError) as ready_exc:
+        adapter.effective_native_readiness_readonly(str(v02_env.root), env, loaded, resolution)
+    assert ready_exc.value.code == "projected_root_reuse_denied"
+
+
+def test_phase2_skill_tree_utf8_filename_under_ascii_locale(tmp_path: Path) -> None:
+    pkg = tmp_path / "pkg"
+    notes = pkg / "notes"
+    notes.mkdir(parents=True)
+    (notes / "résumé.md").write_bytes("Summary: café\n".encode())
+    bad = tmp_path / "bad"
+    bad.mkdir()
+    fd = os.open(os.fsencode(bad) + b"/bad-\xff.md", os.O_CREAT | os.O_WRONLY, 0o600)
+    os.close(fd)
+
+    script = (
+        "from sheba.safeio import PathError, safe_read_skill_tree\n"
+        f"entries = safe_read_skill_tree({str(tmp_path)!r}, 'pkg')\n"
+        "assert [(rel, data) for rel, data, _ in entries] == "
+        "[('notes/r\\u00e9sum\\u00e9.md', 'Summary: caf\\u00e9\\n'.encode('utf-8'))]\n"
+        "try:\n"
+        f"    safe_read_skill_tree({str(tmp_path)!r}, 'bad')\n"
+        "except PathError:\n"
+        "    pass\n"
+        "else:\n"
+        "    raise AssertionError('non-UTF-8 entry should fail')\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-X", "utf8=0", "-c", script],
+        env={"PATH": os.environ.get("PATH", ""), "LC_ALL": "C", "LANG": "C"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_phase2_evidence_not_run_and_closed_serialization_and_version_validation() -> None:
+    from sheba.hosts.base import serialize_host_resource_evidence
+    from sheba.types import (
+        CapabilityState,
+        ExecutionStatus,
+        HostAdapterCapability,
+        HostId,
+        HostResourceEvidence,
+        InvalidInputError,
+        ResourceKind,
+    )
+
+    with pytest.raises(InvalidInputError):
+        serialize_host_resource_evidence(
+            HostResourceEvidence(
+                host=HostId.CODEX,
+                version=None,
+                binary_sha256=None,
+                entry_mode="standalone",
+                resource_kind=ResourceKind.SKILL,
+                mcp_transport=None,
+                projected=CapabilityState.UNVERIFIED,
+                enumerated=CapabilityState.UNVERIFIED,
+                selected=CapabilityState.PASSED,
+                execution_status=ExecutionStatus.NOT_RUN,
+                capability_state=CapabilityState.UNVERIFIED,
+                unmet_reason=None,
+                evidence_notes="not executed",
+            )
+        )
+
+    @dataclass(frozen=True)
+    class ExtendedEvidence(HostResourceEvidence):
+        debug_context: str = "internal"
+
+    serialized = serialize_host_resource_evidence(
+        ExtendedEvidence(
+            host=HostId.DSH,
+            version=None,
+            binary_sha256=None,
+            entry_mode="standalone",
+            resource_kind=ResourceKind.SKILL,
+            mcp_transport=None,
+            projected=CapabilityState.UNVERIFIED,
+            enumerated=CapabilityState.UNVERIFIED,
+            selected=CapabilityState.UNVERIFIED,
+            execution_status=ExecutionStatus.NOT_RUN,
+            capability_state=CapabilityState.UNVERIFIED,
+            unmet_reason=None,
+            evidence_notes="not executed",
+        )
+    )
+    assert "debug_context" not in serialized
+    assert len(serialized) == 13
+
+    for bad_versions in (("",), ("0.172.0-β",), ("0.172.0 extra",)):
+        with pytest.raises(InvalidInputError):
+            HostAdapterCapability(
+                host=HostId.CODEX,
+                pinned_version="0.172.0",
+                subcommand_matrix={},
+                accepted_launch_versions=bad_versions,
+            )
+    with pytest.raises(InvalidInputError):
+        HostAdapterCapability(host=HostId.CODEX, pinned_version="", subcommand_matrix={})

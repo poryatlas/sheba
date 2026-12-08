@@ -5,7 +5,7 @@ from __future__ import annotations
 from importlib import import_module
 
 from sheba.hosts.base import HostAdapter
-from sheba.types import HostId, InvalidInputError, MissingBindingError
+from sheba.types import HostId, HostUnavailableError, InvalidInputError
 
 __all__ = [
     "clear_adapters",
@@ -62,8 +62,8 @@ def get_adapter(host: HostId | str) -> HostAdapter:
     try:
         return _ADAPTERS[host_id]
     except KeyError:
-        raise MissingBindingError(
-            "host adapter is not registered", code="missing_host_adapter"
+        raise HostUnavailableError(
+            f"{host_id.value} host adapter is unavailable", code="missing_host_adapter"
         ) from None
 
 

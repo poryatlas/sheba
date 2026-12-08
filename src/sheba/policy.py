@@ -39,6 +39,7 @@ from sheba.safeio import (
 )
 from sheba.types import (
     ENV_VAR_RE,
+    REUSED_DAEMON_ENTRY_MODES,
     ArgPrecedence,
     CloneGrant,
     CloneIdentityRecord,
@@ -334,8 +335,8 @@ def resolve_effective(
     instance = (
         config.instances.get((merged.host, merged.instance_id)) if merged.instance_id else None
     )
-    if instance is None and reused_daemon_public_only and merged.host is HostId.CODEX:
-        instance = config.instances.get((HostId.CODEX, "public"))
+    if instance is None and reused_daemon_public_only and merged.host in REUSED_DAEMON_ENTRY_MODES:
+        instance = config.instances.get((merged.host, "public"))
         if instance is not None:
             provenance["instance"] = ProvenanceField(
                 instance.id, SourceLayer.MACHINE, "host:public"

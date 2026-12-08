@@ -16,7 +16,7 @@ from pathlib import Path, PureWindowsPath
 from sheba.config import load_config, load_machine_probe_settings
 from sheba.git_identity import read_clone_id, resolve_worktree_details
 from sheba.hosts import get_adapter, list_adapters
-from sheba.hosts.base import HostAdapter, ManagedFieldSpec
+from sheba.hosts.base import HostAdapter, ManagedFieldSpec, guard_native_roots
 from sheba.safeio import (
     MAX_DATA_FILE_BYTES,
     _directory_fd,
@@ -150,7 +150,7 @@ def _parse_fields(data: object) -> dict[str, FieldBaseline]:
 def _parse_pending(data: object, target_key: str) -> PendingIntent | None:
     if data is None:
         return None
-    if not isinstance(data, dict) or data.keys() != {
+    required = {
         "txid",
         "parent_dev",
         "parent_ino",
@@ -163,12 +163,14 @@ def _parse_pending(data: object, target_key: str) -> PendingIntent | None:
         "staged_ino",
         "temp_name",
         "next_fields",
-    }:
+    }
+    if not isinstance(data, dict) or not (required <= data.keys() <= required | {"physical_path"}):
         raise _corrupt_ledger()
 
     txid = data["txid"]
     pre_exists = data["pre_exists"]
     pre_dev, pre_ino, pre_digest = data["pre_dev"], data["pre_ino"], data["pre_digest"]
+    physical_path = data.get("physical_path")
     if (
         not _matches_hex(txid, HEX16_RE)
         or any(
@@ -178,6 +180,13 @@ def _parse_pending(data: object, target_key: str) -> PendingIntent | None:
         or type(pre_exists) is not bool
         or not _matches_hex(data["expected_digest"], HEX64_RE)
         or data["temp_name"] != f".sheba-tmp-{target_key[:8]}-{txid}"
+        or (
+            physical_path is not None
+            and (
+                not _is_canonical_absolute_path(physical_path)
+                or any(is_protected_segment(part) for part in physical_path.split("/"))
+            )
+        )
     ):
         raise _corrupt_ledger()
     if pre_exists:
@@ -203,6 +212,9 @@ def _parse_pending(data: object, target_key: str) -> PendingIntent | None:
         staged_ino=data["staged_ino"],
         temp_name=path_from_utf8_surrogateescape(data["temp_name"]),
         next_fields=_parse_fields(data["next_fields"]),
+        physical_path=(
+            path_from_utf8_surrogateescape(physical_path) if physical_path is not None else None
+        ),
     )
 
 
@@ -462,6 +474,8 @@ def _validate_ledger_persisted_paths(ledger: dict[str, LedgerTarget]) -> None:
         field_maps = (target.fields,)
         if target.pending is not None:
             paths += (target.pending.temp_name,)
+            if target.pending.physical_path is not None:
+                paths += (target.pending.physical_path,)
             field_maps += (target.pending.next_fields,)
         if any(map(has_secret_path_component, paths)):
             raise InvalidInputError(
@@ -487,20 +501,22 @@ def save_ledger_locked(
     _validate_ledger_persisted_paths(ledger)
     serialized_targets = {}
     for key, entry in ledger.items():
-        pending = (
-            replace(entry.pending, temp_name=path_to_utf8_surrogateescape(entry.pending.temp_name))
-            if entry.pending is not None
-            else None
-        )
-        serialized_targets[key] = asdict(
+        data = asdict(
             replace(
                 entry,
                 worktree_root=path_to_utf8_surrogateescape(entry.worktree_root),
                 git_dir=path_to_utf8_surrogateescape(entry.git_dir),
                 relative_path=path_to_utf8_surrogateescape(entry.relative_path),
-                pending=pending,
             )
         )
+        if entry.pending is not None:
+            pending = data["pending"]
+            pending["temp_name"] = path_to_utf8_surrogateescape(entry.pending.temp_name)
+            if entry.pending.physical_path is None:
+                del pending["physical_path"]
+            else:
+                pending["physical_path"] = path_to_utf8_surrogateescape(entry.pending.physical_path)
+        serialized_targets[key] = data
     serialized = json.dumps(
         {"schema_version": 1, "targets": serialized_targets},
         sort_keys=True,
@@ -640,11 +656,10 @@ def _guard_native_targets(
     target_root: str,
     relative_paths: Iterable[str],
     denied_roots: tuple[str, ...],
+    env: dict[str, str],
     *,
     worktree_cwd: str | Path | None = None,
 ) -> None:
-    if not denied_roots:
-        return
     root = Path(target_root)
     paths = tuple(map(Path, relative_paths))
     candidates = []
@@ -653,10 +668,13 @@ def _guard_native_targets(
         for directory in dict.fromkeys(path.parts[0] for path in paths):
             candidates.extend((root / directory, Path(worktree_cwd) / directory))
     candidates.extend(root / path for path in paths)
-    if path_uses_denied_instance_root(candidates, denied_roots, check_overlap=True):
+    if denied_roots and path_uses_denied_instance_root(
+        candidates, denied_roots, check_overlap=True
+    ):
         raise ConflictOrDeniedError(
             "native instance root requires authorization", code="private_instance_denied"
         )
+    guard_native_roots(candidates, env)
 
 
 def _fallback_target_path(
@@ -726,6 +744,7 @@ def _select_target(
         target_root,
         targets if target_relpath is None else (relative_path,),
         denied_roots,
+        env,
         worktree_cwd=cwd if native_config_root is None else None,
     )
 
@@ -1044,6 +1063,7 @@ def _preflight_fallback_native_root_auth(
         target_root,
         paths if target_relpath is None else (target_relpath,),
         denied_roots,
+        env,
     )
     path = target_relpath or primary_path
     try:
@@ -1124,6 +1144,7 @@ def _preflight_native_auth(
                         worktree.worktree_root,
                         paths if target_relpath is None else (target_relpath,),
                         _denied_machine_instance_roots(machine, authorized_instance=None),
+                        env,
                         worktree_cwd=cwd,
                     )
                     path = target_relpath or _fallback_target_path(

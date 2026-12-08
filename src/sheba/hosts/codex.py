@@ -29,6 +29,7 @@ from sheba.hosts.base import (
     NativeObservation,
     NativeReadiness,
     ParsedHostArgs,
+    guard_native_roots,
     validate_host_adapter_capability,
 )
 from sheba.policy import authorize_native_defaults, unauthorized_host_plugins
@@ -4418,6 +4419,7 @@ def _validate_public_codex_home(
     env: dict[str, str],
     resolution: EffectiveResolution,
 ) -> tuple[tuple[dict[str, object], tuple[ProviderRoute, ...], tuple[dict[str, object], ...]], ...]:
+    ambient = env.get("CODEX_HOME") or _default_codex_home(env)
     denied_roots = denied_private_instance_roots(
         loaded_config.instances.values(), authorized_instance=resolution.instance
     )
@@ -4425,7 +4427,7 @@ def _validate_public_codex_home(
     machine = loaded_config.machine_config
     host = machine.hosts.get(HostId.CODEX) if machine is not None else None
     private_roots = set(denied_private_instance_roots(loaded_config.instances.values()))
-    private_roots.add(env.get("CODEX_HOME") or _default_codex_home(env))
+    private_roots.add(ambient)
     if host is not None and host.codex_home is not None:
         private_roots.add(host.codex_home)
     try:
@@ -4449,6 +4451,7 @@ def _validate_public_codex_home(
             "Codex public discovery root overlaps a private Codex directory",
             code="codex_public_root_overlap",
         )
+    guard_native_roots((os.path.join(cwd, ambient), codex_home), env)
 
     try:
         system_config, public_config = _read_base_codex_config(
@@ -5405,8 +5408,9 @@ class CodexAdapter(HostAdapter):
         codex_home = _codex_home_override(env, loaded_config, authorized_instance)
         default_home = _default_codex_home(env)
         root = os.path.join(cwd, codex_home or default_home)
+        ambient = os.path.join(cwd, env.get("CODEX_HOME") or default_home)
+        guard_native_roots((ambient, root), env)
         if loaded_config is not None:
-            ambient = os.path.join(cwd, env.get("CODEX_HOME") or default_home)
             denied_roots = denied_private_instance_roots(
                 loaded_config.instances.values(), authorized_instance=authorized_instance
             )
@@ -5465,6 +5469,8 @@ class CodexAdapter(HostAdapter):
             )
             config = _merge_codex_config(system_config, user_config)
         except ConflictOrDeniedError as exc:
+            if exc.code == "projected_root_reuse_denied":
+                raise
             return NativeReadiness(blockers=(exc.code,))
         except (PathError, ValueError, RecursionError, OSError) as exc:
             reraise_if_io_error(exc)
@@ -5646,6 +5652,8 @@ class CodexAdapter(HostAdapter):
             )
             _check_system_policy_root(denied_roots)
         except ConflictOrDeniedError as exc:
+            if exc.code == "projected_root_reuse_denied":
+                raise
             # The Codex installation and policy files can also live under the denied root.
             return NativeObservation(
                 host_binary_status="unverified",

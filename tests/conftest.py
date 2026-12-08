@@ -976,26 +976,16 @@ def make_fixture_codex_adapter(
 
     class FixtureCodexAdapter(CodexAdapter):
         def capability(self) -> HostAdapterCapability:
-            cap = super().capability()
-            # These fields and enums arrive together in T005.
-            if not hasattr(cap, "version_resource_capabilities"):
-                return cap
-
             from sheba.types import CapabilityState, McpTransport, ResourceKind
 
-            passed = dict.fromkeys(
-                (ResourceKind.SKILL, ResourceKind.MCP, ResourceKind.RULE), CapabilityState.PASSED
-            )
+            cap = super().capability()
+            passed = dict.fromkeys((ResourceKind.SKILL, ResourceKind.RULE), CapabilityState.PASSED)
             transports = {
                 (*key, transport): CapabilityState.PASSED
                 for transport in (McpTransport.STDIO, McpTransport.STREAMABLE_HTTP)
             }
-            summary = cap.resource_capabilities
-            if key == (cap.pinned_version, "standalone"):
-                summary = passed.copy()
             return replace(
                 cap,
-                resource_capabilities=summary,
                 version_resource_capabilities=cap.version_resource_capabilities | {key: passed},
                 version_mcp_transport_capabilities=cap.version_mcp_transport_capabilities
                 | transports,

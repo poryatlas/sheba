@@ -56,6 +56,186 @@ _LOCALE_ENVS = [
 ]
 
 
+def test_phase2_host_ids_and_project_selections_cover_four_hosts() -> None:
+    from sheba.config import _parse_project
+    from sheba.types import HostId
+
+    hosts = ("pi", "codex", "dsh", "agy")
+    assert tuple(HostId) == hosts
+    project = _parse_project(
+        {"schema_version": 1, "hosts": {host: {"default_model": host} for host in hosts}}
+    )
+    assert {host.value: entry.default_model for host, entry in project.hosts.items()} == dict(
+        zip(hosts, hosts, strict=True)
+    )
+
+
+@pytest.mark.parametrize("host", ["pi", "codex", "dsh", "agy"])
+def test_phase2_stdin_evidence_accepts_each_host(
+    hermetic_env: HermeticEnv, repo: Path, host: str
+) -> None:
+    # The evidence host and checked host can differ. A mismatch is a diagnostic, not a parse error.
+    evidence = _evidence(repo) | {"host": host}
+    _assert_exit(_check_evidence(hermetic_env, repo, json.dumps(evidence)), 0)
+
+
+@pytest.mark.parametrize("host", ["unknown", ["codex"], None])
+def test_phase2_stdin_evidence_rejects_unknown_host(
+    hermetic_env: HermeticEnv, repo: Path, host: object
+) -> None:
+    _assert_exit(
+        _check_evidence(hermetic_env, repo, json.dumps(_evidence(repo) | {"host": host})), 2
+    )
+
+
+@pytest.mark.parametrize("host", ["pi", "codex"])
+def test_phase2_check_denies_projected_ambient_root_before_native_reads(
+    hermetic_env: HermeticEnv, repo: Path, host: str
+) -> None:
+    henv = hermetic_env
+    ambient_var = {"pi": "PI_CODING_AGENT_DIR", "codex": "CODEX_HOME"}[host]
+    real_root = henv.root / "cross-state" / "projected" / "w-0123456789abcdef" / "native"
+    real_root.mkdir(parents=True)
+    ambient = henv.root / "alias"
+    ambient.symlink_to(real_root, target_is_directory=True)
+    result = run_sheba_subprocess(
+        ["check", "--host", host, "--json"], cwd=repo, env=henv.env | {ambient_var: str(ambient)}
+    )
+    _assert_exit(result, 4)
+    assert "projected_root_reuse_denied" in result.stderr
+    assert result.stdout == ""
+
+
+def test_phase2_host_resource_evidence_round_trips_closed_fields() -> None:
+    from sheba import types as t
+    from sheba.hosts import base
+
+    evidence = t.HostResourceEvidence(
+        host=t.HostId.AGY,
+        version="1.5.25",
+        binary_sha256="a" * 64,
+        entry_mode="acp",
+        resource_kind=t.ResourceKind.MCP,
+        mcp_transport=t.McpTransport.STDIO,
+        projected=t.CapabilityState.PASSED,
+        enumerated=t.CapabilityState.PASSED,
+        selected=t.CapabilityState.PASSED,
+        execution_status=t.ExecutionStatus.PASS,
+        capability_state=t.CapabilityState.PASSED,
+        unmet_reason=None,
+        evidence_notes="Fixture marker observed",
+    )
+    assert base.validate_host_resource_evidence(evidence) is evidence
+    payload = base.serialize_host_resource_evidence(evidence)
+    assert payload == {
+        "host": "agy",
+        "version": "1.5.25",
+        "binary_sha256": "a" * 64,
+        "entry_mode": "acp",
+        "resource_kind": "mcp",
+        "mcp_transport": "stdio",
+        "projected": "passed",
+        "enumerated": "passed",
+        "selected": "passed",
+        "execution_status": "PASS",
+        "capability_state": "passed",
+        "unmet_reason": None,
+        "evidence_notes": "Fixture marker observed",
+    }
+    for changes in (
+        {"host": t.HostId.DSH},
+        {"entry_mode": "app-server"},
+        {"binary_sha256": "invalid"},
+        {"resource_kind": t.ResourceKind.SKILL},
+        {"unmet_reason": "missing_resource_surface"},
+        {"mcp_transport": None},
+        {"execution_status": t.ExecutionStatus.BLOCKED},
+        {"selected": t.CapabilityState.UNVERIFIED},
+        {"evidence_notes": _EVIDENCE_JSON_CANARY},
+    ):
+        with pytest.raises(t.InvalidInputError) as exc:
+            base.serialize_host_resource_evidence(replace(evidence, **changes))
+        assert exc.value.code == "invalid_host_resource_evidence"
+        assert _EVIDENCE_JSON_CANARY not in str(exc.value)
+
+    blocked = replace(
+        evidence,
+        version=None,
+        binary_sha256=None,
+        projected=t.CapabilityState.UNVERIFIED,
+        enumerated=t.CapabilityState.UNVERIFIED,
+        selected=t.CapabilityState.UNVERIFIED,
+        execution_status=t.ExecutionStatus.BLOCKED,
+        capability_state=t.CapabilityState.UNVERIFIED,
+    )
+    assert base.validate_host_resource_evidence(blocked) is blocked
+    unmet = replace(
+        blocked,
+        host=t.HostId.PI,
+        entry_mode="rpc",
+        version="0.85.1",
+        binary_sha256="b" * 64,
+        mcp_transport=None,
+        execution_status=t.ExecutionStatus.PASS,
+        capability_state=t.CapabilityState.UNMET,
+        unmet_reason="missing_resource_surface",
+    )
+    assert (
+        base.serialize_host_resource_evidence(unmet)["unmet_reason"] == "missing_resource_surface"
+    )
+
+
+@pytest.mark.parametrize(
+    ("stdio", "http", "expected"),
+    [
+        ("failed", "passed", "failed"),
+        ("unverified", "passed", "passed"),
+        ("passed", "unmet", "passed"),
+        ("unmet", "unmet", "unmet"),
+        ("unmet", "unverified", "unverified"),
+    ],
+)
+def test_phase2_mcp_kind_derives_from_exact_transport_caps(
+    stdio: str, http: str, expected: str
+) -> None:
+    from sheba import types as t
+    from sheba.hosts.base import validate_host_adapter_capability
+
+    key = ("0.174.0", "standalone")
+    cap = validate_host_adapter_capability(
+        t.HostAdapterCapability(
+            t.HostId.CODEX,
+            key[0],
+            {},
+            version_mcp_transport_capabilities={
+                (*key, t.McpTransport.STDIO): t.CapabilityState(stdio),
+                (*key, t.McpTransport.STREAMABLE_HTTP): t.CapabilityState(http),
+            },
+        )
+    )
+    assert cap.accepted_launch_versions == (key[0],)
+    assert cap.resource_capabilities[t.ResourceKind.MCP] == expected
+    assert cap.version_resource_capabilities[key][t.ResourceKind.MCP] == expected
+    assert cap.resource_state(*key, t.ResourceKind.MCP) == expected
+    assert cap.mcp_transport_state(*key, t.McpTransport.STDIO) == stdio
+    assert cap.resource_state(key[0], "app-server", t.ResourceKind.MCP) == "unverified"
+    assert cap.mcp_transport_state("0.172.0", key[1], t.McpTransport.STDIO) == "unverified"
+    assert cap.discovery_tree_read_only.get(key, False) is False
+
+
+def test_phase2_fixture_codex_capabilities_activate_for_test_version_only() -> None:
+    from conftest import make_fixture_codex_adapter
+    from sheba import types as t
+
+    cap = make_fixture_codex_adapter(
+        "0.174.0", entry_mode="app-server", read_only=True
+    ).capability()
+    assert cap.resource_state("0.174.0", "app-server", t.ResourceKind.SKILL) == "passed"
+    assert cap.mcp_transport_state("0.174.0", "app-server", t.McpTransport.STDIO) == "passed"
+    assert cap.discovery_tree_read_only[("0.174.0", "app-server")] is True
+    assert cap.resource_state("0.174.0", "standalone", t.ResourceKind.SKILL) == "unverified"
+
+
 @pytest.fixture
 def repo(hermetic_env: HermeticEnv) -> Path:
     henv = hermetic_env
