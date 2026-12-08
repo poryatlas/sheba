@@ -21,13 +21,14 @@ packages = ["src/sheba"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "src/00_sheba_no_bytecode.pth" = "00_sheba_no_bytecode.pth"
+"skills" = "sheba/_bundled_skills"
 
 [tool.hatch.build.targets.wheel.shared-scripts]
 "scripts/sheba" = "sheba"
 "scripts/.sheba-python" = ".sheba-python"
 
 [tool.hatch.build.targets.sdist]
-# Retain the default VCS-filtered files and explicitly include the future skill catalog.
+# Retain the default VCS-filtered files and explicitly include the skill catalog.
 include = ["**", "/skills/"]
 exclude = ["/.specify/feature.json"]
 

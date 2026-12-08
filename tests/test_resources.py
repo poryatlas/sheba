@@ -17,7 +17,9 @@ import tomllib
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
+from zipfile import ZipFile
 
 import pytest
 
@@ -33,6 +35,15 @@ from conftest import (
     run_sheba_subprocess,
 )
 from sheba.types import ExitCode, ShebaError, SkillResource, SourceLayer, Visibility
+
+_CHECKOUT = Path(__file__).resolve().parents[1]
+_BUNDLED_SKILL_IDS = ("adversarial-review", "ai-diff-review", "multi-model-collab")
+_EMPTY_FOOTPRINT = {
+    "rule_bytes": 0,
+    "skill_index_bytes": 0,
+    "skill_body_bytes": 0,
+    "mcp_schema_bytes": "unknown",
+}
 
 
 def _skill(root: Path, path: str | None = None) -> SkillResource:
@@ -54,6 +65,7 @@ def test_bundled_catalog_uses_only_installed_package_and_allows_trusted_toggles(
     installed = v02_env.root / "installed" / "sheba"
     monkeypatch.setattr(resources, "__file__", str(installed / "resources" / "__init__.py"))
     make_skill_tree(v02_env.root / "skills" / "adversarial-review")
+    (v02_env.root / "pyproject.toml").write_text('[project]\nname = "sheba"\n', encoding="utf-8")
     monkeypatch.chdir(v02_env.root)
     assert resources.bundled_skills() == {}
 
@@ -79,6 +91,352 @@ def test_bundled_catalog_uses_only_installed_package_and_allows_trusted_toggles(
     assert overridden.field_provenance["path"].source_layer is SourceLayer.BUNDLED
     assert overridden.field_provenance["enabled_by_default"].source_layer is SourceLayer.GLOBAL
     assert overridden.field_provenance["hosts"].source_layer is SourceLayer.MACHINE
+
+
+def test_bundled_catalog_uses_anchored_editable_checkout_only_when_package_assets_are_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sheba.resources as resources
+
+    package = tmp_path / "src" / "sheba"
+    module = package / "resources" / "__init__.py"
+    module.parent.mkdir(parents=True)
+    module.touch()
+    monkeypatch.setattr(resources, "__file__", str(module))
+    source = make_skill_tree(tmp_path / "skills" / "adversarial-review")
+    assert resources.bundled_skills() == {}
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "sheba"\n', encoding="utf-8")
+    # Unrelated checkout without matching editable distribution metadata stays rejected.
+    assert resources.bundled_skills() == {}
+
+    class _FakeEditableDist:
+        def read_text(self, filename: str) -> str | None:
+            if filename != "direct_url.json":
+                return None
+            return json.dumps({"url": tmp_path.as_uri(), "dir_info": {"editable": True}})
+
+    monkeypatch.setattr(resources.importlib.metadata, "distribution", lambda _: _FakeEditableDist())
+    catalog = resources.bundled_skills()
+    assert set(catalog) == {source.name}
+    assert catalog[source.name].asset_root == str(source.parent)
+
+    installed = package / "_bundled_skills"
+    installed.symlink_to(tmp_path / "missing")
+    with pytest.raises(ShebaError, match="catalog is not a safe directory"):
+        resources.bundled_skills()
+    installed.unlink()
+    wheel_skill = make_skill_tree(installed / "multi-model-collab")
+    catalog = resources.bundled_skills()
+    assert set(catalog) == {wheel_skill.name}
+    assert catalog[wheel_skill.name].asset_root == str(installed)
+
+
+def _skill_footprint(markdown: Path) -> dict[str, object]:
+    raw = markdown.read_bytes()
+    assert raw.startswith(b"---\n")
+    _, closing, body = raw[4:].partition(b"\n---\n")
+    assert closing
+    return {
+        "skill_index_bytes": len(raw) - len(body),
+        "skill_body_bytes": len(body),
+        "license_files": ["LICENSE"],
+    }
+
+
+def _assert_inactive_bundled_catalog(resources: dict, skills_root: Path) -> None:
+    assert [item["id"] for item in resources["catalog"]] == list(_BUNDLED_SKILL_IDS)
+    for item in resources["catalog"]:
+        skill_id = item["id"]
+        assert item == {
+            "kind": "skill",
+            "id": skill_id,
+            "source_layer": "bundled",
+            "visibility": "public",
+            "enabled_by_default": False,
+            "hosts": ["pi", "codex", "dsh", "agy"],
+            "host_eligible": True,
+            "active": False,
+            "activation_source": None,
+            "footprint": _skill_footprint(skills_root / skill_id / "SKILL.md"),
+        }
+    assert resources["effective"] == []
+    assert resources["effective_footprint"] == _EMPTY_FOOTPRINT
+
+
+def _filesystem_metadata(root: Path) -> dict[Path, tuple[int, ...]]:
+    metadata = {}
+    for path in (root, *root.rglob("*")):
+        info = path.lstat()
+        metadata[path] = (
+            info.st_mode,
+            info.st_ino,
+            info.st_size,
+            info.st_mtime_ns,
+            info.st_ctime_ns,
+        )
+    return metadata
+
+
+def test_bundled_skills_pass_safe_collection() -> None:
+    from sheba.hosts.pi import _has_pi_skill_description
+    from sheba.resources import bundled_skills
+    from sheba.resources.collect import collect_skill, skill_frontmatter
+    from sheba.safeio import (
+        contains_secret_component,
+        contains_secret_pattern,
+        is_protected_segment,
+    )
+
+    catalog = bundled_skills()
+    assert sorted(catalog) == list(_BUNDLED_SKILL_IDS)
+    source = _CHECKOUT / "skills"
+    assert sorted(path.name for path in source.iterdir()) == list(_BUNDLED_SKILL_IDS)
+    license_text = (_CHECKOUT / "LICENSE").read_bytes()
+    for skill_id, skill in catalog.items():
+        source_dir = source / skill_id
+        assert stat.S_ISDIR(source_dir.lstat().st_mode)
+        assert sorted(path.name for path in source_dir.iterdir()) == ["LICENSE", "SKILL.md"]
+        snapshot = collect_skill(skill)
+        assert snapshot.skill_id == skill_id
+        assert snapshot.license_files == ("LICENSE",)
+        license_entry, markdown_entry = snapshot.entries
+        assert license_entry.relpath == "LICENSE" and license_entry.content == license_text
+        assert markdown_entry.relpath == "SKILL.md"
+        for entry in snapshot.entries:
+            path = source_dir / entry.relpath
+            info = path.lstat()
+            assert stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+            for part in (skill_id, *Path(entry.relpath).parts):
+                assert not part.startswith(".") and not is_protected_segment(part)
+                assert not contains_secret_component(part)
+            assert entry.content == path.read_bytes()
+            contents = entry.content.decode("utf-8")
+            assert not contains_secret_pattern(contents)
+            assert not any(contains_secret_component(token) for token in contents.split())
+        markdown = markdown_entry.content
+        assert f"name: {skill_id}" in skill_frontmatter(markdown).splitlines()
+        assert _has_pi_skill_description(markdown)
+        footprint = _skill_footprint(source_dir / "SKILL.md")
+        assert snapshot.skill_index_bytes == footprint["skill_index_bytes"]
+        assert snapshot.skill_body_bytes == footprint["skill_body_bytes"]
+
+
+def test_bundled_catalog_inspects_inactive_skills_without_writes(
+    v02_env: HermeticEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from sheba.cli import main
+
+    def reject_lock(*_args):
+        pytest.fail("check acquired a lock")
+
+    env = v02_env
+    before = _filesystem_metadata(env.root)
+    monkeypatch.setattr(fcntl, "flock", reject_lock)
+    monkeypatch.chdir(env.root)
+    with patch.dict(os.environ, env.env, clear=True):
+        assert main(["check", "--json"]) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    _assert_inactive_bundled_catalog(json.loads(captured.out)["resources"], _CHECKOUT / "skills")
+    assert not env.sheba_state_dir.exists()
+    assert _filesystem_metadata(env.root) == before
+
+
+def test_editable_fallback_ignores_unrelated_vendored_project_skills(
+    v02_env: HermeticEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sheba.resources as resources
+
+    foreign = v02_env.root / "foreign-project"
+    vendored = foreign / "src" / "sheba" / "resources" / "__init__.py"
+    vendored.parent.mkdir(parents=True)
+    vendored.write_text("", encoding="utf-8")
+    (foreign / "pyproject.toml").write_text('[project]\nname = "foreign"\n', encoding="utf-8")
+    make_skill_tree(foreign / "skills" / "adversarial-review")
+    monkeypatch.setattr(resources, "__file__", str(vendored))
+    monkeypatch.chdir(foreign)
+    assert resources.bundled_skills() == {}
+
+    class _RelativeEditableDist:
+        def read_text(self, filename: str) -> str | None:
+            if filename != "direct_url.json":
+                return None
+            return json.dumps({"url": "file://", "dir_info": {"editable": True}})
+
+    monkeypatch.setattr(
+        resources.importlib.metadata, "distribution", lambda _: _RelativeEditableDist()
+    )
+    assert resources.bundled_skills() == {}
+
+
+def test_bundled_skill_collector_rejects_hardlinked_package_files(
+    v02_env: HermeticEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import sheba.resources as resources
+    from sheba.cli import main
+
+    installed = v02_env.root / "hardlinked-site" / "sheba"
+    monkeypatch.setattr(resources, "__file__", str(installed / "resources" / "__init__.py"))
+    package = make_skill_tree(installed / "_bundled_skills" / "adversarial-review")
+    alias = v02_env.root / "cache-link-SKILL.md"
+    os.link(package / "SKILL.md", alias)
+    assert (package / "SKILL.md").lstat().st_nlink == 2
+    monkeypatch.chdir(v02_env.root)
+    with patch.dict(os.environ, v02_env.env, clear=True):
+        code = main(["check", "--json"])
+    captured = capsys.readouterr()
+    assert code == 2 and captured.out == ""
+    assert "single link" in captured.err or "one link" in captured.err
+
+
+def test_offline_wheel_discovers_bundled_skills_outside_checkout(v02_env: HermeticEnv) -> None:
+    uv = shutil.which("uv")
+    assert uv is not None, "uv is required to build and install the test wheel"
+
+    def run_uv(*args: str) -> None:
+        result = subprocess.run(
+            [uv, *args], cwd=_CHECKOUT, capture_output=True, text=True, check=False, timeout=60
+        )
+        assert result.returncode == 0, result.stderr
+
+    env = v02_env
+    install_root = env.root / "external-install"
+    console = install_root / "bin" / "sheba"
+    with TemporaryDirectory(dir=env.root) as dist:
+        run_uv("build", "--offline", "--wheel", "--out-dir", dist)
+        (wheel,) = Path(dist).glob("sheba-*.whl")
+        assert wheel.name.endswith("-py3-none-any.whl")
+        prefix = "sheba/_bundled_skills/"
+        with ZipFile(wheel) as archive:
+            expected = {
+                f"{skill_id}/{name}"
+                for skill_id in _BUNDLED_SKILL_IDS
+                for name in ("LICENSE", "SKILL.md")
+            }
+            assert {
+                path.removeprefix(prefix) for path in archive.namelist() if path.startswith(prefix)
+            } == expected
+            for path in expected:
+                assert archive.read(prefix + path) == (_CHECKOUT / "skills" / path).read_bytes()
+        run_uv("venv", "--offline", "--python", sys.executable, str(install_root))
+        # A copied installation gives the descriptor reader regular, single-link skill files.
+        run_uv(
+            "pip",
+            "install",
+            "--offline",
+            "--no-build",
+            "--no-compile",
+            "--link-mode",
+            "copy",
+            "--python",
+            str(install_root / "bin" / "python"),
+            str(wheel),
+        )
+
+    (site_packages,) = install_root.glob("lib/python*/site-packages")
+    skills_root = site_packages / "sheba" / "_bundled_skills"
+    outside = env.root / "unrelated-empty-directory"
+    outside.mkdir()
+    assert not outside.resolve().is_relative_to(_CHECKOUT)
+    audit_dir = env.root / "wheel-audit"
+    audit_dir.mkdir()
+    (audit_dir / "sitecustomize.py").write_text(
+        """\
+import atexit
+import json
+import os
+import sys
+
+def require_read_only(event, args):
+    if event == "open":
+        path, _, flags = args
+        if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC):
+            raise AssertionError(f"write-capable open: {path}")
+        if isinstance(path, (str, bytes)) and os.path.basename(os.fsdecode(path)) == "state.lock":
+            raise AssertionError("check opened state.lock")
+    if event in {"fcntl.flock", "fcntl.lockf"}:
+        raise AssertionError(f"check acquired a lock: {event}")
+
+@atexit.register
+def report_bundle_roots():
+    from sheba.resources import bundled_skills
+    print(json.dumps({name: skill.asset_root for name, skill in bundled_skills().items()}),
+          file=sys.stderr)
+
+sys.addaudithook(require_read_only)
+""",
+        encoding="utf-8",
+    )
+    isolated_env = env.env | {"PATH": f"{console.parent}{os.pathsep}{env.env['PATH']}"}
+    isolated_env.pop("PYTHONDONTWRITEBYTECODE")
+    isolated_env["PYTHONPATH"] = str(audit_dir)
+
+    def check(cwd: Path) -> dict:
+        assert not list(env.root.rglob("*.pyc"))
+        before = _filesystem_metadata(env.root)
+        result = subprocess.run(
+            [str(console), "check", "--json"],
+            cwd=cwd,
+            env=isolated_env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=20,
+        )
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stderr) == dict.fromkeys(_BUNDLED_SKILL_IDS, str(skills_root))
+        assert _filesystem_metadata(env.root) == before
+        assert not env.sheba_state_dir.exists()
+        return json.loads(result.stdout)["resources"]
+
+    _assert_inactive_bundled_catalog(check(outside), skills_root)
+    repo = init_git_repo(env.root / "external-worktree", env=env.env)
+    skill_id = "adversarial-review"
+    local_skill = make_skill_tree(repo / "local-example")
+    (repo / "sheba.toml").write_text(
+        f'schema_version = 1\nskills_enable = ["{skill_id}"]\n'
+        f'[skills.local-example]\npath = "{local_skill.name}"\n',
+        encoding="utf-8",
+    )
+    resources = check(repo)
+    bundled, local = resources["effective"]
+    assert (bundled["id"], bundled["source_layer"]) == (skill_id, "bundled")
+    assert (local["id"], local["source_layer"]) == (local_skill.name, "project")
+    assert bundled["activation_source"]["source_field"] == "skills_enable"
+    assert (
+        bundled["activation_source"]["source_layer"]
+        == local["activation_source"]["source_layer"]
+        == "project"
+    )
+    assert bundled["footprint"] == _skill_footprint(skills_root / skill_id / "SKILL.md")
+    assert local["footprint"] == _skill_footprint(local_skill / "SKILL.md")
+    assert resources["effective_footprint"] == _EMPTY_FOOTPRINT | {
+        key: bundled["footprint"][key] + local["footprint"][key]
+        for key in ("skill_index_bytes", "skill_body_bytes")
+    }
+
+
+def test_collect_curated_skill_preserves_attribution_outside_footprint(tmp_path: Path) -> None:
+    from sheba.resources.collect import collect_skill
+
+    header = b"---\nname: curated-example\ndescription: Curated fixture\n---\n"
+    body = b"# Curated skill fixture\n"
+    package = make_skill_tree(tmp_path / "curated-example", skill_md=header + body)
+    attribution = {
+        "LICENSE": b"Original license\n",
+        "LICENSE-upstream": b"Upstream license\n",
+        "NOTICE": b"Original notice\n",
+        "scripts/notice.txt": b"Nested notice\n",
+    }
+    for name, contents in attribution.items():
+        (package / name).write_bytes(contents)
+
+    snapshot = collect_skill(replace(_skill(package), source_layer=SourceLayer.BUNDLED))
+    assert snapshot.license_files == tuple(sorted(attribution))
+    assert {entry.relpath: entry.content for entry in snapshot.entries if entry.is_license} == (
+        attribution
+    )
+    assert (snapshot.skill_index_bytes, snapshot.skill_body_bytes) == (len(header), len(body))
 
 
 def test_collect_skill_golden_snapshot(skill_tree_factory: SkillTreeFactory) -> None:
@@ -965,6 +1323,119 @@ def _generation_directory(env: HermeticEnv, generation) -> Path:
     from sheba.safeio import canonical_rel_gen_dir
 
     return env.sheba_state_dir / "projected" / canonical_rel_gen_dir(generation)
+
+
+@pytest.mark.parametrize("skill_id", _BUNDLED_SKILL_IDS)
+def test_bundled_skill_worktree_enable_disable_and_retirement(
+    v02_env: HermeticEnv, worktree_fixtures: WorktreeFixtures, fake_hosts, skill_id: str
+) -> None:
+    env, repo = v02_env, worktree_fixtures.main
+    host = fake_hosts["codex"]
+    project = repo / "sheba.toml"
+    source = _CHECKOUT / "skills" / skill_id
+
+    def cli(command: str, *args: str) -> subprocess.CompletedProcess[str]:
+        result = _fixture_codex_cli(env.env, repo, host.version, command, "--host", "codex", *args)
+        assert result.returncode == 0, result.stderr
+        assert not result.stderr
+        return result
+
+    project.write_text(f'schema_version = 1\nskills_enable = ["{skill_id}"]\n', encoding="utf-8")
+    report = json.loads(cli("check", "--json").stdout)["resources"]
+    (active,) = report["effective"]
+    assert (active["id"], active["source_layer"]) == (skill_id, "bundled")
+    assert active["activation_source"]["source_field"] == "skills_enable"
+    assert active["footprint"] == _skill_footprint(source / "SKILL.md")
+
+    assert cli("_launch", "--").stdout == ""
+    (generation,) = _projection_index(env).generations
+    generation_dir = _generation_directory(env, generation)
+    capture = json.loads(host.capture.read_bytes())
+    native = generation_dir / "native"
+    assert capture["env"]["CODEX_HOME"] == str(native)
+    for name in ("SKILL.md", "LICENSE"):
+        assert (native / "skills" / skill_id / name).read_bytes() == (source / name).read_bytes()
+
+    env.write_global_config(f"[skills.{skill_id}]\nenabled_by_default = true\n")
+    project.write_text(f'schema_version = 1\nskills_disable = ["{skill_id}"]\n', encoding="utf-8")
+    report = json.loads(cli("check", "--json").stdout)["resources"]
+    assert report["effective"] == []
+    assert report["effective_footprint"] == _EMPTY_FOOTPRINT
+    by_id = {item["id"]: item for item in report["catalog"]}
+    assert by_id[skill_id]["enabled_by_default"] is True
+    assert by_id[skill_id]["active"] is False
+    assert by_id[skill_id]["activation_source"] is None
+    assert cli("_launch", "--").stdout == ""
+    capture = json.loads(host.capture.read_bytes())
+    assert capture["env"]["CODEX_HOME"] == str(env.codex_home)
+    assert not (env.codex_home / "skills" / skill_id).exists()
+    assert _projection_index(env).generations == (generation,)
+    assert generation_dir.is_dir()
+
+    synced = json.loads(cli("sync", "--json").stdout)
+    assert synced["projections_reconciled"]["removed_generations"] == 1
+    assert _projection_index(env).generations == ()
+    assert not generation_dir.exists()
+    assert all(path.is_dir() for path in (env.sheba_state_dir / "projected").rglob("*"))
+
+
+def test_bundled_skill_profile_sync_retires_only_named_shim_projection(
+    v02_env: HermeticEnv, worktree_fixtures: WorktreeFixtures, fake_hosts
+) -> None:
+    from sheba.resources.projections import profile_key
+
+    env, repo = v02_env, worktree_fixtures.main
+    host = fake_hosts["codex"]
+    profile = "review"
+    skill_id = "adversarial-review"
+    config = f"""
+[skills.{skill_id}]
+enabled_by_default = true
+
+[profiles.{profile}]
+host = "codex"
+shim_name = "sheba-review"
+"""
+    env.write_global_config(config + f'skills = ["{skill_id}"]\n')
+    launcher = install_fixture_sheba_launcher(
+        env.root / "fixture-launcher", codex_version=host.version
+    )
+    launch_env = env.env | {"PATH": f"{launcher.parent}{os.pathsep}{env.env['PATH']}"}
+
+    def invoke(entrypoint: Path, *args: str) -> str:
+        result = subprocess.run(
+            [str(entrypoint), *args],
+            cwd=repo,
+            env=launch_env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=20,
+        )
+        assert result.returncode == 0, result.stderr
+        return result.stdout
+
+    invoke(launcher, "export-bin")
+    for shim in ("sheba-codex", "sheba-review"):
+        assert invoke(env.sheba_bin_dir / shim) == ""
+    generations = {gen.profile_key: gen for gen in _projection_index(env).generations}
+    assert set(generations) == {profile_key(None), profile_key(profile)}
+    default = generations[profile_key(None)]
+    default_dir = _generation_directory(env, default)
+    named_dir = _generation_directory(env, generations[profile_key(profile)])
+    for directory in (default_dir, named_dir):
+        assert (directory / "native" / "skills" / skill_id / "SKILL.md").is_file()
+    default_metadata = _filesystem_metadata(default_dir)
+
+    env.write_global_config(config + f'skills_disable = ["{skill_id}"]\n')
+    check_args = ("--host", "codex", "--profile", profile, "--json")
+    assert json.loads(invoke(launcher, "check", *check_args))["resources"]["effective"] == []
+    assert named_dir.is_dir()
+    result = json.loads(invoke(launcher, "sync", *check_args))
+    assert result["projections_reconciled"]["removed_generations"] == 1
+    assert not named_dir.exists()
+    assert _projection_index(env).generations == (default,)
+    assert _filesystem_metadata(default_dir) == default_metadata
 
 
 @pytest.mark.parametrize("writable", [True, False], ids=["writable", "read-only"])

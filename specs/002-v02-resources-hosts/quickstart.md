@@ -44,7 +44,9 @@ uv run --frozen --offline pytest -q \
 TMP_WHEEL_TEST=$(mktemp -d)
 uv build --offline --wheel --out-dir "$TMP_WHEEL_TEST/dist"
 uv venv "$TMP_WHEEL_TEST/venv"
-uv pip install --python "$TMP_WHEEL_TEST/venv/bin/python" --offline --no-build "$TMP_WHEEL_TEST"/dist/sheba-*.whl
+# Pass --link-mode copy with uv so packaged bundled skills remain single-link regular files
+# (st_nlink == 1; standard `pip install` copies by default, whereas uv hardlinks same-FS cache entries).
+uv pip install --python "$TMP_WHEEL_TEST/venv/bin/python" --offline --no-build --link-mode copy "$TMP_WHEEL_TEST"/dist/sheba-*.whl
 
 # Run from an unrelated empty directory with isolated XDG/HOME (zero writes, zero cwd discovery)
 mkdir -p "$TMP_WHEEL_TEST/empty_cwd"
