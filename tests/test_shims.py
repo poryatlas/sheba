@@ -34,6 +34,7 @@ from conftest import (
     create_canary_files,
     create_codex_fixture_marketplace,
     create_pi_fixture_extension,
+    ensure_isolated_tools,
     init_git_repo,
     make_fake_host_binary,
     run_cli_with_dual_audit,
@@ -133,13 +134,9 @@ def _install_sheba(henv: HermeticEnv, directory: Path) -> Path:
 @pytest.fixture
 def isolated_cli(hermetic_env: HermeticEnv, monkeypatch: pytest.MonkeyPatch) -> HermeticEnv:
     henv = hermetic_env
-    tools = henv.root / "tools"
+    tools, templates_dir = ensure_isolated_tools(henv)
     _install_sheba(henv, tools)
     monkeypatch.setattr(shim_state, "find_installed_sheba_bin", lambda _env=None: None)
-    git = shutil.which("git")
-    assert git is not None, "Git is required for the shim contract tests"
-    (tools / "git").symlink_to(Path(git).resolve())
-    (henv.root / "git-templates").mkdir()
     isolated = {
         key: henv.env[key]
         for key in (
@@ -161,7 +158,7 @@ def isolated_cli(hermetic_env: HermeticEnv, monkeypatch: pytest.MonkeyPatch) -> 
         XDG_CACHE_HOME=str(henv.root / "cache"),
         GIT_CONFIG_GLOBAL=os.devnull,
         GIT_CONFIG_NOSYSTEM="1",
-        GIT_TEMPLATE_DIR=str(henv.root / "git-templates"),
+        GIT_TEMPLATE_DIR=str(templates_dir),
         PYTHONDONTWRITEBYTECODE="1",
         PYTHONNOUSERSITE="1",
     )

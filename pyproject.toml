@@ -26,6 +26,11 @@ packages = ["src/sheba"]
 "scripts/sheba" = "sheba"
 "scripts/.sheba-python" = ".sheba-python"
 
+[tool.hatch.build.targets.sdist]
+# Retain the default VCS-filtered files and explicitly include the future skill catalog.
+include = ["**", "/skills/"]
+exclude = ["/.specify/feature.json"]
+
 [tool.ruff]
 target-version = "py312"
 line-length = 100
