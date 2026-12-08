@@ -548,6 +548,7 @@ class EffectiveResolution:
     required_private_scopes: dict[tuple[ResourceKind, str], tuple[str, ...]] = field(
         default_factory=dict
     )
+    grant_dependent_env_vars: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -584,6 +585,7 @@ class WriteTargetAdmission:
     version_write_window_state: CapabilityState = CapabilityState.UNVERIFIED
     real_state_changing_write_state: CapabilityState = CapabilityState.UNVERIFIED
     admitted: bool = False
+    covers_plugin_packages: bool = False
 
     def __post_init__(self) -> None:
         expected = (

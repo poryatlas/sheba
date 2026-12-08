@@ -14031,3 +14031,616 @@ def test_phase2_evidence_not_run_and_closed_serialization_and_version_validation
             )
     with pytest.raises(InvalidInputError):
         HostAdapterCapability(host=HostId.CODEX, pinned_version="", subcommand_matrix={})
+
+
+@pytest.mark.parametrize("changed", ["global", "machine", "project", "skill"])
+def test_projected_launch_rechecks_exact_bound_inputs(
+    v02_env, worktree_fixtures, fake_hosts, skill_tree_factory, changed
+) -> None:
+    from test_resources import (
+        _fixture_codex_cli,
+        _projection_resource_catalog,
+        _projection_selection,
+    )
+
+    env, repo = v02_env, worktree_fixtures.main
+    skill = skill_tree_factory.corp_runbook()
+    _projection_resource_catalog(env, skill)
+    _projection_selection(repo, "skill")
+    _assert_exit(run_sheba_subprocess(["grant"], env.env, cwd=repo), 0)
+    changed_path = {
+        "global": env.sheba_global_dir / "config.toml",
+        "machine": env.sheba_config_dir / "host.toml",
+        "project": repo / "sheba.toml",
+        "skill": skill / "SKILL.md",
+    }[changed]
+    setup = f"""
+from contextlib import contextmanager
+from pathlib import Path
+from sheba import shims
+original_lock = shims.acquire_state_lock
+
+@contextmanager
+def lock_with_changed_input(path):
+    with original_lock(path) as fd:
+        with Path({str(changed_path)!r}).open("ab") as source:
+            source.write(b"\\n# Changed after planning\\n")
+        yield fd
+
+shims.acquire_state_lock = lock_with_changed_input
+"""
+    result = _fixture_codex_cli(
+        env.env,
+        repo,
+        fake_hosts["codex"].version,
+        "_launch",
+        "--host",
+        "codex",
+        "--",
+        extra_setup=setup,
+    )
+    _assert_exit(result, 4)
+    assert "launch inputs changed" in result.stderr
+    assert not fake_hosts["codex"].capture.exists()
+    assert not (env.sheba_state_dir / "projected").exists()
+    assert not (env.sheba_state_dir / "v1/projections.json").exists()
+
+
+@pytest.mark.parametrize("preexisting", ["live", "retiring", "stale", "recreated-tombstone"])
+def test_projected_launch_missing_mcp_env_only_commits_existing_cleanup(
+    v02_env, worktree_fixtures, fake_hosts, skill_tree_factory, preexisting
+) -> None:
+    from sheba.resources import projections
+    from sheba.tomledit import commit_host_toml_edits
+    from sheba.types import ProjectionGenerationState
+    from test_resources import (
+        _fixture_codex_cli,
+        _generation_directory,
+        _projection_index,
+        _projection_resource_catalog,
+        _projection_selection,
+    )
+
+    env, repos = v02_env, worktree_fixtures
+    host = fake_hosts["codex"]
+    _projection_resource_catalog(env, skill_tree_factory.corp_runbook())
+    _projection_selection(repos.main, "skill")
+    _projection_selection(repos.unrelated, "mcp")
+    _assert_exit(run_sheba_subprocess(["grant"], env.env, cwd=repos.main), 0)
+    _assert_exit(
+        run_sheba_subprocess(
+            ["grant", "--scope", "mcp_env:corp_jira"], env.env, cwd=repos.unrelated
+        ),
+        0,
+    )
+    launch_args = ("_launch", "--host", "codex", "--")
+    _assert_exit(_fixture_codex_cli(env.env, repos.main, host.version, *launch_args), 0)
+    index = _projection_index(env)
+    (old,) = index.generations
+    path = _generation_directory(env, old)
+    if preexisting == "retiring":
+        with acquire_state_lock(env.sheba_state_dir):
+            projections.save_projection_index_locked(
+                env.sheba_state_dir,
+                replace(
+                    index, generations=(replace(old, state=ProjectionGenerationState.RETIRING),)
+                ),
+            )
+    elif preexisting == "stale":
+        commit_host_toml_edits(env.sheba_config_dir, remove_tables=[("grants", old.clone_id)])
+    elif preexisting == "recreated-tombstone":
+        with acquire_state_lock(env.sheba_state_dir):
+            projections.retire_projection_locked(env.sheba_state_dir, old.generation)
+        path.parent.chmod(0o700)
+        (path / "native").mkdir(parents=True, mode=0o700)
+        path.chmod(0o700)
+        (path / "native/config.toml").write_text("# Writer recreated this\n", encoding="utf-8")
+
+    host_toml = env.sheba_config_dir / "host.toml"
+    with host_toml.open("a", encoding="utf-8") as stream:
+        stream.write(f"""
+[mcps.disabled-private]
+transport = "stdio"
+command = {json.dumps(str(host.binary))}
+env_var = "CORP_JIRA_TOKEN"
+""")
+    index_path = env.sheba_state_dir / "v1/projections.json"
+    before, capture = index_path.read_bytes(), host.capture.read_bytes()
+    failed = _fixture_codex_cli(
+        env.env | {"CORP_JIRA_TOKEN": "synthetic-ticket-value"},
+        repos.unrelated,
+        host.version,
+        *launch_args,
+    )
+    _assert_exit(failed, 3)
+    assert "MCP environment variable" in failed.stderr
+    assert host.capture.read_bytes() == capture
+    if preexisting == "live":
+        assert index_path.read_bytes() == before
+        assert _projection_index(env) == index
+        assert path.is_dir()
+    else:
+        assert _projection_index(env).generations == ()
+        assert not path.exists()
+        assert stat.S_IMODE(path.parent.stat().st_mode) == 0o500
+    assert not list((env.sheba_state_dir / "projected").rglob("*.staging"))
+    assert {p.name for p in (env.sheba_state_dir / "projected").rglob("gen_*")} == (
+        {old.generation} if preexisting == "live" else set()
+    )
+
+
+@pytest.mark.parametrize(
+    ("with_interrupted_projection", "grant_dependent"),
+    [(False, False), (True, False), (True, True)],
+)
+def test_resource_free_launch_scrubs_disabled_private_direct_mcp(
+    v02_env, worktree_fixtures, fake_hosts, with_interrupted_projection, grant_dependent
+) -> None:
+    from sheba.resources import projections
+    from sheba.types import ProjectionGenerationState
+    from test_resources import _fixture_codex_cli, _generation_directory, _projection_index
+
+    env, repo = v02_env, worktree_fixtures.main
+    host = fake_hosts["codex"]
+    args = ("_launch", "--host", "codex", "--")
+    config = env.write_host_toml(f"""
+[mcps.disabled-private]
+transport = "stdio"
+command = {json.dumps(str(host.binary))}
+env_var = "PRIVATE_MCP_ENV"
+""")
+    if grant_dependent:
+        with config.open("a", encoding="utf-8") as stream:
+            stream.write(
+                '\n[mcp_env.inactive]\nenv_var = "RETAINED_FIXTURE_REF"\nvisibility = '
+                '"granted-projects"\n'
+            )
+        _assert_exit(
+            run_sheba_subprocess(["grant", "--scope", "mcp_env:inactive"], env.env, cwd=repo), 0
+        )
+    index_path = env.sheba_state_dir / "v1/projections.json"
+    before = None
+    if with_interrupted_projection:
+        source = env.write_global_config(
+            '[rules.notes]\ntext = "Public rule"\nenabled_by_default = true\n'
+        )
+        _assert_exit(_fixture_codex_cli(env.env, repo, host.version, *args), 0)
+        index = _projection_index(env)
+        live = index.generations[0]
+        with acquire_state_lock(env.sheba_state_dir):
+            projections.save_projection_index_locked(
+                env.sheba_state_dir,
+                replace(
+                    index, generations=(replace(live, state=ProjectionGenerationState.RETIRING),)
+                ),
+            )
+        before = index_path.read_bytes()
+        source.unlink()
+    final_env = env.env | {"PRIVATE_MCP_ENV": "fixture-only"}
+    if grant_dependent:
+        final_env["RETAINED_FIXTURE_REF"] = "granted-fixture"
+    result = _fixture_codex_cli(final_env, repo, host.version, *args)
+    _assert_exit(result, 0)
+    captured = json.loads(host.capture.read_bytes())["env"]
+    assert captured["CODEX_HOME"] == str(env.codex_home)
+    assert "PRIVATE_MCP_ENV" not in captured
+    assert ("RETAINED_FIXTURE_REF" in captured) is grant_dependent
+    if with_interrupted_projection:
+        assert index_path.read_bytes() == before
+        assert _generation_directory(env, live).exists()
+    else:
+        assert not env.sheba_state_dir.exists()
+
+
+@pytest.mark.parametrize("same_state", [True, False])
+def test_projection_root_reuse_is_denied_before_any_native_open(
+    v02_env, worktree_fixtures, fake_hosts, skill_tree_factory, same_state
+) -> None:
+    from sheba.hosts import get_adapter
+    from test_resources import (
+        _fixture_codex_cli,
+        _generation_directory,
+        _projection_index,
+        _projection_resource_catalog,
+        _projection_selection,
+    )
+
+    env, repos = v02_env, worktree_fixtures
+    host = fake_hosts["codex"]
+    _projection_resource_catalog(env, skill_tree_factory.corp_runbook())
+    _projection_selection(repos.main, "skill")
+    _assert_exit(run_sheba_subprocess(["grant"], env.env, cwd=repos.main), 0)
+    _assert_exit(
+        _fixture_codex_cli(env.env, repos.main, host.version, "_launch", "--host", "codex", "--"), 0
+    )
+    root = _generation_directory(env, _projection_index(env).generations[0])
+    (root / "native/config.toml").write_text("# guarded canary\n", encoding="utf-8")
+    original_capture = host.capture.read_bytes()
+    alternate = env.env.copy()
+    if not same_state:
+        alternate["XDG_STATE_HOME"] = str(env.root / "disjoint-state-home")
+    injected = alternate | {"CODEX_HOME": str(root / "native")}
+    for command in (
+        ["_launch", "--host", "codex", "--"],
+        ["check", "--host", "codex", "--json"],
+        ["doctor", "--host", "codex", "--json"],
+    ):
+        result = run_cli_with_dual_audit(
+            command,
+            injected,
+            cwd=repos.unrelated,
+            log_dir=env.root,
+            stop_at_binary=host.binary,
+        )
+        assert result.returncode == 4, result.stderr
+        if command[0] != "_launch":
+            assert json.loads(result.stderr)["error"]["code"] == "projected_root_reuse_denied"
+        assert not result.strace_handoff
+        assert not any(
+            event.resolved_path and Path(event.resolved_path).is_relative_to(root)
+            for event in (*result.audit_events, *result.strace_events)
+        )
+    assert host.capture.read_bytes() == original_capture
+
+    alias = env.root / "symlink-native"
+    alias.symlink_to(root / "native", target_is_directory=True)
+    for kind, key, location in (
+        (HostId.CODEX, "CODEX_HOME", alias),
+        (HostId.PI, "PI_CODING_AGENT_DIR", root / "native"),
+    ):
+        adapter = get_adapter(kind)
+        environment = alternate | {key: str(location)}
+        resolution = resolve_effective(
+            None,
+            effective_cwd=str(repos.unrelated),
+            env=environment,
+            host=kind,
+        )
+        for hook, args in (
+            (adapter.observe_readonly, ()),
+            (adapter.effective_native_readiness_readonly, (resolution,)),
+        ):
+            with pytest.raises(ConflictOrDeniedError) as caught:
+                hook(str(repos.unrelated), environment, None, *args)
+            assert caught.value.code == "projected_root_reuse_denied"
+        _assert_exit(
+            run_sheba_subprocess(
+                ["_launch", "--host", kind, "--"], environment, cwd=repos.unrelated
+            ),
+            4,
+        )
+
+    with (env.sheba_config_dir / "host.toml").open("a", encoding="utf-8") as config:
+        config.write(f"\n[hosts.codex]\ncodex_home = {json.dumps(str(root / 'native'))}\n")
+    result = run_sheba_subprocess(
+        ["check", "--host", "codex", "--json"],
+        alternate,
+        cwd=repos.unrelated,
+    )
+    _assert_exit(result, 4)
+    assert json.loads(result.stderr)["error"]["code"] == "projected_root_reuse_denied"
+
+
+def test_projection_marker_only_reuse_check_never_opens_candidate_files(v02_env) -> None:
+    env = v02_env
+    other_state = env.xdg_state
+    prior = env.sheba_state_dir
+    projected = prior / "projected"
+    custom = projected / "custom-subdir"
+    harmless = prior / "harmless-sibling"
+    default_codex = env.home / ".codex"
+    for directory in (custom, harmless, default_codex):
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "config.toml").write_bytes(b"# candidate open canary\n")
+    (prior / "state.lock").touch()
+    current_env = env.env | {"XDG_STATE_HOME": str(env.root / "new-state")}
+    setup = f"""
+from sheba.safeio import paths_overlap_projection_root
+for path in {tuple(map(str, (prior, other_state, custom)))!r}:
+    assert paths_overlap_projection_root((path,), os.environ)
+for path in {tuple(map(str, (harmless, default_codex)))!r}:
+    assert not paths_overlap_projection_root((path,), os.environ)
+raise SystemExit(0)
+"""
+    result = run_cli_with_dual_audit(
+        ["check"],
+        current_env,
+        cwd=env.root,
+        log_dir=env.root,
+        subprocess_setup=setup,
+    )
+    assert result.returncode == 0, result.stderr
+    assert not any(
+        event.resolved_path and Path(event.resolved_path).name == "config.toml"
+        for event in (*result.audit_events, *result.strace_events)
+    )
+
+
+@pytest.mark.parametrize("mode", ["granted-model", "granted-env", "projection"])
+@pytest.mark.parametrize("launch_first", [True, False], ids=["launch-first", "revoke-first"])
+def test_revoke_serializes_with_cloexec_launch_handoff(
+    v02_env, worktree_fixtures, fake_hosts, cross_process_pause, mode, launch_first
+) -> None:
+    from conftest import install_fixture_sheba_launcher
+
+    env, repo = v02_env, worktree_fixtures.main
+    host = fake_hosts["codex"]
+    env.write_global_config("""
+[providers.openai]
+protocol = "openai-compatible"
+auth_kind = "none"
+""")
+    private = {
+        "granted-model": """
+[models.private]
+provider = "openai"
+remote_id = "fixture-model"
+visibility = "granted-projects"
+""",
+        "granted-env": """
+[mcp_env.inactive]
+env_var = "REVOKABLE_FIXTURE_REF"
+visibility = "granted-projects"
+""",
+        "projection": """
+[rules.private]
+text = "Private fixture projection"
+visibility = "granted-projects"
+""",
+    }
+    selections = {
+        "granted-model": 'default_model = "private"\n',
+        "granted-env": "",
+        "projection": 'rules_enable = ["private"]\n',
+    }
+    env.write_host_toml(private[mode])
+    (repo / "sheba.toml").write_text("schema_version = 1\n" + selections[mode], encoding="utf-8")
+    _assert_exit(run_sheba_subprocess(["grant"], env.env, cwd=repo), 0)
+    handoff_env = env.env | {"REVOKABLE_FIXTURE_REF": "fixture-value"}
+    pause = cross_process_pause
+    setup = f"""
+from pathlib import Path
+from conftest import CrossProcessPause
+pause = CrossProcessPause(Path({str(pause.reached_file)!r}), Path({str(pause.release_file)!r}))
+"""
+    wait_for_host_exit = env.root / "host-exit"
+    if launch_first:
+        # Keep the native process alive after exec so revocation must depend on CLOEXEC.
+        host.binary.write_text(
+            host.binary.read_text(encoding="utf-8").rsplit("raise SystemExit(0)", 1)[0]
+            + f"""
+import time
+deadline = time.monotonic() + 10
+while not os.path.exists({str(wait_for_host_exit)!r}):
+    assert time.monotonic() < deadline
+    time.sleep(0.01)
+""",
+            encoding="utf-8",
+        )
+        setup += """
+original = os.execve
+
+def wait_for_revoke(binary, argv, environment):
+    pause.checkpoint()
+    original(binary, argv, environment)
+
+os.execve = wait_for_revoke
+"""
+    else:
+        setup += """
+from sheba import shims
+original = shims.acquire_state_lock
+
+def wait_for_revoke(state):
+    pause.checkpoint()
+    return original(state)
+
+shims.acquire_state_lock = wait_for_revoke
+"""
+    launcher = install_fixture_sheba_launcher(
+        env.root / "handoff",
+        codex_version=host.version,
+        extra_setup=setup,
+    )
+    proc = subprocess.Popen(
+        [str(launcher), "_launch", "--host", "codex", "--"],
+        env=handoff_env,
+        cwd=repo,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        pause.wait_until_reached()
+        first = run_sheba_subprocess(["grant", "--revoke", "--json"], env.env, cwd=repo)
+        assert first.returncode == (4 if launch_first else 0), first.stderr
+        if launch_first:
+            assert json.loads(first.stderr)["error"]["code"] == "lock_busy"
+        pause.release()
+        if launch_first:
+            replace(pause, reached_file=host.capture).wait_until_reached()
+            assert proc.poll() is None
+            second = run_sheba_subprocess(["grant", "--revoke", "--json"], env.env, cwd=repo)
+            _assert_exit(second, 0)
+            wait_for_host_exit.touch()
+        stdout, stderr = proc.communicate(timeout=15)
+        assert proc.returncode == (0 if launch_first else 4), stderr
+        assert not stdout
+        if not launch_first:
+            assert not host.capture.exists()
+        elif mode == "granted-env":
+            assert (
+                json.loads(host.capture.read_bytes())["env"]["REVOKABLE_FIXTURE_REF"]
+                == "fixture-value"
+            )
+        if mode != "projection" or not launch_first:
+            assert not (env.sheba_state_dir / "projected").exists()
+            assert not (env.sheba_state_dir / "v1/projections.json").exists()
+    finally:
+        pause.release()
+        wait_for_host_exit.touch()
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate(timeout=10)
+
+
+@pytest.mark.parametrize(
+    "location",
+    ["active-worktree", "unrelated-worktree", "root-uid", "exec-error", "destination-swap"],
+)
+def test_projected_handoff_guards_and_exec_failure_retirement(
+    v02_env, worktree_fixtures, fake_hosts, location
+) -> None:
+    from test_resources import _fixture_codex_cli, _projection_index
+
+    env, repos = v02_env, worktree_fixtures
+    env.write_global_config('[rules.fixture]\ntext = "Fixture rule"\nenabled_by_default = true\n')
+    launch_env = env.env.copy()
+    setup = ""
+    if location.endswith("-worktree"):
+        directory = (repos.main if location == "active-worktree" else repos.unrelated) / ".state"
+        directory.mkdir(mode=0o700)
+        launch_env["XDG_STATE_HOME"] = str(directory)
+    elif location == "root-uid":
+        setup = """
+from functools import partial
+from sheba import shims
+shims.launch_host = partial(shims.launch_host, effective_uid_fn=lambda: 0)
+"""
+    elif location == "destination-swap":
+        directory = repos.unrelated / ".state-swap"
+        directory.mkdir(mode=0o700)
+        setup = f"""
+from pathlib import Path
+from sheba import shims
+original = shims._verify_launch_environment
+state_home = Path({str(env.xdg_state)!r})
+
+def swap_state_destination(plan):
+    original(plan)
+    state_home.rename(state_home.with_name("prior-state"))
+    state_home.symlink_to({str(directory)!r}, target_is_directory=True)
+
+shims._verify_launch_environment = swap_state_destination
+"""
+    else:
+        setup = """
+import errno
+def fail(*args):
+    raise OSError(errno.ENOENT, "fixture failure")
+os.execve = fail
+"""
+    result = _fixture_codex_cli(
+        launch_env,
+        repos.main,
+        fake_hosts["codex"].version,
+        "_launch",
+        "--host",
+        "codex",
+        "--",
+        extra_setup=setup,
+    )
+    assert not result.stdout
+    if location == "exec-error":
+        _assert_exit(result, 5)
+        index = _projection_index(env)
+        assert index.generations == ()
+        (retired,) = index.retired_writable_generations
+        retired_path = env.sheba_state_dir / "projected" / retired
+        assert not retired_path.exists()
+        assert stat.S_IMODE(retired_path.parent.stat().st_mode) == 0o500
+    else:
+        _assert_exit(result, 4)
+        assert (
+            "root execution" in result.stderr
+            if location == "root-uid"
+            else "Git worktree" in result.stderr
+        )
+        state_dir = Path(launch_env["XDG_STATE_HOME"]) / "sheba"
+        assert not (state_dir / "v1/projections.json").exists()
+        assert not (state_dir / "projected").exists()
+        if location != "root-uid":
+            assert not state_dir.exists()
+
+
+@pytest.mark.parametrize("entry_mode", ["standalone", "app-server"])
+def test_projected_non_git_launch_namespace_is_entry_specific(v02_env, fake_hosts, entry_mode):
+    from sheba.resources.projections import worktree_key
+    from test_resources import _fixture_codex_cli, _projection_index
+
+    env = v02_env
+    env.write_global_config('[rules.fixture]\ntext = "Fixture rule"\nenabled_by_default = true\n')
+    for directory_name in ("standalone-a", "standalone-b"):
+        directory = env.root / directory_name
+        directory.mkdir()
+        args = ("_launch", "--host", "codex", "--")
+        if entry_mode == "app-server":
+            args += ("app-server",)
+        _assert_exit(
+            _fixture_codex_cli(
+                env.env, directory, fake_hosts["codex"].version, *args, entry_mode=entry_mode
+            ),
+            0,
+        )
+        gen = _projection_index(env).generations[-1]
+        if entry_mode == "standalone":
+            assert gen.namespace_dir == f"w-{worktree_key(directory)[3:]}"
+            assert gen.worktree_key == worktree_key(directory)
+        else:
+            assert gen.namespace_dir == "public"
+            assert gen.worktree_key is None
+    assert len(_projection_index(env).generations) == 2
+
+
+@pytest.mark.parametrize("http_state, exit_code", [("failed", 4), ("unmet", 5)])
+def test_projected_launch_uses_exact_mcp_transport_gate(
+    v02_env,
+    worktree_fixtures,
+    fake_hosts,
+    http_state,
+    exit_code,
+):
+    from test_resources import _fixture_codex_cli, _projection_index
+
+    env, repo = v02_env, worktree_fixtures.main
+    host = fake_hosts["codex"]
+    catalog = env.write_global_config("""
+[providers.docs]
+protocol = "openai-compatible"
+auth_kind = "none"
+base_url = "https://docs.example.invalid/mcp"
+
+[mcps.stdio-server]
+transport = "stdio"
+command = "fixture-mcp"
+
+[mcps.http-server]
+transport = "streamable-http"
+endpoint_ref = "docs"
+""")
+    make_fake_host_binary(catalog.parent, "fixture-mcp")
+    setup = f"""
+from dataclasses import replace
+from sheba.hosts import get_adapter
+from sheba.types import CapabilityState, McpTransport
+adapter = get_adapter("codex")
+capability = adapter.capability()
+states = capability.version_mcp_transport_capabilities.copy()
+key = ({host.version!r}, "standalone", McpTransport.STREAMABLE_HTTP)
+states[key] = CapabilityState({http_state!r})
+adapter.capability = lambda: replace(capability, version_mcp_transport_capabilities=states)
+"""
+    project = repo / "sheba.toml"
+    project.write_text('schema_version = 1\nmcps_enable = ["stdio-server"]\n', encoding="utf-8")
+    args = ("_launch", "--host", "codex", "--")
+    production = run_sheba_subprocess(list(args), env.env, cwd=repo)
+    _assert_exit(production, 4)
+    assert not env.sheba_state_dir.exists()
+    _assert_exit(_fixture_codex_cli(env.env, repo, host.version, *args, extra_setup=setup), 0)
+    pristine = _projection_index(env)
+    assert pristine.generations[0].items[0].id == "stdio-server"
+    project.write_text('schema_version = 1\nmcps_enable = ["http-server"]\n', encoding="utf-8")
+    refused = _fixture_codex_cli(env.env, repo, host.version, *args, extra_setup=setup)
+    _assert_exit(refused, exit_code)
+    assert "streamable-http" in refused.stderr
+    assert _projection_index(env) == pristine

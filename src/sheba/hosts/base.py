@@ -154,11 +154,12 @@ class LaunchProjection:
     effective_cwd: str = ""
     effective_provider: ProviderRoute | None = None
     effective_providers: tuple[ProviderRoute, ...] = ()
+    uses_clone_grant: bool = False
 
 
 @dataclass(frozen=True)
 class ResourceRenderOutput:
-    """Bytes to materialize at a generation-relative path and the items that own them."""
+    """Materialized bytes and owners at a generation-relative UTF-8+surrogateescape path."""
 
     relative_path: str
     content: bytes
@@ -218,6 +219,9 @@ _SHARED_TARGETS: dict[HostId, dict[str, SharedTargetSpec]] = {
         ),
     },
 }
+NATIVE_TARGET_IDS = tuple(
+    sorted({target for targets in _SHARED_TARGETS.values() for target in targets})
+)
 
 
 def shared_targets(host: HostId) -> dict[str, SharedTargetSpec]:
@@ -339,6 +343,8 @@ def validate_write_target_admission(admission: WriteTargetAdmission) -> WriteTar
 
     if not isinstance(admission.purpose, TargetPurpose):
         raise InvalidInputError("write target purpose must be a TargetPurpose", code=code)
+    if type(admission.covers_plugin_packages) is not bool:
+        raise InvalidInputError("write window package coverage must be a bool", code=code)
 
     version_state = admission.version_write_window_state
     write_state = admission.real_state_changing_write_state
@@ -509,7 +515,11 @@ class HostAdapter(Protocol):
         generation_root: str,
         retained_items: tuple[ResourceRenderInput, ...],
     ) -> ResourceRenderPlan:
-        """Re-render retained inputs without opening old native outputs or mutating disk."""
+        """Return a pure plan whose native outputs use only verified retained inputs.
+
+        The engine preserves retained item files and only applies the plan's native outputs.
+        Their paths must be a subset of the generation's indexed native paths.
+        """
         raise ConflictOrDeniedError(
             "host resource projection is unverified", code="resource_projection_unverified"
         )

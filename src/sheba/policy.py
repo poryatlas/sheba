@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -32,6 +32,7 @@ from sheba.safeio import (
     encode_toml_path,
     ensure_private_dir,
     is_host_env_value_usable,
+    is_inside_any_git_worktree,
     is_io_oserror,
     realpath_preserving_io,
     redact_secret_component,
@@ -39,7 +40,6 @@ from sheba.safeio import (
     reject_secret_persisted_paths,
     resolve_existing_dir,
     resolve_state_dir,
-    try_acquire_existing_state_lock,
 )
 from sheba.types import (
     ENV_VAR_RE,
@@ -63,6 +63,7 @@ from sheba.types import (
     ResourceDeclaration,
     ResourceKind,
     RuleResource,
+    SharedResourceSelection,
     SkillResource,
     SourceLayer,
     TargetPurpose,
@@ -74,6 +75,7 @@ TYPE_CHECKING = False
 if TYPE_CHECKING:
     from sheba.hosts.base import NativeAuthFieldSpec
     from sheba.jsonedit import JsonDocument
+    from sheba.resources.projections import ProjectionReconciliation
 
 _AUTHORIZED_OPT_IN = frozenset(
     {SourceLayer.PROJECT, SourceLayer.MACHINE_CLONE, SourceLayer.PROFILE}
@@ -684,6 +686,17 @@ def resolve_effective(
         resource_selections[f"{kind}s_disabled"] = tuple(disabled)
 
     scrubbed = _env_vars_to_scrub(config, policy, opted_in_scopes, host=merged.host)
+    grant_dependent_env = (
+        _env_vars_to_scrub(
+            config,
+            _VisibilityPolicy(None, None, reused_daemon_public_only),
+            opted_in_scopes,
+            host=merged.host,
+        )
+        - scrubbed
+        if grant is not None
+        else frozenset()
+    )
     if denial is not None and raise_on_denied:
         raise denial
     if denial is None and enforce_required_env_vars and provider is not None:
@@ -716,6 +729,7 @@ def resolve_effective(
         remote_model_id=model.remote_id if model is not None else None,
         grant=grant,
         required_private_scopes=required_private_scopes,
+        grant_dependent_env_vars=grant_dependent_env,
         **resource_selections,
     )
 
@@ -836,6 +850,32 @@ def authorize_native_defaults(
     return matched_provider, matched_model
 
 
+def native_defaults_require_grant(
+    config: LoadedConfig | None,
+    resolution: EffectiveResolution,
+    *,
+    native_provider: str | None = None,
+    native_model: str | None = None,
+    authorize_explicit_aliases: bool = False,
+    preserve_selected_authorization: bool = False,
+) -> bool:
+    """Report whether an authorized native default relies on the active clone grant."""
+    if config is None or resolution.grant is None:
+        return False
+    try:
+        authorize_native_defaults(
+            config,
+            replace(resolution, grant=None),
+            native_provider=native_provider,
+            native_model=native_model,
+            authorize_explicit_aliases=authorize_explicit_aliases,
+            preserve_selected_authorization=preserve_selected_authorization,
+        )
+    except ConflictOrDeniedError:
+        return True
+    return False
+
+
 def check_native_default_authorized(
     config: LoadedConfig | None,
     resolution: EffectiveResolution,
@@ -930,6 +970,62 @@ def check_private_write_fence(
         )
 
 
+def shared_public_resources(
+    config: LoadedConfig, resolution: EffectiveResolution, selection: SharedResourceSelection
+) -> tuple[ResourceDeclaration, ...]:
+    """Authorize the source and complete dependency closure before opening target files."""
+    trusted_layers = {SourceLayer.GLOBAL, SourceLayer.MACHINE}
+    global_root = (
+        Path(realpath_preserving_io(config.global_path)).parent if config.global_path else None
+    )
+    public_policy = _VisibilityPolicy(None, None, True)
+    private_assets = _denied_resource_assets(config, public_policy, {}, None)
+    selected = []
+    for kind in ResourceKind:
+        section = f"{kind}s"
+        active = {item.id for item in getattr(resolution, f"{section}_enabled")}
+        for name in getattr(selection, section):
+            item = getattr(config, section).get(name)
+            if item is None:
+                raise MissingBindingError("missing shared resource binding")
+            if (
+                item.source_layer not in trusted_layers
+                or item.visibility is not Visibility.PUBLIC
+                or name not in active
+                or any(
+                    dependency.visibility is not Visibility.PUBLIC
+                    or getattr(dependency, "source_layer", SourceLayer.MACHINE)
+                    not in trusted_layers
+                    for _, dependency in _mcp_dependencies(config, item)
+                )
+                or _overlapping_denied_visibility(item, private_assets) is not None
+            ):
+                raise _shared_resource_fenced()
+            paths = _resource_asset_paths(item)
+            if isinstance(item, McpResource) and item.command is not None:
+                command = Path(item.asset_root or "/") / item.command
+                paths = Path(os.path.abspath(command)), Path(realpath_preserving_io(command))
+            if paths is not None and any(is_inside_any_git_worktree(path) for path in paths):
+                asset_field = "command" if isinstance(item, McpResource) else "path"
+                source = item.field_provenance.get(asset_field)
+                if (
+                    global_root is None
+                    or source is None
+                    or source.source_layer is not SourceLayer.GLOBAL
+                    or not all(path.is_relative_to(global_root) for path in paths)
+                ):
+                    raise _shared_resource_fenced()
+            selected.append(item)
+    return tuple(selected)
+
+
+def _shared_resource_fenced() -> ConflictOrDeniedError:
+    return ConflictOrDeniedError(
+        "shared native targets require active trusted public resources and dependencies",
+        code="shared_resource_write_fenced",
+    )
+
+
 @dataclass(frozen=True)
 class GrantResult:
     status: str
@@ -938,6 +1034,7 @@ class GrantResult:
     scopes: tuple[str, ...]
     granted_at: str | None
     host_toml_path: str
+    reconciliation: ProjectionReconciliation | None = None
 
 
 def _grant_worktree(cwd: str | Path, *, revoke: bool = False) -> WorktreeIdentity:
@@ -973,6 +1070,78 @@ def _grant_timestamp(previous: str | None) -> str:
     return now.isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
+@dataclass(frozen=True)
+class _GrantEdit:
+    result: GrantResult
+    set_tables: dict[tuple[str, str], dict[str, object]]
+    remove_tables: tuple[tuple[str, str], ...] = ()
+    write_id: bool = False
+
+    @property
+    def changed(self) -> bool:
+        return bool(self.set_tables or self.remove_tables)
+
+
+def _reconcile_grant_edit(
+    cwd: str | Path,
+    env: dict[str, str],
+    identity: WorktreeIdentity,
+    plan: Callable[[MachineConfig | None, Path], _GrantEdit],
+) -> GrantResult:
+    from sheba.resources.projections import (
+        observe_retained_renderer,
+        projection_state_lock,
+        reconcile_projections_locked,
+    )
+    from sheba.tomledit import commit_host_toml_edits
+
+    state_dir = resolve_state_dir(env)
+
+    def read_edit() -> _GrantEdit:
+        machine, path = load_machine_config_for_mutation(env)
+        _grant_config_dir(path)
+        return plan(machine, path)
+
+    def apply_locked(edit: _GrantEdit) -> GrantResult:
+        def load_grants() -> dict[str, CloneGrant]:
+            if edit.changed:
+                if _grant_worktree(cwd) != identity:
+                    raise ConflictOrDeniedError(
+                        "worktree identity changed during grant reconciliation",
+                        code="grant_identity_changed",
+                    )
+                config_dir = Path(edit.result.host_toml_path).parent
+                if edit.write_id:
+                    ensure_private_dir(config_dir)
+                    # A retry can reuse this still-unbound ID if the config commit fails.
+                    assert edit.result.clone_id is not None
+                    write_clone_id(identity, edit.result.clone_id)
+                commit_host_toml_edits(
+                    config_dir,
+                    set_tables=edit.set_tables,
+                    remove_tables=list(edit.remove_tables),
+                    create_if_missing=not edit.remove_tables,
+                )
+            machine, _ = load_machine_config_for_mutation(env)
+            return machine.grants if machine is not None else {}
+
+        reconciliation = reconcile_projections_locked(
+            state_dir,
+            load_grants,
+            renderer_for_generation=lambda gen: observe_retained_renderer(gen, str(cwd), env),
+        )
+        return replace(edit.result, reconciliation=reconciliation)
+
+    with projection_state_lock(state_dir) as lock:
+        edit = read_edit()
+        if lock is not None:
+            return apply_locked(edit)
+        if not edit.changed:
+            return edit.result
+    with acquire_state_lock(state_dir):
+        return apply_locked(read_edit())
+
+
 def grant_clone(
     cwd: str | Path,
     env: dict[str, str],
@@ -980,8 +1149,6 @@ def grant_clone(
     raw_scopes: list[str] | tuple[str, ...] | None = None,
 ) -> GrantResult:
     """Grant or replace the verified clone's scopes under the state lock."""
-    from sheba.tomledit import commit_host_toml_edits
-
     scopes = normalize_scopes(raw_scopes)
     validate_explicit_config_env(env)
     identity = _grant_worktree(cwd)
@@ -990,123 +1157,77 @@ def grant_clone(
     host_toml_path = (
         Path(explicit_path) if explicit_path is not None else resolve_config_dir(env) / "host.toml"
     ).absolute()
-    state_dir = resolve_state_dir(env)
-    reject_secret_persisted_paths(common_dir_realpath, host_toml_path, state_dir.absolute())
-    _, preflight_host_path = load_machine_config_for_mutation(env)
-    _grant_config_dir(preflight_host_path)
+    reject_secret_persisted_paths(common_dir_realpath, host_toml_path, resolve_state_dir(env))
 
-    def _unchanged_grant_result() -> GrantResult | None:
-        machine, current_host_toml_path = load_machine_config_for_mutation(env)
+    def plan(machine: MachineConfig | None, path: Path) -> _GrantEdit:
         clone_identities = machine.clone_identities if machine is not None else {}
         grants = machine.grants if machine is not None else {}
         overrides = machine.clone_overrides if machine is not None else {}
-        clone_id, _needs_id_write = decide_clone_id_for_grant(
+        clone_id, write_id = decide_clone_id_for_grant(
             identity, read_clone_id(identity), clone_identities, grants, overrides
         )
-        existing_grant = grants.get(clone_id)
-        identity_record_matches = _matches_record(identity, clone_identities.get(clone_id))
-        grant_binding_matches = _matches_record(identity, existing_grant)
+        existing = grants.get(clone_id)
+        record_matches = _matches_record(identity, clone_identities.get(clone_id))
         if (
-            existing_grant is not None
-            and grant_binding_matches
-            and (clone_id not in clone_identities or identity_record_matches)
-            # Stored scopes were validated on load and may predate credential rejection.
-            and set(scopes) == set(existing_grant.scopes)
+            existing is not None
+            and _matches_record(identity, existing)
+            and (clone_id not in clone_identities or record_matches)
+            and set(scopes) == set(existing.scopes)
         ):
-            return GrantResult(
-                status="unchanged",
-                clone_id=clone_id,
-                common_dir_realpath=common_dir_realpath,
-                scopes=scopes,
-                granted_at=existing_grant.granted_at,
-                host_toml_path=str(current_host_toml_path),
-            )
-        return None
-
-    with try_acquire_existing_state_lock(state_dir):
-        unchanged = _unchanged_grant_result()
-        if unchanged is not None:
-            return unchanged
-
-    with acquire_state_lock(state_dir):
-        machine, host_toml_path = load_machine_config_for_mutation(env)
-        clone_identities = machine.clone_identities if machine is not None else {}
-        grants = machine.grants if machine is not None else {}
-        overrides = machine.clone_overrides if machine is not None else {}
-        clone_id, needs_id_write = decide_clone_id_for_grant(
-            identity, read_clone_id(identity), clone_identities, grants, overrides
-        )
-        # ID selection leaves orphan overrides associated with their original IDs.
-        existing_grant = grants.get(clone_id)
-        identity_record_matches = _matches_record(identity, clone_identities.get(clone_id))
-        grant_binding_matches = _matches_record(identity, existing_grant)
-        if (
-            existing_grant is not None
-            and grant_binding_matches
-            and (clone_id not in clone_identities or identity_record_matches)
-            # Stored scopes were validated on load and may predate credential rejection.
-            and set(scopes) == set(existing_grant.scopes)
-        ):
-            return GrantResult(
-                status="unchanged",
-                clone_id=clone_id,
-                common_dir_realpath=common_dir_realpath,
-                scopes=scopes,
-                granted_at=existing_grant.granted_at,
-                host_toml_path=str(host_toml_path),
+            return _GrantEdit(
+                GrantResult(
+                    "unchanged",
+                    clone_id,
+                    common_dir_realpath,
+                    scopes,
+                    existing.granted_at,
+                    str(path),
+                ),
+                {},
             )
 
-        persisted_realpath = encode_toml_path(common_dir_realpath)
-        config_dir = _grant_config_dir(host_toml_path)
-        if needs_id_write:
-            ensure_private_dir(config_dir)
-            # If the config commit fails, a retry can reuse this still-unbound ID.
-            write_clone_id(identity, clone_id)
-        granted_at = _grant_timestamp(
-            existing_grant.granted_at if existing_grant is not None else None
-        )
+        granted_at = _grant_timestamp(existing.granted_at if existing is not None else None)
         fields: dict[str, object] = {
-            "common_dir_realpath": persisted_realpath,
+            "common_dir_realpath": encode_toml_path(common_dir_realpath),
             "common_dir_dev": identity.common_dir_dev,
             "common_dir_ino": identity.common_dir_ino,
         }
         tables = {
             ("grants", clone_id): {**fields, "granted_at": granted_at, "scopes": list(scopes)}
         }
-        if not identity_record_matches:
+        if not record_matches:
             tables["clone_identities", clone_id] = fields
-        commit_host_toml_edits(config_dir, set_tables=tables)
-        return GrantResult(
-            status="updated" if existing_grant is not None else "granted",
-            clone_id=clone_id,
-            common_dir_realpath=common_dir_realpath,
-            scopes=scopes,
-            granted_at=granted_at,
-            host_toml_path=str(host_toml_path),
+        return _GrantEdit(
+            GrantResult(
+                "updated" if existing is not None else "granted",
+                clone_id,
+                common_dir_realpath,
+                scopes,
+                granted_at,
+                str(path),
+            ),
+            tables,
+            write_id=write_id,
         )
+
+    # Validate the machine path and schema before touching state.
+    _, path = load_machine_config_for_mutation(env)
+    _grant_config_dir(path)
+    return _reconcile_grant_edit(cwd, env, identity, plan)
 
 
 def revoke_clone(cwd: str | Path, env: dict[str, str]) -> GrantResult:
-    """Revoke only this clone's active grant under the state lock."""
-    from sheba.tomledit import commit_host_toml_edits
-
+    """Revoke this clone's grant and reconcile projection state under the same lock."""
     validate_explicit_config_env(env)
     identity = _grant_worktree(cwd, revoke=True)
-    state_dir = resolve_state_dir(env)
-    _, preflight_host_path = load_machine_config_for_mutation(env)
-    _grant_config_dir(preflight_host_path)
-    with try_acquire_existing_state_lock(state_dir):
-        machine, host_toml_path = load_machine_config_for_mutation(env)
+
+    def plan(machine: MachineConfig | None, path: Path) -> _GrantEdit:
         clone_id = read_clone_id(identity)
+        result = GrantResult(
+            "already_ungranted", clone_id, identity.common_dir_realpath, (), None, str(path)
+        )
         if machine is None or clone_id is None:
-            return GrantResult(
-                status="already_ungranted",
-                clone_id=clone_id,
-                common_dir_realpath=identity.common_dir_realpath,
-                scopes=(),
-                granted_at=None,
-                host_toml_path=str(host_toml_path),
-            )
+            return _GrantEdit(result, {})
         grant = machine.grants.get(clone_id)
         record = machine.clone_identities.get(clone_id)
         if any(
@@ -1118,50 +1239,16 @@ def revoke_clone(cwd: str | Path, env: dict[str, str]) -> GrantResult:
                 code="copied_clone_identity_mismatch",
             )
         if grant is None:
-            return GrantResult(
-                status="already_ungranted",
-                clone_id=clone_id,
-                common_dir_realpath=identity.common_dir_realpath,
-                scopes=(),
-                granted_at=None,
-                host_toml_path=str(host_toml_path),
-            )
+            return _GrantEdit(result, {})
+        tables: dict[tuple[str, str], dict[str, object]] = {}
+        if record is None and clone_id not in machine.clone_overrides:
+            tables["clone_identities", clone_id] = {
+                "common_dir_realpath": encode_toml_path(grant.common_dir_realpath),
+                "common_dir_dev": grant.common_dir_dev,
+                "common_dir_ino": grant.common_dir_ino,
+            }
+        return _GrantEdit(replace(result, status="revoked"), tables, (("grants", clone_id),))
 
-    with acquire_state_lock(state_dir):
-        machine, host_toml_path = load_machine_config_for_mutation(env)
-        clone_id = read_clone_id(identity)
-        status = "already_ungranted"
-        if machine is not None and clone_id is not None:
-            grant = machine.grants.get(clone_id)
-            record = machine.clone_identities.get(clone_id)
-            if any(
-                binding is not None and not _matches_record(identity, binding)
-                for binding in (record, grant)
-            ):
-                raise ConflictOrDeniedError(
-                    "copied clone cannot revoke the original clone's grant",
-                    code="copied_clone_identity_mismatch",
-                )
-            if grant is not None:
-                set_tables: dict[tuple[str, str], dict[str, object]] = {}
-                if record is None and clone_id not in machine.clone_overrides:
-                    set_tables["clone_identities", clone_id] = {
-                        "common_dir_realpath": encode_toml_path(grant.common_dir_realpath),
-                        "common_dir_dev": grant.common_dir_dev,
-                        "common_dir_ino": grant.common_dir_ino,
-                    }
-                commit_host_toml_edits(
-                    _grant_config_dir(host_toml_path),
-                    set_tables=set_tables or None,
-                    remove_tables=[("grants", clone_id)],
-                    create_if_missing=False,
-                )
-                status = "revoked"
-        return GrantResult(
-            status=status,
-            clone_id=clone_id,
-            common_dir_realpath=identity.common_dir_realpath,
-            scopes=(),
-            granted_at=None,
-            host_toml_path=str(host_toml_path),
-        )
+    _, path = load_machine_config_for_mutation(env)
+    _grant_config_dir(path)
+    return _reconcile_grant_edit(cwd, env, identity, plan)

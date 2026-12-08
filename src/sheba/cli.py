@@ -20,6 +20,8 @@ from sheba.types import (
     McpTransport,
     MissingBindingError,
     PathError,
+    ProjectionGenerationState,
+    ProjectionNamespaceKind,
     ResourceFootprint,
     ResourceKind,
     RuleResource,
@@ -66,6 +68,8 @@ def _invalid_arguments() -> InvalidInputError:
 def _parse_args(argv: list[str]):
     import argparse
 
+    from sheba.hosts.base import NATIVE_TARGET_IDS
+
     class _ArgumentParser(argparse.ArgumentParser):
         def error(self, _message: str) -> NoReturn:
             # Argparse's default messages can include arbitrary argv values.
@@ -104,12 +108,20 @@ def _parse_args(argv: list[str]):
     for name, help_text in _NATIVE_COMMANDS.items():
         command = commands.add_parser(name, help=help_text, allow_abbrev=False)
         command.add_argument("--host", choices=list(HostId))
+        command.add_argument("--target", choices=NATIVE_TARGET_IDS)
         command.add_argument("--cwd", "-C", metavar="DIR")
         command.add_argument("--json", action="store_true")
         if name == "claim":
             command.add_argument("--accept-current", action="store_true")
         elif name == "sync":
             command.add_argument("--yes", action="store_true")
+            command.add_argument("--profile", metavar="NAME")
+            command.add_argument(
+                "--prune-retired-tombstones",
+                action="store_true",
+                help="compact retired tombstones index-wide across all hosts and profiles. "
+                "Restart old host processes first.",
+            )
 
     return parser.parse_args(argv)
 
@@ -697,6 +709,50 @@ def _next_action_executable(env: dict[str, str]) -> tuple[str, bool]:
     if redact_secret_path(canonical) != canonical:
         return "sheba", True
     return canonical, False
+
+
+def _projected_generations(
+    env: dict[str, str],
+    resolution: EffectiveResolution,
+    scope_dir: str,
+    visible_keys: set[tuple[ResourceKind, str]],
+) -> list[dict[str, object]]:
+    from sheba.resources.projections import (
+        authorized_projection_items,
+        live_projection_complete_readonly,
+        load_projection_index_readonly,
+        worktree_key,
+    )
+    from sheba.safeio import redact_host_version, resolve_state_dir
+
+    state_dir = resolve_state_dir(env)
+    index = load_projection_index_readonly(state_dir)
+    if index is None:
+        return []
+    scope_key = worktree_key(scope_dir)
+    grant = resolution.grant
+    grants = {grant.clone_id: grant} if grant is not None else {}
+    return [
+        {
+            "generation": gen.generation,
+            "state": gen.state,
+            "namespace_kind": gen.namespace_kind,
+            "host": gen.host,
+            "host_version": redact_host_version(gen.host_version),
+            "worktree_key": gen.worktree_key,
+            "profile_key": gen.profile_key,
+            "entry_mode": gen.entry_mode,
+            "selection_digest": gen.selection_digest,
+            "host_writable_native": gen.host_writable_native,
+        }
+        for gen in index.generations
+        if gen.state is ProjectionGenerationState.LIVE
+        and gen.host is resolution.host
+        and (gen.namespace_kind is ProjectionNamespaceKind.PUBLIC or gen.worktree_key == scope_key)
+        and authorized_projection_items(gen, grants) == gen.items
+        and all((item.kind, item.id) in visible_keys for item in gen.items)
+        and live_projection_complete_readonly(state_dir, gen)
+    ]
 
 
 def _check(args) -> dict:
@@ -1471,6 +1527,9 @@ def _check(args) -> dict:
             "config_observe_status": observation.config_observe_status,
             "baseline_status": baseline.baseline_status,
             "drifted": baseline.drifted,
+            "projected_generations": _projected_generations(
+                env, resolution, worktree_root or cwd, visible_keys
+            ),
             "affected_instances": [
                 redact_label(redact_secret_path(path_to_utf8_surrogateescape(path)))
                 for path in observation.affected_instances
@@ -1589,12 +1648,14 @@ def _init(cwd: str | None) -> dict[str, object]:
 
 def _grant(args) -> dict[str, object]:
     from sheba.policy import _redact_scope, grant_clone, revoke_clone
+    from sheba.resources.projections import projection_reconciliation_counts
     from sheba.safeio import path_to_utf8_surrogateescape, redact_secret_path
 
     cwd = _resolve_cwd(args.cwd)
     env = _environment()
     result = revoke_clone(cwd, env) if args.revoke else grant_clone(cwd, env, raw_scopes=args.scope)
-    return {
+    counts = projection_reconciliation_counts(result.reconciliation)
+    payload = {
         "schema_version": 1,
         "status": result.status,
         "clone_id": result.clone_id,
@@ -1603,7 +1664,23 @@ def _grant(args) -> dict[str, object]:
         ),
         "scopes": [_redact_scope(scope) for scope in result.scopes],
         "granted_at": result.granted_at,
+        "projections_reconciled": counts,
     }
+    if args.revoke or counts["removed_generations"] or counts["rewritten_generations"]:
+        payload["running_processes_note"] = (
+            "Already-running host processes retain previously loaded context in memory "
+            "until restarted."
+        )
+    return payload
+
+
+def _print_projection_counts(counts: dict[str, int]) -> None:
+    print(
+        f"Projections reconciled. Removed {counts['removed_generations']} generations, "
+        f"rewrote {counts['rewritten_generations']} generations, "
+        f"removed {counts['removed_items']} items and pruned {counts['pruned_tombstones']} "
+        "retired tombstones."
+    )
 
 
 def _discard_broken_stream(stream: object) -> None:
@@ -1644,21 +1721,37 @@ def _native_target(args) -> int:
     from sheba.state import claim_target, recover_target, release_target, sync_target
 
     cwd, env, host = _resolve_cwd(args.cwd), _environment(), args.host
+    target = {"host": host, "target_id": args.target}
     if args.command == "claim":
-        result = claim_target(cwd, env, host=host, accept_current=args.accept_current)
+        result = claim_target(cwd, env, **target, accept_current=args.accept_current)
     elif args.command == "release":
-        result = release_target(cwd, env, host=host)
+        result = release_target(cwd, env, **target)
     elif args.command == "sync":
-        result = sync_target(cwd, env, host=host, yes=args.yes)
+        if args.profile is not None and not ID_RE.fullmatch(args.profile):
+            raise InvalidInputError("invalid profile name", code="invalid_profile")
+        result = sync_target(
+            cwd,
+            env,
+            **target,
+            yes=args.yes,
+            profile=args.profile,
+            prune_retired_tombstones=args.prune_retired_tombstones,
+        )
     else:
-        result = recover_target(cwd, env, host=host)
+        result = recover_target(cwd, env, **target)
 
     def _emit() -> None:
         if args.json:
             import json
             from dataclasses import asdict
 
-            print(json.dumps({"schema_version": 1, **asdict(result)}))
+            fields = asdict(result)
+            if args.command != "sync":
+                for field in ("projections_reconciled", "shared_resource_results"):
+                    fields.pop(field)
+                if not result.target_results:
+                    fields.pop("target_results")
+            print(json.dumps({"schema_version": 1, **fields}))
         elif result.status == "preview":
             print("Native settings are read-only for this host version and target.")
             print(*result.diff_lines, sep="\n")
@@ -1674,14 +1767,19 @@ def _native_target(args) -> int:
                     else "No pending native settings transaction.",
                     "committed": "Committed native settings transaction.",
                     "rolled_back": "Rolled back the pending native settings transaction.",
+                    "projections_pruned": "Pruned obsolete projections.",
                 }[result.status]
             )
+        if not args.json and result.projections_reconciled is not None:
+            _print_projection_counts(result.projections_reconciled)
 
     _emit_stdout(_emit)
     return int(result.exit_code)
 
 
 def _print_error(exc: ShebaError, as_json: bool) -> int:
+    from sheba.state import NativeSyncError, NativeTargetError
+
     message = exc.message
     if exc.code == "copied_linked_worktree":
         message = (
@@ -1693,9 +1791,26 @@ def _print_error(exc: ShebaError, as_json: bool) -> int:
     if as_json:
         import json
 
-        payload = json.dumps({"error": {"code": exc.code, "message": message}})
+        report = {"error": {"code": exc.code, "message": message}}
+        if isinstance(exc, NativeSyncError):
+            report.update(
+                projections_reconciled=exc.result.projections_reconciled,
+                target_results=exc.result.target_results,
+                shared_resource_results=exc.result.shared_resource_results,
+            )
+        elif isinstance(exc, NativeTargetError):
+            report.update(target_results=exc.result.target_results)
+        payload = json.dumps(report)
     else:
         payload = f"sheba: {message}"
+        if isinstance(exc, NativeSyncError):
+            counts = exc.result.projections_reconciled
+            payload += (
+                f"\nProjection cleanup removed {counts['removed_generations']} generations, "
+                f"rewrote {counts['rewritten_generations']} generations, "
+                f"removed {counts['removed_items']} items and pruned "
+                f"{counts['pruned_tombstones']} retired tombstones."
+            )
     try:
         _write_text_checked(sys.stderr, payload + "\n")
     except StateIOError:
@@ -1757,6 +1872,9 @@ def main(argv: list[str] | None = None) -> int:
             elif args.command == "grant":
                 status = report["status"].replace("_", " ")
                 print(f"Grant for {report['common_dir_realpath']!r} is {status}.")
+                _print_projection_counts(report["projections_reconciled"])
+                if "running_processes_note" in report:
+                    print(report["running_processes_note"])
             else:
                 _print_check(report)
 

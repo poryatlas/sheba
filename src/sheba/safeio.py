@@ -1800,11 +1800,11 @@ def _staged_file(
         raise
 
 
-def _fsync_directory(dir_fd: int) -> None:
+def _fsync_directory(dir_fd: int, *, strict: bool = False) -> None:
     try:
         os.fsync(dir_fd)
     except OSError as exc:
-        if exc.errno not in (errno.EINVAL, errno.EBADF):
+        if strict or exc.errno not in (errno.EINVAL, errno.EBADF):
             raise
 
 

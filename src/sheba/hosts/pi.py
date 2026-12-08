@@ -44,7 +44,7 @@ from sheba.hosts.base import (
     validate_host_adapter_capability,
 )
 from sheba.jsonedit import parse_json_object
-from sheba.policy import authorize_native_defaults
+from sheba.policy import authorize_native_defaults, native_defaults_require_grant
 from sheba.safeio import (
     JS_TRIM_CHARS,
     _directory_fd,
@@ -3490,6 +3490,7 @@ def _authorize_native_selection(
     *,
     public_only: bool,
     preserve_selected_authorization: bool,
+    grant_usage: list[bool] | None = None,
 ) -> dict[ProviderRoute, ModelBinding | None]:
     routes = _native_selection_bindings(config, provider_id, model_id)
     for route in routes:
@@ -3505,6 +3506,14 @@ def _authorize_native_selection(
         native_model=model_id,
         preserve_selected_authorization=preserve_selected_authorization,
     )
+    if grant_usage is not None and native_defaults_require_grant(
+        config,
+        resolution,
+        native_provider=provider_id,
+        native_model=model_id,
+        preserve_selected_authorization=preserve_selected_authorization,
+    ):
+        grant_usage.append(True)
     return routes
 
 
@@ -3519,6 +3528,7 @@ def _authorize_explicit_cli_model(
     has_explicit_thinking: bool = False,
     has_active_extensions: bool = False,
     blockers: dict[str, None] | None = None,
+    grant_usage: list[bool] | None = None,
 ) -> None:
     route = resolution.provider
     if config is None or route is None or not model_id:
@@ -3566,6 +3576,14 @@ def _authorize_explicit_cli_model(
                 native_model=winner_id,
                 authorize_explicit_aliases=True,
             )
+            if grant_usage is not None and native_defaults_require_grant(
+                config,
+                resolution,
+                native_provider=route.id,
+                native_model=winner_id,
+                authorize_explicit_aliases=True,
+            ):
+                grant_usage.append(True)
         except (ConflictOrDeniedError, MissingBindingError) as exc:
             if blockers is None:
                 raise
@@ -3580,6 +3598,7 @@ def _native_route_bindings(
     *,
     public_only: bool = False,
     blockers: dict[str, None] | None = None,
+    grant_usage: list[bool] | None = None,
 ) -> Iterator[tuple[EffectiveResolution, tuple[str | None, ...] | None]]:
     """Yield inherited routes (None) and each scoped or fallback route's model IDs."""
     if config is None:
@@ -3601,6 +3620,7 @@ def _native_route_bindings(
                 model_id,
                 public_only=public_only,
                 preserve_selected_authorization=preserve_selected_authorization,
+                grant_usage=grant_usage,
             )
         except (ConflictOrDeniedError, MissingBindingError) as exc:
             if blockers is None:
@@ -3631,6 +3651,8 @@ def _authorize_auth_request(
     config: LoadedConfig | None,
     agent_dir: str,
     env: Mapping[str, str],
+    *,
+    grant_usage: list[bool] | None = None,
 ) -> None:
     options = {flag: value or None for flag, value, _ in parsed.parsed_groups}
     if not options:
@@ -3713,8 +3735,11 @@ def _authorize_auth_request(
             model_id,
             public_only=False,
             preserve_selected_authorization=resolution.authorization_verdict == "allowed",
+            grant_usage=grant_usage,
         )
-    for effective, model_ids in _native_route_bindings(config, resolution, (), tuple(selections)):
+    for effective, model_ids in _native_route_bindings(
+        config, resolution, (), tuple(selections), grant_usage=grant_usage
+    ):
         _check_pi_endpoint_lock(
             effective,
             catalogs,
@@ -4797,6 +4822,36 @@ class PiAdapter(HostAdapter):
             ),
         )
 
+    def guard_native_write_roots(
+        self,
+        cwd: str,
+        env: dict[str, str],
+        loaded_config: LoadedConfig | None,
+        *,
+        authorized_instance: HostInstance | None = None,
+    ) -> None:
+        """Authorize Pi discovery roots before a ledger operation reads a target."""
+        machine = loaded_config.machine_config if loaded_config is not None else None
+        home = env.get("HOME") or os.path.expanduser("~")
+        default = os.path.join(home, ".pi", "agent")
+        roots = (
+            _local_path(env.get("PI_CODING_AGENT_DIR") or default, cwd, home),
+            _local_path(
+                _agent_dir_override(env, machine, authorized_instance) or default, cwd, home
+            ),
+            _local_path(_PROJECT_DIR, cwd, home),
+            os.path.join(_worktree_root(cwd), _PROJECT_DIR),
+        )
+        denied = denied_private_instance_roots(
+            loaded_config.instances.values() if loaded_config is not None else (),
+            authorized_instance=authorized_instance,
+        )
+        guard_native_roots_before_private_denial(roots, env, denied)
+        if denied and path_uses_denied_instance_root(roots, denied, check_overlap=True):
+            raise ConflictOrDeniedError(
+                "native instance root requires authorization", code="private_instance_denied"
+            )
+
     def effective_native_providers_readonly(
         self,
         cwd: str,
@@ -5175,13 +5230,20 @@ class PiAdapter(HostAdapter):
                     "Pi credential store overlaps an unauthorized private instance",
                     code="private_instance_denied",
                 )
+            auth_grant_usage: list[bool] = []
             _authorize_auth_request(
-                parsed_args, resolution, loaded_config, effective_agent_dir, startup_env
+                parsed_args,
+                resolution,
+                loaded_config,
+                effective_agent_dir,
+                startup_env,
+                grant_usage=auth_grant_usage,
             )
             return LaunchProjection(
                 argv=(real_binary, *parsed_args.passthrough_args),
                 env_updates=env_updates,
                 effective_cwd=cwd,
+                uses_clone_grant=bool(auth_grant_usage),
             )
         if parsed_args.subcommand in _PACKAGE_COMMANDS:
             args = parsed_args.passthrough_args
@@ -5291,8 +5353,14 @@ class PiAdapter(HostAdapter):
         )
         inherited_providers: dict[ProviderRoute, None] = {}
         scoped_providers: dict[ProviderRoute, None] = {}
+        grant_usage: list[bool] = []
         for effective, model_ids in _native_route_bindings(
-            loaded_config, resolution, defaults, selections, public_only=public_only
+            loaded_config,
+            resolution,
+            defaults,
+            selections,
+            public_only=public_only,
+            grant_usage=grant_usage,
         ):
             _check_pi_endpoint_lock(
                 effective,
@@ -5352,6 +5420,7 @@ class PiAdapter(HostAdapter):
             public_only=public_only,
             has_explicit_thinking=has_explicit_thinking,
             has_active_extensions=has_active_extensions,
+            grant_usage=grant_usage,
         )
         return LaunchProjection(
             argv=tuple(argv),
@@ -5361,6 +5430,7 @@ class PiAdapter(HostAdapter):
             or route
             or next(iter(scoped_providers), None),
             effective_providers=tuple(dict.fromkeys((*inherited_providers, *scoped_providers))),
+            uses_clone_grant=bool(grant_usage),
         )
 
     def check_multi_instance_models(

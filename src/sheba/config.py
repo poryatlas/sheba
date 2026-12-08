@@ -22,6 +22,7 @@ from sheba.safeio import (
     safe_read_bytes,
     safe_read_text,
     safe_stat,
+    sha256_bytes,
 )
 from sheba.types import (
     CODEX_NATIVE_PROFILE_RE,
@@ -67,6 +68,7 @@ from sheba.types import (
     ProvenanceField,
     ProviderRoute,
     ResourceKind,
+    SharedResourceSelection,
     SourceLayer,
     Visibility,
 )
@@ -924,6 +926,8 @@ def _host_binary(table: TomlTable) -> str | None:
 
 
 def _machine_hosts(data: TomlTable) -> dict[HostId, HostHostConfig]:
+    from sheba.hosts.base import validate_shared_resource_selection
+
     hosts = {}
     host_fields = {
         HostId.PI: {"agent_dir", "offline"},
@@ -934,7 +938,7 @@ def _machine_hosts(data: TomlTable) -> dict[HostId, HostHostConfig]:
     host_tables = _table(data.get("hosts", {}), "machine hosts", {host.value for host in HostId})
     for key, value in host_tables.items():
         host = HostId(key)
-        keys = {"binary", "instances"} | host_fields[host]
+        keys = {"binary", "instances", "shared_resources"} | host_fields[host]
         table = _table(value, "machine host", keys)
         binary = _host_binary(table)
         instances = {}
@@ -964,6 +968,18 @@ def _machine_hosts(data: TomlTable) -> dict[HostId, HostHostConfig]:
                     code="codex_public_root_overlap",
                 )
             instances["public"] = HostInstance("public", host, public_home, Visibility.PUBLIC)
+        shared = {}
+        for target, selection in _entries(table, "shared_resources", {"skills", "mcps", "rules"}):
+            selected = SharedResourceSelection(
+                **{
+                    kind: tuple(
+                        dict.fromkeys(_identifier(name, kind) for name in _list(selection, kind))
+                    )
+                    for kind in ("skills", "mcps", "rules")
+                }
+            )
+            validate_shared_resource_selection(host, target, selected)
+            shared[target] = selected
         hosts[host] = HostHostConfig(
             binary=binary,
             agent_dir=_optional_path(table, "agent_dir"),
@@ -971,6 +987,7 @@ def _machine_hosts(data: TomlTable) -> dict[HostId, HostHostConfig]:
             codex_home=codex_home,
             public_codex_home=public_home,
             instances=instances,
+            shared_resources=shared,
         )
     return hosts
 
@@ -1153,7 +1170,13 @@ def _has_link(path: Path) -> bool:
     return stat.S_ISREG(leaf.st_mode) and leaf.st_nlink > 1
 
 
-def _read_config(path: Path, layer: SourceLayer, *, required: bool = False) -> TomlTable | None:
+def _read_config(
+    path: Path,
+    layer: SourceLayer,
+    *,
+    required: bool = False,
+    input_digests: dict[str, str] | None = None,
+) -> TomlTable | None:
     if (
         any(part.casefold() in {"sessions", "keychains", "keyrings"} for part in path.parts)
         or path.name.casefold() == "auth.json"
@@ -1202,24 +1225,34 @@ def _read_config(path: Path, layer: SourceLayer, *, required: bool = False) -> T
         if required and (layer is not SourceLayer.MACHINE or not _has_link(path)):
             raise InvalidInputError("explicit configuration path is unreadable") from None
         raise
+    if input_digests is not None:
+        input_digests[str(path)] = sha256_bytes(contents.encode("utf-8"))
     return _parse_toml(contents, layer)
 
 
-def _read_machine_config(env: Mapping[str, str]) -> tuple[TomlTable | None, Path]:
+def _read_machine_config(
+    env: Mapping[str, str], *, input_digests: dict[str, str] | None = None
+) -> tuple[TomlTable | None, Path]:
     explicit = "SHEBA_HOST_CONFIG" in env
     path = (
         _explicit_file_path(env["SHEBA_HOST_CONFIG"], "SHEBA_HOST_CONFIG")
         if explicit
         else (resolve_config_dir(env) / "host.toml").absolute()
     )
-    return _read_config(path, SourceLayer.MACHINE, required=explicit), path
+    return _read_config(
+        path, SourceLayer.MACHINE, required=explicit, input_digests=input_digests
+    ), path
 
 
 def _load_global_config(
-    env: Mapping[str, str], machine: MachineConfig | None, machine_path: Path
+    env: Mapping[str, str],
+    machine: MachineConfig | None,
+    machine_path: Path,
+    *,
+    input_digests: dict[str, str] | None = None,
 ) -> tuple[TomlTable | None, Path, GlobalConfig | None]:
     path, required = _global_config_source(env, machine, machine_path)
-    data = _read_config(path, SourceLayer.GLOBAL, required=required)
+    data = _read_config(path, SourceLayer.GLOBAL, required=required, input_digests=input_digests)
     parsed = (
         _parse_global(data, asset_root=str(path.parent), validate_references=False)
         if data is not None
@@ -1517,15 +1550,18 @@ def load_config(
     *,
     worktree_root: str | None = None,
     validate_references: bool = True,
+    input_digests: dict[str, str] | None = None,
 ) -> LoadedConfig | None:
     """Load the three layers and resolve references against the merged catalogs."""
-    machine_data, machine_path = _read_machine_config(env)
+    machine_data, machine_path = _read_machine_config(env, input_digests=input_digests)
     machine = (
         _parse_machine(machine_data, validate_references=False)
         if machine_data is not None
         else None
     )
-    global_data, global_path, global_config = _load_global_config(env, machine, machine_path)
+    global_data, global_path, global_config = _load_global_config(
+        env, machine, machine_path, input_digests=input_digests
+    )
     if machine is not None and _RESOURCE_TABLES & machine_data.keys():
         machine = _machine_resources(machine, machine_data, machine_path, global_config)
 
@@ -1539,7 +1575,7 @@ def load_config(
         raise InvalidInputError("invalid project configuration directory") from None
     except ValueError:
         raise InvalidInputError("invalid project configuration directory") from None
-    project_data = _read_config(project_path, SourceLayer.PROJECT)
+    project_data = _read_config(project_path, SourceLayer.PROJECT, input_digests=input_digests)
     verified_worktree = None
     if project_data is not None and (project_data.get("skills") or project_data.get("rules")):
         from sheba.git_identity import resolve_worktree_identity

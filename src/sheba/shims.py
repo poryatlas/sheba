@@ -6,17 +6,34 @@ import errno
 import json
 import os
 import stat
-from collections.abc import Collection, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import asdict, dataclass, replace
 from functools import partial
 from pathlib import Path
 from typing import NoReturn, TypedDict
 
-from sheba.config import load_config, load_machine_host_settings, load_machine_probe_settings
-from sheba.git_identity import resolve_worktree_details
+from sheba.config import (
+    load_config,
+    load_machine_config_for_mutation,
+    load_machine_host_settings,
+    load_machine_probe_settings,
+)
+from sheba.git_identity import read_clone_id, resolve_worktree_details
 from sheba.hosts import get_adapter
-from sheba.policy import resolve_effective
+from sheba.hosts.base import HostAdapter, LaunchProjection, ParsedHostArgs, ResourceRenderPlan
+from sheba.policy import effective_visibility, resolve_effective
+from sheba.resources.projections import (
+    build_projection_generation,
+    canonical_rel_gen_dir,
+    collect_projection_inputs,
+    guard_projection_destination,
+    host_writable_native,
+    observe_retained_renderer,
+    publish_projection_locked,
+    reconcile_projections_locked,
+    retire_projection_locked,
+)
 from sheba.safeio import (
     MAX_DATA_FILE_BYTES,
     acquire_state_lock,
@@ -56,6 +73,7 @@ from sheba.shim_state import (
     is_credential_shaped_shim_name,
     load_shim_manifest_readonly,
     read_codex_package_version,
+    read_host_package_version,
     render_shim_script,
     resolve_bin_dir,
     resolve_sheba_bin,
@@ -67,7 +85,9 @@ from sheba.shim_state import parse_shim_manifest as parse_shim_manifest
 from sheba.types import (
     ID_RE,
     RESERVED_DEFAULT_SHIM_NAMES,
+    CapabilityState,
     ConflictOrDeniedError,
+    EffectiveResolution,
     ExitCode,
     HostId,
     HostInstance,
@@ -75,12 +95,16 @@ from sheba.types import (
     InvalidInputError,
     LoadedConfig,
     MachineConfig,
+    McpResource,
     MissingBindingError,
     PathError,
+    ProjectionGeneration,
     ShebaError,
     ShimManifest,
     ShimRecord,
     StateIOError,
+    Visibility,
+    WorktreeIdentity,
 )
 
 _PROBES = frozenset({"--version", "-V", "--help", "-h"})
@@ -1065,35 +1089,41 @@ def _exec_host(argv: list[str], env: dict[str, str], cwd: str) -> NoReturn:
         raise HostUnavailableError(
             "native host binary could not be executed", code="invalid_host_binary"
         ) from None
+    raise HostUnavailableError(
+        "native host binary could not be executed", code="invalid_host_binary"
+    )
 
 
-def launch_host(
-    host: HostId | str,
+@dataclass(frozen=True)
+class _LaunchPlan:
+    parsed: ParsedHostArgs
+    resolution: EffectiveResolution
+    identity: WorktreeIdentity | None
+    config: LoadedConfig | None
+    input_digests: dict[str, str]
+    machine: MachineConfig | None
+    native: LaunchProjection
+    argv: tuple[str, ...]
+    final_env: dict[str, str]
+    scrubbed: frozenset[str]
+    grant_dependent: bool
+    required_mcp_env: frozenset[str]
+    generation: ProjectionGeneration | None
+    resources: ResourceRenderPlan | None
+
+
+def _plan_launch(
+    adapter: HostAdapter,
     profile: str | None,
     host_args: list[str],
     env: dict[str, str],
-    cwd: str | Path,
+    initial_cwd: str,
     *,
-    shim_dir: str | None = None,
-) -> NoReturn:
-    """Resolve the final launch context and replace Sheba with the native process."""
-    try:
-        depth = int(env.get(_DEPTH_VAR, "0")) + 1
-    except ValueError:
-        raise _shim_loop() from None
-    if depth != 1:
-        raise _shim_loop()
-
-    initial_cwd = resolve_existing_dir(cwd)
-    adapter = get_adapter(host)
-    standalone_probe = len(host_args) == 1 and host_args[0] in _PROBES
-    if standalone_probe:
-        machine, _ = load_machine_probe_settings(env, adapter.host_id)
-        real_binary = _resolve_native_binary(
-            adapter.host_id, adapter.binary_name, initial_cwd, env, machine, shim_dir=shim_dir
-        )
-        _exec_host([real_binary, *host_args], _probe_env(env), initial_cwd)
-
+    shim_dir: str | None,
+    effective_uid_fn: Callable[[], int],
+    previous_generation: ProjectionGeneration | None = None,
+) -> _LaunchPlan:
+    """Plan an isolated launch without making any projection or state changes."""
     machine, _ = load_machine_host_settings(env)
     try:
         real_binary = _resolve_native_binary(
@@ -1118,7 +1148,18 @@ def launch_host(
             code=f"unsupported_{adapter.host_id.value}_backend",
         )
 
-    config = _load_worktree_config(parsed.effective_cwd, env)
+    details = resolve_worktree_details(parsed.effective_cwd)
+    identity = details[0] if details is not None else None
+    if identity is not None and identity.reverse_gitdir_valid:
+        with suppress(ConflictOrDeniedError):
+            identity = replace(identity, clone_id=read_clone_id(identity))
+    input_digests: dict[str, str] = {}
+    config = load_config(
+        parsed.effective_cwd,
+        env,
+        worktree_root=identity.worktree_root if identity is not None else None,
+        input_digests=input_digests,
+    )
     public_only = (
         parsed.subcommand_kind == "spawned_reused_daemon"
         or parsed.has_unverifiable_session_workspace
@@ -1147,24 +1188,133 @@ def launch_host(
             shim_dir=shim_dir,
             authorized_instance=resolution.instance,
         )
-    projection = adapter.build_launch_projection(parsed, resolution, env, config, real_binary)
+    active = (*resolution.skills_enabled, *resolution.mcps_enabled, *resolution.rules_enabled)
+    if adapter.host_id is HostId.CODEX and active:
+        native = adapter.build_launch_projection(
+            parsed, resolution, env, config, real_binary, isolated_home=True
+        )
+    else:
+        native = adapter.build_launch_projection(parsed, resolution, env, config, real_binary)
 
-    scrubbed = resolution.env_vars_to_scrub | projection.extra_scrub_vars
-    final_env = env | projection.env_updates
+    argv = native.argv
+    final_env = env | native.env_updates
+    generation = resources = None
+    required_mcp_env = set()
+    if active:
+        assert config is not None
+        cap = adapter.capability()
+        entry_mode = ("rpc" if parsed.mode_rpc else parsed.subcommand) or "standalone"
+        observed_version = read_host_package_version(
+            adapter.host_id,
+            real_binary,
+            denied_roots=_denied_machine_instance_roots(
+                machine, authorized_instance=resolution.instance
+            ),
+        )
+        for item in active:
+            if isinstance(item, McpResource):
+                state = cap.mcp_transport_state(observed_version, entry_mode, item.transport)
+                detail = f"MCP transport {item.transport}"
+            else:
+                state = cap.resource_state(observed_version, entry_mode, item.kind)
+                detail = item.kind.value
+            if state is CapabilityState.UNMET:
+                from sheba.safeio import redact_secret_component
+
+                raise HostUnavailableError(
+                    f"{adapter.host_id} does not support {detail} "
+                    f"{redact_secret_component(item.id)} in {entry_mode}",
+                    code="resource_capability_unmet",
+                )
+            if state is not CapabilityState.PASSED:
+                raise ConflictOrDeniedError(
+                    f"{adapter.host_id} {detail} projection is {state} in {entry_mode}",
+                    code="resource_projection_unverified",
+                )
+        assert observed_version is not None
+        item_keys = (
+            {(item.kind, item.id): item.item_key for item in previous_generation.items}
+            if previous_generation is not None
+            else None
+        )
+        collected = collect_projection_inputs(config, resolution, item_keys=item_keys)
+        generation = build_projection_generation(
+            host=adapter.host_id,
+            host_version=observed_version,
+            entry_mode=entry_mode,
+            renderer_format_version=cap.renderer_format_version,
+            profile_name=resolution.profile.name if resolution.profile is not None else None,
+            scope_dir=identity.worktree_root if identity is not None else resolution.effective_cwd,
+            items=tuple(entry.item for entry in collected),
+            host_writable_native=host_writable_native(
+                cap, observed_version, entry_mode, effective_uid_fn=effective_uid_fn
+            ),
+            identity=identity,
+            generation_id=previous_generation.generation
+            if previous_generation is not None
+            else None,
+        )
+        generation_root = (
+            resolve_state_dir(env).absolute() / "projected" / canonical_rel_gen_dir(generation)
+        )
+        resources = adapter.plan_resource_projection(
+            parsed, resolution, str(generation_root), collected
+        )
+        argv = (native.argv[0], *resources.args, *native.argv[1:])
+        final_env.update(resources.env_updates)
+        for entry in collected:
+            if entry.mcp is not None and isinstance(
+                name := entry.mcp.get("credential_env_var"), str
+            ):
+                required_mcp_env.add(name)
+
+    scrubbed = resolution.env_vars_to_scrub | native.extra_scrub_vars
     for key in scrubbed:
         final_env.pop(key, None)
-    final_env[_DEPTH_VAR] = str(depth)
-    if not final_env.keys().isdisjoint(scrubbed):
+    final_env[_DEPTH_VAR] = "1"
+    grant_dependent = False
+    if resolution.grant is not None:
+        grant_dependent = (
+            effective_visibility(resolution, config) is Visibility.GRANTED_PROJECTS
+            or native.uses_clone_grant
+            or any(
+                provider.visibility is Visibility.GRANTED_PROJECTS
+                for provider in (*native.effective_providers, native.effective_provider)
+                if provider is not None
+            )
+            or not final_env.keys().isdisjoint(resolution.grant_dependent_env_vars)
+        )
+    return _LaunchPlan(
+        parsed,
+        resolution,
+        identity,
+        config,
+        input_digests,
+        machine,
+        native,
+        argv,
+        final_env,
+        scrubbed,
+        grant_dependent,
+        frozenset(required_mcp_env),
+        generation,
+        resources,
+    )
+
+
+def _verify_launch_environment(plan: _LaunchPlan) -> None:
+    if not plan.final_env.keys().isdisjoint(plan.scrubbed):
         raise ConflictOrDeniedError(
             "launch environment still contains scrubbed bindings", code="env_scrub_violation"
         )
+    host = plan.resolution.host
     providers = dict.fromkeys(
         (
             None
-            if adapter.host_id is HostId.PI and parsed.subcommand is not None
-            else resolution.provider,
-            projection.effective_provider,
-            *projection.effective_providers,
+            if host is HostId.PI and plan.parsed.subcommand is not None
+            else plan.resolution.provider,
+            plan.native.effective_provider,
+            *plan.native.effective_providers,
         )
     )
     for provider in providers:
@@ -1173,26 +1323,133 @@ def launch_host(
             and provider.auth_kind == "api-key"
             and (
                 not provider.env_var
-                or not is_host_env_value_usable(adapter.host_id, final_env.get(provider.env_var))
+                or not is_host_env_value_usable(host, plan.final_env.get(provider.env_var))
             )
         ):
             raise MissingBindingError(
                 "required provider environment variable is missing after sanitization",
                 code="missing_env_var",
             )
-    if adapter.host_id is HostId.CODEX:
-        backend = "foreground app-server" if parsed.subcommand == "app-server" else "standalone"
-        denied_roots = _denied_machine_instance_roots(
-            machine, authorized_instance=resolution.instance
+    if any(not plan.final_env.get(name) for name in plan.required_mcp_env):
+        raise MissingBindingError(
+            "required MCP environment variable is missing after sanitization",
+            code="missing_env_var",
+        )
+
+
+def _handoff_launch(adapter: HostAdapter, plan: _LaunchPlan, env: dict[str, str]) -> NoReturn:
+    _verify_launch_environment(plan)
+    if adapter.host_id is HostId.CODEX and plan.generation is None:
+        backend = (
+            "foreground app-server" if plan.parsed.subcommand == "app-server" else "standalone"
         )
         _require_codex_pin(
-            real_binary,
+            plan.argv[0],
             adapter.capability().accepted_launch_versions,
             env,
-            cwd=projection.effective_cwd,
+            cwd=plan.native.effective_cwd,
             backend=backend,
-            denied_roots=denied_roots,
+            denied_roots=_denied_machine_instance_roots(
+                plan.machine, authorized_instance=plan.resolution.instance
+            ),
         )
         if (verify_provider := getattr(adapter, "verify_pinned_launch_provider", None)) is not None:
-            verify_provider(parsed, resolution, env, config, real_binary)
-    _exec_host(list(projection.argv), final_env, projection.effective_cwd)
+            verify_provider(plan.parsed, plan.resolution, env, plan.config, plan.argv[0])
+    _exec_host(list(plan.argv), plan.final_env, plan.native.effective_cwd)
+
+
+def launch_host(
+    host: HostId | str,
+    profile: str | None,
+    host_args: list[str],
+    env: dict[str, str],
+    cwd: str | Path,
+    *,
+    shim_dir: str | None = None,
+    effective_uid_fn: Callable[[], int] | None = None,
+) -> NoReturn:
+    """Resolve the final launch context and replace Sheba with the native process."""
+    try:
+        depth = int(env.get(_DEPTH_VAR, "0")) + 1
+    except ValueError:
+        raise _shim_loop() from None
+    if depth != 1:
+        raise _shim_loop()
+
+    initial_cwd = resolve_existing_dir(cwd)
+    adapter = get_adapter(host)
+    standalone_probe = len(host_args) == 1 and host_args[0] in _PROBES
+    if standalone_probe:
+        machine, _ = load_machine_probe_settings(env, adapter.host_id)
+        real_binary = _resolve_native_binary(
+            adapter.host_id, adapter.binary_name, initial_cwd, env, machine, shim_dir=shim_dir
+        )
+        return _exec_host([real_binary, *host_args], _probe_env(env), initial_cwd)
+
+    uid = effective_uid_fn if effective_uid_fn is not None else os.geteuid
+    plan_launch = partial(
+        _plan_launch,
+        adapter,
+        profile,
+        host_args,
+        env,
+        initial_cwd,
+        shim_dir=shim_dir,
+        effective_uid_fn=uid,
+    )
+    plan = plan_launch()
+    generation = plan.generation
+    if generation is None and not plan.grant_dependent:
+        return _handoff_launch(adapter, plan, env)
+
+    state_dir = resolve_state_dir(env).absolute()
+    if generation is not None:
+        guard_projection_destination(state_dir, config=plan.config, env=env)
+
+    with acquire_state_lock(state_dir):
+        if generation is not None:
+
+            def load_grants():
+                machine, _ = load_machine_config_for_mutation(env)
+                return machine.grants if machine is not None else {}
+
+            reconcile_projections_locked(
+                state_dir,
+                load_grants,
+                renderer_for_generation=lambda gen: observe_retained_renderer(
+                    gen, plan.parsed.effective_cwd, env
+                ),
+                effective_uid_fn=uid,
+            )
+
+        verified = plan_launch(previous_generation=generation)
+        if verified != plan:
+            raise ConflictOrDeniedError(
+                "launch inputs changed before handoff", code="launch_inputs_changed"
+            )
+        if generation is None:
+            return _handoff_launch(adapter, verified, env)
+
+        _verify_launch_environment(verified)
+        if uid() == 0:
+            raise ConflictOrDeniedError(
+                "root execution is unsupported for writable projections",
+                code="root_execution_unsupported_for_writable_projection",
+            )
+        guard_projection_destination(state_dir, config=verified.config, env=env)
+        assert verified.resources is not None
+        published = publish_projection_locked(
+            state_dir,
+            generation,
+            verified.resources,
+            effective_uid_fn=uid,
+            config=verified.config,
+            env=env,
+        )
+        try:
+            return _exec_host(
+                list(verified.argv), verified.final_env, verified.native.effective_cwd
+            )
+        except (ShebaError, OSError, ValueError):
+            retire_projection_locked(state_dir, published.generation)
+            raise

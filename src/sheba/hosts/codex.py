@@ -29,11 +29,18 @@ from sheba.hosts.base import (
     NativeObservation,
     NativeReadiness,
     ParsedHostArgs,
+    ResourceRenderInput,
+    ResourceRenderOutput,
+    ResourceRenderPlan,
     guard_native_roots,
     guard_native_roots_before_private_denial,
     validate_host_adapter_capability,
 )
-from sheba.policy import authorize_native_defaults, unauthorized_host_plugins
+from sheba.policy import (
+    authorize_native_defaults,
+    native_defaults_require_grant,
+    unauthorized_host_plugins,
+)
 from sheba.safeio import (
     RUST_TRIM_CHARS,
     _directory_fd,
@@ -76,9 +83,12 @@ from sheba.types import (
     JsonValueType,
     LoadedConfig,
     MachineConfig,
+    McpTransport,
     MissingBindingError,
     PathError,
+    ProjectionGeneration,
     ProviderRoute,
+    ResourceKind,
     TargetPurpose,
     Visibility,
     WriteTargetAdmission,
@@ -3894,7 +3904,7 @@ def _evaluate_policy_file(
 
 
 def _load_managed_policy_layers(
-    codex_home: str,
+    codex_home: str | None,
     *,
     base_config: Mapping[str, object] | None = None,
     base_layers: Sequence[Mapping[str, object]] = (),
@@ -3908,6 +3918,9 @@ def _load_managed_policy_layers(
     try:
         for relpath in _MANAGED_POLICY_FILES:
             for root in (_SYSTEM_POLICY_DIR, codex_home):
+                if root is None:
+                    layers.append({})
+                    continue
                 try:
                     config, _ = _read_toml(root, relpath)
                 except FileNotFoundError:
@@ -4196,6 +4209,24 @@ def _native_endpoint(config: dict[str, object], provider_id: str, field: str) ->
     definitions = config.get("model_providers")
     route = definitions.get(provider_id) if isinstance(definitions, dict) else None
     return route.get(field) if isinstance(route, dict) else None
+
+
+def _sheba_provider_registration(provider: ProviderRoute) -> dict[str, object] | None:
+    """Build an authorized Codex provider registration for an isolated projected CODEX_HOME."""
+    if provider.base_url is None or provider.auth_kind not in {"api-key", "none"}:
+        return None
+    entry: dict[str, object] = {
+        "name": provider.id,
+        "base_url": provider.base_url,
+        "wire_api": "responses",
+    }
+    if provider.auth_kind == "api-key":
+        if not provider.env_var:
+            return None
+        entry["env_key"] = provider.env_var
+    if not _valid_model_providers_policy({provider.id: entry}, is_requirements=False):
+        return None
+    return entry
 
 
 def _cli_provider_registration(
@@ -4870,6 +4901,81 @@ def _toml_str(value: str) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
+def codex_mcp_fields(mcp: Mapping[str, object]) -> dict[str, object]:
+    """Translate an authorized MCP input into reference-only Codex settings."""
+    credential = mcp["credential_env_var"]
+    if mcp["transport"] == McpTransport.STDIO:
+        fields = {"command": mcp["command"], "args": mcp["args"]}
+        if credential is not None:
+            fields["env_vars"] = [credential]
+    else:
+        fields = {"url": mcp["base_url"]}
+        if credential is not None:
+            fields["bearer_token_env_var"] = credential
+    return fields
+
+
+def _render_codex_resources(
+    generation_root: str, items: tuple[ResourceRenderInput, ...]
+) -> ResourceRenderPlan:
+    from sheba.tomledit import _format_inline_value, _format_key
+
+    native = []
+    servers = []
+    rules = []
+    for entry in sorted(items, key=lambda entry: (entry.item.kind, entry.item.id)):
+        item = entry.item
+        if item.kind is ResourceKind.SKILL:
+            native.extend(
+                replace(
+                    output,
+                    relative_path=(
+                        f"native/skills/{item.id}/" + output.relative_path.split("/", 2)[2]
+                    ),
+                )
+                for output in entry.files
+            )
+        elif item.kind is ResourceKind.RULE:
+            rules.extend(entry.files)
+        else:
+            assert entry.mcp is not None
+            fields = codex_mcp_fields(entry.mcp)
+            section = f"[mcp_servers.{_format_key(item.id)}]\n"
+            section += "".join(
+                f"{name} = {_format_inline_value(value)}\n" for name, value in fields.items()
+            )
+            servers.append((item.item_key, section))
+
+    if servers:
+        native.append(
+            ResourceRenderOutput(
+                "native/config.toml",
+                "\n".join(section for _, section in servers).encode("utf-8"),
+                tuple(key for key, _ in servers),
+            )
+        )
+    args = ()
+    if rules:
+        rule_path = "native/rules/AGENTS.md"
+        native.append(
+            ResourceRenderOutput(
+                rule_path,
+                b"\n\n".join(rule.content for rule in rules),
+                tuple(rule.contributors[0] for rule in rules),
+            )
+        )
+        args = (
+            "-c",
+            f"model_instructions_file={_toml_str(str(Path(generation_root) / rule_path))}",
+        )
+    return ResourceRenderPlan(
+        item_outputs=tuple(output for item in items for output in item.files),
+        native_outputs=tuple(native),
+        args=args,
+        env_updates={"CODEX_HOME": os.path.join(generation_root, "native")},
+    )
+
+
 def _endpoint_config_overrides(
     endpoints: dict[str, str], registration: tuple[str, dict[str, object]] | None
 ) -> list[str]:
@@ -5072,6 +5178,7 @@ def _active_native_defaults(
     overrides: dict[str, object] | None = None,
     denied_roots: Sequence[str] = (),
     readiness_env: Mapping[str, str] | None = None,
+    read_home_profiles: bool = True,
 ) -> tuple[tuple[dict[str, object], ...], bool]:
     """Return native default views and whether the primary config is unverifiable."""
     base_layers = tuple(map(_normalize_native_startup_layer, base_layers))
@@ -5087,9 +5194,10 @@ def _active_native_defaults(
     if profile is not None:
         if not isinstance(profile, str) or not _V2_PROFILE_NAME.fullmatch(profile):
             raise ValueError("invalid native Codex profile name")
-        profile_config = _normalize_native_startup_layer(
-            _read_optional_toml(codex_home, f"{profile}.config.toml")
-        )
+        if read_home_profiles:
+            profile_config = _normalize_native_startup_layer(
+                _read_optional_toml(codex_home, f"{profile}.config.toml")
+            )
 
     user_config = _merge_codex_config(config, profile_config)
     project_layers = [
@@ -5175,10 +5283,14 @@ def _active_native_defaults(
 
 
 def _forwarded_profile_overlays(
-    codex_home: str, config: dict[str, object], native_profile: str
+    codex_home: str,
+    config: dict[str, object],
+    native_profile: str,
+    *,
+    read_home_profiles: bool = True,
 ) -> tuple[dict[str, object], ...]:
     overlay: dict[str, object] = {}
-    if _V2_PROFILE_NAME.fullmatch(native_profile):
+    if read_home_profiles and _V2_PROFILE_NAME.fullmatch(native_profile):
         overlay = _read_optional_toml(codex_home, f"{native_profile}.config.toml")
     profiles = config.get("profiles")
     legacy = profiles.get(native_profile) if isinstance(profiles, dict) else None
@@ -5203,21 +5315,36 @@ def _authorize_forwarded_profile(
     overrides: dict[str, object],
     loaded_config: LoadedConfig,
     resolution: EffectiveResolution,
-) -> None:
-    for overlay in _forwarded_profile_overlays(codex_home, config, native_profile):
+    *,
+    read_home_profiles: bool = True,
+) -> bool:
+    uses_grant = False
+    for overlay in _forwarded_profile_overlays(
+        codex_home, config, native_profile, read_home_profiles=read_home_profiles
+    ):
         overlay_model = overlay.get("model")
         selects_provider = "model_provider" in overlay
         if selects_provider or isinstance(overlay_model, str):
+            effective_res = replace(
+                resolution,
+                provider=None if selects_provider else resolution.provider,
+                model=None,
+            )
+            native_provider = _effective_native_provider_id(config | overrides | overlay)
+            native_model = overlay_model if isinstance(overlay_model, str) else None
             authorize_native_defaults(
                 loaded_config,
-                replace(
-                    resolution,
-                    provider=None if selects_provider else resolution.provider,
-                    model=None,
-                ),
-                native_provider=_effective_native_provider_id(config | overrides | overlay),
-                native_model=overlay_model if isinstance(overlay_model, str) else None,
+                effective_res,
+                native_provider=native_provider,
+                native_model=native_model,
             )
+            uses_grant |= native_defaults_require_grant(
+                loaded_config,
+                effective_res,
+                native_provider=native_provider,
+                native_model=native_model,
+            )
+    return uses_grant
 
 
 def _authorize_native_candidate(
@@ -5227,25 +5354,32 @@ def _authorize_native_candidate(
     *,
     model_override: object,
     requirements: Sequence[Mapping[str, object]],
-) -> None:
+) -> bool:
     provider = resolution.provider
     effective_provider = _effective_native_provider_id(effective)
     same_provider = provider is not None and effective_provider == provider.id
     if (route := loaded_config.providers.get(effective_provider)) is not None:
         _check_codex_provider_host(route)
+    uses_grant = False
     for native_model in _native_models(effective.get("model"), requirements=requirements):
+        effective_res = replace(
+            resolution,
+            provider=provider if same_provider else None,
+            model=resolution.model if same_provider and native_model == model_override else None,
+        )
         authorize_native_defaults(
             loaded_config,
-            replace(
-                resolution,
-                provider=provider if same_provider else None,
-                model=resolution.model
-                if same_provider and native_model == model_override
-                else None,
-            ),
+            effective_res,
             native_provider=effective_provider,
             native_model=native_model,
         )
+        uses_grant |= native_defaults_require_grant(
+            loaded_config,
+            effective_res,
+            native_provider=effective_provider,
+            native_model=native_model,
+        )
+    return uses_grant
 
 
 def _check_native_defaults(
@@ -5258,7 +5392,8 @@ def _check_native_defaults(
     *,
     overrides: dict[str, object],
     denied_roots: Sequence[str] = (),
-) -> tuple[tuple[dict[str, object], ...], tuple[ProviderRoute, ...]]:
+    read_home_profiles: bool = True,
+) -> tuple[tuple[dict[str, object], ...], tuple[ProviderRoute, ...], bool]:
     candidates, _ = _active_native_defaults(
         codex_home,
         resolution.effective_cwd,
@@ -5267,24 +5402,27 @@ def _check_native_defaults(
         managed_layers,
         overrides=overrides,
         denied_roots=denied_roots,
+        read_home_profiles=read_home_profiles,
     )
     if loaded_config is None:
-        return candidates, ()
+        return candidates, (), False
 
+    uses_grant = False
     if native_profile is not None:
-        _authorize_forwarded_profile(
+        uses_grant |= _authorize_forwarded_profile(
             codex_home,
             _merge_codex_config(*base_layers),
             native_profile,
             overrides,
             loaded_config,
             resolution,
+            read_home_profiles=read_home_profiles,
         )
     provider_ids = tuple(map(_effective_native_provider_id, candidates))
     views = tuple(zip(candidates, provider_ids, strict=True))
     requirements = _enforced_requirements(managed_layers)
     for effective in reversed(candidates):
-        _authorize_native_candidate(
+        uses_grant |= _authorize_native_candidate(
             effective,
             loaded_config,
             resolution,
@@ -5295,7 +5433,7 @@ def _check_native_defaults(
         route = loaded_config.providers.get(effective_provider)
         if route is not None and route.allowed_origins:
             _locked_endpoint_override(effective, route, managed_layers=managed_layers)
-    return candidates, _matching_native_providers(loaded_config, *provider_ids)
+    return candidates, _matching_native_providers(loaded_config, *provider_ids), uses_grant
 
 
 def _pointer_part(key: str) -> str:
@@ -5340,6 +5478,7 @@ def _native_auth_pointers(
 @dataclass(frozen=True)
 class _ParsedCodexArgs(ParsedHostArgs):
     displays_metadata: bool = False
+    adds_discovery_directory: bool = False
 
 
 class CodexAdapter(HostAdapter):
@@ -5378,6 +5517,45 @@ class CodexAdapter(HostAdapter):
     def managed_fields(self, target_relpath: str) -> tuple[ManagedFieldSpec, ...]:
         return _MANAGED_FIELDS if target_relpath == _CONFIG_PATH else ()
 
+    def plan_resource_projection(
+        self,
+        parsed_args: ParsedHostArgs,
+        resolution: EffectiveResolution,
+        generation_root: str,
+        items: tuple[ResourceRenderInput, ...],
+    ) -> ResourceRenderPlan:
+        del resolution
+        discovery_keys = {
+            "skills",
+            "mcp_servers",
+            "model_instructions_file",
+            "developer_instructions",
+            "instructions",
+            "project_doc_fallback_filenames",
+        }
+        if any(
+            _config_root(key).strip(" \"'") in discovery_keys
+            for key in parsed_args.cli_config_overrides
+        ) or getattr(parsed_args, "adds_discovery_directory", False):
+            raise ConflictOrDeniedError(
+                "caller Codex discovery overrides conflict with resource isolation",
+                code="resource_discovery_override",
+            )
+        return _render_codex_resources(generation_root, items)
+
+    def render_retained_projection(
+        self,
+        generation: ProjectionGeneration,
+        generation_root: str,
+        retained_items: tuple[ResourceRenderInput, ...],
+    ) -> ResourceRenderPlan:
+        if generation.host_writable_native:
+            raise ConflictOrDeniedError(
+                "writable Codex discovery cannot be narrowed",
+                code="resource_projection_unverified",
+            )
+        return _render_codex_resources(generation_root, retained_items)
+
     def native_auth_fields(
         self,
         target_relpath: str,
@@ -5395,6 +5573,26 @@ class CodexAdapter(HostAdapter):
                     native_config or {}, declared_mcp_env_vars=declared_mcp_env_vars
                 )
             )
+        )
+
+    def observe_native_write_version(
+        self,
+        cwd: str,
+        env: dict[str, str],
+        loaded_config: LoadedConfig | None,
+        *,
+        authorized_instance: HostInstance | None = None,
+        scrubbed_vars: frozenset[str] = frozenset(),
+    ) -> NativeObservation:
+        status, version, blockers = _observe_binary(
+            cwd,
+            env,
+            loaded_config.machine_config if loaded_config is not None else None,
+            authorized_instance=authorized_instance,
+            scrubbed_vars=scrubbed_vars,
+        )
+        return NativeObservation(
+            host_binary_status=status, host_binary_version=version, blockers=blockers
         )
 
     def native_config_root(
@@ -6043,6 +6241,7 @@ class CodexAdapter(HostAdapter):
             has_no_daemon="--no-daemon" in seen_options,
             has_oss_or_local_provider=bool(seen_options & {"--oss", "--local-provider"}),
             displays_metadata=displays_metadata,
+            adds_discovery_directory="--add-dir" in seen_options,
         )
 
     def build_launch_projection(
@@ -6052,9 +6251,17 @@ class CodexAdapter(HostAdapter):
         env: dict[str, str],
         loaded_config: LoadedConfig | None,
         real_binary: str,
+        *,
+        isolated_home: bool = False,
     ) -> LaunchProjection:
         return self._build_launch_projection(
-            parsed_args, resolution, env, loaded_config, real_binary, pin_verified=False
+            parsed_args,
+            resolution,
+            env,
+            loaded_config,
+            real_binary,
+            pin_verified=False,
+            isolated_home=isolated_home,
         )
 
     def verify_pinned_launch_provider(
@@ -6079,8 +6286,10 @@ class CodexAdapter(HostAdapter):
         real_binary: str,
         *,
         pin_verified: bool,
+        isolated_home: bool = False,
     ) -> LaunchProjection:
         provider, model, instance = resolution.provider, resolution.model, resolution.instance
+        uses_clone_grant = False
         compat = model.native.get(self.host_id) if model is not None else None
         native_profile = (
             compat.native_profile if isinstance(compat, CodexModelNativeCompat) else None
@@ -6144,17 +6353,29 @@ class CodexAdapter(HostAdapter):
             public_instance = (
                 loaded_config.instances.get((self.host_id, "public")) if loaded_config else None
             )
-            if public_instance is None or public_instance.visibility is not Visibility.PUBLIC:
-                raise ConflictOrDeniedError(
-                    "reused Codex app-server requires configured [hosts.codex.public].codex_home",
-                    code="missing_public_codex_home",
+            if public_instance is None:
+                if not (
+                    resolution.skills_enabled or resolution.mcps_enabled or resolution.rules_enabled
+                ):
+                    raise ConflictOrDeniedError(
+                        "reused Codex app-server requires configured "
+                        "[hosts.codex.public].codex_home",
+                        code="missing_public_codex_home",
+                    )
+                self.native_config_root(parsed_args.effective_cwd, env, loaded_config)
+                codex_home = None
+            else:
+                if public_instance.visibility is not Visibility.PUBLIC:
+                    raise ConflictOrDeniedError(
+                        "reused Codex app-server requires a public discovery root",
+                        code="missing_public_codex_home",
+                    )
+                codex_home = public_instance.root_dir
+                native_defaults.extend(
+                    _validate_public_codex_home(
+                        codex_home, parsed_args.effective_cwd, loaded_config, env, resolution
+                    )
                 )
-            codex_home = public_instance.root_dir
-            native_defaults.extend(
-                _validate_public_codex_home(
-                    codex_home, parsed_args.effective_cwd, loaded_config, env, resolution
-                )
-            )
             instances = loaded_config.instances.values() if loaded_config is not None else ()
             denied_roots = denied_private_instance_roots(instances, authorized_instance=instance)
             if denied_roots:
@@ -6180,9 +6401,14 @@ class CodexAdapter(HostAdapter):
                 provider is None or model is None or native_profile is not None
             )
             try:
-                system_config, user_config = _read_base_codex_config(
-                    native_home, denied_roots=denied_roots
-                )
+                if isolated_home:
+                    _check_system_policy_root(denied_roots)
+                    system_config = _read_optional_toml(_SYSTEM_POLICY_DIR, _CONFIG_PATH)
+                    user_config: dict[str, object] = {}
+                else:
+                    system_config, user_config = _read_base_codex_config(
+                        native_home, denied_roots=denied_roots
+                    )
                 if _has_split_enterprise_mcp((system_config, user_config)):
                     raise ConflictOrDeniedError(
                         "native Codex enterprise MCP server spans multiple config layers",
@@ -6190,7 +6416,9 @@ class CodexAdapter(HostAdapter):
                     )
                 config = _merge_codex_config(system_config, user_config)
                 managed_layers = _load_managed_policy_layers(
-                    native_home, base_layers=(system_config, user_config), denied_roots=denied_roots
+                    None if isolated_home else native_home,
+                    base_layers=(system_config, user_config),
+                    denied_roots=denied_roots,
                 )
                 check_defaults = check_defaults or (
                     loaded_config is not None and (bool(system_config) or any(managed_layers))
@@ -6210,7 +6438,7 @@ class CodexAdapter(HostAdapter):
                     if loaded_config is None and parsed_args.cli_provider is not None:
                         overrides["model_provider"] = parsed_args.cli_provider
                     for layers in _managed_policy_views(managed_layers):
-                        candidates, matched = _check_native_defaults(
+                        candidates, matched, used_grant = _check_native_defaults(
                             native_home,
                             (system_config, user_config),
                             loaded_config,
@@ -6219,7 +6447,9 @@ class CodexAdapter(HostAdapter):
                             layers,
                             overrides=overrides,
                             denied_roots=denied_roots,
+                            read_home_profiles=not isolated_home,
                         )
+                        uses_clone_grant |= used_grant
                         native_defaults.append((candidates[0], matched, layers))
                         if has_endpoint_override:
                             endpoint_views.extend((candidate, layers) for candidate in candidates)
@@ -6248,9 +6478,24 @@ class CodexAdapter(HostAdapter):
             # The last view represents the policy layers loaded by the pinned host.
             registry_config, _, layers = native_defaults[-1]
             if reused:
-                registry_config = _merge_managed_policy(
-                    registry_config | _native_default_overrides(resolution), layers
+                base_registry = (
+                    _read_optional_toml(_SYSTEM_POLICY_DIR, _CONFIG_PATH)
+                    if isolated_home
+                    else registry_config
                 )
+                registry_config = _merge_managed_policy(
+                    base_registry | _native_default_overrides(resolution), layers
+                )
+        elif isolated_home and reused:
+            _check_system_policy_root(denied_roots)
+            system_config = _read_optional_toml(_SYSTEM_POLICY_DIR, _CONFIG_PATH)
+            managed_layers = _load_managed_policy_layers(
+                None, base_layers=(system_config, {}), denied_roots=denied_roots
+            )
+            layers = _managed_policy_views(managed_layers)[-1]
+            registry_config = _merge_managed_policy(
+                system_config | _native_default_overrides(resolution), layers
+            )
 
         missing_provider = None
         registration = None
@@ -6262,13 +6507,17 @@ class CodexAdapter(HostAdapter):
             native_provider_id = _effective_native_provider_id(registry_config)
             route = loaded_config.providers.get(native_provider_id)
             if route is not None and _native_registry_lacks(registry_config, route.id):
-                pinned_version = self.capability().pinned_version
+                capability = self.capability()
+                pinned_version = capability.pinned_version
+                accepted = (
+                    capability.accepted_launch_versions if isolated_home else (pinned_version,)
+                )
                 version = (
                     pinned_version
                     if pin_verified
                     else read_codex_package_version(real_binary, denied_roots=denied_roots)
                 )
-                if version in (None, pinned_version):
+                if version is None or version in accepted:
                     # Project an authorized CLI registration before the runtime pin check.
                     pin_verified = pin_verified or version is not None
                     missing_provider = route
@@ -6277,14 +6526,16 @@ class CodexAdapter(HostAdapter):
                         _native_registry_lacks(view[0], route.id) for view in views
                     ):
                         registration = _cli_provider_registration(route, provider_overrides)
-                        if registration is not None and reused:
-                            _check_public_config(
-                                {"model_providers": {route.id: registration}},
-                                loaded_config,
-                                resolution,
-                                set(),
-                                effective_provider=route.id,
-                            )
+                    elif isolated_home and not provider_overrides:
+                        registration = _sheba_provider_registration(route)
+                    if registration is not None and reused:
+                        _check_public_config(
+                            {"model_providers": {route.id: registration}},
+                            loaded_config,
+                            resolution,
+                            set(),
+                            effective_provider=route.id,
+                        )
         if reused and provider_overrides and registration is None:
             raise ConflictOrDeniedError(
                 "caller Codex config override is not permitted on reused app-server",
@@ -6318,7 +6569,11 @@ class CodexAdapter(HostAdapter):
                 endpoint_views,
                 locked_endpoints=locked_endpoints,
             )
-        if pin_verified and missing_provider is not None and registration is None:
+        if (
+            (pin_verified or isolated_home)
+            and missing_provider is not None
+            and registration is None
+        ):
             raise MissingBindingError(
                 "selected Sheba provider is missing from the native Codex registry",
                 code="missing_provider_binding",
@@ -6379,6 +6634,7 @@ class CodexAdapter(HostAdapter):
             effective_cwd=parsed_args.effective_cwd,
             effective_provider=effective_provider,
             effective_providers=effective_providers,
+            uses_clone_grant=uses_clone_grant,
         )
 
     def check_multi_instance_models(
