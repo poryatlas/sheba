@@ -1,0 +1,678 @@
+"""Pinned AGY launch, ACP isolation, and native resource rendering."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from collections.abc import Iterator, Mapping
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+from sheba import safeio
+from sheba.config import AGY_EFFORTS, AGY_MODES
+from sheba.hosts.base import (
+    AUTH_HEADERS,
+    HostAdapter,
+    LaunchProjection,
+    ManagedFieldSpec,
+    MultiInstanceModelsCheck,
+    NativeAuthFieldSpec,
+    NativeObservation,
+    NativeReadiness,
+    ParsedHostArgs,
+    ResourceRenderInput,
+    ResourceRenderOutput,
+    ResourceRenderPlan,
+    guard_native_roots,
+    resolve_configured_native_root,
+    shared_targets,
+    validate_host_adapter_capability,
+)
+from sheba.policy import unauthorized_host_plugins
+from sheba.shim_state import open_digest_pinned_binary, resolve_trusted_host_binary
+from sheba.types import (
+    HOST_ENTRY_MODES,
+    ID_RE,
+    AgyModelNativeCompat,
+    CapabilityState,
+    ConflictOrDeniedError,
+    EffectiveResolution,
+    HostAdapterCapability,
+    HostId,
+    HostInstance,
+    HostUnavailableError,
+    InvalidInputError,
+    LoadedConfig,
+    McpTransport,
+    PathError,
+    ProjectionGeneration,
+    ResourceKind,
+    TargetPurpose,
+    Visibility,
+    WriteTargetAdmission,
+)
+
+_PINNED_VERSION = "1.5.25"
+# This native Linux binary's --version was traced in an isolated read-only home.
+_PINNED_SHA256 = "f3eb9b40b736feb411c086e41f2bb314af91470c60d4fe1973125482f983e449"
+_FD_EXEC_SUPPORTED = os.execve in os.supports_fd
+_MCP_CONFIG = "config/mcp_config.json"
+_PLUGIN_CONFIG = "config/config.json"
+_PROBES = frozenset({"--version", "-V", "--help", "-h"})
+_DISCOVERY_OPTIONS = frozenset(
+    {
+        "--settings",
+        "--add-dir",
+        "--gemini-dir",
+        "--app-data-dir",
+        "--cli-dir-name",
+        "--cli-log-file",
+        "--log-file",
+        "--cloud-code-endpoint",
+        "--override-user-agent-name",
+        "--ide-mcp-port",
+        "--process-per-session",
+        "--worker",
+        "--login",
+        "--use-stubby-auth",
+        "--is-google3-workspace",
+        "--is-google-internal",
+    }
+)
+_SELECTORS = frozenset({"--model", "--effort", "--mode", "--agent"})
+_STANDALONE_VALUES = _SELECTORS | {
+    "--print",
+    "--prompt-interactive",
+    "--input-format",
+    "--output-format",
+    "--json-schema",
+    "--print-timeout",
+}
+_STANDALONE_SWITCHES = _PROBES | {
+    "--disable-slash-commands",
+    "--sandbox",
+}
+_ACP_SWITCHES = _PROBES | {"--stdio", "--disable-telemetry", "--sandbox"}
+_ALIASES = {
+    "-p": "--print",
+    "--prompt": "--print",
+    "-i": "--prompt-interactive",
+}
+
+
+@dataclass(frozen=True)
+class _AgyArgs(ParsedHostArgs):
+    effort: str | None = None
+    mode: str | None = None
+    agent: str | None = None
+    disables_slash_commands: bool = False
+
+
+def _unsupported() -> ConflictOrDeniedError:
+    return ConflictOrDeniedError(
+        "AGY command or option lacks verified isolation", code="unsupported_agy_backend"
+    )
+
+
+def _discovery_override() -> ConflictOrDeniedError:
+    return ConflictOrDeniedError(
+        "caller AGY discovery overrides conflict with isolation", code="resource_discovery_override"
+    )
+
+
+def _json_bytes(value: object) -> bytes:
+    return (json.dumps(value, sort_keys=True, indent=2) + "\n").encode("utf-8")
+
+
+def _acp_root_args(gemini_dir: Path, public_root: str) -> tuple[str, ...]:
+    # AGY 1.5.25 resolves this option relative to --gemini-dir and rejects absolutes.
+    app_data = Path(public_root) / "antigravity-cli"
+    return (
+        "--gemini-dir",
+        str(gemini_dir),
+        "--app-data-dir",
+        os.path.relpath(app_data, gemini_dir),
+    )
+
+
+def agy_mcp_fields(spec: Mapping[str, object]) -> dict[str, object]:
+    credential = spec.get("credential_env_var")
+    if spec["transport"] == McpTransport.STDIO:
+        fields = {"command": spec["command"], "args": list(spec["args"])}
+        if credential is not None:
+            fields["env"] = {credential: f"${{{credential}}}"}
+    else:
+        fields = {"serverUrl": spec["base_url"]}
+        if credential is not None:
+            fields["headers"] = {"Authorization": f"${{{credential}}}"}
+    return fields
+
+
+def managed_plugin_manifest(kind: ResourceKind, resource_id: str, digest: str) -> dict[str, object]:
+    name = f"sheba-{kind}-{resource_id}"
+    if len(name) > 64:
+        raise InvalidInputError(
+            "kind-qualified AGY plugin ID exceeds 64 characters", code="invalid_agy_plugin_id"
+        )
+    return {
+        "name": name,
+        "x-sheba-managed": True,
+        "x-sheba-resource-kind": kind,
+        "x-sheba-resource-id": resource_id,
+        "x-sheba-content-digest": digest,
+    }
+
+
+def _render_resources(
+    generation_root: str,
+    items: tuple[ResourceRenderInput, ...],
+    *,
+    public_root: str | None,
+    plugin_toggles: dict[str, dict[str, bool]] | None = None,
+) -> ResourceRenderPlan:
+    native = []
+    mcp = {}
+    mcp_keys = []
+    plugins = dict(plugin_toggles or {})
+    plugin_keys = []
+    for entry in sorted(items, key=lambda value: (value.item.kind, value.item.id)):
+        item = entry.item
+        if item.kind is ResourceKind.MCP:
+            assert entry.mcp is not None
+            mcp[item.id] = agy_mcp_fields(entry.mcp)
+            mcp_keys.append(item.item_key)
+            continue
+        manifest = managed_plugin_manifest(item.kind, item.id, item.content_digest)
+        name = str(manifest["name"])
+        package = f"native/config/plugins/{name}"
+        native.append(
+            ResourceRenderOutput(
+                f"{package}/plugin.json",
+                _json_bytes(manifest),
+                (item.item_key,),
+            )
+        )
+        plugins[name] = {"enabled": True}
+        plugin_keys.append(item.item_key)
+        for output in entry.files:
+            relative = output.relative_path.split("/", 2)[2]
+            if item.kind is ResourceKind.SKILL:
+                payload = f"skills/{item.id}/{relative}"
+                native.append(replace(output, relative_path=f"native/config/{payload}"))
+            else:
+                payload = "rules/AGENTS.md"
+            native.append(replace(output, relative_path=f"{package}/{payload}"))
+    if mcp:
+        native.append(
+            ResourceRenderOutput(
+                f"native/{_MCP_CONFIG}",
+                _json_bytes({"mcpServers": mcp}),
+                tuple(mcp_keys),
+            )
+        )
+    if plugins and items:
+        keys = (
+            tuple(entry.item.item_key for entry in items) if plugin_toggles else tuple(plugin_keys)
+        )
+        native.append(
+            ResourceRenderOutput(
+                f"native/{_PLUGIN_CONFIG}",
+                _json_bytes({"plugins": plugins}),
+                keys,
+            )
+        )
+    return ResourceRenderPlan(
+        item_outputs=tuple(output for entry in items for output in entry.files),
+        native_outputs=tuple(native),
+        args=(
+            _acp_root_args(Path(generation_root) / "native", public_root)
+            if public_root is not None
+            else ()
+        ),
+    )
+
+
+class AgyAdapter(HostAdapter):
+    host_id = HostId.AGY
+    binary_name = "agy"
+
+    def capability(self) -> HostAdapterCapability:
+        return validate_host_adapter_capability(
+            HostAdapterCapability(
+                host=self.host_id,
+                pinned_version=_PINNED_VERSION,
+                accepted_launch_versions=(_PINNED_VERSION,),
+                subcommand_matrix={
+                    "": "standalone_verified",
+                    "acp": "spawned_reused_daemon",
+                    "remote-control": "fail_closed_unverified",
+                },
+                renderer_format_version=1,
+                discovery_tree_read_only={},
+                version_resource_capabilities={
+                    (_PINNED_VERSION, mode): {} for mode in HOST_ENTRY_MODES[self.host_id]
+                },
+                version_mcp_transport_capabilities={
+                    (_PINNED_VERSION, mode, transport): CapabilityState.UNVERIFIED
+                    for mode in HOST_ENTRY_MODES[self.host_id]
+                    for transport in McpTransport
+                },
+                write_targets={
+                    spec.target_relpath: WriteTargetAdmission(
+                        spec.target_relpath, TargetPurpose.SHARED_HOST_CONFIG
+                    )
+                    for spec in shared_targets(self.host_id).values()
+                },
+            )
+        )
+
+    def native_config_root(
+        self,
+        cwd: str,
+        env: dict[str, str],
+        config: LoadedConfig | None,
+        *,
+        authorized_instance: HostInstance | None = None,
+    ) -> str:
+        ambient = os.path.abspath(os.path.join(cwd, safeio.resolve_home_dir(env), ".gemini"))
+        selected = resolve_configured_native_root(
+            self.host_id,
+            env,
+            config,
+            ambient_root=ambient,
+            authorized_instance=authorized_instance,
+        )
+        assert selected is not None
+        return selected
+
+    def inspect_binary_version(self, binary: str, cwd: str, env: dict[str, str]) -> str | None:
+        try:
+            with self.open_verified_launch_binary(binary, cwd, env):
+                return _PINNED_VERSION
+        except HostUnavailableError:
+            return None
+
+    @contextmanager
+    def open_verified_launch_binary(
+        self, binary: str, cwd: str, env: dict[str, str]
+    ) -> Iterator[int]:
+        """Probe and hand off the same digest-pinned, close-on-exec descriptor."""
+        with ExitStack() as stack:
+            fd = None
+            version_verified = False
+            try:
+                if _FD_EXEC_SUPPORTED:
+                    fd = stack.enter_context(open_digest_pinned_binary(binary, _PINNED_SHA256))
+                    if fd is not None:
+                        version_verified = self._probe_pinned_version(fd, binary, cwd, env)
+            except (OSError, subprocess.TimeoutExpired, PathError) as exc:
+                safeio.reraise_if_io_error(exc)
+            if not version_verified or fd is None:
+                raise HostUnavailableError(
+                    f"AGY requires a verified {_PINNED_VERSION} binary",
+                    code="unsupported_agy_binary",
+                )
+            yield fd
+
+    def _probe_pinned_version(self, fd: int, binary: str, cwd: str, env: dict[str, str]) -> bool:
+        before = os.fstat(fd)
+        probe = subprocess.run(
+            [binary, "--version"],
+            executable=f"/proc/self/fd/{fd}",
+            pass_fds=(fd,),
+            env={"LC_ALL": "C", "PATH": os.defpath, "HOME": safeio.resolve_home_dir(env)},
+            cwd=cwd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+        after = os.fstat(fd)
+        return (
+            os.path.samestat(before, after)
+            and (before.st_mode, before.st_size, before.st_mtime_ns)
+            == (after.st_mode, after.st_size, after.st_mtime_ns)
+            and probe.returncode == 0
+            and probe.stdout.strip() == _PINNED_VERSION.encode()
+            and _PINNED_VERSION in self.capability().accepted_launch_versions
+        )
+
+    def observe_native_write_version(
+        self,
+        cwd: str,
+        env: dict[str, str],
+        loaded_config: LoadedConfig | None,
+        *,
+        authorized_instance: HostInstance | None = None,
+    ) -> NativeObservation:
+        machine = loaded_config.machine_config if loaded_config is not None else None
+        try:
+            binary = resolve_trusted_host_binary(
+                self.host_id,
+                self.binary_name,
+                cwd,
+                env,
+                machine,
+                authorized_instance=authorized_instance,
+            )
+        except HostUnavailableError:
+            return NativeObservation(host_binary_status="missing")
+        except (InvalidInputError, ConflictOrDeniedError) as exc:
+            return NativeObservation(blockers=(exc.code,))
+        version = self.inspect_binary_version(binary, cwd, env)
+        return NativeObservation(
+            host_binary_status="available" if version else "unverified",
+            host_binary_version=version,
+        )
+
+    def observe_readonly(
+        self,
+        cwd: str,
+        env: dict[str, str],
+        loaded_config: LoadedConfig | None,
+        *,
+        authorized_instance: HostInstance | None = None,
+    ) -> NativeObservation:
+        self.native_config_root(cwd, env, loaded_config, authorized_instance=authorized_instance)
+        return self.observe_native_write_version(
+            cwd,
+            env,
+            loaded_config,
+            authorized_instance=authorized_instance,
+        )
+
+    def effective_native_readiness_readonly(
+        self,
+        cwd: str,
+        env: dict[str, str],
+        loaded_config: LoadedConfig | None,
+        resolution: EffectiveResolution,
+    ) -> NativeReadiness:
+        self.native_config_root(
+            cwd,
+            env,
+            loaded_config,
+            authorized_instance=resolution.instance
+            if resolution.authorization_verdict == "allowed"
+            else None,
+        )
+        return NativeReadiness()
+
+    def parse_args(self, host_args: list[str], default_cwd: str) -> ParsedHostArgs:
+        acp = bool(host_args and host_args[0] == "acp")
+        args = ["acp"] if acp else []
+        selectors = {}
+        disables_slash_commands = False
+        pending = iter(host_args[int(acp) :])
+        for raw in pending:
+            option, equals, value = raw.partition("=")
+            if option.startswith("--"):
+                option = option.replace("_", "-")
+            option = _ALIASES.get(option, option)
+            if option.startswith("--remote-") or option == "remote-control":
+                raise _unsupported()
+            if option in _DISCOVERY_OPTIONS or (
+                option == "--include-default-customizations"
+                and not (acp and equals and value == "false")
+            ):
+                raise _discovery_override()
+            if option == "--include-default-customizations":
+                continue
+            if option in ({"--agent"} if acp else _STANDALONE_VALUES):
+                value = value if equals else next(pending, "")
+                if not value or (not equals and value.startswith("--")):
+                    raise InvalidInputError(f"{option} requires a value", code="invalid_arguments")
+                if option in _SELECTORS:
+                    selectors[option] = value
+                else:
+                    args.extend((option, value))
+                continue
+            if option not in (_ACP_SWITCHES if acp else _STANDALONE_SWITCHES):
+                raise _unsupported()
+            if option == "--disable-slash-commands":
+                if equals and value not in {"true", "false"}:
+                    raise InvalidInputError("invalid AGY boolean flag", code="invalid_arguments")
+                disables_slash_commands = not equals or value == "true"
+            elif not equals:
+                args.append(option)
+            else:
+                raise InvalidInputError("invalid AGY flag assignment", code="invalid_arguments")
+        for name, allowed in (("--effort", AGY_EFFORTS), ("--mode", AGY_MODES)):
+            if name in selectors and selectors[name] not in allowed:
+                raise InvalidInputError(f"invalid AGY {name} selection", code="invalid_arguments")
+        if "--agent" in selectors and not ID_RE.fullmatch(selectors["--agent"]):
+            raise InvalidInputError("invalid AGY --agent selection", code="invalid_arguments")
+        if disables_slash_commands:
+            args.append("--disable-slash-commands")
+        return _AgyArgs(
+            subcommand="acp" if acp else None,
+            subcommand_kind="spawned_reused_daemon" if acp else "standalone_verified",
+            is_standalone_probe=len(host_args) == 1 and host_args[0] in _PROBES,
+            effective_cwd=default_cwd,
+            cli_model=selectors.get("--model"),
+            passthrough_args=tuple(args),
+            effort=selectors.get("--effort"),
+            mode=selectors.get("--mode"),
+            agent=selectors.get("--agent"),
+            disables_slash_commands=disables_slash_commands,
+        )
+
+    def build_launch_projection(
+        self,
+        parsed_args: ParsedHostArgs,
+        resolution: EffectiveResolution,
+        env: dict[str, str],
+        loaded_config: LoadedConfig | None,
+        real_binary: str,
+    ) -> LaunchProjection:
+        assert isinstance(parsed_args, _AgyArgs)
+        cwd = parsed_args.effective_cwd
+        acp = parsed_args.subcommand == "acp"
+        root = self.native_config_root(
+            cwd, env, loaded_config, authorized_instance=resolution.instance
+        )
+        active = (*resolution.skills_enabled, *resolution.mcps_enabled, *resolution.rules_enabled)
+        plugins = (*resolution.plugins_enabled, *resolution.plugins_disabled)
+        compat = resolution.model.native.get(self.host_id) if resolution.model is not None else None
+        compat = compat if isinstance(compat, AgyModelNativeCompat) else AgyModelNativeCompat()
+        model = resolution.remote_model_id or (
+            parsed_args.cli_model if loaded_config is None else None
+        )
+        effort = parsed_args.effort or compat.effort
+        mode = parsed_args.mode or compat.mode
+        agent = parsed_args.agent or compat.agent
+        if parsed_args.disables_slash_commands and resolution.skills_enabled:
+            raise _discovery_override()
+        args = [real_binary, *parsed_args.passthrough_args]
+        if acp:
+            if any(
+                item is not None and item.visibility is not Visibility.PUBLIC
+                for item in (
+                    resolution.model,
+                    resolution.provider,
+                    resolution.instance,
+                    *active,
+                    *resolution.plugins_enabled,
+                )
+            ):
+                raise ConflictOrDeniedError(
+                    "AGY ACP permits strictly public items only",
+                    code="reused_daemon_requires_public",
+                )
+            if model or effort or mode:
+                raise _unsupported()
+            public = (
+                loaded_config.instances.get((self.host_id, "public")) if loaded_config else None
+            )
+            if public is None:
+                raise ConflictOrDeniedError(
+                    "AGY ACP requires [hosts.agy.public].root_dir", code="missing_public_agy_root"
+                )
+            if resolution.instance != public:
+                raise ConflictOrDeniedError(
+                    "AGY ACP requires the configured public instance",
+                    code="reused_daemon_requires_public",
+                )
+            self.native_config_root(cwd, env, loaded_config, authorized_instance=public)
+            app_data = Path(public.root_dir) / "antigravity-cli"
+            args.append("--include-default-customizations=false")
+            # A resource launch receives its Gemini root from the generation renderer.
+            # The empty case uses dedicated public directories outside the user's Gemini tree.
+            empty_root = Path(public.root_dir) / "customizations"
+            for candidate in (app_data, empty_root):
+                guard_native_roots((candidate,), env, probe_descendants=False)
+                try:
+                    with safeio._directory_fd(candidate):
+                        pass
+                except FileNotFoundError:
+                    pass
+                except (PathError, OSError) as exc:
+                    safeio.reraise_if_io_error(exc)
+                    raise ConflictOrDeniedError(
+                        "AGY public paths cannot be verified", code="unsafe_public_agy_root"
+                    ) from None
+            if not active:
+                if plugins:
+                    raise ConflictOrDeniedError(
+                        "AGY ACP plugin toggles require isolated resource rendering",
+                        code="agy_plugin_projection_unverified",
+                    )
+                args.extend(_acp_root_args(empty_root, public.root_dir))
+        else:
+            ambient = os.path.abspath(os.path.join(cwd, safeio.resolve_home_dir(env), ".gemini"))
+            provider = resolution.provider
+            if provider is not None:
+                if provider.allowed_origins:
+                    raise ConflictOrDeniedError(
+                        "AGY cannot enforce the selected provider endpoint lock",
+                        code="endpoint_lock_violation",
+                    )
+                if provider.base_url is not None or (
+                    provider.protocol != "native-oauth" or provider.auth_kind != "oauth"
+                ):
+                    raise ConflictOrDeniedError(
+                        "AGY cannot bind the selected provider to its native service",
+                        code="unverifiable_native_provider",
+                    )
+            if unauthorized_host_plugins(loaded_config, resolution):
+                raise ConflictOrDeniedError(
+                    "AGY standalone cannot suppress an unauthorized native plugin",
+                    code="unauthorized_plugin_override",
+                )
+            private_selection = any(
+                item is not None and item.visibility is not Visibility.PUBLIC
+                for item in (resolution.model, resolution.provider, resolution.instance)
+            )
+            if not active and (plugins or root != ambient or private_selection):
+                raise ConflictOrDeniedError(
+                    "AGY standalone customization isolation is unverified",
+                    code="agy_standalone_isolation_unverified",
+                )
+            for option, value in (("--model", model), ("--effort", effort), ("--mode", mode)):
+                if value is not None:
+                    args.extend((option, value))
+        if agent is not None:
+            args.extend(("--agent", agent))
+        return LaunchProjection(
+            tuple(args),
+            {},
+            effective_cwd=cwd,
+        )
+
+    def plan_resource_projection(
+        self,
+        parsed_args: ParsedHostArgs,
+        resolution: EffectiveResolution,
+        generation_root: str,
+        items: tuple[ResourceRenderInput, ...],
+    ) -> ResourceRenderPlan:
+        plugins = {
+            plugin.native_ref: {"enabled": enabled}
+            for enabled, declarations in (
+                (False, resolution.plugins_disabled),
+                (True, resolution.plugins_enabled),
+            )
+            for plugin in declarations
+        }
+        public_root = None
+        if parsed_args.subcommand == "acp":
+            instance = resolution.instance
+            if (
+                instance is None
+                or instance.id != "public"
+                or instance.visibility is not Visibility.PUBLIC
+            ):
+                raise ConflictOrDeniedError(
+                    "AGY ACP requires the configured public instance",
+                    code="missing_public_agy_root",
+                )
+            public_root = instance.root_dir
+        return _render_resources(
+            generation_root, items, public_root=public_root, plugin_toggles=plugins
+        )
+
+    def render_retained_projection(
+        self,
+        generation: ProjectionGeneration,
+        generation_root: str,
+        retained_items: tuple[ResourceRenderInput, ...],
+    ) -> ResourceRenderPlan:
+        return _render_resources(generation_root, retained_items, public_root=None)
+
+    def managed_fields(self, target_relpath: str) -> tuple[ManagedFieldSpec, ...]:
+        return ()
+
+    def native_auth_fields(
+        self,
+        target_relpath: str,
+        *,
+        native_config: dict[str, object] | None = None,
+        declared_mcp_env_vars: frozenset[str] = frozenset(),
+    ) -> tuple[NativeAuthFieldSpec, ...]:
+        if target_relpath != _MCP_CONFIG or native_config is None:
+            return ()
+        servers = native_config.get("mcpServers")
+        if not isinstance(servers, dict):
+            return ()
+        fields = []
+        for name, spec in servers.items():
+            if not isinstance(spec, dict):
+                continue
+            for section in ("headers", "env"):
+                values = spec.get(section)
+                if not isinstance(values, dict):
+                    continue
+                for key in values:
+                    if key in declared_mcp_env_vars or self._is_auth_key(key):
+                        path = ("mcpServers", name, section, key)
+                        pointer = "/" + "/".join(
+                            part.replace("~", "~0").replace("/", "~1") for part in path
+                        )
+                        fields.append(NativeAuthFieldSpec(target_relpath, pointer))
+        return tuple(fields)
+
+    @staticmethod
+    def _is_auth_key(key: str) -> bool:
+        key = key.casefold().replace("_", "-")
+        return key in AUTH_HEADERS or any(
+            part in key for part in ("token", "api-key", "secret", "password")
+        )
+
+    def check_multi_instance_models(
+        self,
+        cwd: str,
+        env: dict[str, str],
+        loaded_config: LoadedConfig | None,
+        *,
+        resolution: EffectiveResolution | None = None,
+    ) -> MultiInstanceModelsCheck:
+        return MultiInstanceModelsCheck(True, None, {})
+
+    def verify_write_window(self, cwd: str, target_relpath: str, env: dict[str, str]) -> bool:
+        # ACP/customization evidence cannot establish an exclusive native write window.
+        return False
+
+
+ADAPTER = AgyAdapter()

@@ -46,7 +46,7 @@ def _ensure_builtin_adapter(host: HostId) -> None:
 
 
 def ensure_builtin_adapters() -> None:
-    """Register each available built-in module's ADAPTER for an unregistered host."""
+    """Register the built-in Pi, Codex, dsh, and AGY adapters unless already registered."""
     for host in HostId:
         _ensure_builtin_adapter(host)
 

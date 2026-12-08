@@ -52,7 +52,8 @@ from sheba.types import (
 _CONFIG_V1 = "schema_version = 1\n"
 _HOST_VERSIONS = {"pi": "pi 0.64.0", "codex": "codex-cli 0.172.0"}
 _BOUNDARY_ORIGIN = "https://boundary.example.invalid"
-_SHIM_NAMES = {"sheba-pi", "sheba-codex", "sheba-pi-boundary"}
+_DEFAULT_SHIM_NAMES = {"sheba-pi", "sheba-codex", "sheba-dsh", "sheba-agy"}
+_SHIM_NAMES = _DEFAULT_SHIM_NAMES | {"sheba-pi-boundary"}
 _FILE_FAULTS = ("symlink", "hardlink", "fifo")
 
 type AuditCLI = Callable[..., DualAuditResult]
@@ -2032,7 +2033,7 @@ def test_export_refreshes_and_prunes_recorded_shims(
 
     assert refreshed.returncode == 0, refreshed.stderr
     entries = {entry["name"]: entry["action"] for entry in json.loads(refreshed.stdout)["entries"]}
-    assert entries == {"sheba-pi": "unchanged", "sheba-codex": "unchanged", shim_name: "update"}
+    assert entries == dict.fromkeys(_DEFAULT_SHIM_NAMES, "unchanged") | {shim_name: "update"}
     assert b"--profile renamed-boundary" in shim.read_bytes()
     records = json.loads(manifest.read_bytes())["directories"][str(henv.sheba_bin_dir)]
     assert records[shim_name]["profile"] == "renamed-boundary"
@@ -2047,7 +2048,7 @@ def test_export_refreshes_and_prunes_recorded_shims(
     assert not shim.exists()
     assert unmanaged.read_bytes() == b"user-owned file\n"
     records = json.loads(manifest.read_bytes())["directories"][str(henv.sheba_bin_dir)]
-    assert set(records) == {"sheba-pi", "sheba-codex"}
+    assert set(records) == _DEFAULT_SHIM_NAMES
 
 
 def test_export_rejects_auth_json_shim_name_without_opening_it(

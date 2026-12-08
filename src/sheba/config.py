@@ -16,6 +16,7 @@ from urllib.parse import unquote, urlsplit
 from sheba.safeio import (
     contains_secret_component,
     decode_toml_path,
+    directories_overlap,
     is_io_oserror,
     realpath_preserving_io,
     reject_path_interpolation,
@@ -76,6 +77,9 @@ from sheba.types import (
 type TomlTable = dict[str, object]
 
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+AGY_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
+AGY_MODES = frozenset({"accept-edits", "auto", "plan"})
+AGY_MANAGED_PLUGIN_PREFIXES = ("sheba-skill-", "sheba-rule-")
 _URL_USERINFO = re.compile(r"://[^/\s?#]*@")
 _URL_AUTHORITY = re.compile(r"(?:\[([0-9a-fA-F:.]+)\]|([^:/@?#\\\[\]\s]+))(?::[0-9]+)?")
 _URL_DOMAIN_LABEL = re.compile(r"[a-z0-9_-]+")
@@ -669,9 +673,19 @@ def _codex_native_compat(value: object) -> CodexModelNativeCompat:
     )
 
 
+def _agy_native_compat(value: object) -> AgyModelNativeCompat:
+    table = _table(value, "AGY native compatibility", {"effort", "mode", "agent"})
+    return AgyModelNativeCompat(
+        effort=_choice(table["effort"], AGY_EFFORTS, "effort") if "effort" in table else None,
+        mode=_choice(table["mode"], AGY_MODES, "mode") if "mode" in table else None,
+        agent=_optional_id(table, "agent"),
+    )
+
+
 _NATIVE_COMPAT_READERS = {
     HostId.PI: _pi_native_compat,
     HostId.CODEX: _codex_native_compat,
+    HostId.AGY: _agy_native_compat,
 }
 
 
@@ -735,6 +749,13 @@ def _plugins(data: TomlTable, layer: SourceLayer) -> dict[str, PluginDeclaration
             raise InvalidInputError("Codex native_ref must have the form plugin@marketplace")
         if host is HostId.PI and "://" in ref:
             raise InvalidInputError("Pi native_ref must be a local path or identifier")
+        if host is HostId.AGY:
+            _identifier(ref, "AGY native_ref")
+            if ref.startswith(AGY_MANAGED_PLUGIN_PREFIXES):
+                raise InvalidInputError(
+                    "AGY native_ref uses a reserved Sheba plugin prefix",
+                    code="reserved_agy_plugin_ref",
+                )
         if layer is SourceLayer.GLOBAL and (
             Path(ref).is_absolute() or PureWindowsPath(ref).is_absolute()
         ):
@@ -932,8 +953,8 @@ def _machine_hosts(data: TomlTable) -> dict[HostId, HostHostConfig]:
     host_fields = {
         HostId.PI: {"agent_dir", "offline"},
         HostId.CODEX: {"codex_home", "public"},
-        HostId.DSH: set(),
-        HostId.AGY: set(),
+        HostId.DSH: {"root_dir", "public"},
+        HostId.AGY: {"root_dir", "public"},
     }
     host_tables = _table(data.get("hosts", {}), "machine hosts", {host.value for host in HostId})
     for key, value in host_tables.items():
@@ -943,10 +964,8 @@ def _machine_hosts(data: TomlTable) -> dict[HostId, HostHostConfig]:
         binary = _host_binary(table)
         instances = {}
         for name, instance in _entries(table, "instances", {"root_dir", "visibility"}):
-            if host is HostId.CODEX and name == "public":
-                raise InvalidInputError(
-                    "Codex instance ID public is reserved for hosts.codex.public"
-                )
+            if host is not HostId.PI and name == "public":
+                raise InvalidInputError(f"instance ID public is reserved for hosts.{host}.public")
             instances[name] = HostInstance(
                 id=name,
                 host=host,
@@ -955,19 +974,30 @@ def _machine_hosts(data: TomlTable) -> dict[HostId, HostHostConfig]:
             )
         codex_home = _optional_path(table, "codex_home")
         public_home = None
+        root_dir = (
+            _path(table["root_dir"], "root_dir", canonical=True) if "root_dir" in table else None
+        )
+        public_root = None
         if "public" in table:
-            public = _table(table["public"], "hosts.codex.public", {"codex_home"})
-            public_home = _path(public.get("codex_home"), "public codex_home", canonical=True)
-            private_homes = [instance.root_dir for instance in instances.values()]
-            if codex_home is not None:
-                private_homes.append(codex_home)
-            if any(_same_codex_root(public_home, private_home) for private_home in private_homes):
+            codex = host is HostId.CODEX
+            key = "codex_home" if codex else "root_dir"
+            public = _table(table["public"], f"hosts.{host}.public", {key})
+            selected_public = _path(public.get(key), f"public {key}", canonical=True)
+            private_roots = [instance.root_dir for instance in instances.values()]
+            primary = codex_home if codex else root_dir
+            if primary is not None:
+                private_roots.append(primary)
+            overlap = _same_codex_root if codex else directories_overlap
+            if any(overlap(selected_public, private_root) for private_root in private_roots):
                 raise InvalidInputError(
-                    "[hosts.codex.public].codex_home must be distinct from "
-                    "private Codex directories",
-                    code="codex_public_root_overlap",
+                    f"[hosts.{host}.public].{key} overlaps a private host directory",
+                    code=f"{host}_public_root_overlap",
                 )
-            instances["public"] = HostInstance("public", host, public_home, Visibility.PUBLIC)
+            if codex:
+                public_home = selected_public
+            else:
+                public_root = selected_public
+            instances["public"] = HostInstance("public", host, selected_public, Visibility.PUBLIC)
         shared = {}
         for target, selection in _entries(table, "shared_resources", {"skills", "mcps", "rules"}):
             selected = SharedResourceSelection(
@@ -986,6 +1016,8 @@ def _machine_hosts(data: TomlTable) -> dict[HostId, HostHostConfig]:
             offline=_boolean(table.get("offline", True), "offline"),
             codex_home=codex_home,
             public_codex_home=public_home,
+            root_dir=root_dir,
+            public_root_dir=public_root,
             instances=instances,
             shared_resources=shared,
         )
@@ -1230,17 +1262,21 @@ def _read_config(
     return _parse_toml(contents, layer)
 
 
+def resolve_machine_config_path(env: Mapping[str, str]) -> Path:
+    if "SHEBA_HOST_CONFIG" in env:
+        return _explicit_file_path(env["SHEBA_HOST_CONFIG"], "SHEBA_HOST_CONFIG")
+    return (resolve_config_dir(env) / "host.toml").absolute()
+
+
 def _read_machine_config(
     env: Mapping[str, str], *, input_digests: dict[str, str] | None = None
 ) -> tuple[TomlTable | None, Path]:
-    explicit = "SHEBA_HOST_CONFIG" in env
-    path = (
-        _explicit_file_path(env["SHEBA_HOST_CONFIG"], "SHEBA_HOST_CONFIG")
-        if explicit
-        else (resolve_config_dir(env) / "host.toml").absolute()
-    )
+    path = resolve_machine_config_path(env)
     return _read_config(
-        path, SourceLayer.MACHINE, required=explicit, input_digests=input_digests
+        path,
+        SourceLayer.MACHINE,
+        required="SHEBA_HOST_CONFIG" in env,
+        input_digests=input_digests,
     ), path
 
 

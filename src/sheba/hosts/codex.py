@@ -8,7 +8,7 @@ import os
 import re
 import stat
 import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from functools import partial
@@ -21,6 +21,7 @@ from urllib.parse import urlsplit
 from sheba.config import normalize_origin, normalize_url_host
 from sheba.git_identity import resolve_worktree_identity
 from sheba.hosts.base import (
+    AUTH_HEADERS,
     HostAdapter,
     LaunchProjection,
     ManagedFieldSpec,
@@ -70,6 +71,7 @@ from sheba.shim_state import (
 )
 from sheba.types import (
     CODEX_NATIVE_PROFILE_RE,
+    HOST_ENTRY_MODES,
     CapabilityState,
     CodexModelNativeCompat,
     ConflictOrDeniedError,
@@ -95,6 +97,9 @@ from sheba.types import (
 )
 
 _CONFIG_PATH = "config.toml"
+_LEGACY_VERSION = "0.172.0"
+_RESOURCE_VERSION = "0.174.0"
+_LAUNCH_VERSIONS = (_LEGACY_VERSION, _RESOURCE_VERSION)
 _CONFIG_SOURCE = "CODEX_HOME/config.toml"
 _PROJECT_CONFIG_PATH = ".codex/config.toml"
 _DEFAULT_NATIVE_PROVIDER = "openai"
@@ -109,7 +114,19 @@ _MANAGED_FIELDS = (
     ManagedFieldSpec("/model", JsonValueType.STRING),
 )
 _AUTH_KEYS = {"api_key", "bearer_token", "experimental_bearer_token", "openai_api_key"}
-_AUTH_HEADERS = {"api-key", "authorization", "proxy-authorization", "x-api-key"}
+_RESOURCE_DISCOVERY_KEYS = frozenset(
+    {
+        "skills",
+        "mcp_servers",
+        "model_instructions_file",
+        "model_catalog_json",
+        "experimental_compact_prompt_file",
+        "developer_instructions",
+        "instructions",
+        "project_doc_fallback_filenames",
+    }
+)
+_PROJECTED_STATE_KEYS = frozenset({"sqlite_home", "log_dir"})
 _VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.+-]+)?")
 # Native --profile values name V2 overlays. CODEX_NATIVE_PROFILE_RE validates
 # Sheba's dot-free lowercase CodexModelNativeCompat.native_profile bindings.
@@ -4203,6 +4220,40 @@ def _config_value(value: str) -> object:
         return value.strip(RUST_TRIM_CHARS).strip("\"'")
 
 
+def _discovery_override_fields(key: str, value: str) -> Iterator[tuple[str, object]]:
+    parts = tuple(part.strip(" \"'") for part in key.split("."))
+    if parts[0] != "profiles":
+        if parts[0] in _RESOURCE_DISCOVERY_KEYS | _PROJECTED_STATE_KEYS:
+            yield parts[0], _config_value(value)
+    elif len(parts) >= 3:
+        if parts[2] in _RESOURCE_DISCOVERY_KEYS | _PROJECTED_STATE_KEYS:
+            yield parts[2], _config_value(value)
+    elif isinstance(table := _config_value(value), dict):
+        profiles = table.values() if len(parts) == 1 else (table,)
+        for profile in profiles:
+            if isinstance(profile, dict):
+                yield from profile.items()
+
+
+def _discovery_path_values(value: object) -> Iterator[str]:
+    if isinstance(value, str):
+        if value and "\0" not in value:
+            yield value
+    elif isinstance(value, list):
+        for item in value:
+            yield from _discovery_path_values(item)
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _discovery_path_values(item)
+
+
+def _deny_projected_state_override() -> ConflictOrDeniedError:
+    return ConflictOrDeniedError(
+        "Codex SQLite and log directories must stay inside the disposable home",
+        code="projected_state_override",
+    )
+
+
 def _native_endpoint(config: dict[str, object], provider_id: str, field: str) -> object:
     if field == "openai_base_url":
         return config.get(field)
@@ -4954,7 +5005,13 @@ def _render_codex_resources(
                 tuple(key for key, _ in servers),
             )
         )
-    args = ()
+    native_home = os.path.join(generation_root, "native")
+    args = (
+        "-c",
+        f"sqlite_home={_toml_str(native_home)}",
+        "-c",
+        f"log_dir={_toml_str(os.path.join(native_home, 'log'))}",
+    )
     if rules:
         rule_path = "native/rules/AGENTS.md"
         native.append(
@@ -4964,7 +5021,7 @@ def _render_codex_resources(
                 tuple(rule.contributors[0] for rule in rules),
             )
         )
-        args = (
+        args += (
             "-c",
             f"model_instructions_file={_toml_str(str(Path(generation_root) / rule_path))}",
         )
@@ -4972,7 +5029,11 @@ def _render_codex_resources(
         item_outputs=tuple(output for item in items for output in item.files),
         native_outputs=tuple(native),
         args=args,
-        env_updates={"CODEX_HOME": os.path.join(generation_root, "native")},
+        env_updates={
+            "CODEX_HOME": native_home,
+            "CODEX_SQLITE_HOME": native_home,
+            "TMPDIR": native_home,
+        },
     )
 
 
@@ -5453,7 +5514,7 @@ def _native_auth_pointers(
             pointers.update(
                 f"{parent}/http_headers/{_pointer_part(key)}"
                 for key in headers
-                if key.lower() in _AUTH_HEADERS
+                if key.lower() in AUTH_HEADERS
             )
         oauth = table.get("oauth")
         if isinstance(oauth, dict) and "client_secret" in oauth:
@@ -5478,7 +5539,8 @@ def _native_auth_pointers(
 @dataclass(frozen=True)
 class _ParsedCodexArgs(ParsedHostArgs):
     displays_metadata: bool = False
-    adds_discovery_directory: bool = False
+    added_directories: tuple[str, ...] = ()
+    caller_overrides: tuple[tuple[str, str], ...] = ()
 
 
 class CodexAdapter(HostAdapter):
@@ -5489,7 +5551,32 @@ class CodexAdapter(HostAdapter):
         return validate_host_adapter_capability(
             HostAdapterCapability(
                 host=self.host_id,
-                pinned_version="0.172.0",
+                pinned_version=_LEGACY_VERSION,
+                accepted_launch_versions=_LAUNCH_VERSIONS,
+                renderer_format_version=1,
+                discovery_tree_read_only={},
+                version_resource_capabilities={
+                    (version, mode): (
+                        {
+                            ResourceKind.SKILL: CapabilityState.PASSED,
+                            ResourceKind.RULE: CapabilityState.PASSED,
+                        }
+                        if version == _RESOURCE_VERSION
+                        else {}
+                    )
+                    for version in _LAUNCH_VERSIONS
+                    for mode in HOST_ENTRY_MODES[self.host_id]
+                },
+                version_mcp_transport_capabilities={
+                    (version, mode, transport): (
+                        CapabilityState.PASSED
+                        if version == _RESOURCE_VERSION
+                        else CapabilityState.UNVERIFIED
+                    )
+                    for version in _LAUNCH_VERSIONS
+                    for mode in HOST_ENTRY_MODES[self.host_id]
+                    for transport in McpTransport
+                },
                 subcommand_matrix={
                     "": "requires_no_daemon",
                     "app-server": "spawned_reused_daemon",
@@ -5517,6 +5604,53 @@ class CodexAdapter(HostAdapter):
     def managed_fields(self, target_relpath: str) -> tuple[ManagedFieldSpec, ...]:
         return _MANAGED_FIELDS if target_relpath == _CONFIG_PATH else ()
 
+    def validate_resource_args(self, parsed_args: ParsedHostArgs) -> None:
+        if isinstance(parsed_args, _ParsedCodexArgs) and (
+            parsed_args.added_directories
+            or any(
+                field in _RESOURCE_DISCOVERY_KEYS
+                for key, value in parsed_args.caller_overrides
+                for field, _ in _discovery_override_fields(key, value)
+            )
+        ):
+            raise ConflictOrDeniedError(
+                "caller Codex discovery overrides conflict with resource isolation",
+                code="resource_discovery_override",
+            )
+
+    def _guard_caller_paths(
+        self,
+        parsed: _ParsedCodexArgs,
+        env: dict[str, str],
+        native_home: str,
+        denied_roots: Sequence[str],
+    ) -> None:
+        cwd = Path(parsed.effective_cwd)
+        home = env.get("HOME") or os.path.expanduser("~")
+        paths = [cwd / directory for directory in parsed.added_directories]
+        paths.extend(
+            Path(home) / name[2:] for name in parsed.added_directories if name.startswith("~/")
+        )
+        for key, value in parsed.caller_overrides:
+            for field, config_value in _discovery_override_fields(key, value):
+                if field in {"instructions", "developer_instructions", *_PROJECTED_STATE_KEYS}:
+                    continue  # Literal prompt text or state redirection, not discovery.
+                bases = (
+                    (cwd, *cwd.parents)
+                    if field == "project_doc_fallback_filenames"
+                    else (cwd, Path(native_home))
+                )
+                for ref in _discovery_path_values(config_value):
+                    paths.extend(base / ref for base in bases)
+                    if ref.startswith("~/"):
+                        paths.append(Path(home) / ref[2:])
+        guard_native_roots_before_private_denial(paths, env, denied_roots)
+        if path_uses_denied_instance_root(paths, denied_roots, check_overlap=True):
+            raise ConflictOrDeniedError(
+                "caller Codex path overlaps an unauthorized private instance",
+                code="private_instance_denied",
+            )
+
     def plan_resource_projection(
         self,
         parsed_args: ParsedHostArgs,
@@ -5524,23 +5658,7 @@ class CodexAdapter(HostAdapter):
         generation_root: str,
         items: tuple[ResourceRenderInput, ...],
     ) -> ResourceRenderPlan:
-        del resolution
-        discovery_keys = {
-            "skills",
-            "mcp_servers",
-            "model_instructions_file",
-            "developer_instructions",
-            "instructions",
-            "project_doc_fallback_filenames",
-        }
-        if any(
-            _config_root(key).strip(" \"'") in discovery_keys
-            for key in parsed_args.cli_config_overrides
-        ) or getattr(parsed_args, "adds_discovery_directory", False):
-            raise ConflictOrDeniedError(
-                "caller Codex discovery overrides conflict with resource isolation",
-                code="resource_discovery_override",
-            )
+        self.validate_resource_args(parsed_args)
         return _render_codex_resources(generation_root, items)
 
     def render_retained_projection(
@@ -5746,7 +5864,7 @@ class CodexAdapter(HostAdapter):
                     authorized_instance=resolution.instance,
                     scrubbed_vars=resolution.env_vars_to_scrub,
                 )[1]
-                == self.capability().pinned_version
+                in self.capability().accepted_launch_versions
             ):
                 blockers.add("missing_provider_binding")
             else:
@@ -5997,6 +6115,8 @@ class CodexAdapter(HostAdapter):
         selections: dict[str, str] = {}
         config_model: str | None = None
         overrides: dict[str, str] = {}
+        caller_overrides: list[tuple[str, str]] = []
+        added_directories: list[str] = []
         conflicting_endpoint_overrides = False
         passthrough: list[str] = []
         scope = None
@@ -6153,6 +6273,7 @@ class CodexAdapter(HostAdapter):
                     passthrough.extend(host_args[start:index])
                     continue
                 root = _config_root(key)
+                caller_overrides.append((key, config_value))
                 if root in _ENDPOINT_OVERRIDE_ROOTS and key in overrides:
                     conflicting_endpoint_overrides |= _config_value(
                         overrides[key]
@@ -6181,6 +6302,8 @@ class CodexAdapter(HostAdapter):
             elif option in _MANAGED_VALUE_OPTIONS:
                 selections[option] = value
                 continue
+            elif option == "--add-dir":
+                added_directories.append(value)
             elif option == "--image" and attached is None and not displays_metadata:
                 passthrough.extend(f"{arg}={image}" for image in values)
                 continue
@@ -6241,7 +6364,8 @@ class CodexAdapter(HostAdapter):
             has_no_daemon="--no-daemon" in seen_options,
             has_oss_or_local_provider=bool(seen_options & {"--oss", "--local-provider"}),
             displays_metadata=displays_metadata,
-            adds_discovery_directory="--add-dir" in seen_options,
+            added_directories=tuple(added_directories),
+            caller_overrides=tuple(caller_overrides),
         )
 
     def build_launch_projection(
@@ -6312,6 +6436,20 @@ class CodexAdapter(HostAdapter):
             for key in parsed_args.cli_config_overrides
         )
         reused = kind == "spawned_reused_daemon" and parsed_args.subcommand == "app-server"
+        if isolated_home or reused:
+            self.validate_resource_args(parsed_args)
+        if (
+            isolated_home
+            and isinstance(parsed_args, _ParsedCodexArgs)
+            and any(
+                field in _PROJECTED_STATE_KEYS
+                for key, value in parsed_args.caller_overrides
+                for field, _ in _discovery_override_fields(key, value)
+            )
+        ):
+            raise _deny_projected_state_override()
+        if isolated_home and env.get("CODEX_SQLITE_HOME"):
+            raise _deny_projected_state_override()
         if (
             not (standalone or reused)
             or parsed_args.has_remote
@@ -6394,6 +6532,8 @@ class CodexAdapter(HostAdapter):
             instances = loaded_config.instances.values() if loaded_config is not None else ()
             denied_roots = denied_private_instance_roots(instances, authorized_instance=instance)
 
+            if isinstance(parsed_args, _ParsedCodexArgs):
+                self._guard_caller_paths(parsed_args, env, native_home, denied_roots)
             endpoint_locked = provider is not None and bool(provider.allowed_origins)
             if not endpoint_locked:
                 _check_native_home(native_home)
@@ -6420,6 +6560,10 @@ class CodexAdapter(HostAdapter):
                     base_layers=(system_config, user_config),
                     denied_roots=denied_roots,
                 )
+                if isolated_home and any(
+                    _PROJECTED_STATE_KEYS & layer.keys() for layer in managed_layers
+                ):
+                    raise _deny_projected_state_override()
                 check_defaults = check_defaults or (
                     loaded_config is not None and (bool(system_config) or any(managed_layers))
                 )
@@ -6478,6 +6622,8 @@ class CodexAdapter(HostAdapter):
             # The last view represents the policy layers loaded by the pinned host.
             registry_config, _, layers = native_defaults[-1]
             if reused:
+                if isolated_home and any(_PROJECTED_STATE_KEYS & layer.keys() for layer in layers):
+                    raise _deny_projected_state_override()
                 base_registry = (
                     _read_optional_toml(_SYSTEM_POLICY_DIR, _CONFIG_PATH)
                     if isolated_home
@@ -6492,6 +6638,8 @@ class CodexAdapter(HostAdapter):
             managed_layers = _load_managed_policy_layers(
                 None, base_layers=(system_config, {}), denied_roots=denied_roots
             )
+            if any(_PROJECTED_STATE_KEYS & layer.keys() for layer in managed_layers):
+                raise _deny_projected_state_override()
             layers = _managed_policy_views(managed_layers)[-1]
             registry_config = _merge_managed_policy(
                 system_config | _native_default_overrides(resolution), layers
@@ -6509,9 +6657,7 @@ class CodexAdapter(HostAdapter):
             if route is not None and _native_registry_lacks(registry_config, route.id):
                 capability = self.capability()
                 pinned_version = capability.pinned_version
-                accepted = (
-                    capability.accepted_launch_versions if isolated_home else (pinned_version,)
-                )
+                accepted = capability.accepted_launch_versions
                 version = (
                     pinned_version
                     if pin_verified

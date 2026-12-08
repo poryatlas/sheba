@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterable
+from os import stat_result
 from pathlib import Path
 
 from sheba.safeio import MAX_DATA_FILE_BYTES, safe_read_bytes, safe_read_skill_tree, sha256_bytes
@@ -53,9 +54,23 @@ def _frontmatter_bytes(markdown: bytes) -> int:
     raise PathError("SKILL.md frontmatter lacks its closing delimiter")
 
 
+def skill_frontmatter(markdown: bytes) -> str:
+    """Return the framed frontmatter of a collected UTF-8 skill."""
+    header = markdown[: _frontmatter_bytes(markdown)].decode("utf-8")
+    lines = header.replace("\r\n", "\n").removesuffix("\n").split("\n")
+    return "\n".join(lines[1:-1])
+
+
 def collect_skill(skill: SkillResource) -> SkillSnapshot:
     """Collect an authorized skill through the bounded descriptor-relative reader."""
     root, path = _asset_path(skill, skill.path)
+    return skill_snapshot(skill.id, safe_read_skill_tree(root, path), skill.source_layer)
+
+
+def skill_snapshot(
+    skill_id: str, files: Iterable[tuple[str, bytes, stat_result]], source_layer: SourceLayer
+) -> SkillSnapshot:
+    """Validate and digest bytes obtained from an already verified skill tree."""
     entries = tuple(
         SkillFileEntry(
             relpath=relpath,
@@ -64,18 +79,18 @@ def collect_skill(skill: SkillResource) -> SkillSnapshot:
             sha256=sha256_bytes(contents),
             is_license=relpath.rsplit("/", 1)[-1].lower().startswith(("license", "notice")),
         )
-        for relpath, contents, info in safe_read_skill_tree(root, path)
+        for relpath, contents, info in files
     )
     markdown = next((entry.content for entry in entries if entry.relpath == "SKILL.md"), None)
     if markdown is None:
         raise PathError("skill package requires a top-level SKILL.md")
-    if skill.source_layer is SourceLayer.BUNDLED and not any(
+    if source_layer is SourceLayer.BUNDLED and not any(
         entry.relpath == "LICENSE" for entry in entries
     ):
         raise PathError("bundled skill package requires a top-level LICENSE")
     _require_utf8(markdown)
     index_bytes = _frontmatter_bytes(markdown)
-    if skill.source_layer is SourceLayer.BUNDLED and not index_bytes:
+    if source_layer is SourceLayer.BUNDLED and not index_bytes:
         raise PathError("bundled skill requires SKILL.md frontmatter")
     preimage = json.dumps(
         [[entry.relpath, entry.exec_bits, entry.sha256] for entry in entries],
@@ -83,7 +98,7 @@ def collect_skill(skill: SkillResource) -> SkillSnapshot:
         ensure_ascii=True,
     ).encode("utf-8")
     return SkillSnapshot(
-        skill_id=skill.id,
+        skill_id=skill_id,
         entries=entries,
         skill_index_bytes=index_bytes,
         skill_body_bytes=len(markdown) - index_bytes,

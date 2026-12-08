@@ -500,6 +500,7 @@ enabled_by_default = true
     version = "0.174.0"
     cap = replace(
         adapter.capability(),
+        version_resource_capabilities={},
         version_mcp_transport_capabilities={
             (version, "standalone", McpTransport.STDIO): CapabilityState.PASSED,
             (version, "app-server", McpTransport.STREAMABLE_HTTP): CapabilityState.PASSED,

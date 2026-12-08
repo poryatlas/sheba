@@ -546,6 +546,23 @@ def realpath_preserving_io(path: str | Path, *, strict: bool = False) -> str:
     return os.path.normpath(resolved)
 
 
+def directories_overlap(first: str | Path, second: str | Path) -> bool:
+    """Check directory identity and containment in both directions."""
+    a, b = Path(realpath_preserving_io(first)), Path(realpath_preserving_io(second))
+    if a.is_relative_to(b) or b.is_relative_to(a):
+        return True
+    try:
+        return os.path.samefile(first, second)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as exc:
+        if is_io_oserror(exc):
+            raise PathError(
+                "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+            ) from None
+        raise PathError("cannot inspect directory identity") from None
+
+
 def resolve_existing_dir(path: str | Path) -> str:
     """Resolve an existing directory while surfacing filesystem I/O errors as exit 6."""
     try:
@@ -677,6 +694,76 @@ def paths_overlap_projection_root(
             except OSError as exc:
                 if is_io_oserror(exc):
                     raise
+    return False
+
+
+def path_contains_projection_root(
+    candidates: Iterable[str | Path | None],
+    env: dict[str, str],
+    *,
+    max_depth: int = 8,
+) -> bool:
+    """Walk candidate directories safely to detect nested Sheba projection roots."""
+    if paths_overlap_projection_root(candidates, env):
+        return True
+
+    def exists(path: Path) -> bool:
+        try:
+            os.lstat(path)
+        except OSError as exc:
+            if is_io_oserror(exc):
+                raise
+            return False
+        return True
+
+    def has_state_marker(base: Path) -> bool:
+        return exists(base / "v1" / "projections.json") or exists(base / "state.lock")
+
+    with _redact_os_errors():
+        for candidate in candidates:
+            if candidate is None or candidate == "":
+                continue
+            start = Path(realpath_preserving_io(candidate))
+            try:
+                root_fd = os.open(start, _DIRECTORY_FLAGS)
+            except OSError as exc:
+                if is_io_oserror(exc):
+                    raise
+                continue
+            stack: list[tuple[int, Path, int]] = [(root_fd, start, 0)]
+            try:
+                while stack:
+                    fd, current, depth = stack.pop()
+                    try:
+                        with os.scandir(fd) as entries:
+                            for entry in entries:
+                                try:
+                                    if entry.is_symlink():
+                                        continue
+                                    if not entry.is_dir(follow_symlinks=False):
+                                        continue
+                                except OSError as exc:
+                                    if is_io_oserror(exc):
+                                        raise
+                                    continue
+                                child = current / entry.name
+                                if entry.name == "projected" and has_state_marker(current):
+                                    return True
+                                if _PROJECTION_PATH_RE.search(child.as_posix()):
+                                    return True
+                                if depth < max_depth:
+                                    try:
+                                        child_fd = os.open(entry.name, _DIRECTORY_FLAGS, dir_fd=fd)
+                                    except OSError as exc:
+                                        if is_io_oserror(exc):
+                                            raise
+                                        continue
+                                    stack.append((child_fd, child, depth + 1))
+                    finally:
+                        os.close(fd)
+            finally:
+                for fd, _, _ in stack:
+                    os.close(fd)
     return False
 
 
@@ -1342,6 +1429,17 @@ def safe_read_skill_tree(
     root: str | Path, relpath: str
 ) -> tuple[tuple[str, bytes, os.stat_result], ...]:
     """Read bounded package files under a confined root in UTF-8 path order."""
+    try:
+        with _redact_os_errors(), _directory_fd(root, _relative_parts(relpath)) as dir_fd:
+            return safe_read_skill_tree_at(dir_fd)
+    except PathError as exc:
+        if exc.exit_code is ExitCode.CONFLICT_OR_DENIED:
+            raise PathError(exc.message, code=exc.code) from None
+        raise
+
+
+def safe_read_skill_tree_at(dir_fd: int) -> tuple[tuple[str, bytes, os.stat_result], ...]:
+    """Read a bounded skill tree from its already verified directory descriptor."""
     files: list[tuple[str, bytes, os.stat_result]] = []
     entries_seen = 0
     bytes_read = 0
@@ -1387,13 +1485,7 @@ def safe_read_skill_tree(
                     files.append(("/".join(parts), data, opened))
                     bytes_read += len(data)
 
-    try:
-        with _redact_os_errors(), _directory_fd(root, _relative_parts(relpath)) as dir_fd:
-            visit(dir_fd, ())
-    except PathError as exc:
-        if exc.exit_code is ExitCode.CONFLICT_OR_DENIED:
-            raise PathError(exc.message, code=exc.code) from None
-        raise
+    visit(dir_fd, ())
     return tuple(sorted(files, key=lambda entry: entry[0].encode("utf-8")))
 
 

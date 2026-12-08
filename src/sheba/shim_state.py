@@ -9,12 +9,13 @@ import re
 import stat
 import struct
 import sys
-from collections.abc import Iterable, Mapping, Sequence
-from contextlib import suppress
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from sheba import safeio
 from sheba.safeio import (
     check_executable_access,
     contains_secret_component,
@@ -61,8 +62,7 @@ from sheba.types import (
 
 _MANIFEST_PATH = "v1/shims.json"
 _MARKER_LINE = SHIM_MARKER.encode("utf-8")
-# Phase 5 adds default shims for the newly recognized host IDs.
-DEFAULT_SHIM_HOSTS = (HostId.PI, HostId.CODEX)
+DEFAULT_SHIM_HOSTS = tuple(HostId)
 _PI_PACKAGES = ("@earendil-works/pi-coding-agent", "@mariozechner/pi-coding-agent")
 _PI_VERSION_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?")
 
@@ -495,6 +495,33 @@ def read_host_package_version(
         host
     )
     return reader(binary_path, denied_roots=denied_roots) if reader is not None else None
+
+
+@contextmanager
+def open_digest_pinned_binary(binary: str, expected_sha256: str | None) -> Iterator[int | None]:
+    """Pin the file descriptor used for inspection of a known native binary."""
+    from hashlib import file_digest
+
+    if expected_sha256 is None:
+        yield None
+        return
+    # Binary resolution already returned a canonical path. Pin that name without
+    # following a replacement symlink into a different native root.
+    path = Path(binary)
+    reject_protected_path(path)
+    with (
+        safeio._directory_fd(path.parent) as parent_fd,
+        safeio._regular_file_fd(parent_fd, path.name, os.O_RDONLY) as (fd, original),
+    ):
+        with os.fdopen(os.dup(fd), "rb") as stream:
+            digest = file_digest(stream, "sha256").hexdigest()
+        observed = os.fstat(fd)
+        stable = (original.st_size, original.st_mtime_ns, original.st_ctime_ns) == (
+            observed.st_size,
+            observed.st_mtime_ns,
+            observed.st_ctime_ns,
+        )
+        yield fd if stable and digest == expected_sha256 else None
 
 
 def resolve_trusted_host_binary(

@@ -39,6 +39,8 @@ from sheba.types import (
     is_valid_host_version,
 )
 
+AUTH_HEADERS = frozenset({"api-key", "authorization", "proxy-authorization", "x-api-key"})
+
 TYPE_CHECKING = False
 if TYPE_CHECKING:
     from types import TracebackType
@@ -298,6 +300,58 @@ def guard_native_roots_before_private_denial(
     )
     if non_denied:
         guard_native_roots(non_denied, env, probe_descendants=True)
+
+
+def resolve_configured_native_root(
+    host: HostId,
+    env: dict[str, str],
+    config: LoadedConfig | None,
+    *,
+    ambient_root: str | None,
+    authorized_instance: HostInstance | None,
+) -> str | None:
+    """Resolve a root_dir-based host without opening content in its native directories."""
+    from sheba.shim_state import denied_private_instance_roots, path_uses_denied_instance_root
+
+    machine = config.machine_config if config is not None else None
+    settings = machine.hosts.get(host) if machine is not None else None
+    primary = settings.root_dir if settings is not None else None
+    public = settings.public_root_dir if settings is not None else None
+    instances = config.instances.values() if config is not None else ()
+    host_instances = tuple(inst for inst in instances if inst.host is host)
+    denied_roots = denied_private_instance_roots(instances, authorized_instance=authorized_instance)
+    selected = authorized_instance.root_dir if authorized_instance is not None else primary
+    selected = selected or ambient_root
+    guard_native_roots_before_private_denial(
+        (ambient_root, selected, primary, public, *(inst.root_dir for inst in host_instances)),
+        env,
+        denied_roots,
+    )
+    if public is not None:
+        private = (
+            ambient_root,
+            primary,
+            *(inst.root_dir for inst in host_instances if inst.id != "public"),
+        )
+        try:
+            overlaps = any(safeio.directories_overlap(public, root) for root in private if root)
+        except PathError as exc:
+            safeio.reraise_if_io_error(exc)
+            raise ConflictOrDeniedError(
+                f"{host} public root cannot be verified", code=f"{host}_public_root_unverified"
+            ) from None
+        if overlaps:
+            raise ConflictOrDeniedError(
+                f"{host} public root overlaps a private native root",
+                code=f"{host}_public_root_overlap",
+            )
+    if selected is not None and path_uses_denied_instance_root(
+        (selected,), denied_roots, check_overlap=True
+    ):
+        raise ConflictOrDeniedError(
+            "native instance root requires authorization", code="private_instance_denied"
+        )
+    return selected
 
 
 class WriteWindowHandle(Protocol):

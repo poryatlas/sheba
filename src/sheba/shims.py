@@ -18,6 +18,8 @@ from sheba.config import (
     load_machine_config_for_mutation,
     load_machine_host_settings,
     load_machine_probe_settings,
+    resolve_config_dir,
+    resolve_machine_config_path,
 )
 from sheba.git_identity import read_clone_id, resolve_worktree_details
 from sheba.hosts import get_adapter
@@ -47,6 +49,8 @@ from sheba.safeio import (
     open_publish_dir,
     path_from_utf8_surrogateescape,
     path_to_utf8_surrogateescape,
+    realpath_preserving_io,
+    redact_secret_component,
     reject_protected_path,
     reject_secret_persisted_paths,
     resolve_existing_dir,
@@ -251,13 +255,26 @@ def _check_existing_shim(
     return contents, info
 
 
-def _check_state_overlap(directory: Path, names: Collection[str], state_dir: Path) -> None:
-    state = Path(os.path.abspath(state_dir))
-    state_files = (state / "state.lock", state / _MANIFEST_PATH, state / "v1/ledger.json")
-    if any(directory.is_relative_to(path) for path in state_files) or any(
-        directory == path.parent and path.name in names for path in (*state_files, state / "v1")
+def _check_state_overlap(
+    directory: Path, names: Collection[str], protected: Collection[Path]
+) -> None:
+    def locations(path: Path) -> set[Path]:
+        return {Path(os.path.abspath(path)), Path(realpath_preserving_io(path))}
+
+    reserved = {path for target in protected for path in locations(target)}
+    if any(
+        candidate.is_relative_to(target)
+        for candidate in locations(directory)
+        for target in reserved
+    ) or any(
+        candidate.is_relative_to(target) or target.is_relative_to(candidate)
+        for name in names
+        for candidate in locations(directory / name)
+        for target in reserved
     ):
-        raise InvalidInputError("shim export overlaps Sheba state", code="invalid_bin_dir")
+        raise InvalidInputError(
+            "shim export overlaps Sheba state or machine config", code="invalid_bin_dir"
+        )
 
 
 def export_shims(
@@ -296,6 +313,13 @@ def export_shims(
     if configured_bin_dir is None:
         configured_bin_dir = env.get("XDG_DATA_HOME") or resolve_home_dir(env)
     state_dir = resolve_state_dir(env)
+    protected = (
+        state_dir / "state.lock",
+        state_dir / "v1",
+        state_dir / "projected",
+        resolve_config_dir(env) / "host.toml",
+        resolve_machine_config_path(env),
+    )
     reject_secret_persisted_paths(state_dir.absolute())
 
     directory, required_mode = resolve_bin_dir(env, config, bin_dir)
@@ -310,9 +334,12 @@ def export_shims(
         for name, (host, profile) in desired.items()
     }
 
-    _check_state_overlap(directory, records, state_dir)
+    _check_state_overlap(directory, records, protected)
     # Validate persisted state before creating the state lock.
     manifest = load_shim_manifest_readonly(state_dir) or ShimManifest()
+    if prune:
+        retired = manifest.directories.get(dir_key, {}).keys() - records.keys()
+        _check_state_overlap(directory, retired, protected)
     payload = _export_manifest_payload(manifest, dir_key, records, prune=prune)
     reject_secret_persisted_paths(configured_bin_dir)
     reject_protected_path(sheba_bin)
@@ -333,7 +360,7 @@ def export_shims(
             payload = _export_manifest_payload(manifest, dir_key, records, prune=prune)
         existing = manifest.directories.get(dir_key, {})
         retired = sorted(existing.keys() - records.keys()) if prune else []
-        _check_state_overlap(directory, retired, state_dir)
+        _check_state_overlap(directory, records.keys() | set(retired), protected)
         if dir_fd is None and not dry_run:
             dir_fd = stack.enter_context(
                 open_publish_dir(directory, create=True, require_exact_mode=required_mode)
@@ -1058,7 +1085,9 @@ _EXEC_NON_IO_ERRNOS = frozenset(
 )
 
 
-def _exec_host(argv: list[str], env: dict[str, str], cwd: str) -> NoReturn:
+def _exec_host(
+    argv: list[str], env: dict[str, str], cwd: str, *, binary_fd: int | None = None
+) -> NoReturn:
     if cwd:
         try:
             os.chdir(path_from_utf8_surrogateescape(cwd))
@@ -1080,7 +1109,7 @@ def _exec_host(argv: list[str], env: dict[str, str], cwd: str) -> NoReturn:
             code="invalid_launch_encoding",
         ) from None
     try:
-        os.execve(exec_argv[0], exec_argv, exec_env)
+        os.execve(binary_fd if binary_fd is not None else exec_argv[0], exec_argv, exec_env)
     except OSError as exc:
         if is_io_oserror(exc, non_io_errnos=_EXEC_NON_IO_ERRNOS):
             raise PathError(
@@ -1110,6 +1139,7 @@ class _LaunchPlan:
     required_mcp_env: frozenset[str]
     generation: ProjectionGeneration | None
     resources: ResourceRenderPlan | None
+    injected_env_vars: frozenset[str] = frozenset()
 
 
 def _plan_launch(
@@ -1141,7 +1171,7 @@ def _plan_launch(
             "--oss and --local-provider are disallowed by Sheba policy",
             code="unmanaged_provider_override",
         )
-    if parsed.subcommand_kind == "fail_closed_unverified":
+    if parsed.subcommand_kind == "fail_closed_unverified" and adapter.host_id is not HostId.DSH:
         host_name = "Codex" if adapter.host_id is HostId.CODEX else adapter.host_id.value
         raise ConflictOrDeniedError(
             f"{host_name} backend mode lacks verified isolation and is blocked by Sheba",
@@ -1189,6 +1219,8 @@ def _plan_launch(
             authorized_instance=resolution.instance,
         )
     active = (*resolution.skills_enabled, *resolution.mcps_enabled, *resolution.rules_enabled)
+    if active and (validate_resource_args := getattr(adapter, "validate_resource_args", None)):
+        validate_resource_args(parsed)
     if adapter.host_id is HostId.CODEX and active:
         native = adapter.build_launch_projection(
             parsed, resolution, env, config, real_binary, isolated_home=True
@@ -1204,12 +1236,17 @@ def _plan_launch(
         assert config is not None
         cap = adapter.capability()
         entry_mode = ("rpc" if parsed.mode_rpc else parsed.subcommand) or "standalone"
-        observed_version = read_host_package_version(
-            adapter.host_id,
-            real_binary,
-            denied_roots=_denied_machine_instance_roots(
-                machine, authorized_instance=resolution.instance
-            ),
+        inspect_version = getattr(adapter, "inspect_binary_version", None)
+        observed_version = (
+            inspect_version(real_binary, parsed.effective_cwd, env)
+            if inspect_version is not None
+            else read_host_package_version(
+                adapter.host_id,
+                real_binary,
+                denied_roots=_denied_machine_instance_roots(
+                    machine, authorized_instance=resolution.instance
+                ),
+            )
         )
         for item in active:
             if isinstance(item, McpResource):
@@ -1219,8 +1256,6 @@ def _plan_launch(
                 state = cap.resource_state(observed_version, entry_mode, item.kind)
                 detail = item.kind.value
             if state is CapabilityState.UNMET:
-                from sheba.safeio import redact_secret_component
-
                 raise HostUnavailableError(
                     f"{adapter.host_id} does not support {detail} "
                     f"{redact_secret_component(item.id)} in {entry_mode}",
@@ -1228,9 +1263,15 @@ def _plan_launch(
                 )
             if state is not CapabilityState.PASSED:
                 raise ConflictOrDeniedError(
-                    f"{adapter.host_id} {detail} projection is {state} in {entry_mode}",
+                    f"{adapter.host_id} {detail} {redact_secret_component(item.id)} "
+                    f"projection is {state} in {entry_mode}",
                     code="resource_projection_unverified",
                 )
+        if adapter.host_id is HostId.AGY and entry_mode == "standalone":
+            raise ConflictOrDeniedError(
+                "AGY standalone customization isolation is unverified",
+                code="agy_standalone_isolation_unverified",
+            )
         assert observed_version is not None
         item_keys = (
             {(item.kind, item.id): item.item_key for item in previous_generation.items}
@@ -1260,7 +1301,8 @@ def _plan_launch(
         resources = adapter.plan_resource_projection(
             parsed, resolution, str(generation_root), collected
         )
-        argv = (native.argv[0], *resources.args, *native.argv[1:])
+        insert_at = 2 if adapter.host_id is HostId.AGY and parsed.subcommand == "acp" else 1
+        argv = (*native.argv[:insert_at], *resources.args, *native.argv[insert_at:])
         final_env.update(resources.env_updates)
         for entry in collected:
             if entry.mcp is not None and isinstance(
@@ -1284,6 +1326,14 @@ def _plan_launch(
             )
             or not final_env.keys().isdisjoint(resolution.grant_dependent_env_vars)
         )
+    injected_env_vars = frozenset(
+        key
+        for key in (
+            *native.env_updates,
+            *(resources.env_updates if resources is not None else ()),
+        )
+        if key not in env
+    )
     return _LaunchPlan(
         parsed,
         resolution,
@@ -1299,6 +1349,7 @@ def _plan_launch(
         frozenset(required_mcp_env),
         generation,
         resources,
+        injected_env_vars,
     )
 
 
@@ -1323,6 +1374,7 @@ def _verify_launch_environment(plan: _LaunchPlan) -> None:
             and provider.auth_kind == "api-key"
             and (
                 not provider.env_var
+                or provider.env_var in plan.injected_env_vars
                 or not is_host_env_value_usable(host, plan.final_env.get(provider.env_var))
             )
         ):
@@ -1330,7 +1382,10 @@ def _verify_launch_environment(plan: _LaunchPlan) -> None:
                 "required provider environment variable is missing after sanitization",
                 code="missing_env_var",
             )
-    if any(not plan.final_env.get(name) for name in plan.required_mcp_env):
+    if any(
+        name in plan.injected_env_vars or not plan.final_env.get(name)
+        for name in plan.required_mcp_env
+    ):
         raise MissingBindingError(
             "required MCP environment variable is missing after sanitization",
             code="missing_env_var",
@@ -1339,6 +1394,11 @@ def _verify_launch_environment(plan: _LaunchPlan) -> None:
 
 def _handoff_launch(adapter: HostAdapter, plan: _LaunchPlan, env: dict[str, str]) -> NoReturn:
     _verify_launch_environment(plan)
+    if (open_verified := getattr(adapter, "open_verified_launch_binary", None)) is not None:
+        with open_verified(plan.argv[0], plan.native.effective_cwd, plan.final_env) as fd:
+            return _exec_host(
+                list(plan.argv), plan.final_env, plan.native.effective_cwd, binary_fd=fd
+            )
     if adapter.host_id is HostId.CODEX and plan.generation is None:
         backend = (
             "foreground app-server" if plan.parsed.subcommand == "app-server" else "standalone"
@@ -1384,6 +1444,8 @@ def launch_host(
         real_binary = _resolve_native_binary(
             adapter.host_id, adapter.binary_name, initial_cwd, env, machine, shim_dir=shim_dir
         )
+        if (check_wrapper := getattr(adapter, "reject_incompatible_wrapper", None)) is not None:
+            check_wrapper(real_binary)
         return _exec_host([real_binary, *host_args], _probe_env(env), initial_cwd)
 
     uid = effective_uid_fn if effective_uid_fn is not None else os.geteuid
@@ -1447,9 +1509,7 @@ def launch_host(
             env=env,
         )
         try:
-            return _exec_host(
-                list(verified.argv), verified.final_env, verified.native.effective_cwd
-            )
+            return _handoff_launch(adapter, verified, env)
         except (ShebaError, OSError, ValueError):
             retire_projection_locked(state_dir, published.generation)
             raise

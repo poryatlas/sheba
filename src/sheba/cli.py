@@ -1500,6 +1500,11 @@ def _check(args) -> dict:
         else:
             next_action = f"Run `{command}` to {description}."
 
+    if host is HostId.DSH and "dsh_standalone_binary_unverified" in blockers:
+        next_action = (
+            "Install a pinned standalone dsh binary and set [hosts.dsh].binary in host.toml. "
+            + next_action
+        )
     display_shim_name = redact_label(shim["name"])
     shim = {**shim, "name": display_shim_name}
     return {

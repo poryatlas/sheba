@@ -227,13 +227,12 @@ def test_phase2_fixture_codex_capabilities_activate_for_test_version_only() -> N
     from conftest import make_fixture_codex_adapter
     from sheba import types as t
 
-    cap = make_fixture_codex_adapter(
-        "0.174.0", entry_mode="app-server", read_only=True
-    ).capability()
-    assert cap.resource_state("0.174.0", "app-server", t.ResourceKind.SKILL) == "passed"
-    assert cap.mcp_transport_state("0.174.0", "app-server", t.McpTransport.STDIO) == "passed"
-    assert cap.discovery_tree_read_only[("0.174.0", "app-server")] is True
-    assert cap.resource_state("0.174.0", "standalone", t.ResourceKind.SKILL) == "unverified"
+    version = "0.175.99"
+    cap = make_fixture_codex_adapter(version, entry_mode="app-server", read_only=True).capability()
+    assert cap.resource_state(version, "app-server", t.ResourceKind.SKILL) == "passed"
+    assert cap.mcp_transport_state(version, "app-server", t.McpTransport.STDIO) == "passed"
+    assert cap.discovery_tree_read_only[(version, "app-server")] is True
+    assert cap.resource_state(version, "standalone", t.ResourceKind.SKILL) == "unverified"
 
 
 @pytest.fixture
@@ -4230,7 +4229,7 @@ visibility = "public"
     shim_dir = tmp / "data" / "sheba" / "bin"
     assert preview["bin_dir"] == exported["bin_dir"] == str(shim_dir)
     shims = list(shim_dir.iterdir())
-    assert {shim.name for shim in shims} == {"sheba-pi", "sheba-codex"}
+    assert {shim.name for shim in shims} == {"sheba-pi", "sheba-codex", "sheba-dsh", "sheba-agy"}
     for shim in shims:
         assert shim.is_file() and shim.resolve() == shim and os.access(shim, os.X_OK)
     manifest = tmp / "state" / "sheba" / "v1" / "shims.json"

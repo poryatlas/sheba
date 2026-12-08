@@ -31,6 +31,7 @@ from sheba.hosts._pi_catalog import (
     bundled_provider_ids,
 )
 from sheba.hosts.base import (
+    AUTH_HEADERS,
     HostAdapter,
     LaunchProjection,
     ManagedFieldSpec,
@@ -39,18 +40,22 @@ from sheba.hosts.base import (
     NativeObservation,
     NativeReadiness,
     ParsedHostArgs,
+    ResourceRenderInput,
+    ResourceRenderPlan,
     guard_native_roots,
     guard_native_roots_before_private_denial,
     validate_host_adapter_capability,
 )
 from sheba.jsonedit import parse_json_object
 from sheba.policy import authorize_native_defaults, native_defaults_require_grant
+from sheba.resources.collect import skill_frontmatter
 from sheba.safeio import (
     JS_TRIM_CHARS,
     _directory_fd,
     defer_termination_signals,
     is_host_env_value_usable,
     is_protected_segment,
+    path_contains_projection_root,
     path_exists_preserving_io,
     path_from_utf8_surrogateescape,
     path_to_utf8_surrogateescape,
@@ -72,6 +77,7 @@ from sheba.shim_state import (
     resolve_trusted_host_binary,
 )
 from sheba.types import (
+    HOST_ENTRY_MODES,
     VALID_PI_THINKING_LEVELS,
     CapabilityState,
     ConflictOrDeniedError,
@@ -85,12 +91,15 @@ from sheba.types import (
     JsonValueType,
     LoadedConfig,
     MachineConfig,
+    McpTransport,
     MissingBindingError,
     ModelBinding,
     PathError,
     PiModelNativeCompat,
     PluginDeclaration,
+    ProjectionGeneration,
     ProviderRoute,
+    ResourceKind,
     ShebaError,
     SourceLayer,
     TargetPurpose,
@@ -99,6 +108,17 @@ from sheba.types import (
 )
 
 _PINNED_VERSION = "0.85.1"
+_RESOURCE_PATH_OPTIONS = frozenset({"--skill", "--prompt-template", "--theme", "--extension"})
+_PROMPT_INPUT_OPTIONS = frozenset({"--system-prompt", "--append-system-prompt"})
+_RESOURCE_DISCOVERY_OPTIONS = {
+    "--skill",
+    "--prompt-template",
+    "--no-skills",
+    "-ns",
+    "--no-context-files",
+    "-nc",
+} | _PROMPT_INPUT_OPTIONS
+_SESSION_DIR_ENV = "PI_CODING_AGENT_SESSION_DIR"
 _LLAMA_CPP_PROVIDER = "llama.cpp"
 _CREDENTIAL_FILTERED_PROVIDERS = frozenset({"github-copilot"})
 # defaultModelPerProvider in the pinned model resolver.
@@ -349,7 +369,6 @@ _SESSION_WORKSPACE_FLAGS = {
     "--continue",
     "-c",
 }
-_AUTH_HEADERS = {"api-key", "authorization", "proxy-authorization", "x-api-key"}
 _EXTENSION_SUFFIXES = (".ts", ".js")
 _EXTENSION_INDEXES = ("index.ts", "index.js")
 _PACKAGE_INDEXES = (*_EXTENSION_INDEXES, "index.mjs")
@@ -3427,7 +3446,7 @@ def _auth_pointers(config: dict[str, object], prefix: str) -> Iterator[str]:
         yield from (
             f"{prefix}/headers/{_pointer_part(key)}"
             for key in headers
-            if key.lower() in _AUTH_HEADERS
+            if key.lower() in AUTH_HEADERS
         )
 
 
@@ -4112,6 +4131,29 @@ def _local_extension_path(
     return path
 
 
+def _caller_path(value: str, cwd: str, home: str) -> Path:
+    if value.startswith("file://"):
+        path = _local_extension_path(value, cwd, home)
+        if path is None:
+            raise ConflictOrDeniedError(
+                "Pi file URL cannot be verified", code="invalid_native_path"
+            )
+        return path
+    return Path(_local_path(value, cwd, home))
+
+
+def _check_pi_session_dirs(session_paths: tuple[Path, ...], agent_dir: str) -> None:
+    if any(
+        not Path(os.path.abspath(path)).is_relative_to(os.path.abspath(agent_dir))
+        or not Path(realpath_preserving_io(path)).is_relative_to(realpath_preserving_io(agent_dir))
+        for path in session_paths
+    ):
+        raise ConflictOrDeniedError(
+            "Pi session directory must stay inside the authorized agent directory",
+            code="session_directory_outside_agent_root",
+        )
+
+
 def _verified_extension_entry(path: Path) -> _PackageEntry | None:
     if not path.name:
         return None
@@ -4594,6 +4636,155 @@ def _project_extensions(
     return (*injected, *groups)
 
 
+_SKILL_YAML_ENTRY = re.compile(r"( *)([a-zA-Z_][a-zA-Z0-9_.-]*):(?:[ \t]+(.*))?")
+_SKILL_YAML_BLOCK = re.compile(r"[|>](?:[+-]([1-9])?|([1-9])[+-]?)?")
+_SKILL_YAML_NON_STRING = re.compile(
+    r"~|[Nn]ull|NULL|[Tt]rue|TRUE|[Ff]alse|FALSE|0x[0-9a-fA-F]+|0o[0-7]+"
+    r"|[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
+    r"|[+-]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN)"
+)
+
+
+def _skill_yaml_scalar(raw: str) -> str | None:
+    if raw.startswith(('"', "'")):
+        if raw.startswith('"'):
+            value, end = json.JSONDecoder().raw_decode(raw)
+        else:
+            match = re.match(r"'((?:[^']|'')*)'", raw)
+            if match is None:
+                raise ValueError("unterminated quoted scalar")
+            value, end = match[1].replace("''", "'"), match.end()
+        if not re.fullmatch(r"(?:[ \t]+#.*|[ \t]*)", raw[end:]):
+            raise ValueError("invalid quoted scalar suffix")
+        return value
+    value = re.split(r"[ \t]+#", raw, maxsplit=1)[0].rstrip()
+    if re.search(r"^[][{},&*!|>%@`#]|^[-?](?:[ \t]|$)|:(?:[ \t]|$)", value):
+        raise ValueError("invalid or unsupported plain scalar")
+    return None if _SKILL_YAML_NON_STRING.fullmatch(value) else value
+
+
+def _has_pi_skill_description(markdown: bytes) -> bool:
+    # Recognize the skill format's block mapping without a runtime YAML dependency.
+    # Ambiguous syntax is rejected before Pi can silently omit the skill.
+    frontmatter = skill_frontmatter(markdown)
+    if re.search(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", frontmatter):
+        return False
+    lines = iter(frontmatter.split("\n"))
+    levels: list[tuple[int, set[str]]] = [(0, set())]
+    line = next(lines, None)
+    can_open_mapping = False
+    has_description = False
+    try:
+        while line is not None:
+            if not line.strip() or line.lstrip().startswith("#"):
+                line = next(lines, None)
+                continue
+            entry = _SKILL_YAML_ENTRY.fullmatch(line)
+            if entry is None:
+                return False
+            indent, key, raw = len(entry[1]), entry[2], entry[3] or ""
+            if can_open_mapping and indent > levels[-1][0]:
+                levels.append((indent, set()))
+            while indent < levels[-1][0]:
+                levels.pop()
+            level, keys = levels[-1]
+            if indent != level or key in keys or _SKILL_YAML_NON_STRING.fullmatch(key):
+                return False
+            keys.add(key)
+            line = next(lines, None)
+            can_open_mapping = not raw or raw.startswith("#")
+            if block := _SKILL_YAML_BLOCK.fullmatch(
+                re.split(r"[ \t]+#", raw, maxsplit=1)[0].rstrip()
+            ):
+                explicit_indent = int(block[1] or block[2] or "0")
+                block_indent = indent + explicit_indent
+                leading_blank_max = 0
+                value = ""
+                while line is not None:
+                    if "\t" in line[: len(line) - len(line.lstrip(" \t"))]:
+                        return False
+                    width = len(line) - len(line.lstrip(" "))
+                    if line.strip():
+                        if width <= indent:
+                            break
+                        if block_indent == indent:
+                            block_indent = width
+                        if leading_blank_max > block_indent:
+                            return False
+                        if width < block_indent:
+                            return False
+                        value = line.strip()
+                    elif not value:
+                        leading_blank_max = max(leading_blank_max, len(line))
+                        if explicit_indent and leading_blank_max > block_indent:
+                            return False
+                    line = next(lines, None)
+            elif not can_open_mapping:
+                value = _skill_yaml_scalar(raw)
+                if not raw.startswith(('"', "'")):
+                    parts = [value] if value is not None else []
+                    while line is not None:
+                        if not line.strip():
+                            line = next(lines, None)
+                            continue
+                        width = len(line) - len(line.lstrip(" "))
+                        if width <= indent:
+                            break
+                        stripped = line.lstrip(" ")
+                        if stripped.startswith("#"):
+                            line = next(lines, None)
+                            continue
+                        cont = _skill_yaml_scalar(stripped)
+                        if cont is None:
+                            # Continuation line with non-string token turns the whole multiline
+                            # plain scalar into a string in YAML.
+                            cont = re.split(r"[ \t]+#", stripped, maxsplit=1)[0].rstrip()
+                        parts.append(cont)
+                        line = next(lines, None)
+                    if len(parts) > 1:
+                        value = " ".join(parts)
+            else:
+                value = None
+            if indent == 0 and key == "description":
+                has_description = bool(value and value.strip(JS_TRIM_CHARS))
+    except ValueError:
+        return False
+    return has_description
+
+
+def _render_pi_resources(
+    generation_root: str, items: tuple[ResourceRenderInput, ...]
+) -> ResourceRenderPlan:
+    args = ["--no-skills"] if items else []
+    if any(entry.item.kind is ResourceKind.RULE for entry in items):
+        args.append("--no-context-files")
+    for entry in items:
+        if entry.item.kind is ResourceKind.SKILL:
+            skill_root = Path("items") / entry.item.item_key
+            (markdown,) = (
+                out.content
+                for out in entry.files
+                if Path(out.relative_path) == skill_root / "SKILL.md"
+            )
+            if not _has_pi_skill_description(markdown):
+                raise InvalidInputError(
+                    "Pi skill SKILL.md requires a non-empty string description in YAML frontmatter",
+                    code="invalid_pi_skill_description",
+                )
+            args.extend(("--skill", str(Path(generation_root) / "items" / entry.item.item_key)))
+        elif entry.item.kind is ResourceKind.RULE:
+            (rule,) = entry.files
+            args.extend(("--append-system-prompt", str(Path(generation_root) / rule.relative_path)))
+        else:
+            raise HostUnavailableError(
+                "Pi has no native MCP resource renderer", code="resource_capability_unmet"
+            )
+    return ResourceRenderPlan(
+        item_outputs=tuple(output for entry in items for output in entry.files),
+        args=tuple(args),
+    )
+
+
 class PiAdapter(HostAdapter):
     host_id = HostId.PI
     binary_name = "pi"
@@ -4603,6 +4794,24 @@ class PiAdapter(HostAdapter):
             HostAdapterCapability(
                 host=self.host_id,
                 pinned_version=_PINNED_VERSION,
+                accepted_launch_versions=(_PINNED_VERSION,),
+                renderer_format_version=1,
+                # Isolated 0.85.1 runs exercised 0500/0400 discovery and native session writes.
+                discovery_tree_read_only={
+                    (_PINNED_VERSION, mode): True for mode in HOST_ENTRY_MODES[self.host_id]
+                },
+                version_resource_capabilities={
+                    (_PINNED_VERSION, mode): {
+                        ResourceKind.SKILL: CapabilityState.PASSED,
+                        ResourceKind.RULE: CapabilityState.PASSED,
+                    }
+                    for mode in HOST_ENTRY_MODES[self.host_id]
+                },
+                version_mcp_transport_capabilities={
+                    (_PINNED_VERSION, mode, transport): CapabilityState.UNMET
+                    for mode in HOST_ENTRY_MODES[self.host_id]
+                    for transport in McpTransport
+                },
                 subcommand_matrix={"": _STANDALONE_KIND},
                 launch_projection_state=CapabilityState.PASSED,
                 plugin_toggle_state=CapabilityState.PASSED,
@@ -4622,6 +4831,34 @@ class PiAdapter(HostAdapter):
                 },
             )
         )
+
+    def validate_resource_args(self, parsed: ParsedHostArgs) -> None:
+        if any(
+            option.partition("=")[0] in _RESOURCE_DISCOVERY_OPTIONS
+            for option, _, _ in parsed.parsed_groups
+        ):
+            raise ConflictOrDeniedError(
+                "caller Pi discovery overrides conflict with resource isolation",
+                code="resource_discovery_override",
+            )
+
+    def plan_resource_projection(
+        self,
+        parsed_args: ParsedHostArgs,
+        resolution: EffectiveResolution,
+        generation_root: str,
+        items: tuple[ResourceRenderInput, ...],
+    ) -> ResourceRenderPlan:
+        self.validate_resource_args(parsed_args)
+        return _render_pi_resources(generation_root, items)
+
+    def render_retained_projection(
+        self,
+        generation: ProjectionGeneration,
+        generation_root: str,
+        retained_items: tuple[ResourceRenderInput, ...],
+    ) -> ResourceRenderPlan:
+        return _render_pi_resources(generation_root, retained_items)
 
     def managed_fields(self, target_relpath: str) -> tuple[ManagedFieldSpec, ...]:
         return _MANAGED_FIELDS if target_relpath == _PROJECT_SETTINGS else ()
@@ -5208,11 +5445,35 @@ class PiAdapter(HostAdapter):
             _local_path(_PROJECT_DIR, cwd, home),
             _local_path(_PROJECT_DIR, _worktree_root(cwd), home),
         )
-        guard_native_roots_before_private_denial(
-            (ambient, effective_agent_dir, *project_roots), env, denied_roots
+        session_paths = tuple(
+            _caller_path(value, cwd, home)
+            for value in (
+                env.get(_SESSION_DIR_ENV),
+                *(
+                    value
+                    for option, value, _ in parsed_args.parsed_groups
+                    if option == "--session-dir"
+                ),
+            )
+            if value
         )
+        discovery_paths = tuple(
+            _caller_path(_js_trim(value), cwd, home)
+            if option in _RESOURCE_PATH_OPTIONS
+            else Path(cwd, value)
+            for option, value, _ in parsed_args.parsed_groups
+            if value and option in _RESOURCE_PATH_OPTIONS | _PROMPT_INPUT_OPTIONS
+        )
+        candidates = (
+            ambient,
+            effective_agent_dir,
+            *project_roots,
+            *session_paths,
+            *discovery_paths,
+        )
+        guard_native_roots_before_private_denial(candidates, env, denied_roots)
         if denied_roots and path_uses_denied_instance_root(
-            (ambient, effective_agent_dir, *project_roots),
+            candidates,
             denied_roots,
             check_overlap=True,
         ):
@@ -5222,6 +5483,11 @@ class PiAdapter(HostAdapter):
                 "native root overlaps an unauthorized private instance",
                 code="private_instance_denied",
             )
+        if discovery_paths and path_contains_projection_root(discovery_paths, env):
+            raise ConflictOrDeniedError(
+                "native root overlaps a Sheba projection", code="projected_root_reuse_denied"
+            )
+        _check_pi_session_dirs(session_paths, effective_agent_dir)
         if parsed_args.subcommand == "auth":
             if parsed_args.parsed_groups and path_uses_denied_instance_root(
                 (Path(effective_agent_dir) / "auth.json",), denied_roots
@@ -5297,6 +5563,41 @@ class PiAdapter(HostAdapter):
         )
         trust = _effective_project_trust(cwd, effective_agent_dir, groups, home=home)
         agent_settings, candidates = _native_settings_candidates(cwd, effective_agent_dir, trust)
+        startup_settings: tuple[dict[str, object], ...] = (agent_settings, *candidates)
+        if trust == "untrusted":
+            try:
+                project_startup, _ = _read_json_object(
+                    cwd, _PROJECT_SETTINGS, allow_empty=True, allow_duplicates=True
+                )
+            except FileNotFoundError:
+                project_startup = {}
+            except (ValueError, RecursionError):
+                project_startup = {}
+            except (PathError, OSError) as exc:
+                reraise_if_io_error(exc)
+                raise ConflictOrDeniedError(
+                    "native Pi session directory settings could not be verified",
+                    code="session_directory_outside_agent_root",
+                ) from None
+            if project_startup:
+                startup_settings = (*startup_settings, project_startup)
+        settings_session_paths = tuple(
+            _caller_path(raw.strip(), cwd, home)
+            for settings in startup_settings
+            if isinstance(raw := settings.get("sessionDir"), str) and raw.strip()
+        )
+        if settings_session_paths:
+            guard_native_roots_before_private_denial(settings_session_paths, env, denied_roots)
+            if denied_roots and path_uses_denied_instance_root(
+                settings_session_paths, denied_roots, check_overlap=True
+            ):
+                if public_only:
+                    raise _session_workspace_denied()
+                raise ConflictOrDeniedError(
+                    "native root overlaps an unauthorized private instance",
+                    code="private_instance_denied",
+                )
+            _check_pi_session_dirs(settings_session_paths, effective_agent_dir)
         # Pi loads agent extensions even when project settings override defaults.
         has_active_extensions = _has_active_extensions(
             cwd,

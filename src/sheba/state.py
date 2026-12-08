@@ -49,6 +49,7 @@ from sheba.safeio import (
     resolve_state_dir,
     safe_read_bytes,
     safe_read_bytes_at,
+    safe_read_skill_tree_at,
     safe_stat_at,
     sha256_bytes,
     stage_temp_file,
@@ -84,7 +85,7 @@ from sheba.types import (
     PendingIntent,
     ResourceKind,
     ShebaError,
-    SkillResource,
+    SourceLayer,
     StateIOError,
     TargetPurpose,
     Visibility,
@@ -1079,26 +1080,23 @@ def _check_package_entries(fd: int, names: set[str]) -> None:
 
 
 def _verify_shared_packages(context: _TargetContext, packages: tuple[_SharedPackage, ...]) -> None:
+    from sheba.hosts.agy import managed_plugin_manifest
     from sheba.jsonedit import parse_json_object
-    from sheba.resources.collect import collect_skill
-    from sheba.types import SourceLayer
+    from sheba.resources.collect import skill_snapshot
 
     for package in packages:
         rel = f"config/plugins/{package.name}"
         payload_dir = f"{package.kind}s"
-        canonical_keys = {
-            "name": package.name,
-            "x-sheba-managed": True,
-            "x-sheba-resource-kind": package.kind,
-            "x-sheba-resource-id": package.resource_id,
-            "x-sheba-content-digest": package.digest,
-        }
+        canonical_keys = managed_plugin_manifest(package.kind, package.resource_id, package.digest)
         try:
             with _directory_fd(context.target_root, tuple(rel.split("/"))) as fd:
                 try:
                     raw, _ = safe_read_bytes_at(fd, "plugin.json", max_bytes=64 * 1024)
                 except FileNotFoundError:
-                    raw = b"{}"
+                    raise ConflictOrDeniedError(
+                        "required managed plugin manifest is missing",
+                        code="missing_managed_plugin_package",
+                    ) from None
                 manifest = parse_json_object(raw).value
                 if manifest.get("x-sheba-managed") is not True:
                     raise ConflictOrDeniedError(
@@ -1122,22 +1120,28 @@ def _verify_shared_packages(context: _TargetContext, packages: tuple[_SharedPack
                 try:
                     if package.kind is ResourceKind.RULE:
                         _check_package_entries(payload, {"AGENTS.md"})
-                        raw, _ = safe_read_bytes_at(payload, "AGENTS.md")
+                        raw, _ = safe_read_bytes_at(
+                            payload, "AGENTS.md", max_bytes=MAX_DATA_FILE_BYTES
+                        )
                         raw.decode("utf-8")
                         digest = sha256_bytes(raw)
                     else:
                         _check_package_entries(payload, {package.resource_id})
-                        digest = collect_skill(
-                            SkillResource(
-                                id=package.resource_id,
-                                source_layer=SourceLayer.MACHINE,
-                                asset_root=context.target_root,
-                                visibility=Visibility.PUBLIC,
-                                path=f"{rel}/{payload_dir}/{package.resource_id}",
-                            )
-                        ).tree_sha256
+                        skill_fd = _open_child_directory(
+                            payload, package.resource_id, create=False, required_mode=None
+                        )
+                        try:
+                            digest = skill_snapshot(
+                                package.resource_id,
+                                safe_read_skill_tree_at(skill_fd),
+                                SourceLayer.MACHINE,
+                            ).tree_sha256
+                        finally:
+                            os.close(skill_fd)
                     if digest != package.digest:
                         raise ValueError("payload digest mismatch")
+                except FileNotFoundError:
+                    raise ValueError("incomplete package payload") from None
                 finally:
                     os.close(payload)
         except FileNotFoundError:
@@ -1146,7 +1150,10 @@ def _verify_shared_packages(context: _TargetContext, packages: tuple[_SharedPack
             ) from None
         except (OSError, ShebaError, ValueError, KeyError, RecursionError) as exc:
             reraise_if_io_error(exc)
-            if isinstance(exc, ShebaError) and exc.code == "unowned_native_plugin_collision":
+            if isinstance(exc, ShebaError) and exc.code in {
+                "missing_managed_plugin_package",
+                "unowned_native_plugin_collision",
+            }:
                 raise
             raise ConflictOrDeniedError(
                 "native plugin package layout or payload does not match its declaration",
@@ -1155,6 +1162,7 @@ def _verify_shared_packages(context: _TargetContext, packages: tuple[_SharedPack
 
 
 def _shared_plan(context: _TargetContext, *, ledger_only: bool = False) -> _SharedPlan:
+    from sheba.hosts.agy import agy_mcp_fields
     from sheba.hosts.codex import codex_mcp_fields
     from sheba.policy import shared_public_resources
     from sheba.resources.projections import collect_projection_input
@@ -1207,21 +1215,13 @@ def _shared_plan(context: _TargetContext, *, ledger_only: bool = False) -> _Shar
             collected = collect_projection_input(item, config, (), item_key="it_0000000000000000")
             if isinstance(item, McpResource):
                 assert collected.mcp is not None
-                native_fields = codex_mcp_fields(collected.mcp)
                 if context.adapter.host_id is HostId.CODEX:
                     fields.update(
                         (f"/mcp_servers/{item.id}/{key}", value)
-                        for key, value in native_fields.items()
+                        for key, value in codex_mcp_fields(collected.mcp).items()
                     )
                 else:
-                    # AGY's JSON registry accepts env references without expanding them.
-                    credential = native_fields.pop("bearer_token_env_var", None)
-                    if credential is not None:
-                        native_fields["headers"] = {"Authorization": f"${{{credential}}}"}
-                    credential_envs = native_fields.pop("env_vars", ())
-                    if credential_envs:
-                        native_fields["env"] = {name: f"${{{name}}}" for name in credential_envs}
-                    fields[f"/mcpServers/{item.id}"] = native_fields
+                    fields[f"/mcpServers/{item.id}"] = agy_mcp_fields(collected.mcp)
             else:
                 package = _SharedPackage(item.kind, item.id, collected.item.content_digest)
                 packages.append(package)
