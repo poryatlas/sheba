@@ -7,6 +7,7 @@ import os
 import sys
 
 from sheba.types import (
+    HOST_ENTRY_MODES,
     ID_RE,
     VALID_TRUST_STATUSES,
     VALID_UNMET_REASONS,
@@ -15,16 +16,29 @@ from sheba.types import (
     ExitCode,
     HostId,
     InvalidInputError,
+    McpResource,
+    McpTransport,
+    MissingBindingError,
     PathError,
+    ResourceFootprint,
+    ResourceKind,
+    RuleResource,
     ShebaError,
+    SkillResource,
     StateIOError,
 )
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from typing import NoReturn
 
-    from sheba.types import LoadedConfig
+    from sheba.types import (
+        HostAdapterCapability,
+        LoadedConfig,
+        ProvenanceField,
+        ResourceDeclaration,
+    )
 
 _PROJECT_CONFIG = "sheba.toml"
 _NATIVE_COMMANDS = {
@@ -39,7 +53,10 @@ _EVIDENCE_ALLOWED = _EVIDENCE_REQUIRED | {
     "trust_status",
     "capability_supported",
     "unmet_reason",
+    "resources",
 }
+_RESOURCE_OBSERVATIONS = ("projected", "enumerated", "selected")
+_RESOURCE_EVIDENCE_KEYS = {"kind", "id", *_RESOURCE_OBSERVATIONS}
 
 
 def _invalid_arguments() -> InvalidInputError:
@@ -183,6 +200,24 @@ def _valid_evidence_label(value: object) -> bool:
     return isinstance(value, str) and "\0" not in value and _is_valid_utf8_str(value)
 
 
+def _valid_resource_evidence(value: object) -> bool:
+    from sheba.safeio import contains_secret_component
+
+    return (
+        isinstance(value, dict)
+        and value.keys() == _RESOURCE_EVIDENCE_KEYS
+        and isinstance(value["kind"], str)
+        and value["kind"] in ResourceKind
+        and isinstance(value["id"], str)
+        and ID_RE.fullmatch(value["id"]) is not None
+        and not contains_secret_component(value["id"])
+        and all(
+            isinstance(value[key], str) and value[key] in CapabilityState
+            for key in _RESOURCE_OBSERVATIONS
+        )
+    )
+
+
 def _is_nonblocking_stream(stream: object) -> bool:
     from sheba.safeio import is_nonblocking_stream
 
@@ -278,6 +313,7 @@ def _read_evidence(source: str | None) -> dict | None:
     trust = evidence.get("trust_status", "unknown")
     supported = evidence.get("capability_supported", True)
     reason = evidence.get("unmet_reason")
+    resources = evidence.get("resources", [])
     if (
         type(evidence["schema_version"]) is not int
         or evidence["schema_version"] != 1
@@ -297,6 +333,8 @@ def _read_evidence(source: str | None) -> dict | None:
         or not isinstance(trust, str)
         or trust not in VALID_TRUST_STATUSES
         or type(supported) is not bool
+        or not isinstance(resources, list)
+        or not all(_valid_resource_evidence(item) for item in resources)
         or (supported and "unmet_reason" in evidence)
         or (
             reason is not None
@@ -342,10 +380,11 @@ def _runtime_readout(
     has_declared: bool,
     expected_provider: str | None,
     expected_model: str | None,
+    visible_resources: set[tuple[ResourceKind, str]],
+    redact_label: Callable[[str], str],
 ) -> tuple[dict[str, object], str | None]:
     from sheba.safeio import (
         path_to_utf8_surrogateescape,
-        redact_secret_component,
         redact_secret_path,
     )
 
@@ -380,14 +419,19 @@ def _runtime_readout(
     return {
         "status": status,
         "evidence_received": evidence is not None,
-        "session_id": redact_secret_component(session_id) if session_id is not None else None,
+        "session_id": redact_label(session_id) if session_id is not None else None,
         "cwd": (
-            redact_secret_path(path_to_utf8_surrogateescape(observed_cwd))
+            redact_label(redact_secret_path(path_to_utf8_surrogateescape(observed_cwd)))
             if observed_cwd is not None
             else None
         ),
-        "provider": redact_secret_component(provider) if provider is not None else None,
-        "model": redact_secret_component(model) if model is not None else None,
+        "provider": redact_label(provider) if provider is not None else None,
+        "model": redact_label(model) if model is not None else None,
+        "resources": [
+            item
+            for item in readout.get("resources", [])
+            if (item["kind"], item["id"]) in visible_resources
+        ],
         "evidence_source": "stdin" if evidence is not None else None,
         "missing": missing,
         "candidate_causes": (
@@ -409,14 +453,26 @@ def _redact_scoped_label(label: str) -> str:
     return redact_secret_component(label)
 
 
-def _declared_report(resolution: EffectiveResolution, config: LoadedConfig) -> dict[str, object]:
-    from sheba.policy import effective_visibility
+def _declared_report(
+    resolution: EffectiveResolution,
+    config: LoadedConfig,
+    visible_resources: set[tuple[ResourceKind, str]],
+) -> dict[str, object]:
+    from sheba.policy import effective_visibility, resource_key_for_scope
     from sheba.safeio import redact_secret_component
 
     model, provider, grant = resolution.model, resolution.provider, resolution.grant
     visibility = effective_visibility(resolution, config)
+
+    def scope_visible(scope: str) -> bool:
+        key = resource_key_for_scope(scope, config)
+        return key is None or key in visible_resources
+
     provenance = {}
     for index, (key, field) in enumerate(resolution.provenance.items(), start=1):
+        resource_key = resource_key_for_scope(key, config)
+        if resource_key is not None and resource_key not in visible_resources:
+            continue
         value: object = field.value
         if isinstance(value, str):
             value = redact_secret_component(value)
@@ -425,10 +481,12 @@ def _declared_report(resolution: EffectiveResolution, config: LoadedConfig) -> d
                 redact_secret_component(item) if isinstance(item, str) else item for item in value
             ]
         label = _redact_scoped_label(key)
+        source = _provenance_source(field)
+        if resource_key is None:
+            source.pop("source_field")
         provenance[key if label == key else f"{label}:{index}"] = {
             "value": value,
-            "source_layer": field.source_layer.value,
-            "source_label": _redact_scoped_label(field.source_label),
+            **source,
         }
 
     return {
@@ -438,7 +496,9 @@ def _declared_report(resolution: EffectiveResolution, config: LoadedConfig) -> d
         "grant": (
             {
                 "clone_id": grant.clone_id,
-                "scopes": [_redact_scoped_label(scope) for scope in grant.scopes],
+                "scopes": [
+                    _redact_scoped_label(scope) for scope in grant.scopes if scope_visible(scope)
+                ],
                 "granted_at": grant.granted_at,
             }
             if grant is not None
@@ -451,6 +511,125 @@ def _declared_report(resolution: EffectiveResolution, config: LoadedConfig) -> d
             redact_secret_component(plugin.id) for plugin in resolution.plugins_disabled
         ],
         "provenance": provenance,
+    }
+
+
+def _redact_field_path(source_field: str | None) -> str | None:
+    from sheba.safeio import redact_secret_component
+
+    if source_field is None:
+        return None
+    first, sep, rest = source_field.partition(".")
+    if sep:
+        middle, last_sep, leaf = rest.rpartition(".")
+        if (
+            first in {"profiles", "skills", "mcps", "rules", "plugins", "clone_overrides"}
+            and last_sep
+        ):
+            return f"{first}.{redact_secret_component(middle)}.{redact_secret_component(leaf)}"
+        if first == "hosts" and ".instances." in rest:
+            host_part, _, inst_rest = rest.partition(".instances.")
+            inst_id, inst_sep, inst_leaf = inst_rest.rpartition(".")
+            if inst_sep:
+                return (
+                    f"hosts.{host_part}.instances.{redact_secret_component(inst_id)}."
+                    f"{redact_secret_component(inst_leaf)}"
+                )
+    if redact_secret_component(source_field) != source_field:
+        return "<redacted>"
+    return ".".join(redact_secret_component(part) for part in source_field.split("."))
+
+
+def _provenance_source(field: ProvenanceField) -> dict[str, str | None]:
+    return {
+        "source_layer": field.source_layer.value,
+        "source_label": _redact_scoped_label(field.source_label),
+        "source_field": _redact_field_path(field.source_field),
+    }
+
+
+def _resource_report(
+    visible: tuple[ResourceDeclaration, ...],
+    resolution: EffectiveResolution,
+    capability: HostAdapterCapability,
+    version: str | None,
+    redact_label: Callable[[str], str],
+) -> dict[str, object]:
+    from dataclasses import asdict
+
+    from sheba.resources.collect import collect_rule, collect_skill, sum_footprints
+    from sheba.safeio import redact_secret_path
+
+    catalog, effective, footprints = [], [], []
+    active_keys = {
+        (item.kind, item.id)
+        for item in (
+            *resolution.skills_enabled,
+            *resolution.mcps_enabled,
+            *resolution.rules_enabled,
+        )
+    }
+    for item in sorted(visible, key=lambda item: (item.kind, item.id)):
+        active = (item.kind, item.id) in active_keys
+        preference = resolution.provenance.get(f"{item.kind}:{item.id}")
+        activation = _provenance_source(preference) if active and preference is not None else None
+        wire_footprint: dict[str, object] | None
+        try:
+            if isinstance(item, SkillResource):
+                snapshot = collect_skill(item)
+                amounts = ResourceFootprint(
+                    skill_index_bytes=snapshot.skill_index_bytes,
+                    skill_body_bytes=snapshot.skill_body_bytes,
+                )
+                wire_footprint = {
+                    "skill_index_bytes": amounts.skill_index_bytes,
+                    "skill_body_bytes": amounts.skill_body_bytes,
+                    "license_files": [
+                        redact_label(redact_secret_path(path)) for path in snapshot.license_files
+                    ],
+                }
+            elif isinstance(item, RuleResource):
+                amounts = ResourceFootprint(rule_bytes=len(collect_rule(item)))
+                wire_footprint = {"rule_bytes": amounts.rule_bytes}
+            else:
+                amounts = ResourceFootprint()
+                wire_footprint = {"mcp_schema_bytes": amounts.mcp_schema_bytes}
+        except FileNotFoundError:
+            if active:
+                raise MissingBindingError(
+                    "selected resource asset is missing", code="missing_resource_asset"
+                ) from None
+            wire_footprint = None
+
+        entry = {
+            "kind": item.kind,
+            "id": item.id,
+            "source_layer": item.source_layer,
+            "visibility": item.visibility,
+            "activation_source": activation,
+            "footprint": wire_footprint,
+        }
+        catalog.append(
+            entry
+            | {
+                "enabled_by_default": item.enabled_by_default,
+                "hosts": list(item.hosts or tuple(HostId)),
+                "host_eligible": not item.hosts or resolution.host in item.hosts,
+                "active": active,
+            }
+        )
+        if active:
+            state = (
+                capability.mcp_transport_state(version, "standalone", item.transport)
+                if isinstance(item, McpResource)
+                else capability.resource_state(version, "standalone", item.kind)
+            )
+            effective.append(entry | {"host_capability": state})
+            footprints.append(amounts)
+    return {
+        "catalog": catalog,
+        "effective": effective,
+        "effective_footprint": asdict(sum_footprints(footprints)),
     }
 
 
@@ -521,13 +700,15 @@ def _next_action_executable(env: dict[str, str]) -> tuple[str, bool]:
 
 
 def _check(args) -> dict:
+    import re
     from inspect import Parameter, signature
     from shlex import join, quote
 
     from sheba.config import load_config
     from sheba.git_identity import resolve_worktree_details
     from sheba.hosts import get_adapter
-    from sheba.policy import resolve_effective
+    from sheba.policy import resolve_effective, visible_resources
+    from sheba.resources import bundled_skills
     from sheba.safeio import (
         is_host_env_value_usable,
         native_root_env_var,
@@ -573,7 +754,35 @@ def _check(args) -> dict:
     provider = resolution.provider
     model = resolution.model
     authorized_instance = resolution.instance
-    declared = _declared_report(resolution, loaded_config) if loaded_config is not None else None
+    verified_worktree = (
+        worktree_root if worktree is not None and worktree[0].reverse_gitdir_valid else None
+    )
+    if loaded_config is not None:
+        visible = visible_resources(loaded_config, resolution, worktree_root=verified_worktree)
+        visible_keys = {(item.kind, item.id) for item in visible}
+        hidden_ids = {
+            item.id
+            for group in (loaded_config.skills, loaded_config.mcps, loaded_config.rules)
+            for item in group.values()
+        } - {item.id for item in visible}
+        declared = _declared_report(resolution, loaded_config, visible_keys)
+    else:
+        visible = tuple(bundled_skills().values())
+        visible_keys = {(item.kind, item.id) for item in visible}
+        hidden_ids = set()
+        declared = None
+
+    def redact_label(label: str) -> str:
+        if hidden_ids:
+            label = re.sub(
+                r"[A-Za-z0-9._-]+",
+                lambda match: "<redacted>" if match[0] in hidden_ids else match[0],
+                label,
+            )
+        return redact_secret_component(label)
+
+    def redact_path(path: str) -> str:
+        return redact_label(redact_secret_path(path))
 
     shim_entry = (
         selected_profile.shim_name if selected_profile is not None else f"sheba-{host.value}"
@@ -581,6 +790,7 @@ def _check(args) -> dict:
     raw_entry = path_to_utf8_surrogateescape(args.entry) if args.entry is not None else None
     entry = raw_entry if raw_entry is not None else shim_entry
     adapter = get_adapter(host)
+    capability = adapter.capability()
     observe = adapter.observe_readonly
     parameters = signature(observe).parameters
     accepts_kwargs = any(p.kind is Parameter.VAR_KEYWORD for p in parameters.values())
@@ -598,7 +808,7 @@ def _check(args) -> dict:
     ledger = load_ledger_readonly(resolve_state_dir(env))
     target_relpath = observation.observed_target_relpath
     if target_relpath is None:
-        target_relpath = next(iter(adapter.capability().write_targets), None)
+        target_relpath = next(iter(capability.write_targets), None)
 
     baseline = BaselineEvaluation(baseline_status="missing", drifted=False, has_pending=False)
     if worktree is not None and target_relpath is not None:
@@ -635,8 +845,10 @@ def _check(args) -> dict:
     for route in native_providers:
         effective_providers.setdefault(route.id, route)
 
+    version = observation.host_binary_version
+    resource_report = _resource_report(visible, resolution, capability, version, redact_label)
     blockers = [
-        redact_secret_component(redact_secret_path(path_to_utf8_surrogateescape(blocker)))
+        redact_label(redact_secret_path(path_to_utf8_surrogateescape(blocker)))
         for blocker in native_blockers
     ]
     if baseline.has_pending:
@@ -649,6 +861,8 @@ def _check(args) -> dict:
         has_declared=declared is not None,
         expected_provider=provider.id if provider is not None else None,
         expected_model=(resolution.remote_model_id or model.id) if model is not None else None,
+        visible_resources=visible_keys,
+        redact_label=redact_label,
     )
     if evidence_blocker is not None:
         blockers.append(evidence_blocker)
@@ -656,7 +870,7 @@ def _check(args) -> dict:
         blockers.append("runtime_mismatch")
     if observation.host_binary_status == "missing":
         blockers.append("missing_host_binary")
-    accepted_versions = adapter.capability().accepted_launch_versions
+    accepted_versions = capability.accepted_launch_versions
     if (
         host is HostId.CODEX
         and accepted_versions
@@ -710,7 +924,7 @@ def _check(args) -> dict:
     )
     raw_shim_path = shim["path"]
     active_bin_dir = os.path.dirname(raw_shim_path)
-    shim["path"] = redact_secret_path(path_to_utf8_surrogateescape(raw_shim_path))
+    shim["path"] = redact_path(path_to_utf8_surrogateescape(raw_shim_path))
     extra_unsearchable_dirs = [
         item
         for item in inspect_unsearchable_recorded_shim_dirs_readonly(env, loaded_config)
@@ -722,6 +936,7 @@ def _check(args) -> dict:
         blockers.append("shim_conflict")
 
     sheba_exe, sheba_exe_redacted = _next_action_executable(env)
+    sheba_exe_redacted = sheba_exe_redacted or redact_label(sheba_exe) != sheba_exe
     evidence_action = False
     bin_dir_repair_mode: str | None = None
     bin_dir_unsafe = False
@@ -797,23 +1012,31 @@ def _check(args) -> dict:
     if action[1] in ("check", "recover") and args.host is not None:
         _append_option(action, "--host", args.host)
     if action[1] == "check":
-        if args.profile is not None and redact_shim_name(args.profile) == args.profile:
+        if (
+            args.profile is not None
+            and redact_shim_name(args.profile) == args.profile
+            and redact_label(args.profile) == args.profile
+        ):
             _append_option(action, "--profile", args.profile)
-        if args.model is not None and redact_secret_component(args.model) == args.model:
+        if (
+            args.model is not None
+            and redact_secret_component(args.model) == args.model
+            and redact_label(args.model) == args.model
+        ):
             _append_option(action, "--model", args.model)
         if (
             raw_entry is not None
             and redact_shim_name(raw_entry) == raw_entry
-            and redact_secret_component(raw_entry) == raw_entry
+            and redact_label(raw_entry) == raw_entry
         ):
             _append_option(action, "--entry", raw_entry)
 
     canonical_cwd = path_to_utf8_surrogateescape(cwd)
-    display_cwd = redact_secret_path(canonical_cwd)
+    display_cwd = redact_path(canonical_cwd)
     canonical_bin_dir = path_to_utf8_surrogateescape(os.path.dirname(raw_shim_path))
-    bin_dir_redacted = redact_secret_path(canonical_bin_dir) != canonical_bin_dir
+    bin_dir_redacted = redact_path(canonical_bin_dir) != canonical_bin_dir
     canonical_shim_path = path_to_utf8_surrogateescape(raw_shim_path)
-    shim_path_redacted = redact_secret_path(canonical_shim_path) != canonical_shim_path
+    shim_path_redacted = redact_path(canonical_shim_path) != canonical_shim_path
 
     def _export_cmd_clause(*, include_chmod: bool = True) -> tuple[str, bool]:
         """Return (command_clause, repair_is_redacted) for export-bin guidance."""
@@ -855,7 +1078,7 @@ def _check(args) -> dict:
                 raw_val = env.get(var)
                 if raw_val and not os.path.isabs(raw_val):
                     abs_val = path_to_utf8_surrogateescape(os.path.abspath(raw_val))
-                    if redact_secret_path(abs_val) != abs_val:
+                    if redact_path(abs_val) != abs_val:
                         redacted_override = True
                         break
                     relative_env.append(f"{var}={quote(abs_val)}")
@@ -887,12 +1110,12 @@ def _check(args) -> dict:
         return f"`{safe_command}`", sheba_exe_redacted
 
     obstructed_siblings = [
-        redact_shim_name(name)
+        redact_label(redact_shim_name(name))
         for name, kind in sibling_conflicts
         if kind in ("shim_entry_dir", "shim_entry_unsafe")
     ]
     edited_siblings = [
-        redact_shim_name(name)
+        redact_label(redact_shim_name(name))
         for name, kind in sibling_conflicts
         if kind not in ("shim_entry_dir", "shim_entry_unsafe")
     ]
@@ -935,14 +1158,22 @@ def _check(args) -> dict:
         recheck = ["sheba" if sheba_exe_redacted else sheba_exe, "check"]
         if args.host is not None:
             _append_option(recheck, "--host", args.host)
-        if args.profile is not None and redact_shim_name(args.profile) == args.profile:
+        if (
+            args.profile is not None
+            and redact_shim_name(args.profile) == args.profile
+            and redact_label(args.profile) == args.profile
+        ):
             _append_option(recheck, "--profile", args.profile)
-        if args.model is not None and redact_secret_component(args.model) == args.model:
+        if (
+            args.model is not None
+            and redact_secret_component(args.model) == args.model
+            and redact_label(args.model) == args.model
+        ):
             _append_option(recheck, "--model", args.model)
         if (
             raw_entry is not None
             and redact_shim_name(raw_entry) == raw_entry
-            and redact_secret_component(raw_entry) == raw_entry
+            and redact_label(raw_entry) == raw_entry
         ):
             _append_option(recheck, "--entry", raw_entry)
         if display_cwd != canonical_cwd:
@@ -962,7 +1193,7 @@ def _check(args) -> dict:
             )
             if active_loop is not None:
                 canon_loop = path_to_utf8_surrogateescape(active_loop)
-                loop_redacted = redact_secret_path(canon_loop) != canon_loop
+                loop_redacted = redact_path(canon_loop) != canon_loop
                 recheck_clause = _recheck_cmd_clause()
                 if active_loop != active_bin_dir:
                     if not loop_redacted and not bin_dir_redacted:
@@ -990,7 +1221,7 @@ def _check(args) -> dict:
             elif active_ancestor is not None:
                 anc_path, anc_mode = active_ancestor
                 canon_anc = path_to_utf8_surrogateescape(anc_path)
-                anc_redacted = redact_secret_path(canon_anc) != canon_anc
+                anc_redacted = redact_path(canon_anc) != canon_anc
                 recheck_clause = _recheck_cmd_clause()
                 if anc_mode and not anc_redacted and not bin_dir_redacted:
                     next_action = (
@@ -1107,8 +1338,8 @@ def _check(args) -> dict:
         for item in extra_unsearchable_dirs:
             canon_dir = path_to_utf8_surrogateescape(item.directory)
             canon_target = path_to_utf8_surrogateescape(item.target_path)
-            dir_redacted = redact_secret_path(canon_dir) != canon_dir
-            target_redacted = redact_secret_path(canon_target) != canon_target
+            dir_redacted = redact_path(canon_dir) != canon_dir
+            target_redacted = redact_path(canon_target) != canon_target
             if item.kind == "dir_mode":
                 if not item.repair_mode or target_redacted:
                     dir_chmod_redacted = True
@@ -1190,55 +1421,58 @@ def _check(args) -> dict:
         lead = lead[0].upper() + lead[1:] if lead else "Fix recorded export directory state"
         next_action = f"{lead}, then run {recheck_clause} to {description}."
     elif display_cwd != canonical_cwd:
+        display_action = ["sheba", *action[1:]] if sheba_exe_redacted else action
         if evidence_action:
-            action.extend(("--evidence", "-"))
+            display_action = [*display_action, "--evidence", "-"]
             next_action = (
-                f"Supply redacted thread readout via `{join(action)}` "
+                f"Supply redacted thread readout via `{join(display_action)}` "
                 f"from the target working directory to {description}."
             )
         else:
             next_action = (
-                f"Run `{join(action)}` from the target working directory to {description}."
+                f"Run `{join(display_action)}` from the target working directory to {description}."
             )
     else:
+        display_action = ["sheba", *action[1:]] if sheba_exe_redacted else list(action)
         if args.cwd is not None:
-            _append_option(action, "--cwd", canonical_cwd)
+            _append_option(display_action, "--cwd", canonical_cwd)
         if evidence_action:
-            action.extend(("--evidence", "-"))
-        command = join(action)
+            display_action.extend(("--evidence", "-"))
+        command = join(display_action)
         if evidence_action:
             next_action = f"Supply redacted thread readout via `{command}` to {description}."
         else:
             next_action = f"Run `{command}` to {description}."
 
+    display_shim_name = redact_label(shim["name"])
+    shim = {**shim, "name": display_shim_name}
     return {
         "schema_version": 1,
         "host": host,
-        "profile": redact_shim_name(selected_profile.name)
+        "profile": redact_label(redact_shim_name(selected_profile.name))
         if selected_profile is not None
         else None,
-        "entry": shim["name"] if entry == shim_entry else redact_shim_name(entry),
+        "entry": display_shim_name
+        if entry == shim_entry
+        else redact_label(redact_shim_name(entry)),
         "effective_cwd": display_cwd,
         "declared": declared,
+        "resources": resource_report,
         "on_disk": {
             "provider": (
-                redact_secret_component(observation.provider)
-                if observation.provider is not None
-                else None
+                redact_label(observation.provider) if observation.provider is not None else None
             ),
-            "model": (
-                redact_secret_component(observation.model)
-                if observation.model is not None
-                else None
-            ),
-            "source": redact_secret_path(path_to_utf8_surrogateescape(observation.source))
+            "model": (redact_label(observation.model) if observation.model is not None else None),
+            "source": redact_label(
+                redact_secret_path(path_to_utf8_surrogateescape(observation.source))
+            )
             if observation.source is not None
             else None,
             "config_observe_status": observation.config_observe_status,
             "baseline_status": baseline.baseline_status,
             "drifted": baseline.drifted,
             "affected_instances": [
-                redact_secret_path(path_to_utf8_surrogateescape(path))
+                redact_label(redact_secret_path(path_to_utf8_surrogateescape(path)))
                 for path in observation.affected_instances
             ],
         },
@@ -1251,6 +1485,19 @@ def _check(args) -> dict:
                     else None
                 ),
             },
+            "host_resource_capabilities": {
+                mode: {
+                    kind: capability.resource_state(version, mode, kind) for kind in ResourceKind
+                }
+                for mode in HOST_ENTRY_MODES[host]
+            },
+            "host_mcp_transport_capabilities": {
+                mode: {
+                    transport: capability.mcp_transport_state(version, mode, transport)
+                    for transport in McpTransport
+                }
+                for mode in HOST_ENTRY_MODES[host]
+            },
             "provider_url_missing": provider_url_missing,
             "env_vars": [
                 {"name": redact_env_var_name(name), "present": present}
@@ -1260,7 +1507,7 @@ def _check(args) -> dict:
             "native_trust": {
                 "verdict": observation.native_trust_verdict,
                 "source": (
-                    path_to_utf8_surrogateescape(observation.native_trust_source)
+                    redact_path(path_to_utf8_surrogateescape(observation.native_trust_source))
                     if observation.native_trust_source is not None
                     else None
                 ),
@@ -1268,7 +1515,9 @@ def _check(args) -> dict:
             "host_managed_policy": {
                 "status": observation.host_managed_policy_status,
                 "source": (
-                    path_to_utf8_surrogateescape(observation.host_managed_policy_source)
+                    redact_path(
+                        path_to_utf8_surrogateescape(observation.host_managed_policy_source)
+                    )
                     if observation.host_managed_policy_source is not None
                     else None
                 ),

@@ -13527,3 +13527,469 @@ def test_us2_copy_safe_grants_for_main_and_linked_worktrees(
     _assert_grant_added(host_toml, with_revoked_copy, repo, original)
     _declared(_check_config(henv, repo), "corp", "corp-fast")
     _declared(_check_config(henv, linked, *_CORP_SELECTION), "corp", "corp-fast")
+
+
+@pytest.mark.parametrize(
+    "declaration",
+    [
+        '[mcps.repo-tool]\ntransport = "stdio"\ncommand = "bin/tool"',
+        '[rules.repo-rule]\ntext = "inline"',
+        '[skills.repo-skill]\npath = "skills/example"\nvisibility = "public"',
+        '[skills.repo-skill]\npath = "skills/example"\nenabled_by_default = true',
+        '[rules.repo-rule]\npath = "style.md"\nenv_var = "REPO_TOKEN"',
+        '[rules.repo-rule]\npath = "style.md"\nsecret = "synthetic-value"',
+        '[rules.repo-rule]\npath = ".git/config"',
+        '[rules.repo-rule]\npath = ".env"',
+        '[skills.repo-skill]\npath = "../outside"',
+    ],
+)
+def test_phase3_project_resource_schema_is_closed(
+    hermetic_env: HermeticEnv, repo: Path, declaration: str
+) -> None:
+    (repo / "sheba.toml").write_text(f"schema_version = 1\n{declaration}\n")
+    _assert_exit(_check_config(hermetic_env, repo), 2)
+
+
+@pytest.mark.parametrize("layer", ["bundled", "global", "machine"])
+def test_phase3_repo_resource_collisions_precede_host_filtering(
+    hermetic_env: HermeticEnv, repo: Path, layer: str
+) -> None:
+    resource_id = "ai-diff-review" if layer == "bundled" else "filtered-skill"
+    binding = f'[skills.{resource_id}]\npath = "skills/filtered"\nhosts = ["agy"]\n'
+    if layer == "global":
+        hermetic_env.write_global_config(binding)
+    elif layer == "machine":
+        hermetic_env.write_host_toml(binding)
+    (repo / "sheba.toml").write_text(
+        f'schema_version = 1\n[skills.{resource_id}]\npath = "skills/local"\n'
+    )
+    _assert_exit(_check_config(hermetic_env, repo, "--host", "pi"), 2)
+
+
+@pytest.mark.parametrize("field", ['path = "skills/alternate"', 'visibility = "public"'])
+@pytest.mark.parametrize("layer", ["global", "machine"])
+def test_phase3_bundled_skill_path_and_visibility_are_immutable(
+    hermetic_env: HermeticEnv, repo: Path, layer: str, field: str
+) -> None:
+    write = hermetic_env.write_global_config if layer == "global" else hermetic_env.write_host_toml
+    write(f"[skills.adversarial-review]\n{field}\n")
+    _assert_exit(_check_config(hermetic_env, repo), 2)
+
+
+def test_phase3_repo_resources_are_kind_qualified_and_self_opt_in(
+    hermetic_env: HermeticEnv, repo: Path
+) -> None:
+    from sheba.config import load_config
+    from sheba.policy import resolve_effective
+
+    henv = hermetic_env
+    root = repo / ".agents" / "skills" / "style"
+    root.mkdir(parents=True)
+    (root / "SKILL.md").write_text("Repo skill\n")
+    config = 'schema_version = 1\n[skills.style]\npath = ".agents/skills/style"\n'
+    (repo / "sheba.toml").write_text(config)
+    henv.write_global_config('schema_version = 1\n[rules.style]\ntext = "Global rule"\n')
+    loaded = load_config(repo, henv.env)
+    assert loaded is not None
+    assert loaded.skills["style"].worktree_confined is True
+    assert loaded.skills["style"].asset_root == str(repo)
+    assert loaded.rules["style"].worktree_confined is False
+    report = _report(_check_config(henv, repo))
+    assert {(row["kind"], row["id"]) for row in report["resources"]["catalog"]} >= {
+        ("skill", "style"),
+        ("rule", "style"),
+    }
+    assert [(row["kind"], row["id"]) for row in report["resources"]["effective"]] == [
+        ("skill", "style")
+    ]
+
+    outside = henv.root / "outside"
+    outside.mkdir()
+    reused = resolve_effective(
+        loaded, effective_cwd=str(outside), env=henv.env, raise_on_denied=False
+    )
+    assert reused.denial_reason == "project_opt_in_required:resource"
+    assert not reused.skills_enabled
+    (outside / "sheba.toml").write_text(config)
+    denied = _check_config(henv, outside)
+    _assert_exit(denied, 4)
+    assert json.loads(denied.stderr)["error"]["code"] == "not_in_git_repo"
+
+
+def test_phase3_resource_and_model_toggle_precedence_tracks_exact_fields(
+    hermetic_env: HermeticEnv, repo: Path
+) -> None:
+    from sheba.config import load_config
+    from sheba.policy import resolve_effective
+
+    henv = hermetic_env
+    clone_id = _granted_clone(_grant(henv, repo), repo)
+    machine = henv.sheba_config_dir / "host.toml"
+    machine.write_text(
+        machine.read_text()
+        + f'''
+[clone_overrides."{clone_id}"]
+rules_disable = ["review", "clone-rule"]
+default_model = "fast"
+'''
+    )
+    henv.write_global_config("""
+schema_version = 1
+[defaults]
+model = "fast"
+[providers.public]
+protocol = "openai-compatible"
+auth_kind = "none"
+[models.fast]
+provider = "public"
+remote_id = "fast"
+[rules.declaration-rule]
+text = "default"
+enabled_by_default = true
+[rules.project-rule]
+text = "project"
+[rules.host-rule]
+text = "host"
+[rules.clone-rule]
+text = "clone"
+[rules.review]
+text = "review"
+enabled_by_default = true
+[profiles.review]
+host = "pi"
+default_model = "fast"
+rules = ["review"]
+""")
+    (repo / "sheba.toml").write_text("""
+schema_version = 1
+default_model = "fast"
+rules_enable = ["project-rule", "host-rule", "clone-rule"]
+rules_disable = ["review"]
+[hosts.pi]
+default_model = "fast"
+rules_enable = ["review"]
+rules_disable = ["host-rule"]
+""")
+    report = _report(_check_config(henv, repo, "--profile", "review"))
+    provenance = report["declared"]["provenance"]
+    assert {
+        key: (provenance[key]["value"], provenance[key]["source_field"])
+        for key in (
+            "rule:declaration-rule",
+            "rule:project-rule",
+            "rule:host-rule",
+            "rule:clone-rule",
+            "rule:review",
+        )
+    } == {
+        "rule:declaration-rule": (True, "rules.declaration-rule.enabled_by_default"),
+        "rule:project-rule": (True, "rules_enable"),
+        "rule:host-rule": (False, "hosts.pi.rules_disable"),
+        "rule:clone-rule": (False, f"clone_overrides.{clone_id}.rules_disable"),
+        "rule:review": (True, "profiles.review.rules"),
+    }
+    assert {row["id"] for row in report["resources"]["effective"]} == {
+        "declaration-rule",
+        "project-rule",
+        "review",
+    }
+    without_profile = _report(_check_config(henv, repo))
+    provenance = without_profile["declared"]["provenance"]
+    assert provenance["rule:review"]["source_field"] == f"clone_overrides.{clone_id}.rules_disable"
+    config = load_config(repo, henv.env)
+    for profile, source_field in (
+        ("review", "profiles.review.default_model"),
+        (None, f"clone_overrides.{clone_id}.default_model"),
+    ):
+        result = resolve_effective(
+            config, effective_cwd=str(repo), env=henv.env, cli_profile=profile
+        )
+        assert result.provenance["model"].value == "fast"
+        assert result.provenance["model"].source_field == source_field
+
+
+@pytest.mark.parametrize(
+    ("preset", "code"),
+    [
+        ('extends = ["other"]', 2),
+        ('skills = [["hidden-skill"]]', 2),
+        ('skills = [{ id = "hidden-skill" }]', 2),
+        ('skills = ["@other"]', 2),
+        ('skills = ["hidden-skill"]\nskills_disable = ["hidden-skill"]', 2),
+        ('skills = ["hidden-skill", "unknown-skill"]', 3),
+        ('skills_disable = ["unknown-skill"]', 3),
+    ],
+)
+def test_phase3_profile_presets_are_flat_and_validate_before_host_filtering(
+    hermetic_env: HermeticEnv, repo: Path, preset: str, code: int
+) -> None:
+    hermetic_env.write_global_config(f"""
+[skills.hidden-skill]
+path = "unopened"
+hosts = ["agy"]
+[profiles.review]
+host = "pi"
+{preset}
+""")
+    _assert_exit(_check_config(hermetic_env, repo, "--profile", "review"), code)
+
+
+@pytest.mark.parametrize(
+    ("section", "base", "override", "switch_root"),
+    [
+        ("skills", 'path = "skills/example"', 'path = "local/example"', True),
+        ("rules", 'text = "base"', 'text = "override"', False),
+        ("mcps", 'transport = "stdio"\ncommand = "bin/mcp"', 'command = "bin/local"', True),
+        ("mcps", 'transport = "stdio"\ncommand = "bin/mcp"', 'args = ["--readonly"]', False),
+        ("mcps", 'transport = "stdio"\ncommand = "bin/mcp"', 'env_ref = "token"', False),
+        ("mcps", 'transport = "stdio"\ncommand = "bin/mcp"', 'env_var = "LOCAL_TOKEN"', False),
+        (
+            "mcps",
+            'transport = "streamable-http"\nendpoint_ref = "base"',
+            'endpoint_ref = "override"',
+            False,
+        ),
+    ],
+)
+def test_phase3_machine_override_defaults_private_and_preserves_path_origin(
+    hermetic_env: HermeticEnv, repo: Path, section: str, base: str, override: str, switch_root: bool
+) -> None:
+    from sheba.config import load_config
+
+    henv = hermetic_env
+    henv.write_global_config(f"""
+[{section}.example]
+{base}
+[providers.base]
+protocol = "openai-compatible"
+auth_kind = "none"
+base_url = "https://example.invalid/base"
+""")
+    henv.write_host_toml(f"""
+[{section}.example]
+{override}
+[mcp_env.token]
+env_var = "EXAMPLE_TOKEN"
+[providers.override]
+protocol = "openai-compatible"
+auth_kind = "none"
+base_url = "https://example.invalid/override"
+""")
+    loaded = load_config(repo, henv.env)
+    assert loaded is not None
+    item = getattr(loaded, section)["example"]
+    assert item.visibility == "granted-projects"
+    assert item.asset_root == str(henv.sheba_config_dir if switch_root else henv.sheba_global_dir)
+    field = override.split(" = ")[0]
+    assert item.field_provenance[field].source_field == f"{section}.example.{field}"
+    assert item.field_provenance[field].source_layer == "machine"
+    if field == "args":
+        assert item.command == "bin/mcp"
+        assert item.field_provenance["command"].source_layer == "global"
+
+
+@pytest.mark.parametrize(
+    ("auth", "base_url", "mcp_fields", "code"),
+    [
+        ("oauth", True, "", 2),
+        ("none", False, "", 2),
+        ("api-key", True, 'env_ref = "token"', 2),
+        ("api-key", True, 'env_var = "OTHER_TOKEN"', 2),
+        ("none", True, 'env_var = "SAME_TOKEN"', 2),
+        ("none", True, 'env_var = "OTHER_TOKEN"\nenv_ref = "token"', 2),
+        ("none", True, 'env_ref = "missing"', 3),
+        ("none", True, "args = []", 2),
+        ("none", True, 'env_ref = "token"', 0),
+    ],
+)
+def test_phase3_http_mcp_has_one_credential_source_and_a_supported_endpoint(
+    hermetic_env: HermeticEnv, repo: Path, auth: str, base_url: bool, mcp_fields: str, code: int
+) -> None:
+    url = 'base_url = "https://example.invalid/mcp"' if base_url else ""
+    hermetic_env.write_host_toml(f'''
+[providers.endpoint]
+protocol = "openai-compatible"
+auth_kind = "{auth}"
+{url}
+[mcp_env.token]
+env_var = "SAME_TOKEN"
+[mcps.token]
+transport = "streamable-http"
+endpoint_ref = "endpoint"
+{mcp_fields}
+''')
+    _assert_exit(_check_config(hermetic_env, repo), code)
+
+
+def test_phase3_resource_grants_require_the_entire_dependency_closure(
+    hermetic_env: HermeticEnv, repo: Path
+) -> None:
+    from sheba.config import load_config
+    from sheba.policy import resolve_effective
+
+    henv = hermetic_env
+    henv.write_host_toml("""
+[providers.private-gateway]
+protocol = "openai-compatible"
+auth_kind = "none"
+base_url = "https://example.invalid/mcp"
+[mcp_env.private-binding]
+env_var = "TEST_MCP_TOKEN"
+[mcps.internal-tasks]
+transport = "streamable-http"
+endpoint_ref = "private-gateway"
+env_ref = "private-binding"
+[rules.internal-style]
+text = "example"
+[skills.internal-guide]
+path = "internal-guide"
+""")
+    guide = henv.sheba_config_dir / "internal-guide"
+    guide.mkdir()
+    (guide / "SKILL.md").write_text("Internal guide\n")
+    (repo / "sheba.toml").write_text("""
+schema_version = 1
+mcps_enable = ["internal-tasks"]
+rules_enable = ["internal-style"]
+skills_enable = ["internal-guide"]
+""")
+    scopes = (
+        "mcp:internal-tasks",
+        "mcp_env:private-binding",
+        "provider:private-gateway",
+        "rule:internal-style",
+        "skill:internal-guide",
+    )
+    for index in range(len(scopes)):
+        if index:
+            _assert_exit(_grant(henv, repo, *scopes[:index]), 0)
+        denied = _check_config(henv, repo)
+        _assert_exit(denied, 4)
+        prefix = "grant_scope_missing" if index else "grant_required"
+        assert json.loads(denied.stderr)["error"]["code"] == f"{prefix}:resource"
+        _assert_no_echo(
+            denied,
+            "internal-tasks",
+            "private-binding",
+            "private-gateway",
+            "internal-style",
+            "internal-guide",
+        )
+
+    for grant_scopes in (scopes, ("*",)):
+        _assert_exit(_grant(henv, repo, *grant_scopes), 0)
+        loaded = load_config(repo, henv.env)
+        effective = resolve_effective(loaded, effective_cwd=str(repo), env=henv.env)
+        assert effective.required_private_scopes == {
+            ("mcp", "internal-tasks"): tuple(sorted(scopes[:3])),
+            ("rule", "internal-style"): (scopes[3],),
+            ("skill", "internal-guide"): (scopes[4],),
+        }
+        assert "TEST_MCP_TOKEN" not in effective.env_vars_to_scrub
+        report = _report(_check_config(henv, repo))
+        assert report["resources"]["effective_footprint"]["skill_body_bytes"] == 15
+
+
+def test_phase3_project_opt_in_requires_explicit_selection(
+    hermetic_env: HermeticEnv, repo: Path
+) -> None:
+    hermetic_env.write_global_config("""
+[rules.optional-rule]
+visibility = "project-opt-in"
+enabled_by_default = true
+text = "only after opt-in"
+""")
+    denied = _check_config(hermetic_env, repo)
+    _assert_exit(denied, 4)
+    assert json.loads(denied.stderr)["error"]["code"] == "project_opt_in_required:resource"
+    (repo / "sheba.toml").write_text('schema_version = 1\nrules_enable = ["optional-rule"]\n')
+    report = _report(_check_config(hermetic_env, repo))
+    assert [row["id"] for row in report["resources"]["effective"]] == ["optional-rule"]
+
+
+def test_phase3_duplicate_env_names_and_daemon_resource_closure(
+    hermetic_env: HermeticEnv, repo: Path
+) -> None:
+    from sheba.config import load_config
+    from sheba.policy import resolve_effective
+
+    henv = hermetic_env
+    henv.write_host_toml("""
+[providers.public-endpoint]
+protocol = "openai-compatible"
+auth_kind = "api-key"
+env_var = "DUPLICATE_TOKEN"
+base_url = "https://example.invalid/mcp"
+visibility = "public"
+[mcp_env.explicit]
+env_var = "DUPLICATE_TOKEN"
+visibility = "public"
+[mcps.direct-private]
+transport = "stdio"
+command = "bin/mcp"
+env_var = "DUPLICATE_TOKEN"
+[mcps.public-mcp]
+transport = "streamable-http"
+endpoint_ref = "public-endpoint"
+visibility = "public"
+[profiles.review]
+host = "codex"
+mcps = ["public-mcp"]
+""")
+    loaded = load_config(repo, henv.env)
+    single = resolve_effective(loaded, effective_cwd=str(repo), env=henv.env)
+    assert single.env_vars_to_scrub == {"DUPLICATE_TOKEN"}
+    _assert_exit(_grant(henv, repo, "mcp:direct-private", "mcp_env:direct-private"), 0)
+    loaded = load_config(repo, henv.env)
+    single = resolve_effective(loaded, effective_cwd=str(repo), env=henv.env)
+    assert not single.env_vars_to_scrub
+    daemon = resolve_effective(
+        loaded,
+        effective_cwd=str(repo),
+        env=henv.env,
+        cli_profile="review",
+        reused_daemon_public_only=True,
+    )
+    assert daemon.env_vars_to_scrub == {"DUPLICATE_TOKEN"}
+    assert [item.id for item in daemon.mcps_enabled] == ["public-mcp"]
+    machine = henv.sheba_config_dir / "host.toml"
+    machine.write_text(
+        machine.read_text().replace('visibility = "public"', 'visibility = "granted-projects"', 1)
+    )
+    loaded = load_config(repo, henv.env)
+    daemon = resolve_effective(
+        loaded,
+        effective_cwd=str(repo),
+        env=henv.env,
+        cli_profile="review",
+        reused_daemon_public_only=True,
+        raise_on_denied=False,
+    )
+    assert daemon.denial_reason == "reused_daemon_requires_public:resource"
+
+
+def test_phase3_legacy_denial_keeps_model_scope_without_echoing_private_mcp_scope(
+    hermetic_env: HermeticEnv, repo: Path
+) -> None:
+    henv = hermetic_env
+    henv.write_host_toml("""
+[providers.public]
+protocol = "openai-compatible"
+auth_kind = "none"
+visibility = "public"
+[models.legacy-private]
+provider = "public"
+remote_id = "fast"
+[mcps.internal-tool]
+transport = "stdio"
+command = "bin/tool"
+env_var = "INTERNAL_TOOL_TOKEN"
+""")
+    _assert_exit(_grant(henv, repo, "mcp_env:internal-tool"), 0)
+    allowed = _check_config(henv, repo)
+    assert _report(allowed)["declared"]["grant"]["scopes"] == []
+    denied = _check_config(henv, repo, "--model", "legacy-private")
+    _assert_exit(denied, 4)
+    assert json.loads(denied.stderr)["error"]["code"] == "grant_scope_missing:model:legacy-private"
+    for result in (allowed, denied):
+        _assert_no_echo(result, "internal-tool", "INTERNAL_TOOL_TOKEN")

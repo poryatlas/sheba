@@ -629,6 +629,15 @@ def paths_overlap_projection_root(
             return False
         return True
 
+    def is_real_dir(path: Path) -> bool:
+        try:
+            info = os.lstat(path)
+        except OSError as exc:
+            if is_io_oserror(exc):
+                raise
+            return False
+        return stat.S_ISDIR(info.st_mode)
+
     def has_state_marker(base: Path) -> bool:
         return exists(base / "v1" / "projections.json") or exists(base / "state.lock")
 
@@ -656,7 +665,9 @@ def paths_overlap_projection_root(
                 ):
                     return True
                 if probe_descendants and any(
-                    exists(base / "projected") and has_state_marker(base)
+                    (base == path or is_real_dir(base))
+                    and exists(base / "projected")
+                    and has_state_marker(base)
                     for base in (path, path / "sheba")
                 ):
                     return True

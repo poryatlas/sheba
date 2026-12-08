@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import re
+from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -30,6 +32,8 @@ from sheba.safeio import (
     encode_toml_path,
     ensure_private_dir,
     is_host_env_value_usable,
+    is_io_oserror,
+    realpath_preserving_io,
     redact_secret_component,
     reject_path_interpolation,
     reject_secret_persisted_paths,
@@ -49,11 +53,17 @@ from sheba.types import (
     InvalidInputError,
     LoadedConfig,
     MachineConfig,
+    McpEnvBinding,
+    McpResource,
     MissingBindingError,
     ModelBinding,
     PluginDeclaration,
     ProvenanceField,
     ProviderRoute,
+    ResourceDeclaration,
+    ResourceKind,
+    RuleResource,
+    SkillResource,
     SourceLayer,
     TargetPurpose,
     Visibility,
@@ -102,6 +112,19 @@ def grant_covers_scope(grant: CloneGrant | None, typed_scope: str) -> bool:
     return grant is not None and ("*" in grant.scopes or typed_scope in grant.scopes)
 
 
+def resource_key_for_scope(
+    scope: str, config: LoadedConfig | None = None
+) -> tuple[ResourceKind, str] | None:
+    kind, _, name = scope.partition(":")
+    if kind in ResourceKind:
+        return ResourceKind(kind), name
+    if kind == "mcp_env" and config is not None:
+        item = config.mcps.get(name)
+        if item is not None and item.env_var is not None:
+            return ResourceKind.MCP, name
+    return None
+
+
 def _canonical_cwd(cwd: str) -> str:
     return resolve_existing_dir(cwd)
 
@@ -118,7 +141,12 @@ def _resolve_clone(
     cwd: str, machine: MachineConfig | None
 ) -> tuple[str | None, CloneGrant | None, str | None]:
     details = resolve_worktree_details(cwd)
-    identity = details[0] if details is not None else None
+    return _clone_authorization(details[0] if details is not None else None, machine)
+
+
+def _clone_authorization(
+    identity: WorktreeIdentity | None, machine: MachineConfig | None
+) -> tuple[str | None, CloneGrant | None, str | None]:
     clone_id = None
     if identity is not None and identity.reverse_gitdir_valid:
         with suppress(ConflictOrDeniedError):
@@ -153,9 +181,16 @@ class _VisibilityPolicy:
         return grant_covers_scope(self.grant, scope)
 
     def denial(
-        self, scope: str, visibility: Visibility, *, missing_scopes: tuple[str, ...]
+        self,
+        scope: str,
+        visibility: Visibility,
+        *,
+        missing_scopes: tuple[str, ...],
+        resource: bool = False,
+        config: LoadedConfig | None = None,
     ) -> ConflictOrDeniedError:
-        scope = _redact_scope(scope)
+        resource = resource or resource_key_for_scope(scope, config) is not None
+        scope = "resource" if resource else _redact_scope(scope)
         if self.reused_daemon_public_only:
             return ConflictOrDeniedError(
                 "reused daemons require public visibility",
@@ -169,6 +204,17 @@ class _VisibilityPolicy:
                 "the selected item requires explicit project opt-in",
                 code=f"project_opt_in_required:{scope}",
                 hint="Opt in via sheba.toml, clone_overrides, or an active profile.",
+            )
+        if resource:
+            return ConflictOrDeniedError(
+                "the selected private resource or dependency lacks authorization",
+                code="grant_scope_missing:resource"
+                if self.grant is not None
+                else "grant_required:resource",
+                hint=(
+                    "Run `sheba grant` in this Git worktree "
+                    "to authorize required private resources."
+                ),
             )
         if self.clone_denial_reason == "copied_linked_worktree":
             return ConflictOrDeniedError(
@@ -185,6 +231,21 @@ class _VisibilityPolicy:
                 hint="Run `sheba grant` in this copied clone to allocate an independent clone ID.",
             )
         if self.grant is not None:
+            if any(resource_key_for_scope(item, config) is not None for item in self.grant.scopes):
+                redacted_missing = sorted({_redact_scope(item) for item in missing_scopes})
+                if redacted_missing:
+                    missing_text = " ".join(redacted_missing)
+                    hint = (
+                        f"Add missing scope(s) ({missing_text}) to this clone's existing grant "
+                        "via `sheba grant --scope ...`."
+                    )
+                else:
+                    hint = "Add the required scope to this clone's grant."
+                return ConflictOrDeniedError(
+                    "the clone grant does not cover the selected item",
+                    code=f"grant_scope_missing:{scope}",
+                    hint=hint,
+                )
             scopes = " ".join(
                 sorted({_redact_scope(item) for item in (*self.grant.scopes, *missing_scopes)})
             )
@@ -200,36 +261,198 @@ class _VisibilityPolicy:
         )
 
 
+def _mcp_dependencies(
+    config: LoadedConfig, item: ResourceDeclaration
+) -> tuple[tuple[str, ProviderRoute | McpEnvBinding], ...]:
+    if not isinstance(item, McpResource):
+        return ()
+    bindings: list[tuple[str, ProviderRoute | McpEnvBinding]] = []
+    credential_id = item.id if item.env_var is not None else item.env_ref
+    if credential_id is not None:
+        credential = config.mcp_env.get(credential_id)
+        if credential is None:
+            raise MissingBindingError("missing MCP credential binding")
+        bindings.append((f"mcp_env:{credential_id}", credential))
+    if item.endpoint_ref is not None:
+        provider = config.providers.get(item.endpoint_ref)
+        if provider is None:
+            raise MissingBindingError("missing MCP endpoint binding")
+        bindings.append((f"provider:{item.endpoint_ref}", provider))
+    return tuple(bindings)
+
+
+def _resource_opted_in(
+    item: ResourceDeclaration, preference: ProvenanceField | None, worktree_root: str | None
+) -> bool:
+    if item.worktree_confined:
+        return worktree_root is not None and item.asset_root == worktree_root
+    return (
+        preference is not None
+        and preference.value is True
+        and preference.source_layer in _AUTHORIZED_OPT_IN
+    )
+
+
+def _resource_denials(
+    item: ResourceDeclaration,
+    dependencies: tuple[tuple[str, ProviderRoute | McpEnvBinding], ...],
+    policy: _VisibilityPolicy,
+    *,
+    opted_in: bool,
+) -> tuple[tuple[str, Visibility], ...]:
+    return tuple(
+        (scope, binding.visibility)
+        for scope, binding in ((f"{item.kind}:{item.id}", item), *dependencies)
+        if not policy.allows(scope, binding.visibility, opted_in=opted_in)
+    )
+
+
+def _resource_asset_paths(item: ResourceDeclaration) -> tuple[Path, Path] | None:
+    if not isinstance(item, (SkillResource, RuleResource)) or item.path is None:
+        return None
+    if item.path.startswith("/"):
+        raw = item.path
+    elif item.asset_root is not None:
+        raw = os.path.join(item.asset_root, item.path)
+    else:
+        return None
+    return Path(os.path.abspath(raw)), Path(realpath_preserving_io(raw))
+
+
+def _same_inode(left: Path, right: Path) -> bool:
+    try:
+        return os.path.samefile(left, right)
+    except OSError as exc:
+        if is_io_oserror(exc):
+            raise
+        return False
+
+
+def _path_is_or_under(child: Path, ancestor: Path) -> bool:
+    if child.is_relative_to(ancestor):
+        return True
+    return any(_same_inode(candidate, ancestor) for candidate in (child, *child.parents))
+
+
+def _asset_paths_overlap(
+    candidate_kind: ResourceKind,
+    candidate_paths: tuple[Path, Path],
+    denied_kind: ResourceKind,
+    denied_paths: tuple[Path, Path],
+) -> bool:
+    for cand in candidate_paths:
+        for denied in denied_paths:
+            if candidate_kind is ResourceKind.RULE and denied_kind is ResourceKind.RULE:
+                if cand == denied or _same_inode(cand, denied):
+                    return True
+            elif candidate_kind is ResourceKind.SKILL and denied_kind is ResourceKind.RULE:
+                if _path_is_or_under(denied, cand):
+                    return True
+            elif _path_is_or_under(cand, denied) or _path_is_or_under(denied, cand):
+                return True
+    return False
+
+
+def _denied_resource_assets(
+    config: LoadedConfig,
+    policy: _VisibilityPolicy,
+    provenance: dict[str, ProvenanceField],
+    worktree_root: str | None,
+) -> tuple[tuple[ResourceKind, tuple[Path, Path], Visibility], ...]:
+    denied_assets: list[tuple[ResourceKind, tuple[Path, Path], Visibility]] = []
+    for item in (*config.skills.values(), *config.rules.values()):
+        opted_in = _resource_opted_in(item, provenance.get(f"{item.kind}:{item.id}"), worktree_root)
+        if _resource_denials(item, (), policy, opted_in=opted_in):
+            paths = _resource_asset_paths(item)
+            if paths is not None:
+                denied_assets.append((item.kind, paths, item.visibility))
+    return tuple(denied_assets)
+
+
+def _overlapping_denied_visibility(
+    item: ResourceDeclaration,
+    denied_assets: Sequence[tuple[ResourceKind, tuple[Path, Path], Visibility]],
+) -> Visibility | None:
+    if not denied_assets or not isinstance(item, (SkillResource, RuleResource)):
+        return None
+    paths = _resource_asset_paths(item)
+    if paths is None:
+        return None
+    matched = [
+        vis
+        for denied_kind, denied_paths, vis in denied_assets
+        if _asset_paths_overlap(item.kind, paths, denied_kind, denied_paths)
+    ]
+    if not matched:
+        return None
+    return (
+        Visibility.GRANTED_PROJECTS
+        if Visibility.GRANTED_PROJECTS in matched
+        else Visibility.PROJECT_OPT_IN
+    )
+
+
+def visible_resources(
+    config: LoadedConfig, resolution: EffectiveResolution, *, worktree_root: str | None
+) -> tuple[ResourceDeclaration, ...]:
+    """Return catalog entries whose visibility and dependency closure allow reporting."""
+    policy = _VisibilityPolicy(resolution.grant, None, False)
+    denied_assets = _denied_resource_assets(config, policy, resolution.provenance, worktree_root)
+    return tuple(
+        item
+        for item in (*config.skills.values(), *config.mcps.values(), *config.rules.values())
+        if not _resource_denials(
+            item,
+            _mcp_dependencies(config, item),
+            policy,
+            opted_in=_resource_opted_in(
+                item, resolution.provenance.get(f"{item.kind}:{item.id}"), worktree_root
+            ),
+        )
+        and _overlapping_denied_visibility(item, denied_assets) is None
+    )
+
+
 def _env_vars_to_scrub(
     config: LoadedConfig,
     policy: _VisibilityPolicy,
-    opted_in_provider: ProviderRoute | None,
+    opted_in_scopes: set[str],
     *,
     host: HostId,
 ) -> frozenset[str]:
     # Inspect all declarations. A single unauthorized binding is enough to scrub a name.
     names = {
-        route.env_var
-        for route in config.providers.values()
-        if route.env_var
-        and route.visibility is not Visibility.PUBLIC
-        and (
-            (route.hosts and host not in route.hosts)
-            or not policy.allows(
-                f"provider:{route.id}", route.visibility, opted_in=route is opted_in_provider
-            )
-        )
-    }
-    names.update(
         binding.env_var
-        for binding in config.mcp_env.values()
+        for kind, declarations in (("provider", config.providers), ("mcp_env", config.mcp_env))
+        for binding in declarations.values()
         if binding.env_var
         and binding.visibility is not Visibility.PUBLIC
         and (
             (binding.hosts and host not in binding.hosts)
-            or not policy.allows(f"mcp_env:{binding.id}", binding.visibility)
+            or not policy.allows(
+                f"{kind}:{binding.id}",
+                binding.visibility,
+                opted_in=f"{kind}:{binding.id}" in opted_in_scopes,
+            )
         )
-    )
+    }
+    for item in config.mcps.values():
+        if item.visibility is Visibility.PUBLIC:
+            continue
+        dependencies = _mcp_dependencies(config, item)
+        scope = f"mcp:{item.id}"
+        if any(
+            binding.hosts and host not in binding.hosts
+            for _, binding in ((scope, item), *dependencies)
+        ) or _resource_denials(item, dependencies, policy, opted_in=scope in opted_in_scopes):
+            names.update(
+                binding.env_var
+                for _, binding in dependencies
+                if binding.env_var
+                and (not isinstance(binding, ProviderRoute) or binding.auth_kind == "api-key")
+            )
+            if item.env_var is not None:
+                names.add(item.env_var)
     return frozenset(names)
 
 
@@ -273,7 +496,12 @@ def resolve_effective(
     """
     effective_cwd = _canonical_cwd(effective_cwd)
     machine = config.machine_config if config is not None else None
-    clone_id, grant, clone_denial_reason = _resolve_clone(effective_cwd, machine)
+    details = resolve_worktree_details(effective_cwd)
+    identity = details[0] if details is not None else None
+    clone_id, grant, clone_denial_reason = _clone_authorization(identity, machine)
+    worktree_root = (
+        identity.worktree_root if identity is not None and identity.reverse_gitdir_valid else None
+    )
     effective_config = (
         replace(config, project_config=None)
         if config is not None and reused_daemon_public_only
@@ -338,8 +566,12 @@ def resolve_effective(
     if instance is None and reused_daemon_public_only and merged.host in REUSED_DAEMON_ENTRY_MODES:
         instance = config.instances.get((merged.host, "public"))
         if instance is not None:
+            root_field = "codex_home" if merged.host is HostId.CODEX else "root_dir"
             provenance["instance"] = ProvenanceField(
-                instance.id, SourceLayer.MACHINE, "host:public"
+                instance.id,
+                SourceLayer.MACHINE,
+                "host:public",
+                f"hosts.{merged.host}.public.{root_field}",
             )
 
     plugins_enabled = [config.plugins[name] for name in merged.plugins_enabled]
@@ -355,7 +587,10 @@ def resolve_effective(
         ):
             plugins_enabled.append(plugin)
             provenance[scope] = ProvenanceField(
-                True, plugin.source_layer, "plugin:enabled_by_default"
+                True,
+                plugin.source_layer,
+                "plugin:enabled_by_default",
+                f"plugins.{plugin.id}.enabled_by_default",
             )
 
     model_opted_in = bool(merged.opt_in_sources_for_model & _AUTHORIZED_OPT_IN)
@@ -387,11 +622,68 @@ def resolve_effective(
     if denied:
         scope, visibility = denied[0]
         missing_scopes = tuple(scope for scope, vis in denied if vis is Visibility.GRANTED_PROJECTS)
-        denial = policy.denial(scope, visibility, missing_scopes=missing_scopes)
+        denial = policy.denial(scope, visibility, missing_scopes=missing_scopes, config=config)
 
-    scrubbed = _env_vars_to_scrub(
-        config, policy, model_provider if model_opted_in else None, host=merged.host
+    opted_in_scopes = (
+        {f"provider:{model_provider.id}"}
+        if model_opted_in and model_provider is not None
+        else set()
     )
+    required_private_scopes = {}
+    resource_selections = {}
+    denied_assets = _denied_resource_assets(config, policy, provenance, worktree_root)
+    for kind in ResourceKind:
+        enabled, disabled = [], []
+        for item in getattr(config, f"{kind}s").values():
+            if item.hosts and merged.host not in item.hosts:
+                continue
+            scope = f"{kind}:{item.id}"
+            preference = provenance.get(scope)
+            selected = preference is not None and preference.value is True
+            opted_in = _resource_opted_in(item, preference, worktree_root)
+            dependencies = _mcp_dependencies(config, item)
+            failures = _resource_denials(item, dependencies, policy, opted_in=opted_in)
+            if failures:
+                if selected and denial is None:
+                    missing_scope, visibility = failures[0]
+                    denial = policy.denial(
+                        missing_scope, visibility, missing_scopes=(), resource=True
+                    )
+                continue
+            alias_denial_vis = _overlapping_denied_visibility(item, denied_assets)
+            if alias_denial_vis is not None:
+                if selected and denial is None:
+                    denial = policy.denial(
+                        scope, alias_denial_vis, missing_scopes=(), resource=True
+                    )
+                continue
+            if not selected:
+                disabled.append(item)
+                continue
+            if any(
+                binding.hosts and merged.host not in binding.hosts for _, binding in dependencies
+            ):
+                raise MissingBindingError(
+                    "a resource dependency does not support the target host",
+                    code="host_resource_dependency_mismatch",
+                )
+            if isinstance(item, McpResource) and item.endpoint_ref is not None:
+                _provider_for_host(config, item.endpoint_ref, merged.host)
+            enabled.append(item)
+            bindings = ((scope, item), *dependencies)
+            required_private_scopes[kind, item.id] = tuple(
+                sorted(
+                    name
+                    for name, binding in bindings
+                    if binding.visibility is Visibility.GRANTED_PROJECTS
+                )
+            )
+            if opted_in:
+                opted_in_scopes.update(name for name, _ in bindings)
+        resource_selections[f"{kind}s_enabled"] = tuple(enabled)
+        resource_selections[f"{kind}s_disabled"] = tuple(disabled)
+
+    scrubbed = _env_vars_to_scrub(config, policy, opted_in_scopes, host=merged.host)
     if denial is not None and raise_on_denied:
         raise denial
     if denial is None and enforce_required_env_vars and provider is not None:
@@ -423,6 +715,8 @@ def resolve_effective(
         profile=profile,
         remote_model_id=model.remote_id if model is not None else None,
         grant=grant,
+        required_private_scopes=required_private_scopes,
+        **resource_selections,
     )
 
 
@@ -589,6 +883,9 @@ def effective_visibility(
         if config is not None and resolution.model is not None
         else None
     )
+    resources = (*resolution.skills_enabled, *resolution.mcps_enabled, *resolution.rules_enabled)
+    if any(resolution.required_private_scopes.values()):
+        return Visibility.GRANTED_PROJECTS
     visibilities = {
         item.visibility
         for item in (
@@ -597,9 +894,16 @@ def effective_visibility(
             resolution.provider,
             resolution.instance,
             *resolution.plugins_enabled,
+            *resources,
         )
         if item is not None
     }
+    if config is not None:
+        visibilities.update(
+            dependency.visibility
+            for mcp in resolution.mcps_enabled
+            for _, dependency in _mcp_dependencies(config, mcp)
+        )
     for visibility in (Visibility.GRANTED_PROJECTS, Visibility.PROJECT_OPT_IN, Visibility.PUBLIC):
         if visibility in visibilities:
             return visibility

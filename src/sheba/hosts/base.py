@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
 
@@ -268,6 +268,32 @@ def guard_native_roots(
         raise ConflictOrDeniedError(
             "native root overlaps a Sheba projection", code="projected_root_reuse_denied"
         )
+
+
+def guard_native_roots_before_private_denial(
+    candidates: Iterable[str | Path | None],
+    env: dict[str, str],
+    denied_roots: Sequence[str],
+) -> None:
+    """Enforce projection-root denial first without probing inside denied private roots."""
+    from sheba.shim_state import path_uses_denied_instance_root
+
+    items = tuple(candidates)
+    guard_native_roots(items, env, probe_descendants=False)
+    non_denied = tuple(
+        item
+        for item in items
+        if item is not None
+        and item != ""
+        and (
+            not denied_roots
+            or not path_uses_denied_instance_root(
+                (item, Path(item) / "sheba"), denied_roots, check_overlap=True
+            )
+        )
+    )
+    if non_denied:
+        guard_native_roots(non_denied, env, probe_descendants=True)
 
 
 class WriteWindowHandle(Protocol):

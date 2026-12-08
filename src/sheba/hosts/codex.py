@@ -30,6 +30,7 @@ from sheba.hosts.base import (
     NativeReadiness,
     ParsedHostArgs,
     guard_native_roots,
+    guard_native_roots_before_private_denial,
     validate_host_adapter_capability,
 )
 from sheba.policy import authorize_native_defaults, unauthorized_host_plugins
@@ -5409,17 +5410,21 @@ class CodexAdapter(HostAdapter):
         default_home = _default_codex_home(env)
         root = os.path.join(cwd, codex_home or default_home)
         ambient = os.path.join(cwd, env.get("CODEX_HOME") or default_home)
-        guard_native_roots((ambient, root), env, probe_descendants=False)
-        if loaded_config is not None:
-            denied_roots = denied_private_instance_roots(
+        denied_roots = (
+            denied_private_instance_roots(
                 loaded_config.instances.values(), authorized_instance=authorized_instance
             )
-            if path_uses_denied_instance_root((ambient, root), denied_roots, check_overlap=True):
-                raise ConflictOrDeniedError(
-                    "ambient native root belongs to an unauthorized private instance",
-                    code="private_instance_denied",
-                )
-        guard_native_roots((ambient, root), env)
+            if loaded_config is not None
+            else ()
+        )
+        guard_native_roots_before_private_denial((ambient, root), env, denied_roots)
+        if denied_roots and path_uses_denied_instance_root(
+            (ambient, root), denied_roots, check_overlap=True
+        ):
+            raise ConflictOrDeniedError(
+                "ambient native root belongs to an unauthorized private instance",
+                code="private_instance_denied",
+            )
         return root
 
     def effective_native_providers_readonly(

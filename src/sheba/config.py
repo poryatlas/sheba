@@ -45,6 +45,7 @@ from sheba.types import (
     CloneIdentityRecord,
     CloneOverride,
     CodexModelNativeCompat,
+    ConflictOrDeniedError,
     ExitCode,
     GlobalConfig,
     HostHostConfig,
@@ -65,6 +66,7 @@ from sheba.types import (
     ProjectHostSelection,
     ProvenanceField,
     ProviderRoute,
+    ResourceKind,
     SourceLayer,
     Visibility,
 )
@@ -210,8 +212,24 @@ _UTC_TIMESTAMP = re.compile(
 )
 _CODEX_PLUGIN_REF = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]*@[a-zA-Z0-9][a-zA-Z0-9._-]*")
 
-_CATALOG_KEYS = {"schema_version", "defaults", "providers", "models", "plugins", "profiles"}
-_SELECTION_KEYS = {"default_model", "profile", "plugins_enable", "plugins_disable"}
+_RESOURCE_TABLES = {f"{kind}s" for kind in ResourceKind}
+_RESOURCE_TOGGLES = {
+    f"{table}_{action}" for table in _RESOURCE_TABLES for action in ("enable", "disable")
+}
+_CATALOG_KEYS = {
+    "schema_version",
+    "defaults",
+    "providers",
+    "models",
+    "plugins",
+    "profiles",
+} | _RESOURCE_TABLES
+_SELECTION_KEYS = {
+    "default_model",
+    "profile",
+    "plugins_enable",
+    "plugins_disable",
+} | _RESOURCE_TOGGLES
 _CLONE_IDENTITY_KEYS = {"common_dir_realpath", "common_dir_dev", "common_dir_ino"}
 
 
@@ -298,16 +316,11 @@ def _explicit_file_path(value: object, field: str) -> Path:
     return Path(raw).absolute()
 
 
-def validate_explicit_config_env(
+def _global_config_source(
     env: Mapping[str, str],
-    *,
-    machine: MachineConfig | None = None,
-    machine_path: Path | None = None,
-    check_default: bool = False,
-) -> TomlTable | None:
-    """Validate explicit configuration path overrides before state operations."""
-    if "SHEBA_HOST_CONFIG" in env:
-        _explicit_file_path(env["SHEBA_HOST_CONFIG"], "SHEBA_HOST_CONFIG")
+    machine: MachineConfig | None,
+    machine_path: Path | None,
+) -> tuple[Path, bool]:
     if "SHEBA_GLOBAL_CONFIG" in env:
         global_path = _explicit_file_path(env["SHEBA_GLOBAL_CONFIG"], "SHEBA_GLOBAL_CONFIG")
         required = True
@@ -319,14 +332,32 @@ def validate_explicit_config_env(
     elif machine is not None and machine.global_dir is not None and machine_path is not None:
         global_path = (machine_path.parent / machine.global_dir / "config.toml").absolute()
         required = True
-    elif check_default:
+    else:
         global_path = (resolve_config_dir(env) / "global" / "config.toml").absolute()
         required = False
-    else:
+    return global_path, required
+
+
+def validate_explicit_config_env(
+    env: Mapping[str, str],
+    *,
+    machine: MachineConfig | None = None,
+    machine_path: Path | None = None,
+    check_default: bool = False,
+) -> TomlTable | None:
+    """Validate explicit configuration path overrides before state operations."""
+    if "SHEBA_HOST_CONFIG" in env:
+        _explicit_file_path(env["SHEBA_HOST_CONFIG"], "SHEBA_HOST_CONFIG")
+    if not check_default and not (
+        "SHEBA_GLOBAL_CONFIG" in env
+        or "SHEBA_GLOBAL_DIR" in env
+        or (machine is not None and machine.global_dir is not None and machine_path is not None)
+    ):
         return None
+    global_path, required = _global_config_source(env, machine, machine_path)
     global_data = _read_config(global_path, SourceLayer.GLOBAL, required=required)
     if global_data is not None:
-        _parse_global(global_data, validate_references=False)
+        _parse_global(global_data, asset_root=str(global_path.parent), validate_references=False)
     return global_data
 
 
@@ -733,9 +764,39 @@ def _plugin_toggles(table: TomlTable) -> tuple[tuple[str, ...], tuple[str, ...]]
     return enabled, disabled
 
 
+def _resource_toggles(table: TomlTable, *, profile: bool = False) -> dict[str, tuple[str, ...]]:
+    from sheba.resources.registry import resource_id
+
+    toggles = {}
+    for section in sorted(_RESOURCE_TABLES):
+        enable = section if profile else f"{section}_enable"
+        disable = f"{section}_disable"
+        enabled, disabled = (
+            tuple(resource_id(value, key) for value in _list(table, key))
+            for key in (enable, disable)
+        )
+        if set(enabled).intersection(disabled):
+            raise InvalidInputError(f"{enable} and {disable} must be disjoint")
+        toggles[enable] = enabled
+        toggles[disable] = disabled
+    return toggles
+
+
 def _profiles(data: TomlTable, layer: SourceLayer) -> dict[str, ProfileConfig]:
     profiles = {}
-    keys = (_SELECTION_KEYS - {"profile"}) | {"host", "shim_name", "arg_precedence", "instance_id"}
+    keys = (
+        {
+            "default_model",
+            "plugins_enable",
+            "plugins_disable",
+            "host",
+            "shim_name",
+            "arg_precedence",
+            "instance_id",
+        }
+        | _RESOURCE_TABLES
+        | {f"{table}_disable" for table in _RESOURCE_TABLES}
+    )
     for name, table in _entries(data, "profiles", keys):
         host = _enum(table.get("host"), HostId, "profile host")
         shim = _identifier(table.get("shim_name", f"{host}-{name}"), "shim_name")
@@ -756,6 +817,7 @@ def _profiles(data: TomlTable, layer: SourceLayer) -> dict[str, ProfileConfig]:
             ),
             instance_id=_optional_id(table, "instance_id"),
             source_layer=layer,
+            **_resource_toggles(table, profile=True),
         )
     return profiles
 
@@ -767,18 +829,32 @@ def _project_selection(table: TomlTable) -> ProjectHostSelection:
         profile=_optional_id(table, "profile"),
         plugins_enable=enabled,
         plugins_disable=disabled,
+        **_resource_toggles(table),
     )
 
 
-def _parse_project(data: TomlTable) -> ProjectConfig:
+def _parse_project(data: TomlTable, *, verified_worktree: str | None = None) -> ProjectConfig:
+    from sheba.resources.registry import parse_resource_catalog
+
     _table(
         data,
         "sheba.toml",
-        {"schema_version", "default_host", "default_profile", "default_model", "hosts"},
+        {
+            "schema_version",
+            "default_host",
+            "default_profile",
+            "default_model",
+            "hosts",
+            "skills",
+            "rules",
+        }
+        | _RESOURCE_TOGGLES,
     )
+    version = _schema_version(data, required=True)
     hosts = _table(data.get("hosts", {}), "project hosts", {host.value for host in HostId})
-    return ProjectConfig(
-        schema_version=_schema_version(data, required=True),
+    resources = parse_resource_catalog(data, SourceLayer.PROJECT, verified_worktree)
+    project = ProjectConfig(
+        schema_version=version,
         default_host=_enum(data["default_host"], HostId, "default_host")
         if "default_host" in data
         else None,
@@ -790,10 +866,21 @@ def _parse_project(data: TomlTable) -> ProjectConfig:
             )
             for host, selection in hosts.items()
         },
+        **_resource_toggles(data),
+        **resources,
     )
+    if verified_worktree is None and any(resources.values()):
+        raise ConflictOrDeniedError(
+            "repo-local resources require a verified Git worktree", code="not_in_git_repo"
+        )
+    return project
 
 
-def _parse_global(data: TomlTable, *, validate_references: bool = True) -> GlobalConfig:
+def _parse_global(
+    data: TomlTable, *, asset_root: str | None = None, validate_references: bool = True
+) -> GlobalConfig:
+    from sheba.resources.registry import parse_resource_catalog
+
     _table(data, "global config", _CATALOG_KEYS | {"model_templates"})
     host, model = _defaults(data)
     models, missing_provider = _parse_models(data, SourceLayer.GLOBAL)
@@ -806,6 +893,7 @@ def _parse_global(data: TomlTable, *, validate_references: bool = True) -> Globa
         models=models,
         plugins=_plugins(data, SourceLayer.GLOBAL),
         profiles=_profiles(data, SourceLayer.GLOBAL),
+        **parse_resource_catalog(data, SourceLayer.GLOBAL, asset_root),
     )
     if validate_references and missing_provider:
         raise MissingBindingError("model requires a provider binding")
@@ -908,7 +996,12 @@ def validate_scope(value: object) -> str:
     prefix, _, name = scope.partition(":")
     if prefix not in VALID_SCOPE_PREFIXES:
         raise InvalidInputError("invalid grant scope")
-    _identifier(name, "grant scope ID", PLUGIN_ID_RE if prefix == "plugin" else ID_RE)
+    if prefix in ResourceKind:
+        from sheba.resources.registry import resource_id
+
+        resource_id(name, "grant scope ID")
+    else:
+        _identifier(name, "grant scope ID", PLUGIN_ID_RE if prefix == "plugin" else ID_RE)
     return scope
 
 
@@ -941,13 +1034,14 @@ def _grants(data: TomlTable) -> dict[str, CloneGrant]:
 def _clone_overrides(data: TomlTable) -> dict[str, CloneOverride]:
     overrides = {}
     for name, table in _entries(data, "clone_overrides", _SELECTION_KEYS, pattern=HEX32_RE):
-        selection = _project_selection(table)
+        enabled, disabled = _plugin_toggles(table)
         overrides[name] = CloneOverride(
             clone_id=name,
-            default_model=selection.default_model,
-            profile=selection.profile,
-            plugins_enable=selection.plugins_enable,
-            plugins_disable=selection.plugins_disable,
+            default_model=_optional_id(table, "default_model"),
+            profile=_optional_id(table, "profile"),
+            plugins_enable=enabled,
+            plugins_disable=disabled,
+            **_resource_toggles(table),
         )
     return overrides
 
@@ -1121,14 +1215,47 @@ def _read_machine_config(env: Mapping[str, str]) -> tuple[TomlTable | None, Path
     return _read_config(path, SourceLayer.MACHINE, required=explicit), path
 
 
+def _load_global_config(
+    env: Mapping[str, str], machine: MachineConfig | None, machine_path: Path
+) -> tuple[TomlTable | None, Path, GlobalConfig | None]:
+    path, required = _global_config_source(env, machine, machine_path)
+    data = _read_config(path, SourceLayer.GLOBAL, required=required)
+    parsed = (
+        _parse_global(data, asset_root=str(path.parent), validate_references=False)
+        if data is not None
+        else None
+    )
+    return data, path, parsed
+
+
+def _machine_resources(
+    machine: MachineConfig,
+    data: TomlTable,
+    path: Path,
+    global_config: GlobalConfig | None,
+) -> MachineConfig:
+    from sheba.resources.registry import parse_resource_catalog
+
+    return replace(
+        machine,
+        **parse_resource_catalog(
+            data, SourceLayer.MACHINE, str(path.parent), inherited=global_config
+        ),
+    )
+
+
 def load_machine_config(
     env: Mapping[str, str], *, validate_references: bool = True
 ) -> tuple[MachineConfig | None, Path]:
     """Read only the machine layer, returning its target path even when absent."""
     data, path = _read_machine_config(env)
-    return (
-        _parse_machine(data, validate_references=validate_references) if data is not None else None
-    ), path
+    if data is None:
+        return None, path
+    machine = _parse_machine(data, validate_references=validate_references)
+    if _RESOURCE_TABLES & data.keys():
+        _, _, global_config = _load_global_config(env, machine, path)
+        machine = _machine_resources(machine, data, path, global_config)
+    return machine, path
 
 
 def load_machine_config_for_mutation(
@@ -1137,19 +1264,16 @@ def load_machine_config_for_mutation(
     """Read host.toml once and validate machine + active global schemas and bindings."""
     data, path = _read_machine_config(env)
     machine = _parse_machine(data, validate_references=False) if data is not None else None
-    global_data = validate_explicit_config_env(
-        env, machine=machine, machine_path=path, check_default=True
-    )
-    global_config = (
-        _parse_global(global_data, validate_references=False) if global_data is not None else None
-    )
+    global_data, global_path, global_config = _load_global_config(env, machine, path)
+    if machine is not None and _RESOURCE_TABLES & data.keys():
+        machine = _machine_resources(machine, data, path, global_config)
     _assemble_loaded_config(
         global_config=global_config,
         machine=machine,
         project=None,
         global_data=global_data,
         machine_data=data,
-        global_path=None,
+        global_path=global_path,
         machine_path=path,
         project_path=None,
         validate_references=True,
@@ -1256,6 +1380,11 @@ def _validate_references(config: LoadedConfig) -> None:
         for plugin_id in (*profile.plugins_enable, *profile.plugins_disable):
             _require_plugin_binding(plugin_id, config.plugins, profile.host)
         _require_binding(profile.default_model, config.models, "model")
+        for kind in ResourceKind:
+            section = f"{kind}s"
+            catalog = getattr(config, section)
+            for name in (*getattr(profile, section), *getattr(profile, f"{section}_disable")):
+                _require_binding(name, catalog, kind)
 
     for layer in (config.global_config, config.machine_config, config.project_config):
         if layer is not None:
@@ -1263,8 +1392,16 @@ def _validate_references(config: LoadedConfig) -> None:
 
     selections: list[tuple[HostId | None, ProjectHostSelection | CloneOverride]] = []
     if config.project_config is not None:
-        _require_binding(config.project_config.default_profile, config.profiles, "profile")
-        for host, selection in config.project_config.hosts.items():
+        project = config.project_config
+        _require_binding(project.default_profile, config.profiles, "profile")
+        for kind in ResourceKind:
+            section = f"{kind}s"
+            catalog = getattr(config, section)
+            for selection in (project, *project.hosts.values()):
+                for suffix in ("enable", "disable"):
+                    for name in getattr(selection, f"{section}_{suffix}"):
+                        _require_binding(name, catalog, kind)
+        for host, selection in project.hosts.items():
             profile = (
                 config.profiles.get(selection.profile) if selection.profile is not None else None
             )
@@ -1278,6 +1415,12 @@ def _validate_references(config: LoadedConfig) -> None:
         _require_binding(selection.profile, config.profiles, "profile")
         for plugin_id in (*selection.plugins_enable, *selection.plugins_disable):
             _require_plugin_binding(plugin_id, config.plugins, host)
+        for kind in ResourceKind:
+            section = f"{kind}s"
+            catalog = getattr(config, section)
+            for suffix in ("enable", "disable"):
+                for name in getattr(selection, f"{section}_{suffix}"):
+                    _require_binding(name, catalog, kind)
 
 
 def _has_missing_model_provider(data: TomlTable | None) -> bool:
@@ -1301,6 +1444,9 @@ def _assemble_loaded_config(
     project_path: Path | None,
     validate_references: bool,
 ) -> LoadedConfig | None:
+    from sheba.resources import BUNDLED_SKILL_IDS, bundled_skills
+    from sheba.resources.registry import normalize_mcp_bindings
+
     global_catalog = global_config or GlobalConfig()
     machine_catalog = machine or MachineConfig()
     merged_profiles = global_catalog.profiles | machine_catalog.profiles
@@ -1324,6 +1470,18 @@ def _assemble_loaded_config(
             if model.remote_id is None and model.template in templates:
                 models[name] = replace(model, remote_id=templates[model.template].remote_id)
 
+    skills = bundled_skills() | global_catalog.skills | machine_catalog.skills
+    mcps = global_catalog.mcps | machine_catalog.mcps
+    rules = global_catalog.rules | machine_catalog.rules
+    if project is not None:
+        if (
+            project.skills.keys() & (skills.keys() | set(BUNDLED_SKILL_IDS))
+            or project.rules.keys() & rules.keys()
+        ):
+            raise InvalidInputError("repo-local resource collides with a trusted catalog entry")
+        skills.update(project.skills)
+        rules.update(project.rules)
+
     config = LoadedConfig(
         global_config=global_config,
         machine_config=machine,
@@ -1333,7 +1491,9 @@ def _assemble_loaded_config(
         project_path=str(project_path) if project is not None and project_path else None,
         model_templates=templates,
         providers=providers,
-        mcp_env=machine_catalog.mcp_env,
+        mcp_env=normalize_mcp_bindings(
+            mcps, providers, machine_catalog.mcp_env, validate_references=validate_references
+        ),
         models=models,
         plugins=global_catalog.plugins | machine_catalog.plugins,
         profiles=merged_profiles,
@@ -1342,6 +1502,9 @@ def _assemble_loaded_config(
             for host, host_config in machine_catalog.hosts.items()
             for name, instance in host_config.instances.items()
         },
+        skills=skills,
+        mcps=mcps,
+        rules=rules,
     )
     if validate_references:
         _validate_references(config)
@@ -1362,23 +1525,9 @@ def load_config(
         if machine_data is not None
         else None
     )
-    if "SHEBA_GLOBAL_CONFIG" in env:
-        global_path = _explicit_file_path(env["SHEBA_GLOBAL_CONFIG"], "SHEBA_GLOBAL_CONFIG")
-        explicit_global = True
-    elif "SHEBA_GLOBAL_DIR" in env:
-        global_path = Path(_path(env["SHEBA_GLOBAL_DIR"], "SHEBA_GLOBAL_DIR")) / "config.toml"
-        explicit_global = True
-    elif machine is not None and machine.global_dir is not None:
-        global_path = machine_path.parent / machine.global_dir / "config.toml"
-        explicit_global = True
-    else:
-        global_path = resolve_config_dir(env) / "global" / "config.toml"
-        explicit_global = False
-    global_path = global_path.absolute()
-    global_data = _read_config(global_path, SourceLayer.GLOBAL, required=explicit_global)
-    global_config = (
-        _parse_global(global_data, validate_references=False) if global_data is not None else None
-    )
+    global_data, global_path, global_config = _load_global_config(env, machine, machine_path)
+    if machine is not None and _RESOURCE_TABLES & machine_data.keys():
+        machine = _machine_resources(machine, machine_data, machine_path, global_config)
 
     try:
         project_path = Path(worktree_root or realpath_preserving_io(cwd)).absolute() / "sheba.toml"
@@ -1391,7 +1540,22 @@ def load_config(
     except ValueError:
         raise InvalidInputError("invalid project configuration directory") from None
     project_data = _read_config(project_path, SourceLayer.PROJECT)
-    project = _parse_project(project_data) if project_data is not None else None
+    verified_worktree = None
+    if project_data is not None and (project_data.get("skills") or project_data.get("rules")):
+        from sheba.git_identity import resolve_worktree_identity
+
+        identity = resolve_worktree_identity(cwd)
+        if (
+            identity is not None
+            and identity.reverse_gitdir_valid
+            and Path(identity.worktree_root) == project_path.parent
+        ):
+            verified_worktree = identity.worktree_root
+    project = (
+        _parse_project(project_data, verified_worktree=verified_worktree)
+        if project_data is not None
+        else None
+    )
     return _assemble_loaded_config(
         global_config=global_config,
         machine=machine,
@@ -1423,7 +1587,49 @@ class MergedPreferences:
     explicit_cli_profile: bool
 
 
-type _Preference = tuple[str | None, tuple[SourceLayer, str]]
+type _Source = tuple[SourceLayer, str]
+type _Preference = tuple[str | None, _Source, str]
+type _ResourceSelection = ProjectConfig | ProjectHostSelection | CloneOverride | ProfileConfig
+
+
+def _merge_resource_preferences(
+    config: LoadedConfig,
+    selections: tuple[tuple[_ResourceSelection | None, _Source, str], ...],
+    *,
+    validate_references: bool,
+) -> dict[str, ProvenanceField]:
+    preferences = {}
+    for kind in ResourceKind:
+        section = f"{kind}s"
+        catalog = getattr(config, section)
+        for item in catalog.values():
+            if item.enabled_by_default and not (
+                item.worktree_confined and config.project_config is None
+            ):
+                preferences[f"{kind}:{item.id}"] = item.field_provenance.get(
+                    "enabled_by_default",
+                    ProvenanceField(
+                        True,
+                        item.source_layer,
+                        "enabled_by_default",
+                        f"{section}.{item.id}.path"
+                        if item.source_layer is SourceLayer.PROJECT
+                        else f"{section}.{item.id}.enabled_by_default",
+                    ),
+                )
+        for selection, source, prefix in selections:
+            if selection is None:
+                continue
+            enable = section if isinstance(selection, ProfileConfig) else f"{section}_enable"
+            for key, enabled in ((enable, True), (f"{section}_disable", False)):
+                for name in getattr(selection, key):
+                    if validate_references:
+                        _require_binding(name, catalog, kind)
+                    if name in catalog:
+                        preferences[f"{kind}:{name}"] = ProvenanceField(
+                            enabled, *source, prefix + key
+                        )
+    return preferences
 
 
 def merge_preferences(
@@ -1443,11 +1649,11 @@ def merge_preferences(
     def choose(
         field: str, preferences: list[_Preference]
     ) -> tuple[str | None, frozenset[SourceLayer]]:
-        for value, source in reversed(preferences):
+        for value, source, source_field in reversed(preferences):
             if value is not None:
-                provenance[field] = ProvenanceField(value, *source)
+                provenance[field] = ProvenanceField(value, *source, source_field)
                 return value, frozenset(
-                    layer for other, (layer, _) in preferences if other == value
+                    layer for other, (layer, _), _ in preferences if other == value
                 )
         provenance.pop(field, None)
         return None, frozenset()
@@ -1469,6 +1675,7 @@ def merge_preferences(
     project_source = (SourceLayer.PROJECT, "project:sheba.toml")
     clone_source = (SourceLayer.MACHINE_CLONE, "clone_override")
     cli_source = (SourceLayer.CLI, "cli")
+    clone_prefix = f"clone_overrides.{verified_clone_id}."
     defaults = [
         (layer, source)
         for layer, source in ((global_config, global_source), (machine, machine_source))
@@ -1483,9 +1690,9 @@ def merge_preferences(
     host_name, _ = choose(
         "host",
         [
-            *((layer.default_host, source) for layer, source in defaults),
-            (project.default_host if project is not None else None, project_source),
-            (cli_host, cli_source),
+            *((layer.default_host, source, "defaults.host") for layer, source in defaults),
+            (project.default_host if project is not None else None, project_source, "default_host"),
+            (cli_host, cli_source, "--host"),
         ],
     )
     selected_host = HostId(host_name) if host_name is not None else HostId.PI
@@ -1494,15 +1701,24 @@ def merge_preferences(
     def choose_profile(
         selection: ProjectHostSelection | None,
     ) -> tuple[ProfileConfig | None, frozenset[SourceLayer]]:
-        project_profile = (selection.profile if selection is not None else None) or (
-            project.default_profile if project is not None else None
-        )
+        if selection is not None and selection.profile is not None:
+            project_option = (selection.profile, project_source, f"hosts.{selected_host}.profile")
+        else:
+            project_option = (
+                project.default_profile if project is not None else None,
+                project_source,
+                "default_profile",
+            )
         name, sources = choose(
             "profile",
             [
-                (project_profile, project_source),
-                (clone.profile if clone is not None else None, clone_source),
-                (cli_profile, cli_source),
+                project_option,
+                (
+                    clone.profile if clone is not None else None,
+                    clone_source,
+                    clone_prefix + "profile",
+                ),
+                (cli_profile, cli_source, "--profile"),
             ],
         )
         _require_binding(name, profiles, "profile")
@@ -1516,22 +1732,39 @@ def merge_preferences(
         profile, profile_sources = choose_profile(scoped)
     profile_name = profile.name if profile is not None else None
     profile_source = (SourceLayer.PROFILE, f"profile:{profile_name}")
+    profile_prefix = f"profiles.{profile_name}."
+    host_prefix = f"hosts.{selected_host}."
     if profile is not None:
         if profile.host is not selected_host:
             raise MissingBindingError("profile has no binding for the selected host")
         if cli_host is None:
-            provenance["host"] = ProvenanceField(selected_host, *profile_source)
+            provenance["host"] = ProvenanceField(
+                selected_host, *profile_source, profile_prefix + "host"
+            )
 
-    project_model = (scoped.default_model if scoped is not None else None) or (
-        project.default_model if project is not None else None
-    )
+    if scoped is not None and scoped.default_model is not None:
+        project_model = (scoped.default_model, project_source, host_prefix + "default_model")
+    else:
+        project_model = (
+            project.default_model if project is not None else None,
+            project_source,
+            "default_model",
+        )
     model_options: list[_Preference] = [
-        (profile.default_model if profile is not None else None, profile_source),
-        (cli_model, cli_source),
+        (
+            profile.default_model if profile is not None else None,
+            profile_source,
+            profile_prefix + "default_model",
+        ),
+        (cli_model, cli_source, "--model"),
     ]
     instance_options: list[_Preference] = [
-        (profile.instance_id if profile is not None else None, profile_source),
-        (cli_instance_id, cli_source),
+        (
+            profile.instance_id if profile is not None else None,
+            profile_source,
+            profile_prefix + "instance_id",
+        ),
+        (cli_instance_id, cli_source, "--instance"),
     ]
     if profile is not None and profile.arg_precedence is ArgPrecedence.PROFILE_WINS:
         model_options.reverse()
@@ -1539,9 +1772,13 @@ def merge_preferences(
     model_id, model_sources = choose(
         "model",
         [
-            *((layer.default_model, source) for layer, source in defaults),
-            (project_model, project_source),
-            (clone.default_model if clone is not None else None, clone_source),
+            *((layer.default_model, source, "defaults.model") for layer, source in defaults),
+            project_model,
+            (
+                clone.default_model if clone is not None else None,
+                clone_source,
+                clone_prefix + "default_model",
+            ),
             *model_options,
         ],
     )
@@ -1564,21 +1801,17 @@ def merge_preferences(
             _require_binding((selected_host, instance_id), config.instances, "instance")
         if model_id is not None and model_id in config.models:
             model_source = provenance["model"]
-            provenance["provider"] = ProvenanceField(
-                config.models[model_id].provider,
-                model_source.source_layer,
-                model_source.source_label,
-            )
+            provenance["provider"] = replace(model_source, value=config.models[model_id].provider)
     if effective_cli_provider is not None:
-        provenance["provider"] = ProvenanceField(effective_cli_provider, *cli_source)
+        provenance["provider"] = ProvenanceField(effective_cli_provider, *cli_source, "--provider")
 
     # Phase 2 authorizes catalog defaults. These preferences reflect explicit selections.
     plugin_preferences: dict[str, ProvenanceField] = {}
     if config is not None:
-        for selection, source, target_host in (
-            (scoped, project_source, selected_host),
-            (clone, clone_source, None),
-            (profile, profile_source, selected_host),
+        for selection, source, prefix, target_host in (
+            (scoped, project_source, host_prefix, selected_host),
+            (clone, clone_source, clone_prefix, None),
+            (profile, profile_source, profile_prefix, selected_host),
         ):
             if selection is not None:
                 for plugin_ids, enabled in (
@@ -1595,7 +1828,22 @@ def merge_preferences(
                             ):
                                 continue
                         if plugin.host is selected_host:
-                            plugin_preferences[plugin_id] = ProvenanceField(enabled, *source)
+                            field = "plugins_enable" if enabled else "plugins_disable"
+                            plugin_preferences[plugin_id] = ProvenanceField(
+                                enabled, *source, prefix + field
+                            )
+        provenance.update(
+            _merge_resource_preferences(
+                config,
+                (
+                    (project, project_source, ""),
+                    (scoped, project_source, host_prefix),
+                    (clone, clone_source, clone_prefix),
+                    (profile, profile_source, profile_prefix),
+                ),
+                validate_references=validate_references,
+            )
+        )
     provenance.update(
         {f"plugin:{name}": preference for name, preference in plugin_preferences.items()}
     )
