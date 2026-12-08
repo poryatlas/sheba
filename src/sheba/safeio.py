@@ -606,7 +606,10 @@ def is_inside_any_git_worktree(path: str | Path) -> bool:
 
 
 def paths_overlap_projection_root(
-    candidates: Iterable[str | Path | None], env: dict[str, str]
+    candidates: Iterable[str | Path | None],
+    env: dict[str, str],
+    *,
+    probe_descendants: bool = True,
 ) -> bool:
     """Recognize both the current projection root and roots belonging to other state homes."""
     projected = resolve_state_dir(env) / "projected"
@@ -652,7 +655,7 @@ def paths_overlap_projection_root(
                     for ancestor in (path, *path.parents)
                 ):
                     return True
-                if any(
+                if probe_descendants and any(
                     exists(base / "projected") and has_state_marker(base)
                     for base in (path, path / "sheba")
                 ):

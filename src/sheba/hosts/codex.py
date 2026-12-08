@@ -5409,7 +5409,7 @@ class CodexAdapter(HostAdapter):
         default_home = _default_codex_home(env)
         root = os.path.join(cwd, codex_home or default_home)
         ambient = os.path.join(cwd, env.get("CODEX_HOME") or default_home)
-        guard_native_roots((ambient, root), env)
+        guard_native_roots((ambient, root), env, probe_descendants=False)
         if loaded_config is not None:
             denied_roots = denied_private_instance_roots(
                 loaded_config.instances.values(), authorized_instance=authorized_instance
@@ -5419,6 +5419,7 @@ class CodexAdapter(HostAdapter):
                     "ambient native root belongs to an unauthorized private instance",
                     code="private_instance_denied",
                 )
+        guard_native_roots((ambient, root), env)
         return root
 
     def effective_native_providers_readonly(

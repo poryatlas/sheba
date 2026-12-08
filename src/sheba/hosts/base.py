@@ -257,9 +257,14 @@ def validate_shared_resource_selection(
     return target
 
 
-def guard_native_roots(candidates: Iterable[str | Path | None], env: dict[str, str]) -> None:
+def guard_native_roots(
+    candidates: Iterable[str | Path | None],
+    env: dict[str, str],
+    *,
+    probe_descendants: bool = True,
+) -> None:
     """Prevent ambient or selected native roots from adopting a Sheba projection."""
-    if safeio.paths_overlap_projection_root(candidates, env):
+    if safeio.paths_overlap_projection_root(candidates, env, probe_descendants=probe_descendants):
         raise ConflictOrDeniedError(
             "native root overlaps a Sheba projection", code="projected_root_reuse_denied"
         )
