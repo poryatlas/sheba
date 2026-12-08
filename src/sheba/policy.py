@@ -476,6 +476,32 @@ def _provider_for_host(config: LoadedConfig, provider_id: str, host: HostId) -> 
     return provider
 
 
+def _model_for_host(config: LoadedConfig, model_id: str, host: HostId) -> ModelBinding:
+    model = config.models.get(model_id)
+    if model is None:
+        raise MissingBindingError("missing model binding")
+    if model.hosts and host not in model.hosts:
+        raise MissingBindingError("model does not support target host", code="host_model_mismatch")
+    return model
+
+
+def _authorize_project_model(
+    config: LoadedConfig, model_id: str, host: HostId, policy: _VisibilityPolicy
+) -> None:
+    model = _model_for_host(config, model_id, host)
+    provider = _provider_for_host(config, model.provider, host)
+    denied = [
+        (scope, item.visibility)
+        for scope, item in ((f"model:{model.id}", model), (f"provider:{provider.id}", provider))
+        if not policy.allows(scope, item.visibility, opted_in=True)
+    ]
+    if denied:
+        scope, visibility = denied[0]
+        raise policy.denial(
+            scope, visibility, missing_scopes=tuple(scope for scope, _ in denied), config=config
+        )
+
+
 def resolve_effective(
     config: LoadedConfig | None,
     *,
@@ -491,10 +517,11 @@ def resolve_effective(
     enforce_required_env_vars: bool = False,
     raise_on_denied: bool = True,
     strict_missing_when_unconfigured: bool = False,
+    requested_project_model: str | None = None,
 ) -> EffectiveResolution:
     """Authorize the merged bindings for the final host and worktree.
 
-    Inspection callers can require a model binding even when no catalog is configured.
+    A project model edit also authorizes its declaration when a different field wins.
     """
     effective_cwd = _canonical_cwd(effective_cwd)
     machine = config.machine_config if config is not None else None
@@ -519,7 +546,9 @@ def resolve_effective(
         verified_clone_id=None if reused_daemon_public_only else clone_id,
     )
     if config is None:
-        if strict_missing_when_unconfigured and merged.explicit_cli_model:
+        if requested_project_model is not None or (
+            strict_missing_when_unconfigured and merged.explicit_cli_model
+        ):
             raise MissingBindingError("missing model binding")
         return EffectiveResolution(
             effective_cwd=effective_cwd,
@@ -536,10 +565,14 @@ def resolve_effective(
         )
 
     policy = _VisibilityPolicy(grant, clone_denial_reason, reused_daemon_public_only)
+    if requested_project_model is not None:
+        _authorize_project_model(config, requested_project_model, merged.host, policy)
     provenance = merged.provenance.copy()
-    model = config.models.get(merged.model_id) if merged.model_id is not None else None
-    if model is not None and model.hosts and merged.host not in model.hosts:
-        raise MissingBindingError("model does not support target host", code="host_model_mismatch")
+    model = (
+        _model_for_host(config, merged.model_id, merged.host)
+        if merged.model_id is not None
+        else None
+    )
 
     profile = merged.profile
     provider_override = merged.provider_override

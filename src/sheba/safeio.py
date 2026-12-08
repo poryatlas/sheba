@@ -70,6 +70,38 @@ _RAW_HEX_SECRET = re.compile(r"[A-Fa-f0-9]{40,}")
 _SECRET_SUFFIX_PATTERN = re.compile(
     rf"(?<=[-_])(?:{_SECRET_TOKEN_PATTERN}|{_RAW_HEX_SECRET.pattern}\Z)", re.IGNORECASE
 )
+_NATIVE_SECRET_LABEL_PREFIXES = (
+    "aiza",
+    "akia",
+    "asia",
+    "bearer",
+    "eaab",
+    "eyj",
+    "gho_",
+    "ghp_",
+    "ghr_",
+    "ghs_",
+    "ghu_",
+    "github_pat_",
+    "gldt-",
+    "gloas-",
+    "glpat-",
+    "glrt-",
+    "hf_",
+    "key-",
+    "npm_",
+    "pat-",
+    "pk-",
+    "pypi-",
+    "rk-",
+    "sec-",
+    "sk-",
+    "sq0",
+    "tok-",
+    "whsec_",
+    "xai-",
+    "xox",
+)
 _PATH_COMPONENT = re.compile(rf"[^{re.escape(os.sep + '/')}]+")
 _URL_OR_PATH_TOKEN = re.compile(rf"[^{re.escape(os.sep + '/?#&=;')}]+")
 _SEMVER_COMPONENT = re.compile(rf"[^{re.escape(os.sep + '/-+.')}]+")
@@ -725,6 +757,8 @@ def path_contains_projection_root(
                 continue
             start = Path(realpath_preserving_io(candidate))
             try:
+                if not stat.S_ISDIR(os.lstat(start).st_mode):
+                    continue
                 root_fd = os.open(start, _DIRECTORY_FLAGS)
             except OSError as exc:
                 if is_io_oserror(exc):
@@ -824,6 +858,20 @@ def contains_secret_component(value: str) -> bool:
             _contains_secret_segment(match[0]) for match in _URL_OR_PATH_TOKEN.finditer(value)
         )
     return False
+
+
+def contains_native_label_credential(value: str) -> bool:
+    """Screen native selector components before deriving or displaying identifiers."""
+    return contains_secret_component(value) or any(
+        segment.lower().startswith(_NATIVE_SECRET_LABEL_PREFIXES)
+        or (
+            len(segment) >= 32
+            and re.search(r"[A-Z]", segment)
+            and re.search(r"[a-z]", segment)
+            and re.search(r"[0-9]", segment)
+        )
+        for segment in re.split(r"[./:@+?#&=;]", value)
+    )
 
 
 def redact_secret_component(value: str) -> str:

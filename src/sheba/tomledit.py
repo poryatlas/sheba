@@ -1,4 +1,4 @@
-"""Edit private grant tables and selected native TOML fields by source span."""
+"""Edit grant tables and selected TOML fields by source span."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from sheba.safeio import atomic_write_bytes, ensure_private_dir, parse_native_toml, safe_read_bytes
-from sheba.types import HEX32_RE, ConflictOrDeniedError, InvalidInputError
+from sheba.types import HEX32_RE, ConflictOrDeniedError, HostId, InvalidInputError
 
 _SECTIONS = {"grants", "clone_identities"}
 _MISSING = object()
@@ -680,6 +680,83 @@ def apply_toml_pointer_updates(raw: bytes | None, updates: dict[str, object]) ->
         raise ConflictOrDeniedError(
             "native TOML layout cannot be edited safely", code="unsupported_native_toml_layout"
         ) from None
+
+
+def edit_project_model(raw: bytes | None, model: str, host: HostId | None) -> bytes:
+    """Edit only the project selector, preserving unrelated bytes and TOML values."""
+    try:
+        text = "schema_version = 1\n" if raw is None else raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise InvalidInputError("invalid UTF-8 in sheba.toml") from None
+    before = parse_toml_redacted(text)
+    path = ("default_model",) if host is None else ("hosts", host.value, "default_model")
+    if _same_value(_value_at_path(before, path), model):
+        assert raw is not None
+        return raw
+
+    expected = before.copy()
+    table = expected
+    for name in path[:-1]:
+        child = table.get(name, {})
+        if not isinstance(child, dict):
+            raise InvalidInputError("invalid project host selector layout")
+        table[name] = child.copy()
+        table = table[name]
+    table[path[-1]] = model
+    spans = _section_spans(text, {path[:1], path[:2], ("schema_version",)})
+    statements = [*spans.get(path[:1], ())]
+    if len(path) > 1:
+        statements.extend(spans.get(path[:2], ()))
+    newline = "\r\n" if "\r\n" in text else "\n"
+    assignment = next(
+        (record for record in statements if record.path == path and record.span.equals is not None),
+        None,
+    )
+    inline = next(
+        (
+            record
+            for record in statements
+            if record.path == path[: len(record.path)]
+            and len(record.path) < len(path)
+            and record.span.equals is not None
+        ),
+        None,
+    )
+    if assignment is not None:
+        stmt = assignment.span
+        start, end = _value_start(text, stmt), stmt.code_end
+        replacement = _format_replacement_value(text, start, model)
+    elif inline is not None:
+        start, end, replacement = _inline_patch(
+            text,
+            inline.span,
+            _value_at_path(before, inline.path),
+            _value_at_path(expected, inline.path),
+        )
+    else:
+        # An existing host table or dotted declaration determines where its siblings belong.
+        anchors = [record for record in statements if record.path[:2] == path[:2]]
+        if host is None:
+            anchors = spans.get(("schema_version",), [])
+        if anchors:
+            anchor = max(anchors, key=lambda record: record.span.end)
+            start = end = anchor.span.end
+            key = ".".join(map(_format_key, path[len(anchor.scope) :]))
+            replacement = f"{key} = {_format_toml_value(model)}" + newline
+        elif host is None:
+            start = end = 0
+            replacement = _format_field(path[-1], model) + newline
+        else:
+            start = end = len(text)
+            replacement = newline + f"[hosts.{host}]" + newline
+            replacement += _format_field(path[-1], model) + newline
+        if start and text[start - 1] != "\n":
+            replacement = newline + replacement
+
+    edited = text[:start] + replacement + text[end:]
+    if not _same_value(parse_toml_redacted(edited), expected):
+        raise InvalidInputError("project TOML semantic diff verification failed")
+    return edited.encode("utf-8")
 
 
 def upsert_table_fields(text: str, section: str, key: str, fields: dict[str, object]) -> str:

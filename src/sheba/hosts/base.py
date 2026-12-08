@@ -18,6 +18,7 @@ from sheba.types import (
     EffectiveResolution,
     ExecutionStatus,
     ExitCode,
+    GlobalConfig,
     HostAdapterCapability,
     HostId,
     HostInstance,
@@ -578,8 +579,20 @@ class HostAdapter(Protocol):
             "host resource projection is unverified", code="resource_projection_unverified"
         )
 
+    def prepare_import_observations(
+        self,
+        env: dict[str, str],
+        machine_config: MachineConfig | None,
+        global_config: GlobalConfig | None = None,
+    ) -> object:
+        """Prepare allowlisted host import state for single- or multi-host dry-run import."""
+        return self.extract_import_observations(env, machine_config, global_config)
+
     def extract_import_observations(
-        self, env: dict[str, str], machine_config: MachineConfig | None
+        self,
+        env: dict[str, str],
+        machine_config: MachineConfig | None,
+        global_config: GlobalConfig | None = None,
     ) -> ImportHostProposal:
         """Extract allowlisted settings read-only. The default exposes no import surfaces."""
         return ImportHostProposal(self.host_id, "absent", None, (), (), ExitCode.SUCCESS)

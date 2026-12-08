@@ -14,10 +14,12 @@ from unicodedata import bidirectional, category, combining, normalize
 from urllib.parse import unquote, urlsplit
 
 from sheba.safeio import (
+    _redact_os_errors,
     contains_secret_component,
     decode_toml_path,
     directories_overlap,
     is_io_oserror,
+    paths_overlap_projection_root,
     realpath_preserving_io,
     reject_path_interpolation,
     safe_read_bytes,
@@ -324,7 +326,7 @@ def _explicit_file_path(value: object, field: str) -> Path:
 
 def _global_config_source(
     env: Mapping[str, str],
-    machine: MachineConfig | None,
+    machine_global_dir: str | None,
     machine_path: Path | None,
 ) -> tuple[Path, bool]:
     if "SHEBA_GLOBAL_CONFIG" in env:
@@ -335,8 +337,8 @@ def _global_config_source(
             Path(_path(env["SHEBA_GLOBAL_DIR"], "SHEBA_GLOBAL_DIR")) / "config.toml"
         ).absolute()
         required = True
-    elif machine is not None and machine.global_dir is not None and machine_path is not None:
-        global_path = (machine_path.parent / machine.global_dir / "config.toml").absolute()
+    elif machine_global_dir is not None and machine_path is not None:
+        global_path = (machine_path.parent / machine_global_dir / "config.toml").absolute()
         required = True
     else:
         global_path = (resolve_config_dir(env) / "global" / "config.toml").absolute()
@@ -360,7 +362,9 @@ def validate_explicit_config_env(
         or (machine is not None and machine.global_dir is not None and machine_path is not None)
     ):
         return None
-    global_path, required = _global_config_source(env, machine, machine_path)
+    global_path, required = _global_config_source(
+        env, machine.global_dir if machine is not None else None, machine_path
+    )
     global_data = _read_config(global_path, SourceLayer.GLOBAL, required=required)
     if global_data is not None:
         _parse_global(global_data, asset_root=str(global_path.parent), validate_references=False)
@@ -1287,7 +1291,9 @@ def _load_global_config(
     *,
     input_digests: dict[str, str] | None = None,
 ) -> tuple[TomlTable | None, Path, GlobalConfig | None]:
-    path, required = _global_config_source(env, machine, machine_path)
+    path, required = _global_config_source(
+        env, machine.global_dir if machine is not None else None, machine_path
+    )
     data = _read_config(path, SourceLayer.GLOBAL, required=required, input_digests=input_digests)
     parsed = (
         _parse_global(data, asset_root=str(path.parent), validate_references=False)
@@ -1297,10 +1303,42 @@ def _load_global_config(
     return data, path, parsed
 
 
+def require_project_write_destination(destination: Path, env: dict[str, str]) -> None:
+    """Ensure a project edit cannot target trusted configuration or a projection."""
+    conflict = ConflictOrDeniedError(
+        "project configuration overlaps a trusted configuration or projection",
+        code="project_config_destination_conflict",
+    )
+
+    def aliases(path: Path) -> bool:
+        if os.path.abspath(destination) == os.path.abspath(path):
+            return True
+        if realpath_preserving_io(destination) == realpath_preserving_io(path):
+            return True
+        try:
+            return os.path.samefile(destination, path)
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+
+    with _redact_os_errors():
+        if paths_overlap_projection_root((destination,), env):
+            raise conflict
+        machine_path = resolve_machine_config_path(env)
+        if aliases(machine_path):
+            raise conflict
+        global_dir = None
+        if "SHEBA_GLOBAL_CONFIG" not in env and "SHEBA_GLOBAL_DIR" not in env:
+            machine_data, _ = _read_machine_config(env)
+            global_dir = _optional_path(machine_data or {}, "global_dir")
+        global_path, _ = _global_config_source(env, global_dir, machine_path)
+        if aliases(global_path):
+            raise conflict
+
+
 def _machine_resources(
     machine: MachineConfig,
     data: TomlTable,
-    path: Path,
+    path: Path | None,
     global_config: GlobalConfig | None,
 ) -> MachineConfig:
     from sheba.resources.registry import parse_resource_catalog
@@ -1308,7 +1346,10 @@ def _machine_resources(
     return replace(
         machine,
         **parse_resource_catalog(
-            data, SourceLayer.MACHINE, str(path.parent), inherited=global_config
+            data,
+            SourceLayer.MACHINE,
+            str(path.parent) if path is not None else None,
+            inherited=global_config,
         ),
     )
 
@@ -1327,16 +1368,14 @@ def load_machine_config(
     return machine, path
 
 
-def load_machine_config_for_mutation(
-    env: Mapping[str, str],
-) -> tuple[MachineConfig | None, Path]:
-    """Read host.toml once and validate machine + active global schemas and bindings."""
+def load_trusted_catalogs(env: Mapping[str, str]) -> tuple[LoadedConfig | None, Path]:
+    """Load and validate the Global and Machine layers without probing a project."""
     data, path = _read_machine_config(env)
     machine = _parse_machine(data, validate_references=False) if data is not None else None
     global_data, global_path, global_config = _load_global_config(env, machine, path)
     if machine is not None and _RESOURCE_TABLES & data.keys():
         machine = _machine_resources(machine, data, path, global_config)
-    _assemble_loaded_config(
+    config = _assemble_loaded_config(
         global_config=global_config,
         machine=machine,
         project=None,
@@ -1347,7 +1386,15 @@ def load_machine_config_for_mutation(
         project_path=None,
         validate_references=True,
     )
-    return machine, path
+    return config, path
+
+
+def load_machine_config_for_mutation(
+    env: Mapping[str, str],
+) -> tuple[MachineConfig | None, Path]:
+    """Read host.toml once and validate machine + active global schemas and bindings."""
+    config, path = load_trusted_catalogs(env)
+    return config.machine_config if config is not None else None, path
 
 
 def load_machine_host_settings(env: Mapping[str, str]) -> tuple[MachineConfig | None, Path]:
@@ -1585,6 +1632,7 @@ def load_config(
     env: dict[str, str],
     *,
     worktree_root: str | None = None,
+    project_bytes: bytes | None = None,
     validate_references: bool = True,
     input_digests: dict[str, str] | None = None,
 ) -> LoadedConfig | None:
@@ -1611,7 +1659,13 @@ def load_config(
         raise InvalidInputError("invalid project configuration directory") from None
     except ValueError:
         raise InvalidInputError("invalid project configuration directory") from None
-    project_data = _read_config(project_path, SourceLayer.PROJECT, input_digests=input_digests)
+    if project_bytes is None:
+        project_data = _read_config(project_path, SourceLayer.PROJECT, input_digests=input_digests)
+    else:
+        try:
+            project_data = _parse_toml(project_bytes.decode("utf-8"), SourceLayer.PROJECT)
+        except UnicodeDecodeError:
+            raise InvalidInputError("invalid UTF-8 in sheba.toml") from None
     verified_worktree = None
     if project_data is not None and (project_data.get("skills") or project_data.get("rules")):
         from sheba.git_identity import resolve_worktree_identity
@@ -1638,6 +1692,27 @@ def load_config(
         machine_path=machine_path,
         project_path=project_path,
         validate_references=validate_references,
+    )
+
+
+def validate_import_proposal(proposal_toml: Mapping[str, str]) -> None:
+    """Validate both generated TOML layers as a standalone merged configuration."""
+    global_data = _parse_toml(proposal_toml["global"], SourceLayer.GLOBAL)
+    machine_data = _parse_toml(proposal_toml["machine"], SourceLayer.MACHINE)
+    global_config = _parse_global(global_data, validate_references=False)
+    machine = _parse_machine(machine_data, validate_references=False)
+    if _RESOURCE_TABLES & machine_data.keys():
+        machine = _machine_resources(machine, machine_data, None, global_config)
+    _assemble_loaded_config(
+        global_config=global_config,
+        machine=machine,
+        project=None,
+        global_data=global_data,
+        machine_data=machine_data,
+        global_path=None,
+        machine_path=None,
+        project_path=None,
+        validate_references=True,
     )
 
 

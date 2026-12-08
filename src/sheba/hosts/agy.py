@@ -11,7 +11,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from sheba import safeio
-from sheba.config import AGY_EFFORTS, AGY_MODES
+from sheba.config import AGY_EFFORTS, AGY_MANAGED_PLUGIN_PREFIXES, AGY_MODES
 from sheba.hosts.base import (
     AUTH_HEADERS,
     HostAdapter,
@@ -39,12 +39,15 @@ from sheba.types import (
     CapabilityState,
     ConflictOrDeniedError,
     EffectiveResolution,
+    GlobalConfig,
     HostAdapterCapability,
     HostId,
     HostInstance,
     HostUnavailableError,
+    ImportHostProposal,
     InvalidInputError,
     LoadedConfig,
+    MachineConfig,
     McpTransport,
     PathError,
     ProjectionGeneration,
@@ -237,6 +240,82 @@ def _render_resources(
 class AgyAdapter(HostAdapter):
     host_id = HostId.AGY
     binary_name = "agy"
+
+    def prepare_import_observations(
+        self,
+        env: dict[str, str],
+        machine_config: MachineConfig | None,
+        global_config: GlobalConfig | None = None,
+    ) -> object:
+        from sheba.hosts.import_config import (
+            ImportProposalBuilder,
+            import_json,
+            prepare_import_host,
+        )
+        from sheba.jsonedit import json_pointer_get
+
+        settings_file = "antigravity-cli/settings.json"
+
+        def collect(
+            builder: ImportProposalBuilder, documents: dict[str, dict[str, object]]
+        ) -> None:
+            mcp_config = documents.get(_MCP_CONFIG, {})
+            servers = mcp_config.get("mcpServers")
+            builder.collect_credentials(
+                json_pointer_get(mcp_config, spec.pointer)[1]
+                for spec in self.native_auth_fields(_MCP_CONFIG, native_config=mcp_config)
+            )
+            builder.collect_mcp_credentials(servers)
+
+        def extract(
+            builder: ImportProposalBuilder, documents: dict[str, dict[str, object]]
+        ) -> None:
+            settings = documents.get(settings_file, {})
+            mcp_config = documents.get(_MCP_CONFIG, {})
+            servers = mcp_config.get("mcpServers")
+            if "model" in settings:
+                provider = builder.provider(
+                    "agy-native", "model", protocol="native-oauth", auth_kind="oauth"
+                )
+                native = {}
+                for key, allowed in (("effort", AGY_EFFORTS), ("mode", AGY_MODES)):
+                    value = settings.get(key)
+                    if isinstance(value, str) and value in allowed:
+                        native[key] = value
+                builder.model(settings["model"], provider, "model", default=True, native=native)
+
+            for name, spec in builder.entries(servers, "mcpServers"):
+                url = spec.get("serverUrl", spec.get("url"))
+                builder.mcp(name, f"mcpServers.{name}", spec, url=url)
+            plugins = documents.get(_PLUGIN_CONFIG, {}).get("plugins")
+            for name, plugin in builder.entries(plugins, "plugins"):
+                enabled = plugin.get("enabled")
+                if type(enabled) is bool and not name.startswith(AGY_MANAGED_PLUGIN_PREFIXES):
+                    builder.plugin(name, enabled, "plugins")
+
+        return prepare_import_host(
+            self.host_id,
+            env,
+            machine_config,
+            global_config,
+            files={name: import_json for name in (settings_file, _MCP_CONFIG, _PLUGIN_CONFIG)},
+            collect=collect,
+            extract=extract,
+        )
+
+    def extract_import_observations(
+        self,
+        env: dict[str, str],
+        machine_config: MachineConfig | None,
+        global_config: GlobalConfig | None = None,
+    ) -> ImportHostProposal:
+        from sheba.hosts.import_config import PreparedImportHost, finalize_import_host
+
+        prepared = self.prepare_import_observations(env, machine_config, global_config)
+        if isinstance(prepared, PreparedImportHost):
+            return finalize_import_host(prepared)
+        assert isinstance(prepared, ImportHostProposal)
+        return prepared
 
     def capability(self) -> HostAdapterCapability:
         return validate_host_adapter_capability(

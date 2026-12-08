@@ -22,12 +22,15 @@ from sheba.shim_state import (
 from sheba.types import (
     ConflictOrDeniedError,
     EffectiveResolution,
+    GlobalConfig,
     HostAdapterCapability,
     HostId,
     HostInstance,
     HostUnavailableError,
+    ImportHostProposal,
     InvalidInputError,
     LoadedConfig,
+    MachineConfig,
     PathError,
 )
 
@@ -41,6 +44,26 @@ _PROBES = frozenset({"--version", "-V", "--help", "-h"})
 class DshAdapter(HostAdapter):
     host_id = HostId.DSH
     binary_name = "dsh"
+
+    def prepare_import_observations(
+        self,
+        env: dict[str, str],
+        machine_config: MachineConfig | None,
+        global_config: GlobalConfig | None = None,
+    ) -> object:
+        from sheba.hosts.import_config import prepare_import_host
+
+        return prepare_import_host(self.host_id, env, machine_config, global_config, files={})
+
+    def extract_import_observations(
+        self,
+        env: dict[str, str],
+        machine_config: MachineConfig | None,
+        global_config: GlobalConfig | None = None,
+    ) -> ImportHostProposal:
+        from sheba.hosts.import_config import read_import_proposal
+
+        return read_import_proposal(self.host_id, env, machine_config, global_config, files={})
 
     def capability(self) -> HostAdapterCapability:
         version = _PINNED_VERSION

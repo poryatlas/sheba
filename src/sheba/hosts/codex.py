@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 
-from sheba.config import normalize_origin, normalize_url_host
+from sheba.config import _CODEX_PLUGIN_REF, normalize_origin, normalize_url_host
 from sheba.git_identity import resolve_worktree_identity
 from sheba.hosts.base import (
     AUTH_HEADERS,
@@ -72,15 +72,18 @@ from sheba.shim_state import (
 from sheba.types import (
     CODEX_NATIVE_PROFILE_RE,
     HOST_ENTRY_MODES,
+    VALID_CODEX_REASONING_EFFORTS,
     CapabilityState,
     CodexModelNativeCompat,
     ConflictOrDeniedError,
     EffectiveResolution,
     ExitCode,
+    GlobalConfig,
     HostAdapterCapability,
     HostId,
     HostInstance,
     HostUnavailableError,
+    ImportHostProposal,
     InvalidInputError,
     JsonValueType,
     LoadedConfig,
@@ -5546,6 +5549,109 @@ class _ParsedCodexArgs(ParsedHostArgs):
 class CodexAdapter(HostAdapter):
     host_id = HostId.CODEX
     binary_name = "codex"
+
+    def prepare_import_observations(
+        self,
+        env: dict[str, str],
+        machine_config: MachineConfig | None,
+        global_config: GlobalConfig | None = None,
+    ) -> object:
+        from sheba.hosts.import_config import (
+            ImportProposalBuilder,
+            first_auth_header,
+            import_table,
+            prepare_import_host,
+        )
+        from sheba.jsonedit import json_pointer_get
+
+        def collect(
+            builder: ImportProposalBuilder, documents: dict[str, dict[str, object]]
+        ) -> None:
+            config = documents["config.toml"]
+            native_providers = import_table(config.get("model_providers"))
+            servers = config.get("mcp_servers")
+            builder.collect_credentials(
+                json_pointer_get(config, pointer)[1] for pointer in _native_auth_pointers(config)
+            )
+            builder.collect_mcp_credentials(servers)
+            for raw in native_providers.values():
+                route = import_table(raw)
+                builder.collect_endpoint_credentials(route.get("base_url"))
+                builder.collect_query_param_credentials(route.get("query_params"))
+
+        def extract(
+            builder: ImportProposalBuilder, documents: dict[str, dict[str, object]]
+        ) -> None:
+            config = documents["config.toml"]
+            native_providers = import_table(config.get("model_providers"))
+            servers = config.get("mcp_servers")
+            providers = {}
+            for name, route in builder.entries(native_providers, "model_providers"):
+                field = f"model_providers.{name}"
+                inline_key = next((key for key in sorted(_AUTH_KEYS) if key in route), None)
+                credential = builder.credential(
+                    field + "." + (inline_key or "credential"),
+                    inline=(
+                        route[inline_key]
+                        if inline_key is not None
+                        else first_auth_header(route.get("http_headers"))
+                    ),
+                    env_name=route.get("env_key"),
+                )
+                providers[name] = builder.provider(
+                    name,
+                    field,
+                    url=route.get("base_url"),
+                    credential=credential,
+                    protocol="codex-native"
+                    if route.get("requires_openai_auth") is True
+                    else "openai-compatible",
+                    auth_kind="oauth" if route.get("requires_openai_auth") is True else "none",
+                )
+
+            selected = config.get("model_provider", "openai")
+            if selected == "openai" and selected not in native_providers and "model" in config:
+                providers[selected] = builder.provider(
+                    selected, "model_provider", protocol="codex-native", auth_kind="oauth"
+                )
+            provider = providers.get(selected) if isinstance(selected, str) else None
+            effort = config.get("model_reasoning_effort")
+            native = (
+                {"reasoning_effort": effort}
+                if isinstance(effort, str) and effort in VALID_CODEX_REASONING_EFFORTS
+                else None
+            )
+            builder.model(config.get("model"), provider, "model", default=True, native=native)
+            for name, spec in builder.entries(servers, "mcp_servers"):
+                builder.mcp(name, f"mcp_servers.{name}", spec, url=spec.get("url"))
+            for ref, plugin in sorted(import_table(config.get("plugins")).items()):
+                enabled = import_table(plugin).get("enabled")
+                if type(enabled) is bool and _CODEX_PLUGIN_REF.fullmatch(ref):
+                    builder.plugin(ref, enabled, "plugins")
+
+        return prepare_import_host(
+            self.host_id,
+            env,
+            machine_config,
+            global_config,
+            files={"config.toml": parse_native_toml},
+            collect=collect,
+            extract=extract,
+        )
+
+    def extract_import_observations(
+        self,
+        env: dict[str, str],
+        machine_config: MachineConfig | None,
+        global_config: GlobalConfig | None = None,
+    ) -> ImportHostProposal:
+        from sheba.hosts.import_config import PreparedImportHost, finalize_import_host
+
+        prepared = self.prepare_import_observations(env, machine_config, global_config)
+        if isinstance(prepared, PreparedImportHost):
+            return finalize_import_host(prepared)
+        assert isinstance(prepared, ImportHostProposal)
+        return prepared
 
     def capability(self) -> HostAdapterCapability:
         return validate_host_adapter_capability(

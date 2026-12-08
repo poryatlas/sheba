@@ -12,13 +12,16 @@ from sheba.types import (
     VALID_TRUST_STATUSES,
     VALID_UNMET_REASONS,
     CapabilityState,
+    ConflictOrDeniedError,
     EffectiveResolution,
     ExitCode,
     HostId,
+    ImportReport,
     InvalidInputError,
     McpResource,
     McpTransport,
     MissingBindingError,
+    ModelSetResult,
     PathError,
     ProjectionGenerationState,
     ProjectionNamespaceKind,
@@ -27,6 +30,7 @@ from sheba.types import (
     RuleResource,
     ShebaError,
     SkillResource,
+    SourceLayer,
     StateIOError,
 )
 
@@ -68,6 +72,7 @@ def _invalid_arguments() -> InvalidInputError:
 def _parse_args(argv: list[str]):
     import argparse
 
+    from sheba.completion import SHELLS
     from sheba.hosts.base import NATIVE_TARGET_IDS
 
     class _ArgumentParser(argparse.ArgumentParser):
@@ -122,6 +127,25 @@ def _parse_args(argv: list[str]):
                 help="compact retired tombstones index-wide across all hosts and profiles. "
                 "Restart old host processes first.",
             )
+
+    native_import = commands.add_parser(
+        "import", help="propose configuration from native settings", allow_abbrev=False
+    )
+    native_import.add_argument("--host", choices=list(HostId), type=HostId)
+    native_import.add_argument("--dry-run", action="store_true")
+    native_import.add_argument("--json", action="store_true")
+    model = commands.add_parser("model", help="edit project model preferences", allow_abbrev=False)
+    model_commands = model.add_subparsers(dest="model_command", required=True)
+    model_set = model_commands.add_parser("set", allow_abbrev=False)
+    model_set.add_argument("model")
+    model_set.add_argument("--scope", choices=["project"], required=True)
+    model_set.add_argument("--host", choices=list(HostId), type=HostId)
+    model_set.add_argument("--cwd", metavar="DIR")
+    model_set.add_argument("--json", action="store_true")
+    completion = commands.add_parser(
+        "completion", help="generate a static shell completion script", allow_abbrev=False
+    )
+    completion.add_argument("shell", choices=SHELLS)
 
     return parser.parse_args(argv)
 
@@ -1651,6 +1675,177 @@ def _init(cwd: str | None) -> dict[str, object]:
     }
 
 
+def _import_native(args) -> int:
+    if not args.dry_run:
+        raise InvalidInputError(
+            "sheba import requires --dry-run because automatic write-back is unsupported in v0.2",
+            code="import_requires_dry_run",
+        )
+    from dataclasses import asdict
+
+    from sheba.config import load_trusted_catalogs
+    from sheba.hosts import get_adapter
+    from sheba.hosts.import_config import run_import_hosts
+
+    env = _environment()
+    try:
+        config, _ = load_trusted_catalogs(env)
+    except ShebaError as exc:
+        if exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
+            raise
+        raise InvalidInputError(exc.message, code=exc.code) from None
+    machine = config.machine_config if config is not None else None
+    global_config = config.global_config if config is not None else None
+    hosts = run_import_hosts(
+        tuple(get_adapter(host) for host in ((args.host,) if args.host is not None else HostId)),
+        env,
+        machine,
+        global_config,
+    )
+    exit_code = max(proposal.exit_code for proposal in hosts)
+    report = ImportReport(complete=exit_code == ExitCode.SUCCESS, hosts=hosts)
+
+    def emit() -> None:
+        if args.json:
+            import json
+
+            print(json.dumps(asdict(report)))
+            return
+        for proposal in report.hosts:
+            print(f"{proposal.host} import {proposal.status}")
+            for diagnostic in proposal.diagnostics:
+                print(f"  {diagnostic['field']} {diagnostic['code']}")
+                if "hint" in diagnostic:
+                    print(f"  {diagnostic['hint']}")
+            for redaction in proposal.redactions:
+                placeholder = redaction.get("suggested_env_var")
+                suffix = f" ({placeholder})" if placeholder is not None else ""
+                print(f"  {redaction['field']} {redaction['reason']}{suffix}")
+            if proposal.proposal_toml is not None:
+                for layer, snippet in proposal.proposal_toml.items():
+                    print(f"  Proposed {layer} TOML")
+                    print(snippet, end="")
+
+    _emit_stdout(emit)
+    return int(exit_code)
+
+
+def _model_set(args) -> ModelSetResult:
+    import stat
+    from pathlib import Path
+
+    from sheba import safeio
+    from sheba.config import load_config, require_project_write_destination
+    from sheba.git_identity import resolve_worktree_identity
+    from sheba.policy import resolve_effective
+    from sheba.tomledit import edit_project_model
+
+    model, host = args.model, args.host
+    if not ID_RE.fullmatch(model) or safeio.contains_native_label_credential(model):
+        raise InvalidInputError("invalid model identifier", code="invalid_model")
+    cwd, env = _resolve_cwd(args.cwd), _environment()
+    identity = resolve_worktree_identity(cwd)
+    if identity is None:
+        raise ConflictOrDeniedError("model set requires a Git worktree", code="not_in_git_repo")
+    if not identity.reverse_gitdir_valid:
+        raise ConflictOrDeniedError("copied linked worktree", code="copied_linked_worktree")
+    root = identity.worktree_root
+    destination = Path(root) / _PROJECT_CONFIG
+    require_project_write_destination(destination, env)
+
+    def snapshot() -> tuple[bytes | None, tuple[int, int, int] | None]:
+        try:
+            raw, info = safeio.safe_read_bytes(root, _PROJECT_CONFIG)
+        except FileNotFoundError:
+            return None, None
+        return raw, (info.st_dev, info.st_ino, info.st_mode)
+
+    before = snapshot()
+    candidate = edit_project_model(before[0], model, host)
+
+    def preview() -> EffectiveResolution:
+        return resolve_effective(
+            load_config(cwd, env, worktree_root=root, project_bytes=candidate),
+            effective_cwd=cwd,
+            env=env,
+            host=host,
+            requested_project_model=model,
+        )
+
+    def changed() -> ConflictOrDeniedError:
+        return ConflictOrDeniedError("project configuration changed", code="project_config_changed")
+
+    def require_snapshot() -> None:
+        require_project_write_destination(destination, env)
+        try:
+            current = snapshot()
+        except PathError as exc:
+            safeio.reraise_if_io_error(exc)
+            raise changed() from None
+        if current != before:
+            raise changed()
+
+    resolution = preview()
+    status = "unchanged"
+    if candidate != before[0]:
+        with safeio.acquire_state_lock(safeio.resolve_state_dir(env)):
+            try:
+                current_identity = resolve_worktree_identity(cwd)
+            except (InvalidInputError, PathError, FileNotFoundError, NotADirectoryError) as exc:
+                safeio.reraise_if_io_error(exc)
+                current_identity = None
+            if current_identity != identity:
+                raise ConflictOrDeniedError("worktree identity changed", code="worktree_changed")
+            require_snapshot()
+            resolution = preview()
+            if before[1] is None:
+                if (
+                    safeio.exclusive_create_bytes(root, _PROJECT_CONFIG, candidate, mode=0o644)
+                    is None
+                ):
+                    raise changed()
+                status = "created"
+            else:
+                safeio.atomic_write_bytes(
+                    root,
+                    _PROJECT_CONFIG,
+                    candidate,
+                    mode=stat.S_IMODE(before[1][2]),
+                    before_replace=require_snapshot,
+                )
+                status = "updated"
+    key = f"hosts.{host}.default_model" if host is not None else "default_model"
+    source = resolution.provenance["model"]
+    assert resolution.model is not None and resolution.provider is not None
+    return ModelSetResult(
+        status=status,
+        path=safeio.redact_secret_path(
+            safeio.path_to_utf8_surrogateescape(os.path.join(root, _PROJECT_CONFIG))
+        ),
+        saved_declaration={"layer": SourceLayer.PROJECT.value, "key": key, "model": model},
+        effective_next_launch={
+            "host": resolution.host.value,
+            "model": safeio.redact_secret_component(resolution.model.id),
+            "provider": safeio.redact_secret_component(resolution.provider.id),
+            **_provenance_source(source),
+        },
+        shadowed=source.source_layer is not SourceLayer.PROJECT or source.source_field != key,
+    )
+
+
+def _print_model_set(report: dict) -> None:
+    saved, effective = report["saved_declaration"], report["effective_next_launch"]
+    print(f"{report['status'].capitalize()} {report['path']!r}")
+    print(f"Saved {saved['layer']} {saved['key']} = {saved['model']!r}")
+    print(
+        f"Next launch for {effective['host']} selects model {effective['model']!r} "
+        f"with provider {effective['provider']!r} from {effective['source_layer']} "
+        f"{effective['source_field']} ({effective['source_label']})."
+    )
+    if report["shadowed"]:
+        print("The saved declaration is shadowed.")
+
+
 def _grant(args) -> dict[str, object]:
     from sheba.policy import _redact_scope, grant_clone, revoke_clone
     from sheba.resources.projections import projection_reconciliation_counts
@@ -1832,6 +2027,13 @@ def main(argv: list[str] | None = None) -> int:
         if is_launch:
             return _cmd_launch(arguments[1:])
         args = _parse_args(arguments)
+        if args.command == "completion":
+            from sheba.completion import completion_script
+
+            _write_text_checked(sys.stdout, completion_script(args.shell))
+            return int(ExitCode.SUCCESS)
+        if args.command == "import":
+            return _import_native(args)
         if args.command in _NATIVE_COMMANDS:
             return _native_target(args)
         if args.command == "export-bin":
@@ -1861,6 +2063,10 @@ def main(argv: list[str] | None = None) -> int:
             report = _init(args.cwd)
         elif args.command == "grant":
             report = _grant(args)
+        elif args.command == "model":
+            from dataclasses import asdict
+
+            report = asdict(_model_set(args))
         else:
             report = _check(args)
 
@@ -1880,6 +2086,8 @@ def main(argv: list[str] | None = None) -> int:
                 _print_projection_counts(report["projections_reconciled"])
                 if "running_processes_note" in report:
                     print(report["running_processes_note"])
+            elif args.command == "model":
+                _print_model_set(report)
             else:
                 _print_check(report)
 

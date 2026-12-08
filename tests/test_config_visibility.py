@@ -13992,3 +13992,622 @@ env_var = "INTERNAL_TOOL_TOKEN"
     assert json.loads(denied.stderr)["error"]["code"] == "grant_scope_missing:model:legacy-private"
     for result in (allowed, denied):
         _assert_no_echo(result, "internal-tool", "INTERNAL_TOOL_TOKEN")
+
+
+def _phase6_model_set(env, repo, monkeypatch, capsys, model="public-fast", *flags, scope="project"):
+    from sheba.cli import main
+
+    with monkeypatch.context() as context:
+        context.chdir(repo)
+        with patch.dict(os.environ, env.env, clear=True):
+            code = main(["model", "set", model, "--scope", scope, *flags, "--json"])
+    return code, capsys.readouterr()
+
+
+def _phase6_model_result(code, captured, status, key, *, winner="public-fast", source=None):
+    assert code == 0, captured.err
+    assert captured.err == ""
+    report = json.loads(captured.out)
+    assert report["schema_version"] == 1 and report["status"] == status
+    assert report["saved_declaration"] == {"layer": "project", "key": key, "model": "public-fast"}
+    source_layer, source_field = source or ("project", key)
+    assert report["effective_next_launch"] == {
+        "host": "pi",
+        "model": winner,
+        "provider": "public_default",
+        "source_layer": source_layer,
+        "source_label": {
+            "project": "project:sheba.toml",
+            "machine_clone": "clone_override",
+            "profile": "profile:review",
+        }[source_layer],
+        "source_field": source_field,
+    }
+    assert report["shadowed"] == (source is not None)
+    return report
+
+
+@pytest.mark.parametrize("explicit_host", [False, True])
+def test_phase6_model_set_creates_project_declaration_at_worktree_root(
+    hermetic_env, repo, public_catalog, monkeypatch, capsys, explicit_host
+) -> None:
+    nested = repo / "nested"
+    nested.mkdir()
+    flags = ["--cwd", str(nested)]
+    if explicit_host:
+        flags.extend(("--host", "pi"))
+    report = _phase6_model_result(
+        *_phase6_model_set(
+            hermetic_env, hermetic_env.root, monkeypatch, capsys, "public-fast", *flags
+        ),
+        "created",
+        "hosts.pi.default_model" if explicit_host else "default_model",
+    )
+    path = repo / "sheba.toml"
+    assert report["path"] == str(path)
+    expected = (
+        {"hosts": {"pi": {"default_model": "public-fast"}}}
+        if explicit_host
+        else {"default_model": "public-fast"}
+    )
+    assert _load_host_toml(path) == {"schema_version": 1, **expected}
+    assert stat.S_IMODE(path.stat().st_mode) == 0o644
+    assert not (nested / path.name).exists()
+
+
+def test_phase6_installed_model_set_only_writes_the_project_and_state_lock(
+    hermetic_env, repo, public_catalog, audited_sheba_entrypoint
+) -> None:
+    henv = hermetic_env
+    canaries = create_canary_files(henv)
+    trusted_before = _snapshot(henv.sheba_config_dir)
+    result, events = audited_sheba_entrypoint(
+        ["model", "set", "public-fast", "--scope", "project", "--json"], henv.env, cwd=repo
+    )
+
+    assert not result.stderr
+    report = _report(result)
+    assert report["status"] == "created" and report["shadowed"] is False
+    assert report["effective_next_launch"]["model"] == "public-fast"
+    path = repo / "sheba.toml"
+    assert report["path"] == str(path)
+    assert path.read_bytes() == b'schema_version = 1\ndefault_model = "public-fast"\n'
+    assert _snapshot(henv.sheba_config_dir) == trusted_before
+    assert {Path(event.resolved_path or event.path) for event in events}.isdisjoint(
+        canaries.all_paths
+    )
+    lock = henv.sheba_state_dir / "state.lock"
+    writes = {Path(event.resolved_path or event.path) for event in events if event.write_capable}
+    assert lock in writes
+    [staged] = writes - {lock}
+    assert staged.parent == repo and staged.name.startswith(".sheba-tmp-")
+    assert not staged.exists()
+    assert set(henv.sheba_state_dir.iterdir()) == {lock}
+
+
+@pytest.mark.parametrize(
+    "alias",
+    ["global-lexical", "global-symlink", "global-hardlink", "machine-lexical", "global-dir"],
+)
+def test_phase6_model_set_denies_project_destination_aliasing_trusted_config(
+    hermetic_env, repo, public_catalog, monkeypatch, capsys, alias
+) -> None:
+    henv = hermetic_env
+    destination = repo / "sheba.toml"
+    destination.write_bytes(b"schema_version = 1\n")
+    if alias == "machine-lexical":
+        henv.env["SHEBA_HOST_CONFIG"] = str(destination)
+        repo.chmod(0o700)
+        destination.chmod(0o600)
+    else:
+        machine = """
+[providers.public_default]
+protocol = "openai-compatible"
+auth_kind = "none"
+visibility = "public"
+
+[models.public-fast]
+provider = "public_default"
+remote_id = "public-fast"
+visibility = "public"
+"""
+        trusted = henv.root / "trusted-global"
+        if alias == "global-dir":
+            trusted.mkdir()
+            machine = f'global_dir = "{trusted}"\n' + machine
+            (trusted / "config.toml").hardlink_to(destination)
+        else:
+            if alias == "global-lexical":
+                trusted = destination
+            elif alias == "global-symlink":
+                trusted.symlink_to(destination)
+            else:
+                trusted.hardlink_to(destination)
+            henv.env["SHEBA_GLOBAL_CONFIG"] = str(trusted)
+        henv.write_host_toml(machine)
+
+    before = _snapshot(henv.root)
+    code, captured = _phase6_model_set(henv, repo, monkeypatch, capsys)
+    assert code == 4 and captured.out == ""
+    assert json.loads(captured.err)["error"]["code"] == "project_config_destination_conflict"
+    assert _snapshot(henv.root) == before
+
+
+def test_phase6_model_set_denies_destination_inside_projection(
+    hermetic_env, public_catalog, monkeypatch, capsys
+) -> None:
+    henv = hermetic_env
+    projected = henv.sheba_state_dir / "projected"
+    worktree = init_git_repo(projected / "worktree", env=henv.env)
+    before = _snapshot(henv.root)
+
+    code, captured = _phase6_model_set(henv, worktree, monkeypatch, capsys)
+    assert code == 4 and captured.out == ""
+    assert json.loads(captured.err)["error"]["code"] == "project_config_destination_conflict"
+    assert _snapshot(henv.root) == before
+
+
+def test_phase6_model_set_rechecks_destination_ownership_inside_lock(
+    hermetic_env, repo, public_catalog, monkeypatch, capsys
+) -> None:
+    from sheba import safeio
+
+    henv = hermetic_env
+    path = repo / "sheba.toml"
+    original = b"schema_version = 1\n"
+    path.write_bytes(original)
+    trusted = henv.sheba_global_dir / "config.toml"
+    lock = safeio.acquire_state_lock
+
+    @contextmanager
+    def alias_before_locked_read(*args, **kwargs):
+        with lock(*args, **kwargs) as fd:
+            trusted.unlink()
+            trusted.hardlink_to(path)
+            yield fd
+
+    monkeypatch.setattr(safeio, "acquire_state_lock", alias_before_locked_read)
+    code, captured = _phase6_model_set(henv, repo, monkeypatch, capsys)
+    assert code == 4 and captured.out == ""
+    assert json.loads(captured.err)["error"]["code"] == "project_config_destination_conflict"
+    assert os.path.samefile(path, trusted) and path.read_bytes() == original
+    assert not list(repo.glob(".sheba-tmp-*"))
+
+
+@pytest.mark.parametrize("scope", ["global", "machine", "invalid"])
+def test_phase6_model_set_rejects_non_project_scopes(
+    hermetic_env, repo, public_catalog, monkeypatch, capsys, scope
+) -> None:
+    before = _snapshot(hermetic_env.root)
+    code, captured = _phase6_model_set(hermetic_env, repo, monkeypatch, capsys, scope=scope)
+    assert code == 2 and captured.out == ""
+    assert _snapshot(hermetic_env.root) == before
+
+
+@pytest.mark.parametrize(
+    "model", ["bad fixture identifier", "-".join(("sk", "fixture", "model", "91234567"))]
+)
+def test_phase6_model_set_rejects_invalid_or_credential_shaped_model(
+    hermetic_env, repo, public_catalog, monkeypatch, capsys, model
+) -> None:
+    code, captured = _phase6_model_set(hermetic_env, repo, monkeypatch, capsys, model)
+    assert code == 2 and captured.out == "" and model not in captured.err
+    assert not (repo / "sheba.toml").exists() and not hermetic_env.sheba_state_dir.exists()
+
+
+@pytest.mark.parametrize("kind", ["outside", "copied-linked-worktree"])
+def test_phase6_model_set_requires_verified_git_worktree(
+    hermetic_env, repo, public_catalog, monkeypatch, capsys, kind
+) -> None:
+    cwd = hermetic_env.root / "unregistered"
+    if kind == "copied-linked-worktree":
+        linked = add_linked_worktree(repo, hermetic_env.root / "linked", env=hermetic_env.env)
+        shutil.copytree(linked, cwd)
+    else:
+        cwd.mkdir()
+    before = _snapshot(hermetic_env.root)
+    code, captured = _phase6_model_set(hermetic_env, cwd, monkeypatch, capsys)
+    assert code == 4 and captured.out == ""
+    assert (
+        json.loads(captured.err)["error"]["code"]
+        == {"outside": "not_in_git_repo", "copied-linked-worktree": "copied_linked_worktree"}[kind]
+    )
+    assert _snapshot(hermetic_env.root) == before
+
+
+@pytest.mark.parametrize("kind", ["unknown", "model-host", "provider-host"])
+def test_phase6_model_set_requires_host_eligible_model_and_provider(
+    hermetic_env, repo, public_catalog, monkeypatch, capsys, kind
+) -> None:
+    if kind != "unknown":
+        path = hermetic_env.sheba_global_dir / "config.toml"
+        with path.open("a") as stream:
+            stream.write(
+                '\n[providers.agy-only]\nprotocol = "openai-compatible"\nauth_kind = "none"\n'
+                'hosts = ["agy"]\n'
+                '\n[models.agy-model]\nremote_id = "agy-model"\nprovider = "public_default"\n'
+                'hosts = ["agy"]\n'
+                '\n[models.agy-route]\nremote_id = "agy-route"\nprovider = "agy-only"\n'
+            )
+    model = {"unknown": "absent-model", "model-host": "agy-model", "provider-host": "agy-route"}[
+        kind
+    ]
+    code, captured = _phase6_model_set(
+        hermetic_env, repo, monkeypatch, capsys, model, "--host", "pi"
+    )
+    assert code == 3 and captured.out == ""
+    assert not (repo / "sheba.toml").exists() and not hermetic_env.sheba_state_dir.exists()
+
+
+@pytest.mark.parametrize("private", ["requested-model", "requested-provider", "winner"])
+def test_phase6_model_set_denies_private_requested_or_effective_model_without_mutation(
+    hermetic_env, repo, public_catalog, private_catalog, monkeypatch, capsys, private
+) -> None:
+    if private == "requested-provider":
+        private_catalog.write_text(private_catalog.read_text() + '\nvisibility = "public"\n')
+    project = repo / "sheba.toml"
+    winner = "corp-fast" if private == "winner" else "public-fast"
+    project.write_text(f'schema_version = 1\n[hosts.pi]\ndefault_model = "{winner}"\n')
+    requested = "public-fast" if private == "winner" else "corp-fast"
+    before = _snapshot(hermetic_env.root)
+    code, captured = _phase6_model_set(hermetic_env, repo, monkeypatch, capsys, requested)
+    assert code == 4 and captured.out == ""
+    assert json.loads(captured.err)["error"]["code"].startswith("grant_required:")
+    assert _snapshot(hermetic_env.root) == before
+
+
+def test_phase6_model_set_uses_candidate_project_declaration_as_opt_in(
+    hermetic_env, repo, public_catalog, monkeypatch, capsys
+) -> None:
+    hermetic_env.write_host_toml(
+        _CORP_PROVIDER
+        + 'visibility = "project-opt-in"\n'
+        + _CORP_MODEL
+        + 'visibility = "project-opt-in"\n'
+    )
+    (repo / "sheba.toml").write_text(
+        'schema_version = 1\n[hosts.pi]\ndefault_model = "public-fast"\n'
+    )
+    code, captured = _phase6_model_set(hermetic_env, repo, monkeypatch, capsys, "corp-fast")
+    assert code == 0 and captured.err == ""
+    report = json.loads(captured.out)
+    assert report["saved_declaration"]["model"] == "corp-fast" and report["shadowed"]
+    assert report["effective_next_launch"]["model"] == "public-fast"
+
+
+@pytest.mark.parametrize("winner_layer", ["host", "clone", "profile"])
+@pytest.mark.parametrize("equal_value", [False, True])
+def test_phase6_model_set_tracks_exact_shadowing_field(
+    hermetic_env, repo, public_catalog, monkeypatch, capsys, winner_layer, equal_value
+) -> None:
+    winner = "public-fast" if equal_value else "public-review"
+    with (hermetic_env.sheba_global_dir / "config.toml").open("a") as stream:
+        stream.write(
+            '\n[models.public-review]\nremote_id = "review"\nprovider = "public_default"\n'
+            f'\n[profiles.review]\nhost = "pi"\ndefault_model = "{winner}"\n'
+        )
+    project = repo / "sheba.toml"
+    original = b"schema_version = 1\n"
+    if winner_layer == "host":
+        original += f'[hosts.pi]\ndefault_model = "{winner}"\n'.encode()
+        source = ("project", "hosts.pi.default_model")
+    elif winner_layer == "clone":
+        clone_id = _granted_clone(_grant(hermetic_env, repo), repo)
+        host_toml = hermetic_env.sheba_config_dir / "host.toml"
+        with host_toml.open("a") as stream:
+            stream.write(f'\n[clone_overrides.{clone_id}]\ndefault_model = "{winner}"\n')
+        source = ("machine_clone", f"clone_overrides.{clone_id}.default_model")
+    else:
+        original += b'default_profile = "review"\n'
+        source = ("profile", "profiles.review.default_model")
+    project.write_bytes(original)
+    _phase6_model_result(
+        *_phase6_model_set(hermetic_env, repo, monkeypatch, capsys),
+        "updated",
+        "default_model",
+        winner=winner,
+        source=source,
+    )
+    assert _load_host_toml(project)["default_model"] == "public-fast"
+
+
+@pytest.mark.parametrize(
+    "layout", ["top", "host-table", "dotted", "inline", "new-host", "inline-insert"]
+)
+def test_phase6_model_set_preserves_project_bytes_and_mode(
+    hermetic_env, repo, public_catalog, monkeypatch, capsys, layout
+) -> None:
+    path = repo / "sheba.toml"
+    prefix = b"# heading\r\nschema_version = 1  # schema\r\n"
+    declarations = {
+        "top": b"default_model = 'old'  # selector\r\n[hosts.codex]\n",
+        "host-table": b"[ 'hosts' . \"pi\" ] # heading\r\n'default_model'  = 'old'  # selector\r\n",
+        "dotted": b"hosts.pi.default_model = 'old' # selector\r\n",
+        "inline": b"hosts = { pi = {default_model = 'old'}, codex = {} } # selector\r\n",
+        "new-host": b"[hosts.codex] # unrelated table\r\n",
+        "inline-insert": b"hosts = { pi = {}, codex = {} } # selectors\r\n",
+    }
+    original = prefix + declarations[layout].replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+    path.write_bytes(original)
+    path.chmod(0o640)
+    flags = [] if layout == "top" else ["--host", "pi"]
+    _phase6_model_result(
+        *_phase6_model_set(hermetic_env, repo, monkeypatch, capsys, "public-fast", *flags),
+        "updated",
+        "hosts.pi.default_model" if flags else "default_model",
+    )
+    updated = path.read_bytes()
+    assert b"\n" not in updated.replace(b"\r\n", b"")
+    assert stat.S_IMODE(path.stat().st_mode) == 0o640
+    if b"'old'" in original:
+        assert updated == original.replace(b"'old'", b"'public-fast'")
+    elif layout == "new-host":
+        assert updated.startswith(original) and b"[hosts.pi]" in updated
+    else:
+        assert updated.startswith(prefix + b"hosts = { pi = {")
+        assert updated.endswith(b"}, codex = {} } # selectors\r\n")
+
+
+def test_phase6_model_set_unchanged_calls_no_lock_or_writer(
+    hermetic_env, repo, public_catalog, monkeypatch, capsys
+) -> None:
+    from sheba import safeio
+
+    path = repo / "sheba.toml"
+    path.write_text('schema_version = 1\ndefault_model = "public-fast" # leave intact\n')
+    before = _snapshot(hermetic_env.root)
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("unchanged edit called the lock or writer")
+
+    for function in ("acquire_state_lock", "exclusive_create_bytes", "atomic_write_bytes"):
+        monkeypatch.setattr(safeio, function, unexpected)
+    _phase6_model_result(
+        *_phase6_model_set(hermetic_env, repo, monkeypatch, capsys), "unchanged", "default_model"
+    )
+    assert _snapshot(hermetic_env.root) == before
+
+
+def test_phase6_model_set_staged_creation_does_not_clobber_concurrent_creator(
+    hermetic_env, repo, public_catalog, monkeypatch, capsys
+) -> None:
+    from sheba import safeio
+
+    path = repo / "sheba.toml"
+    external = b"schema_version = 1 # from another creator\n"
+    publish = safeio._publish_staged_at
+    competed = False
+
+    def compete(dir_fd, temp_name, target_name, identity, **kwargs):
+        nonlocal competed
+        if target_name == path.name:
+            assert kwargs["allow_existing"] is False
+            assert not path.exists()
+            path.write_bytes(external)
+            competed = True
+        return publish(dir_fd, temp_name, target_name, identity, **kwargs)
+
+    monkeypatch.setattr(safeio, "_publish_staged_at", compete)
+    code, captured = _phase6_model_set(hermetic_env, repo, monkeypatch, capsys)
+    assert competed and code == 4 and captured.out == ""
+    assert path.read_bytes() == external
+    assert not list(repo.glob(".sheba-tmp-*"))
+
+
+@pytest.mark.parametrize("existing", [False, True], ids=["create", "replace"])
+def test_phase6_model_set_lock_free_reader_never_sees_partial_file(
+    hermetic_env, repo, public_catalog, monkeypatch, capsys, existing
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    path = repo / "sheba.toml"
+    original = b'schema_version = 1\ndefault_model = "public-alt"\n' if existing else None
+    if original is not None:
+        path.write_bytes(original)
+        path.chmod(0o640)
+    expected = b'schema_version = 1\ndefault_model = "public-fast"\n'
+    write = os.write
+    staged = None
+
+    def read_visible():
+        try:
+            return path.read_bytes()
+        except FileNotFoundError:
+            return None
+
+    with ThreadPoolExecutor(max_workers=1) as reader:
+
+        def pause_after_partial_write(fd, data):
+            nonlocal staged
+            if bytes(data) != expected:
+                return write(fd, data)
+            prefix = data[: len(data) // 2]
+            written = write(fd, prefix)
+            staged = os.fstat(fd)
+            assert written == staged.st_size == len(prefix)
+            [temp] = repo.glob(".sheba-tmp-*")
+            assert os.path.samestat(staged, temp.stat())
+            assert reader.submit(read_visible).result(timeout=5) == original
+            return written
+
+        monkeypatch.setattr(os, "write", pause_after_partial_write)
+        _phase6_model_result(
+            *_phase6_model_set(hermetic_env, repo, monkeypatch, capsys),
+            "updated" if existing else "created",
+            "default_model",
+        )
+        assert reader.submit(read_visible).result(timeout=5) == expected
+    assert staged is not None and os.path.samestat(staged, path.stat())
+    assert stat.S_IMODE(path.stat().st_mode) == (0o640 if existing else 0o644)
+
+
+@pytest.mark.parametrize("failure", ["moved", "io-error"])
+def test_phase6_model_set_rechecks_worktree_identity_inside_lock(
+    hermetic_env, repo, public_catalog, monkeypatch, capsys, failure
+) -> None:
+    from sheba import safeio
+
+    moved = repo.with_name("moved-worktree")
+    lock = safeio.acquire_state_lock
+    get_stat = os.stat
+
+    def broken_stat(path, *args, **kwargs):
+        if path == str(repo):
+            raise OSError(errno.EIO, "synthetic worktree I/O error")
+        return get_stat(path, *args, **kwargs)
+
+    @contextmanager
+    def change_worktree(*args, **kwargs):
+        with lock(*args, **kwargs) as fd, monkeypatch.context() as fault:
+            if failure == "moved":
+                repo.rename(moved)
+            else:
+                fault.setattr(os, "stat", broken_stat)
+            yield fd
+
+    monkeypatch.setattr(safeio, "acquire_state_lock", change_worktree)
+    code, captured = _phase6_model_set(hermetic_env, repo, monkeypatch, capsys)
+    assert code == (4 if failure == "moved" else 6) and captured.out == ""
+    if failure == "moved":
+        assert json.loads(captured.err)["error"]["code"] == "worktree_changed"
+    assert not (repo / "sheba.toml").exists() and not (moved / "sheba.toml").exists()
+
+
+@pytest.mark.parametrize("change", ["bytes", "mode", "inode"])
+def test_phase6_model_set_rejects_concurrent_edit_under_state_lock(
+    hermetic_env, repo, public_catalog, monkeypatch, capsys, change
+) -> None:
+    from sheba import safeio
+
+    path = repo / "sheba.toml"
+    original = b"schema_version = 1\n"
+    external = b"schema_version = 1 # externally changed\n"
+    path.write_bytes(original)
+    lock = safeio.acquire_state_lock
+
+    @contextmanager
+    def edit_before_locked_read(*args, **kwargs):
+        with lock(*args, **kwargs) as fd:
+            if change == "mode":
+                path.chmod(0o600)
+            elif change == "inode":
+                alternate = path.with_name("alternate.toml")
+                alternate.write_bytes(original)
+                alternate.replace(path)
+            else:
+                path.write_bytes(external)
+            yield fd
+
+    monkeypatch.setattr(safeio, "acquire_state_lock", edit_before_locked_read)
+    code, captured = _phase6_model_set(hermetic_env, repo, monkeypatch, capsys)
+    assert code == 4 and captured.out == ""
+    assert path.read_bytes() == (external if change == "bytes" else original)
+    if change == "mode":
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_phase6_model_set_rechecks_shadowing_winner_grant_inside_lock(
+    hermetic_env, repo, public_catalog, private_catalog, monkeypatch, capsys
+) -> None:
+    from sheba import safeio
+
+    env = hermetic_env
+    clone_id = _granted_clone(_grant(env, repo, *_CORP_SCOPES), repo, scopes=_CORP_SCOPES)
+    path = repo / "sheba.toml"
+    original = b'schema_version = 1\n[hosts.pi]\ndefault_model = "corp-fast"\n'
+    path.write_bytes(original)
+    before = path.stat()
+    lock = safeio.acquire_state_lock
+
+    @contextmanager
+    def revoke_winner_scope(*args, **kwargs):
+        with lock(*args, **kwargs) as fd:
+            doc = private_catalog.read_text()
+            assert tomllib.loads(doc)["grants"][clone_id]["scopes"] == list(_CORP_SCOPES)
+            assert '"model:corp-fast", "provider:corp"' in doc
+            private_catalog.write_text(
+                doc.replace('"model:corp-fast", "provider:corp"', '"model:corp-fast"')
+            )
+            yield fd
+
+    monkeypatch.setattr(safeio, "acquire_state_lock", revoke_winner_scope)
+    code, captured = _phase6_model_set(env, repo, monkeypatch, capsys)
+    assert code == 4 and captured.out == ""
+    assert json.loads(captured.err)["error"]["code"] == "grant_scope_missing:provider:corp"
+    assert path.read_bytes() == original
+    assert os.path.samestat(path.stat(), before) and path.stat().st_mode == before.st_mode
+
+
+def test_phase6_model_set_leaves_interrupted_projection_bytes_untouched(
+    hermetic_env, repo, public_catalog, monkeypatch, capsys
+) -> None:
+    from sheba.resources import projections
+    from sheba.types import (
+        HostId,
+        ProjectionIndex,
+        ProjectionItemRecord,
+        ResourceKind,
+        SourceLayer,
+        Visibility,
+    )
+
+    state = hermetic_env.sheba_state_dir
+    preparing = projections.build_projection_generation(
+        host=HostId.AGY,
+        host_version="1.5.25",
+        entry_mode="standalone",
+        renderer_format_version=1,
+        profile_name=None,
+        scope_dir=repo,
+        items=(
+            ProjectionItemRecord(
+                "it_0123456789abcdef",
+                ResourceKind.RULE,
+                "fixture",
+                SourceLayer.GLOBAL,
+                Visibility.PUBLIC,
+                (),
+                "1" * 64,
+            ),
+        ),
+        host_writable_native=False,
+        generation_id="gen_0123456789abcdef",
+    )
+    generation = state / "projected" / (projections.canonical_rel_gen_dir(preparing) + ".staging")
+    generation.mkdir(parents=True, mode=0o700)
+    state.chmod(0o700)
+    (generation / "native-config").write_bytes(b"existing partial generation\n")
+    index = state / "v1" / "projections.json"
+    index.parent.mkdir(mode=0o700)
+    raw = projections.serialize_projection_index(ProjectionIndex(generations=(preparing,)))
+    assert projections.decode_projection_index(raw).generations == (preparing,)
+    index.write_bytes(raw)
+    index.chmod(0o600)
+    before = (_snapshot(index), _snapshot(state / "projected"))
+    _phase6_model_result(
+        *_phase6_model_set(hermetic_env, repo, monkeypatch, capsys), "created", "default_model"
+    )
+    assert (_snapshot(index), _snapshot(state / "projected")) == before
+
+
+def test_phase6_model_set_redacts_sensitive_path_components(
+    hermetic_env, repo, public_catalog, monkeypatch, capsys
+) -> None:
+    component = "-".join(("sk", "fixture", "path", "987654321"))
+    new_root = hermetic_env.root / component
+    repo.rename(new_root)
+    code, captured = _phase6_model_set(hermetic_env, new_root, monkeypatch, capsys)
+    report = _phase6_model_result(code, captured, "created", "default_model")
+    assert component not in captured.out + captured.err and "<redacted>" in report["path"]
+    assert (new_root / "sheba.toml").exists()
+
+
+def test_phase6_model_set_rejects_runner_token_shaped_model_id(
+    hermetic_env, repo, public_catalog, monkeypatch, capsys
+) -> None:
+    runner_id = "-".join(("glrt", "fixture", "9876543210"))
+    code, captured = _phase6_model_set(hermetic_env, repo, monkeypatch, capsys, model=runner_id)
+    assert code == 2 and captured.out == ""
+    assert runner_id not in captured.out + captured.err
+    assert json.loads(captured.err)["error"]["code"] == "invalid_model"
+    assert not (repo / "sheba.toml").exists()

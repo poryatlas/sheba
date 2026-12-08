@@ -1,7 +1,9 @@
-"""Phase 3 resource collection and read-only diagnostics contracts."""
+"""Resource collection, diagnostics, and read-only onboarding contracts."""
 
 from __future__ import annotations
 
+import builtins
+import errno
 import fcntl
 import hashlib
 import io
@@ -11,6 +13,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tomllib
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -22,6 +25,8 @@ from conftest import (
     HermeticEnv,
     SkillTreeFactory,
     WorktreeFixtures,
+    add_linked_worktree,
+    create_canary_files,
     init_git_repo,
     install_fixture_sheba_launcher,
     make_skill_tree,
@@ -1883,3 +1888,1195 @@ def test_phase4_f8_multi_target_claim_and_release_emit_sorted_results_and_exit_p
         "user_plugins",
     ]
     assert state.load_ledger_readonly(env.sheba_state_dir) == {}
+
+
+def _phase6_cli(env, monkeypatch, capsys, args, *, cwd=None, forbidden=(), zero_open=False):
+    from sheba import cli, hosts
+
+    def deny(*_args, **_kwargs):
+        pytest.fail("read-only command attempted I/O, locking, or subprocess execution")
+
+    directories = {}
+    invocation = cwd or env.root
+
+    def check_open(path, dir_fd=None):
+        assert not zero_open, ("unexpected open", path)
+        if isinstance(path, int):
+            return None
+        path = Path(os.fsdecode(path))
+        if not path.is_absolute():
+            path = directories.get(dir_fd, invocation) / path
+        assert path.name not in {".git", "auth.json", "state.lock"}
+        assert not {"keychain", "sessions"} & set(path.parts)
+        for root in forbidden:
+            assert not (path.is_relative_to(root) if root.is_absolute() else path.name == root.name)
+        return path
+
+    def wrap_open(open_file):
+        def guarded(path, mode="r", *args, **kwargs):
+            check_open(path)
+            assert not set(mode) & set("wax+")
+            return open_file(path, mode, *args, **kwargs)
+
+        return guarded
+
+    real_os_open = os.open
+
+    def guarded_os_open(path, flags, *args, **kwargs):
+        resolved = check_open(path, kwargs.get("dir_fd"))
+        assert not flags & (os.O_CREAT | os.O_WRONLY | os.O_RDWR | os.O_TRUNC)
+        fd = real_os_open(path, flags, *args, **kwargs)
+        if flags & os.O_DIRECTORY:
+            directories[fd] = resolved
+        return fd
+
+    state_before = tuple(sorted(env.sheba_state_dir.rglob("*")))
+    state_present = env.sheba_state_dir.exists()
+    if not zero_open:
+        # Warm up adapters before replacing os.execve, which AGY inspects at import time.
+        hosts.ensure_builtin_adapters()
+    with monkeypatch.context() as guard, patch.dict(os.environ, env.env, clear=True):
+        guard.chdir(invocation)
+        guard.setattr(os, "open", guarded_os_open)
+        guard.setattr(builtins, "open", wrap_open(builtins.open))
+        guard.setattr(io, "open", wrap_open(io.open))
+        guard.setattr(fcntl, "flock", deny)
+        guard.setattr(os, "execve", deny)
+        guard.setattr(subprocess, "Popen", deny)
+        if zero_open:
+            guard.setattr(cli, "_resolve_cwd", deny)
+            guard.setattr(cli, "_environment", deny)
+            guard.setattr(hosts, "get_adapter", deny)
+        code = cli.main(args)
+    assert env.sheba_state_dir.exists() == state_present
+    assert tuple(sorted(env.sheba_state_dir.rglob("*"))) == state_before
+    return code, capsys.readouterr()
+
+
+def _phase6_import(env, monkeypatch, capsys, host=None, **kwargs):
+    args = ["import", "--dry-run", "--json"]
+    if host:
+        args.extend(("--host", host))
+    return _phase6_cli(env, monkeypatch, capsys, args, **kwargs)
+
+
+def _phase6_proposal(code, captured, host, status="ok"):
+    assert code == {"ok": 0, "absent": 0, "error": 2}[status], captured.err
+    assert captured.err == ""
+    report = json.loads(captured.out)
+    assert report["schema_version"] == 1 and report["dry_run"] is True
+    assert report["complete"] == (status != "error")
+    [row] = report["hosts"]
+    assert (row["host"], row["status"], row["exit_code"]) == (host, status, code)
+    if status == "ok":
+        assert set(row["proposal_toml"]) == {"global", "machine"}
+    else:
+        assert row["proposal_toml"] is None
+    return row
+
+
+def test_phase6_import_without_dry_run_needs_no_io(v02_env, monkeypatch, capsys) -> None:
+    code, captured = _phase6_cli(v02_env, monkeypatch, capsys, ["import"], zero_open=True)
+    assert code == 2 and captured.out == ""
+    assert "--dry-run" in captured.err and "write-back" in captured.err and "v0.2" in captured.err
+
+
+@pytest.mark.parametrize("shell", ["bash", "zsh", "fish"])
+def test_phase6_completion_is_static_and_public(v02_env, monkeypatch, capsys, shell) -> None:
+    for config in (v02_env.write_global_config, v02_env.write_host_toml):
+        config('[profiles.internal-only-profile]\nhost = "pi"\n')
+    args = ["completion", shell]
+    code, captured = _phase6_cli(v02_env, monkeypatch, capsys, args, zero_open=True)
+    assert code == 0 and captured.err == ""
+    script = captured.out
+    for command in (
+        "check",
+        "doctor",
+        "init",
+        "grant",
+        "export-bin",
+        "claim",
+        "release",
+        "recover",
+        "sync",
+        "import",
+        "model",
+        "set",
+        "completion",
+    ):
+        assert command in script
+    for flag in ("target", "profile", "prune-retired-tombstones", "dry-run", "scope"):
+        assert flag in script
+    for command in ("claim", "release", "recover", "sync"):
+        required = (
+            ("target", "profile", "prune-retired-tombstones") if command == "sync" else ("target",)
+        )
+        lines = script.splitlines()
+        if shell == "fish":
+            options = [line for line in lines if f"__sheba_context {command}'" in line]
+            assert all(any(f"-l {flag}" in line for line in options) for flag in required)
+        else:
+            [options] = [line for line in lines if line.lstrip().startswith(f"{command}) ")]
+            assert all(f"--{flag}" in options for flag in required)
+    for choice in ("project", "pi", "codex", "dsh", "agy", "zsh", "bash", "fish"):
+        assert choice in script
+    assert "_launch" not in script and "internal-only-profile" not in script
+    assert _phase6_cli(v02_env, monkeypatch, capsys, args, zero_open=True)[1].out == script
+
+
+def test_phase6_completion_rejects_unknown_shell_without_io(v02_env, monkeypatch, capsys) -> None:
+    code, captured = _phase6_cli(
+        v02_env, monkeypatch, capsys, ["completion", "unsupported"], zero_open=True
+    )
+    assert code == 2 and captured.out == ""
+
+
+@pytest.mark.parametrize("shell", ["zsh", "bash", "fish"])
+def test_phase6_installed_completion_avoids_user_files(
+    v02_env, audited_sheba_entrypoint, shell
+) -> None:
+    henv = v02_env
+    henv.write_global_config('[profiles.internal-only-profile]\nhost = "pi"\n')
+    henv.write_host_toml('[profiles.internal-only-profile]\nhost = "pi"\n')
+    create_canary_files(henv)
+    result, events = audited_sheba_entrypoint(["completion", shell], henv.env, cwd=henv.root)
+
+    assert result.returncode == 0 and not result.stderr
+    assert "dry-run" in result.stdout and "scope" in result.stdout
+    assert "internal-only-profile" not in result.stdout and "_launch" not in result.stdout
+    assert any(Path(event.path).name.startswith("cli.") for event in events)
+    assert not any(event.write_capable for event in events)
+    assert not any(
+        Path(event.resolved_path or event.path).is_relative_to(root)
+        for event in events
+        for root in (henv.home, henv.xdg_config, henv.xdg_state)
+    )
+    assert not henv.sheba_state_dir.exists()
+
+
+def _phase6_codex_endpoint(root, provider, *, url=None, extra=""):
+    root.mkdir(parents=True, exist_ok=True)
+    endpoint = url or f"https://{provider}.example.invalid/v1"
+    path = root / "config.toml"
+    path.write_text(
+        f'model = "{provider}-default"\nmodel_provider = "{provider}"\n'
+        f'[model_providers.{provider}]\nbase_url = "{endpoint}"\n' + extra
+    )
+    return path
+
+
+def test_phase6_installed_import_reads_only_allowed_native_files(
+    v02_env, audited_sheba_entrypoint
+) -> None:
+    henv = v02_env
+    repo = init_git_repo(henv.root / "worktree", env=henv.env)
+    (repo / "sheba.toml").write_text("unparseable project configuration\n")
+    canaries = create_canary_files(henv)
+    native = _phase6_codex_endpoint(henv.codex_home, "sample")
+    result, events = audited_sheba_entrypoint(
+        ["import", "--dry-run", "--host", "codex", "--json"], henv.env, cwd=repo
+    )
+
+    assert result.returncode == 0 and not result.stderr
+    [proposal] = json.loads(result.stdout)["hosts"]
+    assert proposal["status"] == "ok"
+    assert tomllib.loads(proposal["proposal_toml"]["machine"])["models"]["sample-default"]
+    paths = {Path(event.resolved_path or event.path) for event in events}
+    assert native in paths
+    assert paths.isdisjoint(canaries.all_paths)
+    assert all("sessions" not in path.parts and not path.is_relative_to(repo) for path in paths)
+    assert not any(event.write_capable for event in events)
+    assert not henv.sheba_state_dir.exists()
+
+
+@pytest.mark.parametrize("source", ["machine", "ambient", "home"])
+def test_phase6_import_primary_root_precedence(v02_env, monkeypatch, capsys, source) -> None:
+    henv = v02_env
+    repo = init_git_repo(henv.root / "worktree", env=henv.env)
+    pi_project = repo / ".pi"
+    pi_project.mkdir()
+    (pi_project / "settings.json").write_text("unparseable")
+    default = henv.home / ".codex"
+    named = henv.root / "named-root"
+    public = henv.root / "public-root"
+    ambient = henv.root / "ambient-root"
+    machine = henv.root / "machine-root"
+    _phase6_codex_endpoint(default, "home")
+    _phase6_codex_endpoint(ambient, "ambient")
+    _phase6_codex_endpoint(machine, "machine")
+    for root in (named, public):
+        _phase6_codex_endpoint(root, root.name)
+    henv.env["CODEX_HOME"] = str(ambient)
+    prefix = f'[hosts.codex]\ncodex_home = "{machine}"\n' if source == "machine" else ""
+    henv.write_host_toml(
+        prefix + f'[hosts.codex.instances.custom]\nroot_dir = "{named}"\n'
+        f'[hosts.codex.public]\ncodex_home = "{public}"\n'
+    )
+    if source == "home":
+        del henv.env["CODEX_HOME"]
+    selected = {"machine": machine, "ambient": ambient, "home": default}[source]
+    forbidden = tuple(
+        root for root in (named, public, ambient, machine, default, pi_project) if root != selected
+    )
+    code, captured = _phase6_import(henv, monkeypatch, capsys, cwd=repo, forbidden=forbidden)
+    assert code == 0, captured.err
+    pi, codex, dsh, agy = json.loads(captured.out)["hosts"]
+    assert [row["status"] for row in (pi, codex, dsh, agy)] == ["absent", "ok", "absent", "absent"]
+    proposal = tomllib.loads(codex["proposal_toml"]["machine"])
+    assert set(proposal["providers"]) == {source}
+    if source == "machine":
+        assert proposal["hosts"]["codex"] == {"codex_home": str(machine)}
+
+
+def test_phase6_import_resolves_home_only_for_hosts_without_explicit_roots(
+    v02_env, monkeypatch, capsys
+) -> None:
+    henv = v02_env
+    del henv.env["HOME"]
+    del henv.env["PI_CODING_AGENT_DIR"]
+    _phase6_codex_endpoint(henv.codex_home, "ambient")
+
+    def no_home(cls):
+        raise RuntimeError("synthetic missing home")
+
+    monkeypatch.setattr(Path, "home", classmethod(no_home))
+    code, captured = _phase6_import(henv, monkeypatch, capsys)
+    assert code == 2 and captured.err == ""
+    pi, codex, dsh, agy = json.loads(captured.out)["hosts"]
+    for row in (pi, agy):
+        assert (row["status"], row["proposal_toml"], row["exit_code"]) == ("error", None, 2)
+        assert row["diagnostics"][0]["code"] == "native_import_home_unavailable"
+    assert (codex["status"], codex["exit_code"]) == ("ok", 0)
+    assert tomllib.loads(codex["proposal_toml"]["machine"])["providers"]["ambient"]
+    assert dsh["status"] == "absent"
+
+
+@pytest.mark.parametrize("instance", ["named", "public"])
+@pytest.mark.parametrize("canonical_alias", [False, True])
+@pytest.mark.parametrize("overridden", [False, True])
+def test_phase6_import_excludes_instances_only_from_selected_root(
+    v02_env, monkeypatch, capsys, instance, canonical_alias, overridden
+) -> None:
+    henv = v02_env
+    excluded = henv.root / "excluded"
+    _phase6_codex_endpoint(excluded, "excluded")
+    configured_instance = excluded
+    if canonical_alias:
+        configured_instance = henv.root / "instance-alias"
+        configured_instance.symlink_to(excluded, target_is_directory=True)
+    primary = henv.root / "primary"
+    _phase6_codex_endpoint(primary, "primary")
+    settings = f'[hosts.codex]\ncodex_home = "{primary}"\n' if overridden else ""
+    if instance == "named":
+        settings += f'[hosts.codex.instances.private]\nroot_dir = "{configured_instance}"\n'
+    else:
+        settings += f'[hosts.codex.public]\ncodex_home = "{configured_instance}"\n'
+    henv.write_host_toml(settings)
+    henv.env["CODEX_HOME"] = str(excluded)
+
+    forbidden = (excluded, configured_instance)
+    if not overridden:
+        forbidden += (primary,)
+    row = _phase6_proposal(
+        *_phase6_import(henv, monkeypatch, capsys, "codex", forbidden=forbidden),
+        "codex",
+        "ok" if overridden else "error",
+    )
+    if overridden:
+        assert set(tomllib.loads(row["proposal_toml"]["machine"])["providers"]) == {"primary"}
+    else:
+        assert row["diagnostics"][0]["code"] == "native_import_instance_root"
+
+
+def test_phase6_import_excludes_canonical_allowlisted_parent_from_another_host_instance(
+    v02_env, monkeypatch, capsys
+) -> None:
+    henv = v02_env
+    root = henv.home / ".gemini"
+    settings = root / "antigravity-cli"
+    settings.mkdir(parents=True)
+    (settings / "settings.json").write_text("{}")
+    excluded = henv.root / "excluded-instance"
+    excluded.mkdir()
+    (excluded / "mcp_config.json").write_text("{}")
+    (root / "config").symlink_to(excluded, target_is_directory=True)
+    henv.write_host_toml(f'[hosts.codex.instances.private]\nroot_dir = "{excluded}"\n')
+
+    row = _phase6_proposal(
+        *_phase6_import(henv, monkeypatch, capsys, "agy", forbidden=(root, excluded)),
+        "agy",
+        "error",
+    )
+    assert row["diagnostics"][0]["code"] == "native_import_instance_root"
+
+
+@pytest.mark.parametrize(
+    "host,env_key,root_key",
+    [
+        ("codex", "CODEX_HOME", "codex_home"),
+        ("pi", "PI_CODING_AGENT_DIR", "agent_dir"),
+    ],
+)
+@pytest.mark.parametrize("state_home", ["same", "disjoint"])
+def test_phase6_import_rejects_even_overridden_ambient_projection(
+    v02_env, monkeypatch, capsys, host, env_key, root_key, state_home
+) -> None:
+    henv = v02_env
+    base = henv.sheba_state_dir if state_home == "same" else henv.root / "other-state" / "sheba"
+    projected = base / "projected" / "w-0123456789abcdef" / "native"
+    projected.mkdir(parents=True)
+    primary = henv.root / "primary-root"
+    native = _phase6_codex_endpoint(primary, "primary")
+    if host == "pi":
+        (primary / "settings.json").write_text("{}")
+    henv.write_host_toml(f'[hosts.{host}]\n{root_key} = "{primary}"\n')
+    henv.env[env_key] = str(projected)
+    row = _phase6_proposal(
+        *_phase6_import(henv, monkeypatch, capsys, host, forbidden=(primary, native, projected)),
+        host,
+        "error",
+    )
+    assert row["diagnostics"]
+
+
+def test_phase6_import_ignores_unused_git_ambient_root(v02_env, monkeypatch, capsys) -> None:
+    henv = v02_env
+    repo = init_git_repo(henv.root / "repoB", env=henv.env)
+    unused = repo / "unused"
+    _phase6_codex_endpoint(unused, "ignored")
+    _phase6_codex_endpoint(henv.codex_home, "trusted")
+    henv.write_host_toml(f'[hosts.codex]\ncodex_home = "{henv.codex_home}"\n')
+    henv.env["CODEX_HOME"] = str(unused)
+    row = _phase6_proposal(
+        *_phase6_import(henv, monkeypatch, capsys, "codex", forbidden=(repo, unused)), "codex"
+    )
+    assert set(tomllib.loads(row["proposal_toml"]["machine"])["providers"]) == {"trusted"}
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "absent",
+        "stray-marker",
+        "other-repo",
+        "absent-in-repo",
+        "linked",
+        "malformed-inner",
+        "malformed-inner-file",
+        "symlink",
+    ],
+)
+def test_phase6_import_git_root_gate(v02_env, monkeypatch, capsys, kind) -> None:
+    henv = v02_env
+    invocation = init_git_repo(henv.root / "repoA", env=henv.env)
+    parent = henv.root / "ordinary"
+    parent.mkdir()
+    target = parent / "native"
+    if kind == "stray-marker":
+        (parent / ".git").mkdir()
+    elif kind not in {"absent", "stray-marker"}:
+        repo = init_git_repo(henv.root / "repoB", env=henv.env)
+        target = repo / "native"
+        if kind == "linked":
+            worktree = add_linked_worktree(repo, henv.root / "linked", env=henv.env)
+            target = worktree / "native"
+        elif kind in {"malformed-inner", "malformed-inner-file"}:
+            inner = repo / "inner"
+            inner.mkdir()
+            marker = inner / ".git"
+            if kind == "malformed-inner-file":
+                marker.write_text("gitdir: \n")
+            else:
+                marker.mkdir()
+            target = inner / "native"
+        if kind != "absent-in-repo":
+            _phase6_codex_endpoint(target, "private")
+        if kind == "symlink":
+            alias = parent / "alias"
+            alias.symlink_to(target, target_is_directory=True)
+            target = alias
+    henv.env["CODEX_HOME"] = str(target)
+    status = "absent" if kind in {"absent", "stray-marker"} else "error"
+    _phase6_proposal(
+        *_phase6_import(
+            henv,
+            monkeypatch,
+            capsys,
+            "codex",
+            cwd=invocation,
+            forbidden=(target, Path("config.toml")) if status == "error" else (),
+        ),
+        "codex",
+        status,
+    )
+
+
+@pytest.mark.parametrize("child", ["config", "antigravity-cli"])
+@pytest.mark.parametrize("kind", ["ordinary", "linked", "symlink", "projection"])
+def test_phase6_import_checks_all_agy_parents_before_open(
+    v02_env, monkeypatch, capsys, child, kind
+) -> None:
+    henv = v02_env
+    agy = henv.home / ".gemini"
+    agy.mkdir()
+    directory = agy / child
+    other = agy / ("config" if child == "antigravity-cli" else "antigravity-cli")
+    other.mkdir()
+    (other / ("mcp_config.json" if other.name == "config" else "settings.json")).write_text("{}")
+    if kind == "ordinary":
+        init_git_repo(directory, env=henv.env)
+    elif kind == "projection":
+        projected = henv.root / "elsewhere" / "projected" / "w-0123456789abcdef" / "native"
+        projected.mkdir(parents=True)
+        directory.symlink_to(projected, target_is_directory=True)
+    else:
+        repo = init_git_repo(henv.root / "repoB", env=henv.env)
+        if kind == "linked":
+            add_linked_worktree(repo, directory, env=henv.env)
+        else:
+            directory.symlink_to(repo, target_is_directory=True)
+    (directory / ("mcp_config.json" if child == "config" else "settings.json")).write_text("{}")
+    _phase6_proposal(
+        *_phase6_import(henv, monkeypatch, capsys, "agy", forbidden=(agy,)),
+        "agy",
+        "error",
+    )
+
+
+@pytest.mark.parametrize("kind", ["insecure", "malformed", "invalid-schema"])
+def test_phase6_import_invalid_machine_config_fails_the_entire_run(
+    v02_env, monkeypatch, capsys, kind
+) -> None:
+    henv = v02_env
+    native = _phase6_codex_endpoint(henv.codex_home, "trusted")
+    content = {
+        "insecure": "schema_version = 1\n",
+        "malformed": "[hosts.\n",
+        "invalid-schema": "schema_version = 1\n[unrecognized]\n",
+    }[kind]
+    henv.write_host_toml(content, mode=0o644 if kind == "insecure" else 0o600)
+    code, captured = _phase6_import(henv, monkeypatch, capsys, forbidden=(native,))
+    assert code == 2 and captured.out == "" and captured.err
+
+
+def test_phase6_import_inline_credentials_never_escape(v02_env, monkeypatch, capsys) -> None:
+    henv = v02_env
+    canaries = create_canary_files(henv)
+    inline = "-".join(("sk", "fixture", "inline", "credential", "98123"))
+    shaped_name = "-".join(("sk", "fixture", "secret", "provider", "777777"))
+    _phase6_codex_endpoint(
+        henv.codex_home,
+        "corp",
+        extra=f'api_key = "{inline}"\n[model_providers.{shaped_name}]\n'
+        'base_url = "https://other.example.invalid/v1"\n',
+    )
+    result = _phase6_import(
+        henv,
+        monkeypatch,
+        capsys,
+        "codex",
+        forbidden=(*canaries.all_paths, canaries.keychain.parent),
+    )
+    row = _phase6_proposal(*result, "codex")
+    assert all(
+        secret not in result[1].out + result[1].err
+        for secret in (inline, shaped_name, *canaries.all_tokens)
+    )
+    machine = tomllib.loads(row["proposal_toml"]["machine"])
+    assert machine["providers"]["corp"]["env_var"] == "IMPORTED_CODEX_1_TOKEN"
+    assert machine["providers"]["corp"]["auth_kind"] == "api-key"
+    assert {
+        "field": "model_providers.corp.api_key",
+        "reason": "inline_credential_redacted",
+        "suggested_env_var": "IMPORTED_CODEX_1_TOKEN",
+    } in row["redactions"]
+
+
+@pytest.mark.parametrize("encoded", [False, True])
+def test_phase6_import_omits_endpoint_repeating_inline_credential(
+    v02_env, monkeypatch, capsys, encoded
+) -> None:
+    secret = "opaque-fixture-" + "7a3c5b"
+    segment = "".join(f"%{ord(char):02X}" for char in secret) if encoded else secret
+    url = f"https://gateway.example.invalid/mcp/{segment}/v1"
+    _phase6_codex_endpoint(
+        v02_env.codex_home,
+        "early",
+        url=url,
+        extra=f'[model_providers.late]\napi_key = "{secret}"\n'
+        'base_url = "https://late.example.invalid/api"\n',
+    )
+    result = _phase6_import(v02_env, monkeypatch, capsys, "codex")
+    row = _phase6_proposal(*result, "codex")
+    assert secret not in result[1].out + result[1].err
+    assert segment not in result[1].out + result[1].err
+    assert {
+        "field": "model_providers.early",
+        "reason": "omitted_unsafe_endpoint",
+    } in row["redactions"]
+    machine = tomllib.loads(row["proposal_toml"]["machine"])
+    assert set(machine["providers"]) == {"late"}
+    assert machine["providers"]["late"]["env_var"] == "IMPORTED_CODEX_1_TOKEN"
+    code, plain = _phase6_cli(
+        v02_env, monkeypatch, capsys, ["import", "--dry-run", "--host", "codex"]
+    )
+    assert code == 0 and not plain.err and "omitted_unsafe_endpoint" in plain.out
+    assert secret not in plain.out + plain.err and segment not in plain.out + plain.err
+
+
+@pytest.mark.parametrize("reserve_loaded_names", [False, True])
+def test_phase6_import_placeholder_skips_explicit_env_references(
+    v02_env, monkeypatch, capsys, reserve_loaded_names
+) -> None:
+    henv = v02_env
+    _phase6_codex_endpoint(
+        henv.codex_home,
+        "early",
+        extra='api_key = "opaque-fixture-value"\n'
+        '[model_providers.late]\nenv_key = "IMPORTED_CODEX_1_TOKEN"\n',
+    )
+    if reserve_loaded_names:
+        henv.env["IMPORTED_CODEX_2_TOKEN"] = "synthetic-environment-value"
+        henv.write_host_toml('[mcp_env.existing]\nenv_var = "IMPORTED_CODEX_3_TOKEN"\n')
+    row = _phase6_proposal(*_phase6_import(henv, monkeypatch, capsys, "codex"), "codex")
+    providers = tomllib.loads(row["proposal_toml"]["machine"])["providers"]
+    expected = "IMPORTED_CODEX_4_TOKEN" if reserve_loaded_names else "IMPORTED_CODEX_2_TOKEN"
+    assert providers["early"]["env_var"] == expected
+    assert providers["late"]["env_var"] == "IMPORTED_CODEX_1_TOKEN"
+    assert row["redactions"][0]["suggested_env_var"] == expected
+
+
+def test_phase6_import_pi_provider_models_and_extensions(v02_env, monkeypatch, capsys) -> None:
+    root = v02_env.pi_agent_dir
+    extension = root / "extensions" / "custom.ts"
+    extension.parent.mkdir()
+    extension.touch()
+    (root / "settings.json").write_text(
+        json.dumps(
+            {
+                "defaultProvider": "pi-corp",
+                "defaultModel": "vendor/model",
+                "extensions": ["extensions/custom.ts"],
+            }
+        )
+    )
+    (root / "models.json").write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "pi-corp": {
+                        "api": "anthropic-messages",
+                        "baseUrl": "https://pi.example.invalid/api",
+                        "apiKey": "${PI_CORP_TOKEN}",
+                        "models": [{"id": "vendor/model"}],
+                    }
+                },
+            }
+        )
+    )
+    row = _phase6_proposal(
+        *_phase6_import(v02_env, monkeypatch, capsys, "pi", forbidden=(extension,)), "pi"
+    )
+    machine = tomllib.loads(row["proposal_toml"]["machine"])
+    assert machine["providers"]["pi-corp"]["env_var"] == "PI_CORP_TOKEN"
+    assert machine["providers"]["pi-corp"]["protocol"] == "anthropic-messages"
+    model = machine["models"][machine["defaults"]["model"]]
+    assert model["remote_id"] == "vendor/model" and model["provider"] == "pi-corp"
+    assert machine["plugins"]["custom"] == {
+        "host": "pi",
+        "native_ref": str(extension),
+        "enabled_by_default": True,
+        "visibility": "granted-projects",
+    }
+
+
+def test_phase6_import_pi_omits_credential_shaped_native_selectors(
+    v02_env, monkeypatch, capsys
+) -> None:
+    from sheba.hosts.pi import _sanitize_native_label
+
+    credential = "-".join(("glrt", "synthetic", "runner", "6755"))
+    selector = f"vendor/{credential}"
+    (v02_env.pi_agent_dir / "settings.json").write_text(
+        json.dumps({"defaultProvider": "fixture", "defaultModel": selector})
+    )
+    (v02_env.pi_agent_dir / "models.json").write_text(
+        json.dumps(
+            {
+                "providers": {
+                    credential: {"models": [{"id": "ignored"}]},
+                    "fixture": {"models": [{"id": selector}, {"id": "safe-model"}]},
+                }
+            }
+        )
+    )
+    result = _phase6_import(v02_env, monkeypatch, capsys, "pi")
+    row = _phase6_proposal(*result, "pi")
+    machine = tomllib.loads(row["proposal_toml"]["machine"])
+    assert set(machine["models"]) == {"safe-model"}
+    assert {redaction["reason"] for redaction in row["redactions"]} == {
+        "omitted_unsafe_identifier",
+        "omitted_unsafe_model",
+    }
+    assert _sanitize_native_label(selector) == "<redacted>"
+    assert credential not in result[1].out + result[1].err
+
+
+def test_phase6_import_pi_registry_accepts_jsonc(v02_env, monkeypatch, capsys) -> None:
+    (v02_env.pi_agent_dir / "models.json").write_text(
+        """{
+  // Pi model registry comment
+  "providers": {
+    "sample": {
+      // Pi accepts trailing commas in the registry
+      "baseUrl": "https://sample.example.invalid/v1",
+      "models": [{"id": "sample-model",},],
+    },
+  },
+}
+"""
+    )
+    row = _phase6_proposal(*_phase6_import(v02_env, monkeypatch, capsys, "pi"), "pi")
+    machine = tomllib.loads(row["proposal_toml"]["machine"])
+    assert machine["models"]["sample-model"]["provider"] == "sample"
+
+
+def test_phase6_import_agy_settings_plugins_and_http_credentials(
+    v02_env, monkeypatch, capsys
+) -> None:
+    secret = "opaque-import-header-canary"
+    userinfo_url = "".join(
+        ("https://", "user", ":", "credential", "@", "gateway.example.invalid/mcp")
+    )
+    config = _phase6_native_mcps(
+        v02_env,
+        "agy",
+        {
+            "corp": {
+                "serverUrl": "https://agy.example.invalid/mcp",
+                "headers": {"Authorization": f"Bearer {secret}"},
+            },
+            "userinfo": {"serverUrl": userinfo_url},
+            "query": {"serverUrl": "https://agy.example.invalid/mcp?token=credential"},
+            "fragment": {"serverUrl": "https://agy.example.invalid/mcp#credential"},
+        },
+    )
+    root = config.parent.parent
+    settings = root / "antigravity-cli" / "settings.json"
+    settings.parent.mkdir()
+    settings.write_text(json.dumps({"model": "gemini-example", "effort": "high", "mode": "plan"}))
+    (config.parent / "config.json").write_text(
+        json.dumps(
+            {
+                "plugins": {"custom": {"enabled": True}, "sheba-rule-imported": {"enabled": True}},
+            }
+        )
+    )
+    result = _phase6_import(v02_env, monkeypatch, capsys, "agy")
+    row = _phase6_proposal(*result, "agy")
+    machine = tomllib.loads(row["proposal_toml"]["machine"])
+    assert set(machine["mcps"]) == {"corp"} and set(machine["plugins"]) == {"custom"}
+    endpoint = machine["mcps"]["corp"]["endpoint_ref"]
+    assert machine["providers"][endpoint]["env_var"] == "IMPORTED_AGY_1_TOKEN"
+    assert machine["models"]["gemini-example"]["native"]["agy"] == {
+        "effort": "high",
+        "mode": "plan",
+    }
+    assert all(
+        token not in result[1].out + result[1].err
+        for token in (
+            secret,
+            "user:credential@",
+            "token=credential",
+            "#credential",
+        )
+    )
+
+
+def _phase6_native_mcps(env, host, servers):
+    if host == "codex":
+        config = env.codex_home / "config.toml"
+        with config.open("a") as stream:
+            for name, fields in servers.items():
+                stream.write(f"\n[mcp_servers.{name}]\n")
+                for key, value in fields.items():
+                    stream.write(f"{key} = {json.dumps(value)}\n")
+        return config
+    config = env.home / ".gemini" / "config" / "mcp_config.json"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(json.dumps({"mcpServers": servers}))
+    return config
+
+
+def test_phase6_import_stdio_env_preserves_child_environment_names(
+    v02_env, monkeypatch, capsys
+) -> None:
+    inline = "opaque-fixture-" + "23ac79"
+    command = str(v02_env.root / "bin" / "dedicated-mcp")
+    _phase6_native_mcps(
+        v02_env,
+        "agy",
+        {
+            "remapped": {"command": command, "env": {"SERVICE_KEY": "${OPERATOR_TOKEN}"}},
+            "same": {"command": command, "env": {"SERVICE_KEY": "${SERVICE_KEY}"}},
+            "bare-same": {"command": command, "env": {"SERVICE_KEY": "$SERVICE_KEY"}},
+            "inherited": {"command": command, "env_vars": ["SERVICE_KEY"]},
+            "inline-env": {"command": command, "env": {"SERVICE_KEY": inline}},
+        },
+    )
+    result = _phase6_import(v02_env, monkeypatch, capsys, "agy")
+    row = _phase6_proposal(*result, "agy")
+    machine = tomllib.loads(row["proposal_toml"]["machine"])
+    assert "env_ref" not in machine["mcps"]["remapped"]
+    for name in ("same", "bare-same", "inherited", "inline-env"):
+        assert machine["mcp_env"][machine["mcps"][name]["env_ref"]]["env_var"] == "SERVICE_KEY"
+    assert any(
+        diagnostic["field"] == "mcpServers.remapped.env"
+        and diagnostic["code"] == "omitted_renamed_mcp_env_var"
+        for diagnostic in row["diagnostics"]
+    )
+    assert "OPERATOR_TOKEN" not in result[1].out and inline not in result[1].out
+
+
+@pytest.mark.parametrize("host", ["codex", "agy"])
+def test_phase6_import_mcp_args_are_a_closed_literal_allowlist(
+    v02_env, monkeypatch, capsys, host
+) -> None:
+    binary = v02_env.root / "corp-mcp"
+    binary.touch(mode=0o755)
+    booleans = [
+        "--readonly",
+        "--read-only",
+        "--stdio",
+        "--quiet",
+        "--verbose",
+        "--debug",
+        "--no-telemetry",
+        "--disable-telemetry",
+    ]
+    options = ["--mode", "--transport", "--log-level", "--format"]
+    values = [
+        "readonly",
+        "read-only",
+        "stdio",
+        "streamable-http",
+        "debug",
+        "info",
+        "warn",
+        "warning",
+        "error",
+        "json",
+        "text",
+    ]
+    allowed = [*booleans]
+    for option in options:
+        for value in values:
+            allowed.extend((f"{option}={value}", option, value))
+    canaries = ("CANARY_ARG_SECRET_999", "opaque9x8y7z6w5v4u")
+    denied = []
+    for token in canaries:
+        denied.extend(
+            (
+                f"--flag={token}",
+                "--api-key",
+                token,
+                "--unknown-opt",
+                token,
+                "--mode",
+                token,
+                "--readonly",
+                token,
+                token,
+            )
+        )
+    denied.append("-p" + canaries[-1])
+    _phase6_native_mcps(v02_env, host, {"corp": {"command": str(binary), "args": allowed + denied}})
+    result = _phase6_import(v02_env, monkeypatch, capsys, host)
+    row = _phase6_proposal(*result, host)
+    mcp = tomllib.loads(row["proposal_toml"]["machine"])["mcps"]["corp"]
+    assert mcp["args"] == allowed and mcp["visibility"] == "granted-projects"
+    assert not tomllib.loads(row["proposal_toml"]["global"]).get("mcps")
+    for token in (*canaries, denied[-1]):
+        for payload in (
+            *row["proposal_toml"].values(),
+            str(row["diagnostics"]),
+            str(row["redactions"]),
+            result[1].out,
+            result[1].err,
+        ):
+            assert token not in payload
+    assert any(entry["reason"] == "omitted_unverified_mcp_arg" for entry in row["redactions"])
+
+
+@pytest.mark.parametrize("host", ["codex", "agy"])
+def test_phase6_import_mcp_commands_require_dedicated_absolute_paths(
+    v02_env, monkeypatch, capsys, host
+) -> None:
+    henv = v02_env
+    bin_dir = henv.root / "mcp-bin"
+    bin_dir.mkdir()
+    binary, good_alias, shell, dangling, directory, fifo, git_alias, projected_alias = (
+        bin_dir / name
+        for name in (
+            "corp-mcp",
+            "corp-mcp-link",
+            "mcp-alias",
+            "dangling-mcp",
+            "not-a-file",
+            "mcp-fifo",
+            "mcp-from-git",
+            "mcp-from-projection",
+        )
+    )
+    binary.touch(mode=0o755)
+    good_alias.symlink_to(binary)
+    shell.symlink_to("/bin/dash")
+    dangling.symlink_to(bin_dir / "nonexistent")
+    directory.mkdir()
+    os.mkfifo(fifo)
+    repo = init_git_repo(henv.root / "repoB", env=henv.env)
+    projection = henv.root / "other-state" / "projected" / "w-0123456789abcdef" / "native"
+    projection.mkdir(parents=True)
+    for alias, target in (
+        (git_alias, repo / "corp-mcp"),
+        (projected_alias, projection / "corp-mcp"),
+    ):
+        target.touch(mode=0o755)
+        alias.symlink_to(target)
+
+    denied = [
+        "docs-mcp",
+        "npx",
+        "./bin/mcp",
+        "/bin/sh",
+        "/bin/dash",
+        "/usr/bin/env",
+        "/usr/bin/python3",
+        "/usr/local/bin/fish4",
+        "/usr/bin/python3.12",
+        "/usr/local/bin/bash-5.2",
+        str(shell),
+        str(dangling),
+        str(directory),
+        str(fifo),
+        str(git_alias),
+        str(projected_alias),
+    ]
+    servers = {f"invalid-{i}": {"command": command} for i, command in enumerate(denied)}
+    servers.update(dedicated={"command": str(binary)}, alias={"command": str(good_alias)})
+    _phase6_native_mcps(henv, host, servers)
+    result = _phase6_import(henv, monkeypatch, capsys, host, forbidden=(bin_dir, repo, projection))
+    row = _phase6_proposal(*result, host)
+    mcps = tomllib.loads(row["proposal_toml"]["machine"])["mcps"]
+    assert set(mcps) == {"dedicated", "alias"}
+    assert mcps["dedicated"]["command"] == str(binary)
+    assert mcps["alias"]["command"] == str(good_alias)
+    assert all(mcp["visibility"] == "granted-projects" for mcp in mcps.values())
+    assert not tomllib.loads(row["proposal_toml"]["global"]).get("mcps")
+    assert sum(
+        entry["reason"] == "omitted_unbound_mcp_command" for entry in row["redactions"]
+    ) == len(denied)
+    assert all(command not in result[1].out + result[1].err for command in denied)
+
+
+def test_phase6_import_classification_and_combined_loader(v02_env, monkeypatch, capsys) -> None:
+    from sheba.config import load_config
+    from sheba.hosts.import_config import ImportProposalBuilder
+
+    henv = v02_env
+    url = "https://gateway.internal.example.invalid/v1"
+    public_url = "https://mcp.public.example.invalid/api"
+    henv.write_global_config(
+        f'[providers.public_endpoint]\nprotocol = "openai-compatible"\n'
+        f'auth_kind = "none"\nbase_url = "{public_url}"\nvisibility = "public"\n'
+    )
+    henv.write_host_toml(f'[hosts.codex]\ncodex_home = "{henv.codex_home}"\n')
+    _phase6_codex_endpoint(henv.codex_home, "internal_ro", url=url)
+    _phase6_native_mcps(
+        henv,
+        "codex",
+        {
+            "internal_mcp": {"url": "http://mcp.internal.example.invalid/api"},
+            "public_endpoint": {"url": public_url},
+        },
+    )
+    row = _phase6_proposal(*_phase6_import(henv, monkeypatch, capsys, "codex"), "codex")
+    snippets = row["proposal_toml"]
+    public, machine = (tomllib.loads(snippets[key]) for key in ("global", "machine"))
+    assert set(public["providers"]) == {"public_endpoint"}
+    assert public["providers"]["public_endpoint"]["visibility"] == "public"
+    assert machine["providers"]["internal_ro"]["base_url"] == url
+    assert machine["providers"]["internal_ro"]["visibility"] == "granted-projects"
+    assert machine["models"]["internal_ro-default"]["visibility"] == "granted-projects"
+    assert machine["mcps"]["internal_mcp"]["visibility"] == "granted-projects"
+    assert (
+        machine["providers"][machine["mcps"]["internal_mcp"]["endpoint_ref"]]["visibility"]
+        == "granted-projects"
+    )
+    assert machine["mcps"]["public_endpoint"]["endpoint_ref"] == "public_endpoint"
+    assert machine["hosts"]["codex"] == {"codex_home": str(henv.codex_home)}
+    assert any(
+        entry["code"] == "unclassified_endpoint_defaulted_machine" for entry in row["diagnostics"]
+    )
+
+    henv.write_global_config(snippets["global"])
+    henv.write_host_toml(snippets["machine"])
+    cfg = load_config(henv.root, henv.env)
+    assert cfg is not None and cfg.mcps["public_endpoint"].endpoint_ref == "public_endpoint"
+    propose = ImportProposalBuilder.proposal
+
+    def drop_endpoint(builder):
+        del builder.public["providers", "public_endpoint"]
+        return propose(builder)
+
+    monkeypatch.setattr(ImportProposalBuilder, "proposal", drop_endpoint)
+    invalid = _phase6_proposal(
+        *_phase6_import(henv, monkeypatch, capsys, "codex"), "codex", "error"
+    )
+    assert invalid["diagnostics"][0]["field"] == "proposal_toml"
+
+
+def test_phase6_import_reserves_trusted_public_provider_ids(v02_env, monkeypatch, capsys) -> None:
+    henv = v02_env
+    trusted_url = "https://public.example.invalid/v1"
+    private_url = "https://private.example.invalid/v1"
+    henv.write_global_config(
+        f'[providers.shared]\nprotocol = "openai-compatible"\n'
+        f'auth_kind = "none"\nbase_url = "{trusted_url}"\nvisibility = "public"\n'
+    )
+    _phase6_codex_endpoint(henv.codex_home, "shared", url=private_url)
+    _phase6_native_mcps(henv, "codex", {"shared": {"url": trusted_url}})
+
+    proposal = _phase6_proposal(*_phase6_import(henv, monkeypatch, capsys, "codex"), "codex")
+    public, machine = (
+        tomllib.loads(proposal["proposal_toml"][key]) for key in ("global", "machine")
+    )
+    assert set(public["providers"]) == {"shared"}
+    assert public["providers"]["shared"]["base_url"] == trusted_url
+    assert machine["mcps"]["shared"]["endpoint_ref"] == "shared"
+    private = machine["models"]["shared-default"]["provider"]
+    assert private == "shared-2"
+    assert machine["providers"][private]["visibility"] == "granted-projects"
+    assert machine["providers"][private]["base_url"] == private_url
+
+
+@pytest.mark.parametrize("mismatch", ["id", "url"])
+def test_phase6_import_rejects_public_provider_without_exact_trusted_match(
+    v02_env, monkeypatch, capsys, mismatch
+) -> None:
+    from sheba.hosts.import_config import ImportProposalBuilder
+
+    henv = v02_env
+    trusted_url = "https://public.example.invalid/v1"
+    henv.write_global_config(
+        f'[providers.shared]\nprotocol = "openai-compatible"\n'
+        f'auth_kind = "none"\nbase_url = "{trusted_url}"\nvisibility = "public"\n'
+    )
+    _phase6_codex_endpoint(henv.codex_home, "sample")
+    propose = ImportProposalBuilder.proposal
+
+    def add_untrusted_public_provider(builder):
+        name = "untrusted" if mismatch == "id" else "shared"
+        url = trusted_url if mismatch == "id" else "https://different.example.invalid/v1"
+        builder.public["providers", name] = {
+            "protocol": "openai-compatible",
+            "auth_kind": "none",
+            "visibility": "public",
+            "base_url": url,
+        }
+        return propose(builder)
+
+    monkeypatch.setattr(ImportProposalBuilder, "proposal", add_untrusted_public_provider)
+    row = _phase6_proposal(*_phase6_import(henv, monkeypatch, capsys, "codex"), "codex", "error")
+    assert row["diagnostics"][0]["code"] == "untrusted_public_import_provider"
+
+
+@pytest.mark.parametrize("io_failure", [False, True])
+def test_phase6_import_mixed_host_status_and_exit_precedence(
+    v02_env, monkeypatch, capsys, io_failure
+) -> None:
+    henv = v02_env
+    (henv.pi_agent_dir / "settings.json").write_text("{}")
+    (henv.codex_home / "config.toml").write_text("unparseable canary line")
+    if io_failure:
+        path = _phase6_native_mcps(henv, "agy", {})
+        original = os.lstat
+
+        def broken_lstat(name, *args, **kwargs):
+            if Path(name) == path.parent:
+                raise OSError(errno.EIO, "synthetic I/O failure")
+            return original(name, *args, **kwargs)
+
+        monkeypatch.setattr(os, "lstat", broken_lstat)
+    dsh_root = henv.root / "dsh-local"
+    dsh_root.mkdir()
+    (dsh_root / "config.toml").write_text("unverified config")
+    henv.write_host_toml(f'[hosts.dsh]\nroot_dir = "{dsh_root}"\n')
+    code, captured = _phase6_import(henv, monkeypatch, capsys, forbidden=(dsh_root,))
+    assert code == (6 if io_failure else 2) and captured.err == ""
+    assert "unparseable canary line" not in captured.out
+    report = json.loads(captured.out)
+    assert not report["complete"]
+    assert [(entry["host"], entry["status"], entry["exit_code"]) for entry in report["hosts"]] == [
+        ("pi", "ok", 0),
+        ("codex", "error", 2),
+        ("dsh", "absent", 0),
+        ("agy", "error", 6) if io_failure else ("agy", "absent", 0),
+    ]
+
+
+def test_phase6_import_dsh_empty_allowlist_still_validates_configured_root(
+    v02_env, monkeypatch, capsys
+) -> None:
+    repo = init_git_repo(v02_env.root / "repo", env=v02_env.env)
+    v02_env.write_host_toml(f'[hosts.dsh]\nroot_dir = "{repo / "absent"}"\n')
+    _phase6_proposal(
+        *_phase6_import(v02_env, monkeypatch, capsys, "dsh", forbidden=(repo,)),
+        "dsh",
+        "error",
+    )
+
+
+@pytest.mark.parametrize("link", ["symlink", "hardlink"])
+def test_phase6_import_does_not_open_linked_native_file(v02_env, monkeypatch, capsys, link) -> None:
+    henv = v02_env
+    target = henv.root / "outside.toml"
+    target.write_text('model = "outside"\n')
+    native = henv.codex_home / "config.toml"
+    if link == "symlink":
+        native.symlink_to(target)
+    else:
+        native.hardlink_to(target)
+    _phase6_proposal(
+        *_phase6_import(henv, monkeypatch, capsys, "codex", forbidden=(native, target)),
+        "codex",
+        "error",
+    )
+
+
+def test_phase6_import_screens_cross_host_and_query_param_credentials(
+    v02_env, monkeypatch, capsys
+) -> None:
+    henv = v02_env
+    cross = "opaqueCrossHost9x8y"
+    encoded_cross = "opaqueCrossHost9x8%79"
+    query_secret = "opaqueQueryParam7z6w"
+    (henv.pi_agent_dir / "models.json").write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "pi_corp": {
+                        "baseUrl": "https://pi.example.invalid/v1",
+                        "apiKey": cross,
+                        "models": [{"id": "pi-model"}],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (henv.codex_home / "config.toml").write_text(
+        'model = "codex-model"\n'
+        'model_provider = "codex_corp"\n'
+        "[model_providers.codex_corp]\n"
+        f'base_url = "https://codex.example.invalid/{encoded_cross}/v1"\n'
+        "[model_providers.codex_query]\n"
+        f'base_url = "https://query.example.invalid/{query_secret}/v1"\n'
+        f'query_params = {{ api_key = "{query_secret}" }}\n',
+        encoding="utf-8",
+    )
+    code, captured = _phase6_import(henv, monkeypatch, capsys)
+    assert code == 0 and captured.err == ""
+    combined = captured.out + captured.err
+    assert cross not in combined and encoded_cross not in combined and query_secret not in combined
+    codex = next(row for row in json.loads(captured.out)["hosts"] if row["host"] == "codex")
+    assert codex["status"] == "ok"
+    assert sum(entry["reason"] == "omitted_unsafe_endpoint" for entry in codex["redactions"]) == 2
+
+
+def test_phase6_import_reserves_placeholders_across_all_hosts(v02_env, monkeypatch, capsys) -> None:
+    henv = v02_env
+    (henv.pi_agent_dir / "models.json").write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "pi_corp": {
+                        "baseUrl": "https://pi.example.invalid/v1",
+                        "apiKey": "${IMPORTED_CODEX_1_TOKEN}",
+                        "models": [{"id": "pi-model"}],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (henv.codex_home / "config.toml").write_text(
+        'model = "codex-model"\n'
+        'model_provider = "codex_corp"\n'
+        "[model_providers.codex_corp]\n"
+        'base_url = "https://codex.example.invalid/v1"\n'
+        'api_key = "inline-codex-secret-value"\n',
+        encoding="utf-8",
+    )
+    code, captured = _phase6_import(henv, monkeypatch, capsys)
+    assert code == 0 and captured.err == ""
+    codex = next(row for row in json.loads(captured.out)["hosts"] if row["host"] == "codex")
+    machine = tomllib.loads(codex["proposal_toml"]["machine"])
+    assert machine["providers"]["codex_corp"]["env_var"] == "IMPORTED_CODEX_2_TOKEN"
+
+
+def test_phase6_import_handles_unresolvable_home_with_unset_state_home(
+    v02_env, monkeypatch, capsys
+) -> None:
+    henv = v02_env
+    _phase6_codex_endpoint(henv.codex_home, "sample")
+    env = dict(henv.env)
+    env.pop("HOME", None)
+    env.pop("XDG_STATE_HOME", None)
+    env["CODEX_HOME"] = str(henv.codex_home)
+    henv = replace(henv, env=env)
+
+    def fail_home() -> Path:
+        raise RuntimeError("Could not determine home directory.")
+
+    monkeypatch.setattr(Path, "home", staticmethod(fail_home))
+    code, captured = _phase6_import(henv, monkeypatch, capsys, "codex")
+    assert code == 2 and captured.err == ""
+    report = json.loads(captured.out)
+    assert report["complete"] is False
+    (codex,) = report["hosts"]
+    assert codex["status"] == "error" and codex["exit_code"] == 2
+    assert codex["diagnostics"][0]["code"] == "unresolvable_home_directory"
+
+
+def test_phase6_import_screens_runner_token_url_and_keeps_benign_mcp_env(
+    v02_env, monkeypatch, capsys
+) -> None:
+    henv = v02_env
+    runner_token = "-".join(("glrt", "fixture", "9876543210"))
+    binary = henv.root / "bin" / "dedicated-mcp"
+    binary.parent.mkdir(parents=True)
+    binary.write_text("#!/bin/sh\n")
+    binary.chmod(0o755)
+    (henv.codex_home / "config.toml").write_text(
+        'model = "codex-model"\n'
+        'model_provider = "safe_provider"\n'
+        "[model_providers.safe_provider]\n"
+        'base_url = "https://gateway.internal.example.invalid/v1"\n'
+        "[model_providers.leaky_provider]\n"
+        f'base_url = "https://leaky.example.invalid/{runner_token}/v1"\n'
+        "[mcp_servers.docs]\n"
+        f'command = "{binary}"\n'
+        'env = { NO_COLOR = "1" }\n',
+        encoding="utf-8",
+    )
+    code, captured = _phase6_import(henv, monkeypatch, capsys, "codex")
+    assert code == 0 and captured.err == ""
+    assert runner_token not in captured.out + captured.err
+    codex = _phase6_proposal(code, captured, "codex")
+    machine = tomllib.loads(codex["proposal_toml"]["machine"])
+    assert machine["providers"]["safe_provider"]["base_url"] == (
+        "https://gateway.internal.example.invalid/v1"
+    )
+    assert "leaky_provider" not in machine["providers"]
+    assert any(entry["reason"] == "omitted_unsafe_endpoint" for entry in codex["redactions"])

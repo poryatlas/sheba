@@ -13,7 +13,7 @@ import stat
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -618,7 +618,7 @@ def _parse_strace_opens_until_execve(
     return opens, False
 
 
-_AUDIT_BOOTSTRAP = r"""
+_AUDIT_OPEN_HOOK = r"""
 import json, os, sys
 from contextvars import ContextVar
 
@@ -669,7 +669,12 @@ def _hook(event, args):
 
 os.open = _open
 sys.addaudithook(_hook)
+"""
 
+
+_AUDIT_BOOTSTRAP = (
+    _AUDIT_OPEN_HOOK
+    + r"""
 if canary_trigger is not None:
     path = canary_trigger
     dir_fd = None
@@ -699,6 +704,59 @@ finally:
     _flush()
 raise SystemExit(rc)
 """
+)
+
+
+def _parse_audit_events(lines: Iterable[str]) -> list[OpenEvent]:
+    audit_events = []
+    for line in lines:
+        record = json.loads(line)
+        identity = record["identity"]
+        record["identity"] = tuple(identity) if identity is not None else None
+        audit_events.append(OpenEvent(**record))
+    return audit_events
+
+
+@pytest.fixture
+def audited_sheba_entrypoint(tmp_path: Path):
+    """Run the installed launcher with an audit hook registered during Python startup."""
+    launcher = Path(sys.executable).with_name("sheba")
+    assert launcher.is_file() and os.access(launcher, os.X_OK), "installed Sheba launcher required"
+    audit_dir = tmp_path / "startup-audit"
+    audit_dir.mkdir()
+    (audit_dir / "sitecustomize.py").write_text(
+        "import atexit, os\n"
+        "audit_fd = int(os.environ.pop('SHEBA_TEST_AUDIT_FD'))\n"
+        + _AUDIT_OPEN_HOOK
+        + "\natexit.register(_flush)\n",
+        encoding="utf-8",
+    )
+
+    def invoke(
+        args: list[str], env: dict[str, str], *, cwd: Path
+    ) -> tuple[subprocess.CompletedProcess[str], list[OpenEvent]]:
+        # The parent opens the transport. The launcher controls its own bytecode policy.
+        with (audit_dir / "opens.jsonl").open("w+", encoding="utf-8") as stream:
+            child_env = env | {
+                "PYTHONPATH": str(audit_dir),
+                "PYTHONNOUSERSITE": "1",
+                "SHEBA_TEST_AUDIT_FD": str(stream.fileno()),
+            }
+            child_env.pop("PYTHONDONTWRITEBYTECODE", None)
+            result = subprocess.run(
+                [str(launcher), *args],
+                cwd=cwd,
+                env=child_env,
+                capture_output=True,
+                text=True,
+                check=False,
+                pass_fds=(stream.fileno(),),
+                timeout=20,
+            )
+            stream.seek(0)
+            return result, _parse_audit_events(stream)
+
+    return invoke
 
 
 def run_cli_with_dual_audit(
@@ -776,12 +834,7 @@ def run_cli_with_dual_audit(
             stream.truncate(0)
             proc = subprocess.run(py_cmd, **run_options)
 
-    audit_events: list[OpenEvent] = []
-    for line in audit_log.read_text(encoding="utf-8").splitlines():
-        record = json.loads(line)
-        identity = record["identity"]
-        record["identity"] = tuple(identity) if identity is not None else None
-        audit_events.append(OpenEvent(**record))
+    audit_events = _parse_audit_events(audit_log.read_text(encoding="utf-8").splitlines())
     strace_events, strace_handoff = (
         _parse_strace_opens_until_execve(strace_log, stop_at_binary=stop_at_binary, cwd=cwd)
         if strace_available

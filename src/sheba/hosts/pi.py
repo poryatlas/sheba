@@ -46,12 +46,13 @@ from sheba.hosts.base import (
     guard_native_roots_before_private_denial,
     validate_host_adapter_capability,
 )
-from sheba.jsonedit import parse_json_object
+from sheba.jsonedit import json_pointer_get, parse_json_object
 from sheba.policy import authorize_native_defaults, native_defaults_require_grant
 from sheba.resources.collect import skill_frontmatter
 from sheba.safeio import (
     JS_TRIM_CHARS,
     _directory_fd,
+    contains_native_label_credential,
     defer_termination_signals,
     is_host_env_value_usable,
     is_protected_segment,
@@ -60,7 +61,6 @@ from sheba.safeio import (
     path_from_utf8_surrogateescape,
     path_to_utf8_surrogateescape,
     realpath_preserving_io,
-    redact_secret_label,
     reject_protected_path,
     reraise_if_io_error,
     resolve_existing_dir,
@@ -83,10 +83,12 @@ from sheba.types import (
     ConflictOrDeniedError,
     EffectiveResolution,
     ExitCode,
+    GlobalConfig,
     HostAdapterCapability,
     HostId,
     HostInstance,
     HostUnavailableError,
+    ImportHostProposal,
     InvalidInputError,
     JsonValueType,
     LoadedConfig,
@@ -373,38 +375,6 @@ _EXTENSION_SUFFIXES = (".ts", ".js")
 _EXTENSION_INDEXES = ("index.ts", "index.js")
 _PACKAGE_INDEXES = (*_EXTENSION_INDEXES, "index.mjs")
 _LOCAL_EXTENSION_SUFFIXES = (*_EXTENSION_SUFFIXES, ".mjs", ".cjs", ".mts", ".cts")
-_SECRET_LABEL_PREFIXES = (
-    "aiza",
-    "akia",
-    "asia",
-    "bearer",
-    "eaab",
-    "eyj",
-    "gho_",
-    "ghp_",
-    "ghr_",
-    "ghs_",
-    "ghu_",
-    "github_pat_",
-    "gldt-",
-    "gloas-",
-    "glpat-",
-    "glrt-",
-    "hf_",
-    "key-",
-    "npm_",
-    "pat-",
-    "pk-",
-    "pypi-",
-    "rk-",
-    "sec-",
-    "sk-",
-    "sq0",
-    "tok-",
-    "whsec_",
-    "xai-",
-    "xox",
-)
 
 
 def _reject_constant(_value: str) -> None:
@@ -682,14 +652,16 @@ def _validate_models_json_schema(parsed: dict[str, object]) -> _ModelRegistry:
     return parsed["providers"]
 
 
+def _parse_model_registry_document(text: str) -> dict[str, object]:
+    return _parse_json_object(text, pi_comments=True, allow_duplicates=True)
+
+
 def _read_model_registry(root: str, path: str) -> _ModelRegistry:
     try:
         text, _ = safe_read_text(root, path)
     except FileNotFoundError:
         return {}
-    return _validate_models_json_schema(
-        _parse_json_object(text, pi_comments=True, allow_duplicates=True)
-    )
+    return _validate_models_json_schema(_parse_model_registry_document(text))
 
 
 def _uses_radius_catalog(provider_id: str, route: Mapping[str, object] | None) -> bool:
@@ -1488,17 +1460,10 @@ def _sanitize_native_label(value: object) -> str | None:
         or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}", value)
         or "://" in value
         or re.match(r"[A-Za-z]:", value)
+        or contains_native_label_credential(value)
     ):
         return "<redacted>"
-    for segment in re.split(r"[./:]", value):
-        if segment.lower().startswith(_SECRET_LABEL_PREFIXES) or (
-            len(segment) >= 32
-            and re.search(r"[A-Z]", segment)
-            and re.search(r"[a-z]", segment)
-            and re.search(r"[0-9]", segment)
-        ):
-            return "<redacted>"
-    return redact_secret_label(value)
+    return value
 
 
 def _machine_denied_instance_roots(
@@ -4788,6 +4753,108 @@ def _render_pi_resources(
 class PiAdapter(HostAdapter):
     host_id = HostId.PI
     binary_name = "pi"
+
+    def prepare_import_observations(
+        self,
+        env: dict[str, str],
+        machine_config: MachineConfig | None,
+        global_config: GlobalConfig | None = None,
+    ) -> object:
+        from sheba.hosts.import_config import (
+            ImportProposalBuilder,
+            _auth_header_values,
+            first_auth_header,
+            import_table,
+            prepare_import_host,
+        )
+
+        def collect(
+            builder: ImportProposalBuilder, documents: dict[str, dict[str, object]]
+        ) -> None:
+            settings = documents.get("settings.json", {})
+            registry = documents.get("models.json", {})
+            native_providers = import_table(registry.get("providers"))
+            builder.collect_credentials(
+                json_pointer_get(document, spec.pointer)[1]
+                for file, document in ((_PROJECT_SETTINGS, settings), (_PROJECT_MODELS, registry))
+                for spec in self.native_auth_fields(file, native_config=document)
+            )
+            for raw in native_providers.values():
+                route = import_table(raw)
+                builder.collect_endpoint_credentials(route.get("baseUrl"))
+                builder.collect_credentials((route.get("apiKey"),))
+                builder.collect_credentials(_auth_header_values(route.get("headers")))
+
+        def extract(
+            builder: ImportProposalBuilder, documents: dict[str, dict[str, object]]
+        ) -> None:
+            settings = documents.get("settings.json", {})
+            registry = documents.get("models.json", {})
+            providers = {}
+            native_providers = import_table(registry.get("providers"))
+            for name, route in builder.entries(native_providers, "providers"):
+                field = f"providers.{name}"
+                credential = builder.credential(
+                    field + ".apiKey",
+                    inline=route.get("apiKey") or first_auth_header(route.get("headers")),
+                )
+                provider = builder.provider(
+                    name,
+                    field,
+                    url=route.get("baseUrl"),
+                    credential=credential,
+                    protocol="anthropic-messages"
+                    if route.get("api") == "anthropic-messages"
+                    else "openai-compatible",
+                )
+                providers[name] = provider
+                models = route.get("models")
+                if isinstance(models, list):
+                    for model in models:
+                        builder.model(import_table(model).get("id"), provider, field + ".models")
+
+            selected = settings.get("defaultProvider")
+            if (
+                isinstance(selected, str)
+                and selected in bundled_provider_ids()
+                and selected not in native_providers
+            ):
+                providers[selected] = builder.provider(
+                    selected, "defaultProvider", protocol="native-oauth", auth_kind="oauth"
+                )
+            provider = providers.get(selected) if isinstance(selected, str) else None
+            builder.model(settings.get("defaultModel"), provider, "defaultModel", default=True)
+            extensions = settings.get("extensions")
+            if isinstance(extensions, list):
+                for extension in extensions:
+                    builder.extension(extension)
+
+        return prepare_import_host(
+            self.host_id,
+            env,
+            machine_config,
+            global_config,
+            files={
+                "settings.json": _parse_json_object,
+                "models.json": _parse_model_registry_document,
+            },
+            collect=collect,
+            extract=extract,
+        )
+
+    def extract_import_observations(
+        self,
+        env: dict[str, str],
+        machine_config: MachineConfig | None,
+        global_config: GlobalConfig | None = None,
+    ) -> ImportHostProposal:
+        from sheba.hosts.import_config import PreparedImportHost, finalize_import_host
+
+        prepared = self.prepare_import_observations(env, machine_config, global_config)
+        if isinstance(prepared, PreparedImportHost):
+            return finalize_import_host(prepared)
+        assert isinstance(prepared, ImportHostProposal)
+        return prepared
 
     def capability(self) -> HostAdapterCapability:
         return validate_host_adapter_capability(
