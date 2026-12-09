@@ -2256,6 +2256,76 @@ def test_pi_diagnostics_restrict_non_gnu_env_options(
     assert ("missing_host_interpreter" in report["blockers"]) == (status == "unverified")
 
 
+@pytest.mark.parametrize("diagnostic", ["check", "doctor"])
+@pytest.mark.parametrize(
+    ("payload", "env_arg", "hardlinked", "status"),
+    [
+        pytest.param(
+            b"(uutils coreutils) 0.7.0ignore-environmentchdirsplit-stringdebugargv0block-signal",
+            "-S --chd . --block-signal=TERM /bin/true",
+            False,
+            "available",
+            id="uutils-full",
+        ),
+        pytest.param(
+            b"(uutils coreutils) 0.7.0ignore-environmentchdirsplit-string",
+            "-S --block-signal=TERM /bin/true",
+            False,
+            "unverified",
+            id="uutils-missing-block-signal",
+        ),
+        pytest.param(
+            b"(uutils coreutils) 0.7.0ignore-environmentchdirsplit-string",
+            "-S --unknown-option /bin/true",
+            False,
+            "unverified",
+            id="uutils-unknown-option",
+        ),
+        pytest.param(
+            b"(uutils coreutils) 0.7.0ignore-environmentchdirsplit-string",
+            "-S /bin/true",
+            True,
+            "unverified",
+            id="uutils-user-hardlink-rejected",
+        ),
+    ],
+)
+def test_pi_diagnostics_inspect_uutils_coreutils_env_options(
+    hermetic_env: HermeticEnv,
+    repo: Path,
+    diagnostic: str,
+    payload: bytes,
+    env_arg: str,
+    hardlinked: bool,
+    status: str,
+) -> None:
+    henv = hermetic_env
+    binary = _install_pi_package(henv)
+    env_binary = henv.root / "bin" / "env"
+    env_binary.write_bytes(_elf_fixture() + payload)
+    env_binary.chmod(0o700)
+    if hardlinked:
+        os.link(env_binary, henv.root / "bin" / "env-hardlink")
+    binary.write_text(f"#!{env_binary} {env_arg}\n", encoding="utf-8")
+
+    report = _report(_diagnose(henv, repo, diagnostic, "--host", "pi"))
+    assert report["readiness"]["host_binary"] == {"status": status, "version": "0.85.1"}
+    assert ("missing_host_interpreter" in report["blockers"]) == (status == "unverified")
+
+
+def test_env_capability_binary_stat_allows_only_unwritable_root_multicall_hardlinks() -> None:
+    from sheba.shim_state import _ENV_MAX_SCAN_BYTES, _is_trusted_env_binary_stat
+
+    def _stat(mode: int, nlink: int, uid: int, size: int = 12 * 1024 * 1024) -> os.stat_result:
+        return os.stat_result((mode, 1, 1, nlink, uid, 0, size, 0, 0, 0))
+
+    assert _is_trusted_env_binary_stat(_stat(0o100755, 80, 0))
+    assert not _is_trusted_env_binary_stat(_stat(0o100775, 80, 0))
+    assert not _is_trusted_env_binary_stat(_stat(0o100757, 80, 0))
+    assert not _is_trusted_env_binary_stat(_stat(0o100700, 2, 1000))
+    assert not _is_trusted_env_binary_stat(_stat(0o100755, 1, 0, _ENV_MAX_SCAN_BYTES + 1))
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux BINPRM_BUF_SIZE=256 rules")
 @pytest.mark.parametrize("diagnostic", ["check", "doctor"])
 @pytest.mark.parametrize(

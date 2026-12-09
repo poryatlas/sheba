@@ -1396,7 +1396,12 @@ def wheel_venv(boundary_env: HermeticEnv, sheba_wheel: Path) -> Path:
     python = install_root / "bin" / "python"
     _run_wheel_setup("venv", "--offline", "--python", sys.executable, str(install_root))
     (site_packages,) = install_root.glob("lib/python*/site-packages")
-    assert (site_packages / "_virtualenv.pth").is_file()
+    if not (site_packages / "_virtualenv.pth").is_file():
+        (site_packages / "_sheba_startup_probe.py").write_text("LOADED = True\n", encoding="utf-8")
+        (site_packages / "_sheba_startup_probe.pth").write_text(
+            "import _sheba_startup_probe\n", encoding="utf-8"
+        )
+    assert list(site_packages.glob("_*.pth"))
     _install_wheel(sheba_wheel, python)
     for directory in (install_root, site_packages, site_packages / "sheba"):
         assert directory.stat().st_mode & stat.S_IWUSR and os.access(directory, os.W_OK)

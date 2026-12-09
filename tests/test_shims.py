@@ -12613,7 +12613,10 @@ def test_codex_standalone_launch_resolves_pin_probe_path(
 
     _assert_exit(result, ExitCode.SUCCESS)
     assert result.stdout == f"{_PINNED_CODEX}\n"
-    assert json.loads(capture.read_bytes())["argv"] == [str(native), "--no-daemon", "--version"]
+    captured = json.loads(capture.read_bytes())
+    assert Path(captured["cwd"]) == clone_a
+    assert (Path(captured["cwd"]) / captured["argv"][0]).resolve() == native.resolve()
+    assert captured["argv"][1:] == ["--no-daemon", "--version"]
 
 
 @pytest.mark.parametrize("path", ["tools:/usr/bin:/bin", ""], ids=["relative", "empty"])

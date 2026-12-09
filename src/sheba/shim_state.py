@@ -669,7 +669,16 @@ _ENV_OPTION_SPECS: dict[str, str] = {
 _ENV_CAP_CACHE: dict[
     tuple[int, int, int, int], tuple[bool, frozenset[str], frozenset[str], frozenset[str]]
 ] = {}
-_ENV_MAX_SCAN_BYTES = 8 * 1024 * 1024
+_ENV_MAX_SCAN_BYTES = 32 * 1024 * 1024
+
+
+def _is_trusted_env_binary_stat(info: os.stat_result) -> bool:
+    if not stat.S_ISREG(info.st_mode) or info.st_size > _ENV_MAX_SCAN_BYTES:
+        return False
+    if info.st_nlink == 1:
+        return True
+    # System multicall binaries (e.g. Ubuntu rust-coreutils) may hardlink root-owned utilities.
+    return info.st_uid == 0 and (info.st_mode & 0o022) == 0
 
 
 def _inspect_env_capabilities(
@@ -692,7 +701,7 @@ def _inspect_env_capabilities(
         return default_uncertain
     if sys.platform == "darwin" and target == "/usr/bin/env":
         return (False, frozenset(), frozenset({"i", "v"}), frozenset({"u", "S", "P"}))
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > _ENV_MAX_SCAN_BYTES:
+    if not _is_trusted_env_binary_stat(info):
         return default_uncertain
     cache_key = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
     if (cached := _ENV_CAP_CACHE.get(cache_key)) is not None:
@@ -707,10 +716,9 @@ def _inspect_env_capabilities(
         return default_uncertain
     try:
         opened = os.fstat(fd)
-        if (
-            not stat.S_ISREG(opened.st_mode)
-            or opened.st_nlink != 1
-            or opened.st_size > _ENV_MAX_SCAN_BYTES
+        if not _is_trusted_env_binary_stat(opened) or (opened.st_dev, opened.st_ino) != (
+            info.st_dev,
+            info.st_ino,
         ):
             return default_uncertain
         chunks: list[bytes] = []
@@ -734,6 +742,19 @@ def _inspect_env_capabilities(
         longs = frozenset(
             name for name in _ENV_OPTION_SPECS if (b"\x00" + name.encode("ascii") + b"\x00") in data
         )
+        short_no_arg = frozenset({"i"} | ({"v"} if "debug" in longs else set()))
+        short_req = frozenset(
+            {"u"}
+            | ({"C"} if "chdir" in longs else set())
+            | ({"S"} if "split-string" in longs else set())
+            | ({"a"} if "argv0" in longs else set())
+        )
+        result = (True, longs, short_no_arg, short_req)
+    elif b"(uutils coreutils)" in data:
+        longs = frozenset(name for name in _ENV_OPTION_SPECS if name.encode("ascii") in data) | {
+            "help",
+            "version",
+        }
         short_no_arg = frozenset({"i"} | ({"v"} if "debug" in longs else set()))
         short_req = frozenset(
             {"u"}
@@ -886,7 +907,9 @@ _MACH_O_MAGICS = (
 
 _ELF_MAX_PHDR_BYTES = 65536
 _ELF_MAX_INTERP_BYTES = 4096
-_ENV_MULTICALL_NAMES = frozenset({"busybox", "coreutils", "toybox"})
+_ENV_MULTICALL_NAMES = frozenset(
+    {"busybox", "coreutils", "rust-coreutils", "toybox", "uutils-coreutils"}
+)
 _EXECVP_CONTINUE_ERRNOS = frozenset({errno.ENOENT, errno.EACCES, errno.ENOTDIR})
 _LINUX_ELF_ABIS: dict[str, frozenset[tuple[int, int, int]]] = {
     "x86_64": frozenset({(2, 1, 62), (1, 1, 3)}),
