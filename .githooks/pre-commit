@@ -106,7 +106,7 @@ if [ -n "$staged_files" ]; then
         ;;
     esac
 
-    # Match `v1/ledger.json`, `v1/shims.json` (and rotated variants) and
+    # Match `projected/` directories, `v1/{ledger,shims,projections}.json` (and rotated variants), and
     # `reviews/*.request.json` / `reviews/*.result.json` strictly on adjacent
     # path segments (never letting `*` cross `/` to misclassify unrelated fixtures).
     if [ "$is_blocked" -eq 0 ]; then
@@ -123,9 +123,12 @@ if [ -n "$staged_files" ]; then
             rem=""
             ;;
         esac
-        if [ "$prev_seg" = "v1" ]; then
+        if [ "$prev_seg" = "projected" ]; then
+          is_blocked=1
+          break
+        elif [ "$prev_seg" = "v1" ]; then
           case "$seg" in
-            ledger.json|ledger.*.json|shims.json|shims.*.json)
+            ledger.json|ledger.*.json|shims.json|shims.*.json|projections.json|projections.*.json)
               is_blocked=1
               break
               ;;

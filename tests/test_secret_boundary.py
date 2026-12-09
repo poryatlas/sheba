@@ -10,9 +10,10 @@ import shutil
 import stat
 import subprocess
 import sys
-from collections.abc import Callable
-from contextlib import suppress
-from dataclasses import asdict
+import tomllib
+from collections.abc import Callable, Collection, Iterator
+from contextlib import contextmanager, suppress
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from textwrap import dedent
 from unittest.mock import patch
@@ -21,11 +22,14 @@ import pytest
 
 from conftest import (
     CANARY_AUTH_TOKEN,
+    CANARY_SESSION_TOKEN,
     CanaryFiles,
     DualAuditResult,
     HermeticEnv,
+    SkillTreeFactory,
     _assert_no_canary_opens,
     _parse_strace_opens_until_execve,
+    codex_fixture_subprocess_setup,
     create_canary_files,
     create_pi_fixture_extension,
     init_git_repo,
@@ -33,6 +37,7 @@ from conftest import (
     run_cli_with_dual_audit,
 )
 from sheba.hosts._pi_catalog import PI_BUILTIN_MODEL_DATA_GENERATED_AT
+from sheba.resources.projections import ProjectionIndexError, decode_projection_index
 from sheba.safeio import (
     normalize_json_sha256,
     reject_path_interpolation,
@@ -40,6 +45,7 @@ from sheba.safeio import (
     sha256_bytes,
 )
 from sheba.state import compute_target_key
+from sheba.tomledit import commit_host_toml_edits
 from sheba.types import (
     FieldBaseline,
     InvalidInputError,
@@ -52,7 +58,8 @@ from sheba.types import (
 _CONFIG_V1 = "schema_version = 1\n"
 _HOST_VERSIONS = {"pi": "pi 0.64.0", "codex": "codex-cli 0.172.0"}
 _BOUNDARY_ORIGIN = "https://boundary.example.invalid"
-_SHIM_NAMES = {"sheba-pi", "sheba-codex", "sheba-pi-boundary"}
+_DEFAULT_SHIM_NAMES = {"sheba-pi", "sheba-codex", "sheba-dsh", "sheba-agy"}
+_SHIM_NAMES = _DEFAULT_SHIM_NAMES | {"sheba-pi-boundary"}
 _FILE_FAULTS = ("symlink", "hardlink", "fifo")
 
 type AuditCLI = Callable[..., DualAuditResult]
@@ -114,7 +121,15 @@ def _assert_no_echo(
             assert not any(value in decoded for value in forbidden), f"{stream} JSON leaked data"
 
 
-def _assert_no_write_opens(result: DualAuditResult) -> None:
+def _assert_no_write_opens(result: DualAuditResult, *, allow_console_devices: bool = False) -> None:
+    devices = set()
+    if allow_console_devices:
+        # The installed shell launcher probes the terminal and redirects to the null device.
+        devices = {
+            str(path.resolve())
+            for path in (Path(os.devnull), Path("/dev/tty"))
+            if path.is_char_device()
+        }
     for layer, events in (
         ("Python audit hook", result.audit_events),
         ("strace", result.strace_events),
@@ -122,7 +137,7 @@ def _assert_no_write_opens(result: DualAuditResult) -> None:
         writes = [
             (event.resolved_path or event.path, event.flags)
             for event in events
-            if event.write_capable
+            if event.write_capable and (event.resolved_path or event.path) not in devices
         ]
         assert not writes, f"{layer} recorded write-capable opens: {writes}"
 
@@ -209,11 +224,14 @@ def audit_cli(
         stop_at_binary: Path | None = None,
         trigger_canary_open: Path | None = None,
         forbidden_paths: tuple[Path, ...] = (),
+        forbidden_dirs: tuple[Path, ...] = (),
+        forbidden_identities: Collection[tuple[int, int]] = (),
         trigger_dir_fd: bool = False,
         unlink_trigger: bool = False,
         trigger_fstat: bool = False,
         stdin_text: str | None = None,
         subprocess_setup: str = "",
+        installed_console: bool = False,
     ) -> DualAuditResult:
         result = run_cli_with_dual_audit(
             list(args),
@@ -227,6 +245,7 @@ def audit_cli(
             unlink_trigger=unlink_trigger,
             trigger_fstat=trigger_fstat,
             subprocess_setup=subprocess_setup,
+            installed_console=installed_console,
         )
         assert result.audit_opens, "Python audit hook recorded no open events"
         if result.strace_available:
@@ -242,7 +261,13 @@ def audit_cli(
             record_property("strace_blocked_reason", result.strace_blocked_reason)
 
         if trigger_canary_open is None:
-            _assert_no_canary_opens(result, canaries, forbidden_paths=forbidden_paths)
+            _assert_no_canary_opens(
+                result,
+                canaries,
+                forbidden_paths=forbidden_paths,
+                forbidden_dirs=forbidden_dirs,
+                forbidden_identities=forbidden_identities,
+            )
         _assert_no_echo(result, *canaries.all_tokens)
         return result
 
@@ -353,14 +378,27 @@ def test_strace_keeps_child_probe_and_failed_exec_opens(tmp_path: Path, handoff:
     ]
     if handoff:
         lines.append(f'100 execve("{binary}", [], [] <unfinished ...>')
-    lines.append('200 open("child-tail", O_WRONLY|O_TRUNC) = -1 EACCES')
+    lock_call = "fcntl(4</tmp/lock, data>, F_SETLK, {l_type=F_RDLCK}) = 0"
+    lines.extend(
+        [
+            '200 open("child-tail", O_WRONLY|O_TRUNC) = -1 EACCES',
+            '200 unlink("child-tail") = 0',
+            f"200 {lock_call}",
+        ]
+    )
     if handoff:
         lines.append("100 <... execve resumed>) = 0")
     trace.write_text("\n".join(lines), encoding="utf-8")
 
-    events, observed_handoff = _parse_strace_opens_until_execve(trace, binary, cwd=tmp_path)
+    locks: list[str] = []
+    mutations: list[str] = []
+    events, observed_handoff = _parse_strace_opens_until_execve(
+        trace, binary, cwd=tmp_path, locks=locks, mutations=mutations
+    )
 
     assert observed_handoff is handoff
+    assert locks == ([] if handoff else [lock_call])
+    assert mutations == ([] if handoff else ['unlink("child-tail") = 0'])
     expected = [
         (100, "openat", str(tmp_path / "cwd-file"), False),
         (200, "openat", str(opened_dir / "child-file"), False),
@@ -1335,6 +1373,8 @@ def _install_wheel(wheel: Path, python: str | Path, *options: str) -> None:
         "--no-build",
         "--no-deps",
         "--no-compile",
+        "--link-mode",
+        "copy",
         "--python",
         str(python),
         *options,
@@ -1354,10 +1394,15 @@ def sheba_wheel(tmp_path: Path) -> Path:
 def wheel_venv(boundary_env: HermeticEnv, sheba_wheel: Path) -> Path:
     install_root = boundary_env.root / "cold-install"
     python = install_root / "bin" / "python"
-    _run_wheel_setup("venv", "--python", sys.executable, str(install_root))
+    _run_wheel_setup("venv", "--offline", "--python", sys.executable, str(install_root))
     (site_packages,) = install_root.glob("lib/python*/site-packages")
-    assert (site_packages / "_virtualenv.pth").is_file()
-    _install_wheel(sheba_wheel, python, "--link-mode", "copy")
+    if not (site_packages / "_virtualenv.pth").is_file():
+        (site_packages / "_sheba_startup_probe.py").write_text("LOADED = True\n", encoding="utf-8")
+        (site_packages / "_sheba_startup_probe.pth").write_text(
+            "import _sheba_startup_probe\n", encoding="utf-8"
+        )
+    assert list(site_packages.glob("_*.pth"))
+    _install_wheel(sheba_wheel, python)
     for directory in (install_root, site_packages, site_packages / "sheba"):
         assert directory.stat().st_mode & stat.S_IWUSR and os.access(directory, os.W_OK)
     for cache in list(install_root.rglob("__pycache__")):
@@ -1529,8 +1574,8 @@ def test_prefix_wheel_diagnostics_keep_cold_cache(
     python = venv / "bin" / "python"
     prefix = boundary_env.root / "wheel-prefix"
     venv_options = ("--system-site-packages",) if layout == "user-site" else ()
-    _run_wheel_setup("venv", "--python", sys.executable, *venv_options, str(venv))
-    _install_wheel(sheba_wheel, python, "--prefix", str(prefix), "--link-mode", "copy")
+    _run_wheel_setup("venv", "--offline", "--python", sys.executable, *venv_options, str(venv))
+    _install_wheel(sheba_wheel, python, "--prefix", str(prefix))
     (site_packages,) = prefix.glob("lib/python*/site-packages")
     assert (site_packages / "sheba" / "cli.py").is_file()
 
@@ -1583,7 +1628,7 @@ def test_prefix_wheel_console_takes_precedence_over_venv_installation(
         shared.mkdir()
         prefix.mkdir()
         (prefix / "bin").symlink_to(shared, target_is_directory=True)
-    _install_wheel(sheba_wheel, python, "--prefix", str(prefix), "--link-mode", "copy")
+    _install_wheel(sheba_wheel, python, "--prefix", str(prefix))
     (prefix_site,) = prefix.glob("lib/python*/site-packages")
     assert (prefix_site / "sheba" / "cli.py").is_file()
     console = prefix / "bin" / "sheba"
@@ -1654,7 +1699,7 @@ def test_prefix_wheel_preserves_symlinked_console_in_shims_and_next_actions(
     prefix.mkdir()
     shared.mkdir()
     bindir.symlink_to(shared, target_is_directory=True)
-    _install_wheel(sheba_wheel, python, "--prefix", str(prefix), "--link-mode", "copy")
+    _install_wheel(sheba_wheel, python, "--prefix", str(prefix))
     console = bindir / "sheba"
 
     def invoke(*argv: str | Path, first_on_path: Path = shared) -> subprocess.CompletedProcess[str]:
@@ -1701,7 +1746,7 @@ def test_user_site_wheel_preserves_bytecode_for_unrelated_scripts(
     _run_wheel_setup(
         "venv", "--offline", "--system-site-packages", "--python", sys.executable, str(venv)
     )
-    _install_wheel(sheba_wheel, python, "--prefix", str(prefix), "--link-mode", "copy")
+    _install_wheel(sheba_wheel, python, "--prefix", str(prefix))
     (site_packages,) = prefix.glob("lib/python*/site-packages")
     assert (site_packages / "00_sheba_no_bytecode.pth").is_file()
 
@@ -1773,7 +1818,7 @@ def test_prefix_wheel_console_uses_bound_python(
     python = venv / "bin" / "python"
     prefix = boundary_env.root / prefix_name
     bindir = prefix / "bin"
-    _run_wheel_setup("venv", "--python", sys.executable, str(venv))
+    _run_wheel_setup("venv", "--offline", "--python", sys.executable, str(venv))
     _install_wheel(sheba_wheel, python, "--prefix", str(prefix))
     assert (bindir / ".sheba-python").is_file()
     if with_stray_python:
@@ -2032,7 +2077,7 @@ def test_export_refreshes_and_prunes_recorded_shims(
 
     assert refreshed.returncode == 0, refreshed.stderr
     entries = {entry["name"]: entry["action"] for entry in json.loads(refreshed.stdout)["entries"]}
-    assert entries == {"sheba-pi": "unchanged", "sheba-codex": "unchanged", shim_name: "update"}
+    assert entries == dict.fromkeys(_DEFAULT_SHIM_NAMES, "unchanged") | {shim_name: "update"}
     assert b"--profile renamed-boundary" in shim.read_bytes()
     records = json.loads(manifest.read_bytes())["directories"][str(henv.sheba_bin_dir)]
     assert records[shim_name]["profile"] == "renamed-boundary"
@@ -2047,7 +2092,7 @@ def test_export_refreshes_and_prunes_recorded_shims(
     assert not shim.exists()
     assert unmanaged.read_bytes() == b"user-owned file\n"
     records = json.loads(manifest.read_bytes())["directories"][str(henv.sheba_bin_dir)]
-    assert set(records) == {"sheba-pi", "sheba-codex"}
+    assert set(records) == _DEFAULT_SHIM_NAMES
 
 
 def test_export_rejects_auth_json_shim_name_without_opening_it(
@@ -3512,7 +3557,6 @@ def test_pi_launch_checks_package_extension_directories(
 def test_pi_launch_checks_siblings_of_package_main(
     audit_cli: AuditCLI,
     boundary_env: HermeticEnv,
-    canaries: CanaryFiles,
     configured_repo: Path,
     manifest_directory: bool,
 ) -> None:
@@ -3525,10 +3569,18 @@ def test_pi_launch_checks_siblings_of_package_main(
         )
     (directory / "package.json").write_text(json.dumps({"main": "first.js"}), encoding="utf-8")
     (directory / "first.js").write_text("export default function () {}\n", encoding="utf-8")
-    (directory / "second.js").symlink_to(canaries.pi_auth)
+    outside = boundary_env.root / "outside.js"
+    outside.write_text(CANARY_AUTH_TOKEN, encoding="utf-8")
+    (directory / "second.js").symlink_to(outside)
 
     result = _launch_boundary_host(
-        audit_cli, boundary_env, configured_repo, "pi", "-e", package.name
+        audit_cli,
+        boundary_env,
+        configured_repo,
+        "pi",
+        "-e",
+        package.name,
+        forbidden_paths=(outside,),
     )
 
     assert result.returncode == 4, result.stderr
@@ -3567,7 +3619,6 @@ def test_pi_launch_allows_manifest_glob_matching_an_empty_directory(
 def test_pi_launch_checks_nested_package_entry_points(
     audit_cli: AuditCLI,
     boundary_env: HermeticEnv,
-    canaries: CanaryFiles,
     configured_repo: Path,
     manifest: dict[str, object],
     escape: bool,
@@ -3577,15 +3628,23 @@ def test_pi_launch_checks_nested_package_entry_points(
     nested.mkdir(parents=True)
     (nested / "package.json").write_text(json.dumps(manifest), encoding="utf-8")
     entry = nested / "entry.js"
+    outside = boundary_env.root / "outside.js"
     if escape:
         # A valid sibling must not mask an unsafe declared entry.
         (nested.parent / "ext.js").write_text("export default function () {}\n", encoding="utf-8")
-        entry.symlink_to(canaries.pi_auth)
+        outside.write_text(CANARY_AUTH_TOKEN, encoding="utf-8")
+        entry.symlink_to(outside)
     else:
         entry.write_text("export default function () {}\n", encoding="utf-8")
 
     result = _launch_boundary_host(
-        audit_cli, boundary_env, configured_repo, "pi", "-e", package.name
+        audit_cli,
+        boundary_env,
+        configured_repo,
+        "pi",
+        "-e",
+        package.name,
+        forbidden_paths=(outside,) if escape else (),
     )
 
     if escape:
@@ -4524,8 +4583,8 @@ def _seed_pending_pi_sync(henv: HermeticEnv, repo: Path, settings: Path) -> None
         key, root, git_dir, relative_path, pre_info.st_dev, pre_info.st_ino, pending=pending
     )
     ledger = henv.sheba_state_dir / "v1" / "ledger.json"
-    henv.sheba_state_dir.mkdir(mode=0o700)
-    ledger.parent.mkdir(mode=0o700)
+    henv.sheba_state_dir.mkdir(mode=0o700, exist_ok=True)
+    ledger.parent.mkdir(mode=0o700, exist_ok=True)
     ledger.write_text(
         json.dumps({"schema_version": 1, "targets": {key: asdict(target)}}), encoding="utf-8"
     )
@@ -5067,3 +5126,746 @@ def test_traversal_is_rejected_with_redacted_errors(
             reject_path_interpolation(value)
         assert input_error.value.exit_code == 2
         assert not any(path in str(input_error.value) for path in forbidden)
+
+
+_SKILL_SCOPE = "skill:audit-skill"
+_RULE_SCOPE = "rule:audit-rule"
+_PROJECTED_LAUNCH = ("_launch", "--host", "codex", "--")
+_PI_TARGET = ("--host", "pi", "--target", "project_settings", "--json")
+
+
+@dataclass(frozen=True)
+class LiveProjectionAudit:
+    run: AuditCLI
+    index: Path
+    session: Path
+
+
+def _add_projected_codex_session(henv: HermeticEnv) -> Path:
+    capture = json.loads((henv.root / "codex-launch.json").read_bytes())
+    native = Path(capture["env"]["CODEX_HOME"])
+    assert native.is_relative_to(henv.sheba_state_dir / "projected")
+    session = native / "sessions" / "entry.jsonl"
+    session.parent.mkdir(mode=0o700)
+    session.write_text(json.dumps({"content": CANARY_SESSION_TOKEN}) + "\n", encoding="utf-8")
+    return session
+
+
+def _require_strace(result: DualAuditResult) -> None:
+    if not result.strace_available:
+        pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
+
+
+@pytest.fixture
+def live_projection_audit(
+    audit_cli: AuditCLI,
+    boundary_env: HermeticEnv,
+    configured_repo: Path,
+    canaries: CanaryFiles,
+    skill_tree_factory: SkillTreeFactory,
+) -> LiveProjectionAudit:
+    henv = boundary_env
+    # Keep the bootstrap interpreter's cwd out of its import search path.
+    henv.env["PYTHONSAFEPATH"] = "1"
+    skill = skill_tree_factory.valid("audit-skill")
+    machine = henv.sheba_config_dir / "host.toml"
+    with machine.open("a", encoding="utf-8") as stream:
+        stream.write(f"""
+[skills.audit-skill]
+path = {json.dumps(str(skill))}
+visibility = "granted-projects"
+
+[rules.audit-rule]
+text = "Audit fixture rule."
+visibility = "granted-projects"
+""")
+    with (configured_repo / "sheba.toml").open("a", encoding="utf-8") as stream:
+        stream.write('skills_enable = ["audit-skill"]\n')
+    config = henv.sheba_global_dir / "config.toml"
+    with config.open("a", encoding="utf-8") as stream:
+        stream.write("""
+[models.audit-model]
+provider = "boundary"
+remote_id = "audit-model-v1"
+""")
+
+    version = _HOST_VERSIONS["codex"].split()[-1]
+    setup = codex_fixture_subprocess_setup(version)
+    binary = henv.root / "tools" / "codex"
+    binary.with_name("codex-package.json").write_text(
+        json.dumps(
+            {"layoutVersion": 1, "variant": "codex", "entrypoint": "codex", "version": version}
+        ),
+        encoding="utf-8",
+    )
+    grant = audit_cli("grant", "--scope", _SKILL_SCOPE, cwd=configured_repo)
+    assert grant.returncode == 0, grant.stderr
+    launch = audit_cli(
+        *_PROJECTED_LAUNCH, cwd=configured_repo, stop_at_binary=binary, subprocess_setup=setup
+    )
+    assert launch.returncode == 0, launch.stderr
+    session = _add_projected_codex_session(henv)
+    session_before = _snapshot_tree(session.parent)
+    index = henv.sheba_state_dir / "v1/projections.json"
+
+    def run(
+        *args: str,
+        cwd: Path = configured_repo,
+        forbidden_paths: tuple[Path, ...] = (),
+        forbidden_dirs: tuple[Path, ...] = (),
+        forbidden_identities: Collection[tuple[int, int]] = (),
+        trigger_canary_open: Path | None = None,
+        installed_console: bool = False,
+    ) -> DualAuditResult:
+        result = audit_cli(
+            *args,
+            cwd=cwd,
+            stop_at_binary=binary if args[0] == "_launch" else None,
+            subprocess_setup=setup if args[0] == "_launch" else "",
+            forbidden_paths=(canaries.codex_session, session, *forbidden_paths),
+            forbidden_dirs=(canaries.codex_session.parent, session.parent, *forbidden_dirs),
+            forbidden_identities=forbidden_identities,
+            trigger_canary_open=trigger_canary_open,
+            trigger_dir_fd=trigger_canary_open is not None,
+            installed_console=installed_console,
+        )
+        assert _snapshot_tree(session.parent) == session_before
+        for path in (index, *henv.sheba_bin_dir.glob("*")):
+            payload = path.read_text(encoding="utf-8")
+            if path == index:
+                payload = json.dumps(json.loads(payload), ensure_ascii=False)
+            assert not any(token in payload for token in canaries.all_tokens), (
+                f"{path.name} leaked fixture data"
+            )
+        return result
+
+    return LiveProjectionAudit(run, index, session)
+
+
+@pytest.mark.parametrize("layer", ["Python audit hook", "strace"])
+@pytest.mark.parametrize("directory", ["user", "live-sibling"])
+def test_v02_session_directory_positive_control(
+    live_projection_audit: LiveProjectionAudit, canaries: CanaryFiles, layer: str, directory: str
+) -> None:
+    session = canaries.codex_session if directory == "user" else live_projection_audit.session
+    result = live_projection_audit.run("completion", "zsh", trigger_canary_open=session)
+    assert result.returncode == 0, result.stderr
+    if layer == "strace":
+        _require_strace(result)
+    events = result.audit_events if layer == "Python audit hook" else result.strace_events
+    opened = [event for event in events if event.resolved_path == str(session.parent)]
+    assert any(
+        event.flags & os.O_DIRECTORY
+        if isinstance(event.flags, int)
+        else "O_DIRECTORY" in event.flags.split("|")
+        for event in opened
+    )
+    assert any(event.resolved_path == str(session) for event in events)
+    with pytest.raises(AssertionError, match=f"{layer} opened a protected path") as detected:
+        _assert_no_canary_opens(
+            result,
+            canaries,
+            forbidden_paths=(session,),
+            forbidden_dirs=(session.parent,),
+            layer=layer,
+        )
+    assert repr(str(session.parent)) in str(detected.value)
+
+
+@pytest.mark.parametrize("layer", ["Python audit hook", "strace"])
+@pytest.mark.parametrize("operation", ["scandir", "listdir"])
+def test_v02_pathname_session_enumeration_positive_control(
+    boundary_env: HermeticEnv, canaries: CanaryFiles, layer: str, operation: str
+) -> None:
+    directory = canaries.codex_session.parent
+    argument = (
+        f"Path({str(directory)!r})" if operation == "scandir" else repr(os.fsencode(directory))
+    )
+    result = run_cli_with_dual_audit(
+        ["completion", "zsh"],
+        boundary_env.env,
+        cwd=boundary_env.root,
+        subprocess_setup=f"from pathlib import Path\nlist(os.{operation}({argument}))",
+    )
+    assert result.returncode == 0, result.stderr
+    if layer == "strace":
+        _require_strace(result)
+    events = result.audit_events if layer == "Python audit hook" else result.strace_events
+    (opened,) = (event for event in events if event.resolved_path == str(directory))
+    info = directory.stat()
+    assert opened.identity == (info.st_dev, info.st_ino)
+    if layer == "Python audit hook":
+        assert opened.event == f"os.{operation}"
+        assert opened.flags == os.O_RDONLY | os.O_DIRECTORY
+    else:
+        assert "O_DIRECTORY" in opened.flags.split("|")
+    with pytest.raises(AssertionError, match=f"{layer} opened a protected path") as detected:
+        _assert_no_canary_opens(result, canaries, layer=layer)
+    assert repr(str(directory)) in str(detected.value)
+
+
+@pytest.mark.parametrize("layer", ["Python audit hook", "strace"])
+def test_v02_record_lock_positive_control(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, layer: str
+) -> None:
+    path = boundary_env.root / "lock, fixture"
+    path.touch()
+    result = audit_cli(
+        "completion",
+        "zsh",
+        subprocess_setup=dedent(f"""\
+            import fcntl
+            import struct
+
+            if sys.platform == "darwin":
+                lock = struct.pack("@qqihh", 0, 0, 0, fcntl.F_RDLCK, os.SEEK_SET)
+            else:
+                lock = struct.pack("@hhqqi0q", fcntl.F_RDLCK, os.SEEK_SET, 0, 0, 0)
+            with open({str(path)!r}, "rb") as stream:
+                fcntl.fcntl(stream.fileno(), fcntl.F_SETLK, lock)
+            """),
+    )
+    assert result.returncode == 0, result.stderr
+    _assert_no_write_opens(result)
+    if layer == "strace":
+        _require_strace(result)
+        (lock_call,) = result.strace_locks
+        assert f"<{path}>, F_SETLK, {{l_type=F_RDLCK," in lock_call
+        assert lock_call.endswith("= 0")
+    else:
+        ((event, fd),) = result.audit_locks
+        assert event == "fcntl.fcntl" and fd.isdecimal()
+
+
+@pytest.mark.skipif(not hasattr(os, "setxattr"), reason="requires os.setxattr")
+@pytest.mark.parametrize("layer", ["Python audit hook", "strace"])
+def test_v02_xattr_mutation_positive_control(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, layer: str
+) -> None:
+    path = boundary_env.root / "xattr-fixture"
+    path.touch()
+    result = audit_cli(
+        "completion",
+        "zsh",
+        subprocess_setup=dedent(f"""\
+            import errno
+
+            try:
+                os.setxattr({str(path)!r}, "user.sheba_audit", b"fixture")
+            except OSError as exc:
+                if exc.errno not in (errno.EOPNOTSUPP, errno.ENOTSUP):
+                    raise
+            """),
+    )
+    assert result.returncode == 0, result.stderr
+    _assert_no_write_opens(result)
+    if layer == "strace":
+        _require_strace(result)
+        assert any(
+            call.startswith(f'setxattr("{path}", "user.sheba_audit", ')
+            for call in result.strace_mutations
+        )
+    else:
+        assert ("os.setxattr", str(path)) in result.audit_mutations
+
+
+@pytest.mark.parametrize(
+    ("args", "expected_exit"),
+    [
+        pytest.param(("check", "--host", "codex", "--json"), 0, id="check"),
+        pytest.param(("doctor", "--host", "codex", "--json"), 0, id="doctor"),
+        pytest.param(("export-bin", "--dry-run", "--json"), 0, id="export-dry-run"),
+        pytest.param(("import", "--dry-run", "--json"), 2, id="import-dry-run"),
+        pytest.param(("import",), 2, id="import-refusal"),
+        pytest.param(("completion", "zsh"), 0, id="completion-zsh"),
+        pytest.param(("completion", "bash"), 0, id="completion-bash"),
+        pytest.param(("completion", "fish"), 0, id="completion-fish"),
+        pytest.param(("completion", "tcsh"), 2, id="completion-unsupported"),
+    ],
+)
+def test_v02_read_only_commands_keep_live_sessions_closed(
+    live_projection_audit: LiveProjectionAudit,
+    boundary_env: HermeticEnv,
+    configured_repo: Path,
+    args: tuple[str, ...],
+    expected_exit: int,
+) -> None:
+    henv = boundary_env
+    if args[0] == "import" and "--dry-run" in args:
+        (henv.codex_home / "config.toml").write_text(
+            f"""\
+model = "import-model"
+model_provider = "import-provider"
+[model_providers.import-provider]
+base_url = "https://import.example.invalid/v1"
+api_key = "{CANARY_AUTH_TOKEN}"
+""",
+            encoding="utf-8",
+        )
+        agy = henv.home / ".gemini" / "config"
+        agy.mkdir(parents=True)
+        (agy / "mcp_config.json").write_text(CANARY_AUTH_TOKEN, encoding="utf-8")
+    static = args[0] == "completion" or args == ("import",)
+    before = _snapshot(henv)
+    result = live_projection_audit.run(
+        *args,
+        installed_console=True,
+        forbidden_paths=(henv.sheba_state_dir / "state.lock",),
+        forbidden_dirs=(henv.home, henv.xdg_config, henv.xdg_state, henv.xdg_data, configured_repo)
+        if static
+        else (),
+    )
+    assert result.returncode == expected_exit, result.stderr or result.stdout
+    if args[0] in {"check", "doctor"}:
+        report = json.loads(result.stdout)
+        assert report["on_disk"]["projected_generations"][0]["host_writable_native"]
+    elif args[0] == "export-bin":
+        report = json.loads(result.stdout)
+        assert report["dry_run"] is True
+        assert report["bin_dir"] == str(henv.sheba_bin_dir)
+        assert {entry["name"]: entry["action"] for entry in report["entries"]} == dict.fromkeys(
+            _SHIM_NAMES, "create"
+        )
+    elif args[0] == "import":
+        if static:
+            assert not result.stdout
+            assert "--dry-run" in result.stderr
+        else:
+            report = json.loads(result.stdout)
+            assert not report["complete"]
+            rows = {row["host"]: row for row in report["hosts"]}
+            assert rows["agy"]["status"] == "error"
+            machine = tomllib.loads(rows["codex"]["proposal_toml"]["machine"])
+            assert machine["providers"]["import-provider"]["env_var"] == "IMPORTED_CODEX_1_TOKEN"
+    elif expected_exit == 0:
+        assert "audit-skill" not in result.stdout and "_launch" not in result.stdout
+        repeated = live_projection_audit.run(
+            *args,
+            forbidden_dirs=(henv.home, henv.xdg_config, henv.xdg_state, henv.xdg_data),
+            installed_console=True,
+        )
+        assert repeated.returncode == 0 and repeated.stdout == result.stdout
+        _assert_no_write_opens(repeated, allow_console_devices=True)
+        assert not repeated.audit_locks and not repeated.strace_locks
+        assert not repeated.audit_mutations and not repeated.strace_mutations
+    _assert_no_write_opens(result, allow_console_devices=True)
+    assert not result.audit_locks and not result.strace_locks
+    assert not result.audit_mutations and not result.strace_mutations
+    _assert_snapshot_preserved(henv, before)
+    _require_strace(result)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "init",
+        "grant",
+        "grant-revoke",
+        "export-bin",
+        "claim",
+        "release",
+        "sync",
+        "recover",
+        "model-set",
+    ],
+)
+def test_v02_mutating_commands_keep_live_sessions_closed(
+    live_projection_audit: LiveProjectionAudit,
+    boundary_env: HermeticEnv,
+    configured_repo: Path,
+    command: str,
+) -> None:
+    henv, run = boundary_env, live_projection_audit.run
+    cwd = configured_repo
+    if command in {"init", "grant", "grant-revoke"}:
+        cwd = init_git_repo(henv.root / "other-clone", env=henv.env)
+    if command in {"claim", "release", "recover"}:
+        _install_pinned_pi(henv)
+
+    match command:
+        case "grant-revoke":
+            granted = run("grant", "--scope", _SKILL_SCOPE, cwd=cwd)
+            assert granted.returncode == 0, granted.stderr
+            args = ("grant", "--revoke", "--json")
+        case "release":
+            claimed = run("claim", *_PI_TARGET)
+            assert claimed.returncode == 0, claimed.stderr or claimed.stdout
+            for config, declaration in (
+                (cwd / "sheba.toml", 'default_model = "boundary-model"\n'),
+                (henv.sheba_global_dir / "config.toml", 'model = "boundary-model"\n'),
+            ):
+                config.write_text(
+                    config.read_text(encoding="utf-8").replace(declaration, "", 1),
+                    encoding="utf-8",
+                )
+            args = ("release", *_PI_TARGET)
+        case "recover":
+            _seed_pending_pi_sync(henv, cwd, cwd / ".pi/settings.json")
+            args = ("recover", *_PI_TARGET)
+        case "claim":
+            args = ("claim", *_PI_TARGET)
+        case "sync":
+            args = ("sync", "--host", "dsh", "--json")
+        case "model-set":
+            args = ("model", "set", "audit-model", "--scope", "project", "--json")
+        case "grant":
+            args = ("grant", "--scope", _SKILL_SCOPE, "--json")
+        case _:
+            args = (command, "--json")
+
+    index_before = live_projection_audit.index.read_bytes()
+    result = run(*args, cwd=cwd)
+    assert result.returncode == 0, result.stderr or result.stdout
+    assert live_projection_audit.index.read_bytes() == index_before
+    _require_strace(result)
+
+
+@pytest.mark.parametrize("projected", [True, False], ids=["projected", "resource-free"])
+def test_v02_launch_keeps_live_sessions_closed(
+    live_projection_audit: LiveProjectionAudit,
+    boundary_env: HermeticEnv,
+    configured_repo: Path,
+    projected: bool,
+) -> None:
+    henv, audit = boundary_env, live_projection_audit
+    cwd = configured_repo
+    if not projected:
+        cwd = init_git_repo(henv.root / "other-clone", env=henv.env)
+        _register_boundary_codex_provider(henv.codex_home)
+    result = audit.run(*_PROJECTED_LAUNCH, cwd=cwd)
+    assert result.returncode == 0, result.stderr
+    capture = json.loads((henv.root / "codex-launch.json").read_bytes())
+    native = Path(capture["env"]["CODEX_HOME"])
+    index = decode_projection_index(audit.index.read_bytes())
+    assert len(index.generations) == (2 if projected else 1)
+    if projected:
+        assert native.parent.parent == audit.session.parents[3]
+        assert native != audit.session.parents[1]
+    else:
+        assert native == henv.codex_home
+    _require_strace(result)
+    assert result.strace_handoff
+
+
+@pytest.mark.parametrize("entry", [".env", "scripts/auth.json", "scripts/sessions/entry.jsonl"])
+def test_v02_skill_traversal_keeps_protected_canaries_closed(
+    live_projection_audit: LiveProjectionAudit,
+    configured_repo: Path,
+    skill_tree_factory: SkillTreeFactory,
+    entry: str,
+) -> None:
+    package = skill_tree_factory.root / "audit-skill"
+    path = package / entry
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(CANARY_AUTH_TOKEN, encoding="utf-8")
+    index_before = live_projection_audit.index.read_bytes()
+    result = live_projection_audit.run(
+        *_PROJECTED_LAUNCH,
+        cwd=configured_repo,
+        forbidden_paths=(path,),
+        forbidden_dirs=(path.parent,) if path.parent.name == "sessions" else (),
+    )
+    assert result.returncode == 2, result.stderr
+    assert not result.strace_handoff
+    assert live_projection_audit.index.read_bytes() == index_before
+    _require_strace(result)
+
+
+@pytest.mark.parametrize("root", ["home", "codex_home"])
+def test_pi_caller_skill_directory_keeps_protected_directories_closed(
+    audit_cli: AuditCLI,
+    boundary_env: HermeticEnv,
+    configured_repo: Path,
+    root: str,
+) -> None:
+    henv = boundary_env
+    skill_root = getattr(henv, root)
+    protected = tuple(skill_root / name for name in (".gnupg", "keychains", "login.keychain-db"))
+    for directory in protected:
+        directory.mkdir()
+        (directory / "canary").write_text(CANARY_AUTH_TOKEN, encoding="utf-8")
+
+    result = audit_cli(
+        "_launch",
+        "--host",
+        "pi",
+        "--",
+        "--skill",
+        str(skill_root),
+        cwd=configured_repo,
+        stop_at_binary=henv.root / "tools" / "pi",
+        forbidden_dirs=protected,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "pi handoff\n"
+    assert not henv.sheba_state_dir.exists()
+    _require_strace(result)
+    assert result.strace_handoff
+
+
+@pytest.mark.parametrize("via_symlink", [False, True], ids=["explicit", "nested-symlink"])
+def test_pi_caller_skill_path_denies_protected_directory_without_opening_it(
+    audit_cli: AuditCLI,
+    boundary_env: HermeticEnv,
+    configured_repo: Path,
+    via_symlink: bool,
+) -> None:
+    henv = boundary_env
+    sessions = henv.codex_home / "sessions"
+    skill_path = sessions
+    if via_symlink:
+        skill_path = configured_repo / "discovery"
+        skill_path.mkdir()
+        (skill_path / "alias").symlink_to(sessions, target_is_directory=True)
+
+    result = audit_cli(
+        "_launch",
+        "--host",
+        "pi",
+        "--",
+        "--skill",
+        str(skill_path),
+        cwd=configured_repo,
+        stop_at_binary=henv.root / "tools" / "pi",
+        forbidden_dirs=(sessions,),
+    )
+
+    assert result.returncode == 4, result.stderr
+    assert "caller discovery path references a protected directory" in result.stderr
+    _assert_host_not_executed(result, henv, "pi")
+    _require_strace(result)
+
+
+def test_pi_caller_skill_directory_rejects_nested_cross_state_projection(
+    audit_cli: AuditCLI,
+    boundary_env: HermeticEnv,
+    configured_repo: Path,
+) -> None:
+    from sheba.shims import launch_host
+    from sheba.types import ConflictOrDeniedError
+
+    henv = boundary_env
+    skill_root = henv.codex_home
+    other_state = skill_root / "deep" / "other-state" / "sheba"
+    (other_state / "projected").mkdir(parents=True)
+    (other_state / "state.lock").touch()
+    args = ("--skill", str(skill_root))
+
+    result = _launch_boundary_host(audit_cli, henv, configured_repo, "pi", *args)
+
+    assert result.returncode == 4, result.stderr
+    _assert_host_not_executed(result, henv, "pi")
+    with (
+        patch("sheba.shims._exec_host") as handoff,
+        pytest.raises(ConflictOrDeniedError) as denied,
+    ):
+        launch_host("pi", None, list(args), henv.env, configured_repo)
+    handoff.assert_not_called()
+    assert denied.value.code == "projected_root_reuse_denied"
+    _require_strace(result)
+
+
+@pytest.fixture
+def mixed_projection(
+    live_projection_audit: LiveProjectionAudit, boundary_env: HermeticEnv
+) -> tuple[Path, Path]:
+    henv, audit = boundary_env, live_projection_audit
+    repo = init_git_repo(henv.root / "mixed-clone", env=henv.env)
+    (repo / "sheba.toml").write_text(
+        _CONFIG_V1 + 'skills_enable = ["audit-skill"]\nrules_enable = ["audit-rule"]\n',
+        encoding="utf-8",
+    )
+    granted = audit.run("grant", "--scope", _SKILL_SCOPE, _RULE_SCOPE, cwd=repo)
+    assert granted.returncode == 0, granted.stderr
+    launch = audit.run(*_PROJECTED_LAUNCH, cwd=repo)
+    assert launch.returncode == 0, launch.stderr
+    return repo, _add_projected_codex_session(henv)
+
+
+@pytest.mark.parametrize("field", ["outputs", "pending_narrow"])
+def test_v02_corrupt_projection_index_never_opens_projection_tree(
+    live_projection_audit: LiveProjectionAudit,
+    mixed_projection: tuple[Path, Path],
+    boundary_env: HermeticEnv,
+    field: str,
+) -> None:
+    cwd, session = mixed_projection
+    audit = live_projection_audit
+    raw = json.loads(audit.index.read_bytes())
+    _, entry = raw["generations"]
+    protected_path = "native/sessions/entry.jsonl"
+    if field == "outputs":
+        entry["outputs"][0]["relative_path"] = protected_path
+    else:
+        skill = next(item["item_key"] for item in entry["items"] if item["kind"] == "skill")
+        rule = next(item["item_key"] for item in entry["items"] if item["kind"] == "rule")
+        affected = [
+            output["relative_path"] for output in entry["outputs"] if rule in output["contributors"]
+        ]
+        entry.update(
+            state="narrowing",
+            host_writable_native=False,
+            pending_narrow={
+                "retained_item_keys": [skill],
+                "removed_item_keys": [rule],
+                "affected_outputs": affected,
+            },
+        )
+        # The pending intent is valid until its path is replaced. outputs[] stays intact.
+        decode_projection_index(json.dumps(raw).encode())
+        affected[0] = protected_path
+
+    payload = json.dumps(raw).encode()
+    with pytest.raises(ProjectionIndexError) as corrupt:
+        decode_projection_index(payload)
+    assert corrupt.value.reason == "protected_output_path_segment"
+    audit.index.write_bytes(payload)
+    before = _snapshot(boundary_env)
+    projected_root = boundary_env.sheba_state_dir / "projected"
+    result = audit.run(
+        "sync",
+        "--host",
+        "dsh",
+        "--json",
+        cwd=cwd,
+        forbidden_paths=(session,),
+        forbidden_dirs=(projected_root, session.parent),
+    )
+    assert result.returncode == 6, result.stderr or result.stdout
+    assert json.loads(result.stderr)["error"]["code"] == "corrupt_projection_index"
+    assert not any(event in {"os.remove", "os.rmdir"} for event, _ in result.audit_mutations)
+    assert not any(
+        call.startswith(("unlink(", "unlinkat(", "rmdir(")) for call in result.strace_mutations
+    )
+    _assert_snapshot_preserved(boundary_env, before)
+    _require_strace(result)
+    for events in (result.audit_events, result.strace_events):
+        assert any(event.resolved_path == str(audit.index) for event in events)
+
+
+@contextmanager
+def _pin_transcript_inode(path: Path) -> Iterator[tuple[int, int]]:
+    # Keep the inode allocated across unlink so later CLI writes cannot reuse it.
+    fd = os.open(path, getattr(os, "O_PATH", os.O_RDONLY) | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        yield info.st_dev, info.st_ino
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.parametrize("operation", ["narrow", "revoke", "sync"])
+def test_v02_retiring_codex_sessions_are_enumerated_and_unlinked_without_reads(
+    live_projection_audit: LiveProjectionAudit,
+    mixed_projection: tuple[Path, Path],
+    boundary_env: HermeticEnv,
+    operation: str,
+) -> None:
+    audit = live_projection_audit
+    cwd, session = mixed_projection
+    survivor, retiring = decode_projection_index(audit.index.read_bytes()).generations
+    assert retiring.host_writable_native
+    assert {item.kind for item in retiring.items} == {"skill", "rule"}
+    if operation == "sync":
+        commit_host_toml_edits(
+            boundary_env.sheba_config_dir, remove_tables=[("grants", retiring.clone_id)]
+        )
+    args = {
+        "narrow": ("grant", "--scope", _SKILL_SCOPE),
+        "revoke": ("grant", "--revoke"),
+        "sync": ("sync", "--host", "dsh"),
+    }[operation]
+    with _pin_transcript_inode(session) as identity:
+        result = audit.run(
+            *args,
+            "--json",
+            cwd=cwd,
+            forbidden_paths=(session,),
+            forbidden_identities=(identity,),
+        )
+    assert result.returncode == 0, result.stderr or result.stdout
+    counts = json.loads(result.stdout)["projections_reconciled"]
+    assert counts["removed_generations"] == 1 and counts["rewritten_generations"] == 0
+    assert ("os.remove", str(session)) in result.audit_mutations
+    assert ("os.rmdir", str(session.parent)) in result.audit_mutations
+    assert not session.parents[2].exists()
+    assert decode_projection_index(audit.index.read_bytes()).generations == (survivor,)
+    for events in (result.audit_events, result.strace_events):
+        if events is result.strace_events and not result.strace_available:
+            continue
+        opened = [
+            event
+            for event in events
+            if Path(event.resolved_path or event.path).is_relative_to(session.parent)
+        ]
+        assert opened
+        for event in opened:
+            assert event.resolved_path == str(session.parent)
+            if isinstance(event.flags, int):
+                assert event.flags & ~os.O_CLOEXEC == os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            else:
+                assert set(event.flags.split("|")) - {"O_CLOEXEC"} == {
+                    "O_RDONLY",
+                    "O_DIRECTORY",
+                    "O_NOFOLLOW",
+                }
+    _require_strace(result)
+    assert any(
+        call.startswith("unlinkat(")
+        and f'<{session.parent}>, "{session.name}", 0)' in call
+        and call.endswith("= 0")
+        for call in result.strace_mutations
+    )
+    assert any(
+        call.startswith("unlinkat(")
+        and f'<{session.parent.parent}>, "{session.parent.name}", AT_REMOVEDIR)' in call
+        and call.endswith("= 0")
+        for call in result.strace_mutations
+    )
+
+
+@pytest.mark.parametrize("layer", ["Python audit hook", "strace"])
+def test_v02_retiring_session_transient_hardlink_positive_control(
+    audit_cli: AuditCLI,
+    mixed_projection: tuple[Path, Path],
+    boundary_env: HermeticEnv,
+    canaries: CanaryFiles,
+    layer: str,
+) -> None:
+    cwd, session = mixed_projection
+    directory = session.parent.stat()
+    directory_identity = (directory.st_dev, directory.st_ino)
+    alias = boundary_env.root / "retiring alias"
+    setup = dedent(f"""\
+            unlink = os.unlink
+
+            def unlink_with_alias(path, *, dir_fd=None):
+                if dir_fd is not None and path == {session.name!r}:
+                    info = os.fstat(dir_fd)
+                    if (info.st_dev, info.st_ino) == {directory_identity!r}:
+                        os.link({str(session)!r}, {str(alias)!r})
+                        with open({str(alias)!r}, "rb"):
+                            unlink({str(alias)!r})
+                return unlink(path, dir_fd=dir_fd)
+
+            os.unlink = unlink_with_alias
+            """)
+    with _pin_transcript_inode(session) as identity:
+        result = audit_cli("grant", "--revoke", "--json", cwd=cwd, subprocess_setup=setup)
+    assert result.returncode == 0, result.stderr or result.stdout
+    assert json.loads(result.stdout)["projections_reconciled"]["removed_generations"] == 1
+    assert not session.exists() and not alias.exists()
+    if layer == "strace":
+        _require_strace(result)
+    events = result.audit_events if layer == "Python audit hook" else result.strace_events
+    assert any(event.resolved_path == str(alias) and event.identity == identity for event in events)
+    with pytest.raises(AssertionError, match=f"{layer} opened a protected path") as detected:
+        _assert_no_canary_opens(
+            result,
+            canaries,
+            forbidden_paths=(session,),
+            forbidden_identities=(identity,),
+            layer=layer,
+        )
+    assert repr(str(alias)) in str(detected.value)

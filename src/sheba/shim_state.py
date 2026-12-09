@@ -9,12 +9,13 @@ import re
 import stat
 import struct
 import sys
-from collections.abc import Iterable, Mapping, Sequence
-from contextlib import suppress
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from sheba import safeio
 from sheba.safeio import (
     check_executable_access,
     contains_secret_component,
@@ -24,6 +25,7 @@ from sheba.safeio import (
     is_executable_file,
     is_io_oserror,
     is_protected_segment,
+    native_root_env_var,
     open_publish_dir,
     path_from_utf8_surrogateescape,
     realpath_preserving_io,
@@ -60,6 +62,7 @@ from sheba.types import (
 
 _MANIFEST_PATH = "v1/shims.json"
 _MARKER_LINE = SHIM_MARKER.encode("utf-8")
+DEFAULT_SHIM_HOSTS = tuple(HostId)
 _PI_PACKAGES = ("@earendil-works/pi-coding-agent", "@mariozechner/pi-coding-agent")
 _PI_VERSION_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?")
 
@@ -116,19 +119,20 @@ def _parse_record(name: str, data: object) -> ShimRecord:
         "sheba_bin",
     }:
         raise _corrupt_manifest()
-    profile, digest = data["profile"], data["sha256"]
+    host, profile, digest = data["host"], data["profile"], data["sha256"]
     if (
         is_protected_segment(name)
         or not ID_RE.fullmatch(name)
         or data["name"] != name
-        or data["host"] not in ("pi", "codex")
+        or not isinstance(host, str)
+        or host not in HostId
         or (profile is not None and (not isinstance(profile, str) or not ID_RE.fullmatch(profile)))
         or not isinstance(digest, str)
         or not HEX64_RE.fullmatch(digest)
     ):
         raise _corrupt_manifest()
     sheba_bin = _validate_recorded_path(data["sheba_bin"])
-    return ShimRecord(name, HostId(data["host"]), profile, digest, sheba_bin)
+    return ShimRecord(name, HostId(host), profile, digest, sheba_bin)
 
 
 def _reject_json_constant(token: str) -> None:
@@ -320,11 +324,18 @@ def read_pi_package_version(binary_path: str, *, denied_roots: Sequence[str] = (
     return None
 
 
-def read_codex_package_version(binary_path: str, *, denied_roots: Sequence[str] = ()) -> str | None:
-    """Read npm or standalone Codex version metadata without executing the binary."""
+def inspect_codex_package_version(
+    binary_path: str,
+    *,
+    denied_roots: Sequence[str] = (),
+    strict: bool = True,
+) -> tuple[Literal["present", "absent", "invalid"], str | None]:
+    """Classify npm or standalone Codex version metadata without running the binary."""
     _reject_denied_host_paths((binary_path,), denied_roots, kind="package")
     executable = Path(binary_path)
+    saw_npm_metadata = False
     npm_stopped = False
+    versions: set[str] = set()
     for directory in executable.parents[:2]:
         entry = executable.relative_to(directory).as_posix()
         entrypoints = (entry, f"./{entry}")
@@ -343,8 +354,10 @@ def read_codex_package_version(binary_path: str, *, denied_roots: Sequence[str] 
                 pass
             except (PathError, ValueError, RecursionError) as exc:
                 reraise_if_io_error(exc)
+                saw_npm_metadata = True
                 npm_stopped = True
             else:
+                saw_npm_metadata = True
                 if not isinstance(package, dict):
                     npm_stopped = True
                 elif package.get("name") == "@openai/codex":
@@ -353,10 +366,15 @@ def read_codex_package_version(binary_path: str, *, denied_roots: Sequence[str] 
                     if isinstance(bin_value, dict):
                         bin_value = bin_value.get("codex")
                     if isinstance(version, str) and bin_value in entrypoints:
-                        return version
-                    npm_stopped = True
+                        if not strict:
+                            return "present", version
+                        versions.add(version)
+                    else:
+                        npm_stopped = True
                 elif "name" in package or "version" in package or "bin" in package:
                     npm_stopped = True
+            if npm_stopped and strict:
+                return "invalid", None
         _reject_denied_host_paths(
             (directory, directory / "codex-package.json"), denied_roots, kind="package"
         )
@@ -371,18 +389,28 @@ def read_codex_package_version(binary_path: str, *, denied_roots: Sequence[str] 
             continue
         except (PathError, ValueError, RecursionError) as exc:
             reraise_if_io_error(exc)
-            return None
+            return "invalid", None
         if (
-            isinstance(package, dict)
-            and isinstance(version := package.get("version"), str)
-            and type(package.get("layoutVersion")) is int
-            and package["layoutVersion"] == 1
-            and package.get("variant") == "codex"
-            and package.get("entrypoint") in entrypoints
+            not isinstance(package, dict)
+            or not isinstance(version := package.get("version"), str)
+            or type(package.get("layoutVersion")) is not int
+            or package["layoutVersion"] != 1
+            or package.get("variant") != "codex"
+            or package.get("entrypoint") not in entrypoints
         ):
-            return version
-        return None
-    return None
+            return "invalid", None
+        if not strict:
+            return "present", version
+        versions.add(version)
+    if len(versions) == 1:
+        return "present", versions.pop()
+    return ("invalid" if saw_npm_metadata or versions else "absent"), None
+
+
+def read_codex_package_version(binary_path: str, *, denied_roots: Sequence[str] = ()) -> str | None:
+    """Read version metadata, allowing a standalone manifest after invalid npm metadata."""
+    _, version = inspect_codex_package_version(binary_path, denied_roots=denied_roots, strict=False)
+    return version
 
 
 def _shim_loop() -> InvalidInputError:
@@ -428,13 +456,20 @@ def _reject_credential_alias(
 ) -> None:
     # Check named credential inodes without enumerating protected directories.
     home = Path(cwd, env.get("HOME") or Path.home())
-    native_roots = {home / ".pi/agent", home / ".codex"}
-    for variable in ("PI_CODING_AGENT_DIR", "CODEX_HOME"):
-        if root := env.get(variable):
+    native_roots = {home / ".pi/agent", home / ".codex", home / ".gemini"}
+    for host_id in HostId:
+        variable = native_root_env_var(host_id)
+        if variable is not None and (root := env.get(variable)):
             native_roots.add(Path(cwd, root))
     if machine is not None:
         for host in machine.hosts.values():
-            for root in (host.agent_dir, host.codex_home, host.public_codex_home):
+            for root in (
+                host.agent_dir,
+                host.codex_home,
+                host.public_codex_home,
+                host.root_dir,
+                host.public_root_dir,
+            ):
                 if root is not None:
                     native_roots.add(Path(cwd, root))
             native_roots.update(Path(instance.root_dir) for instance in host.instances.values())
@@ -474,6 +509,43 @@ def _read_binary_header(binary: Path, info: os.stat_result) -> bytes:
         return os.read(fd, 4096)
     finally:
         os.close(fd)
+
+
+def read_host_package_version(
+    host: HostId, binary_path: str, *, denied_roots: Sequence[str] = ()
+) -> str | None:
+    """Read known host package metadata without falling back to another host's reader."""
+    reader = {HostId.PI: read_pi_package_version, HostId.CODEX: read_codex_package_version}.get(
+        host
+    )
+    return reader(binary_path, denied_roots=denied_roots) if reader is not None else None
+
+
+@contextmanager
+def open_digest_pinned_binary(binary: str, expected_sha256: str | None) -> Iterator[int | None]:
+    """Pin the file descriptor used for inspection of a known native binary."""
+    from hashlib import file_digest
+
+    if expected_sha256 is None:
+        yield None
+        return
+    # Binary resolution already returned a canonical path. Pin that name without
+    # following a replacement symlink into a different native root.
+    path = Path(binary)
+    reject_protected_path(path)
+    with (
+        safeio._directory_fd(path.parent) as parent_fd,
+        safeio._regular_file_fd(parent_fd, path.name, os.O_RDONLY) as (fd, original),
+    ):
+        with os.fdopen(os.dup(fd), "rb") as stream:
+            digest = file_digest(stream, "sha256").hexdigest()
+        observed = os.fstat(fd)
+        stable = (original.st_size, original.st_mtime_ns, original.st_ctime_ns) == (
+            observed.st_size,
+            observed.st_mtime_ns,
+            observed.st_ctime_ns,
+        )
+        yield fd if stable and digest == expected_sha256 else None
 
 
 def resolve_trusted_host_binary(
@@ -544,13 +616,10 @@ def resolve_trusted_host_binary(
                 raise _shim_loop()
         else:
             _reject_credential_alias(info, cwd, env, machine)
-            read_package_version = (
-                read_pi_package_version if host is HostId.PI else read_codex_package_version
-            )
             root_owned = info.st_uid == 0 and os.geteuid() != 0
             if stat.S_IMODE(info.st_mode) & 0o022 or (
                 not root_owned
-                and read_package_version(str(binary), denied_roots=denied_roots) is None
+                and read_host_package_version(host, str(binary), denied_roots=denied_roots) is None
             ):
                 raise ConflictOrDeniedError(
                     "multiply-linked host binary cannot be verified safely",
@@ -600,7 +669,16 @@ _ENV_OPTION_SPECS: dict[str, str] = {
 _ENV_CAP_CACHE: dict[
     tuple[int, int, int, int], tuple[bool, frozenset[str], frozenset[str], frozenset[str]]
 ] = {}
-_ENV_MAX_SCAN_BYTES = 8 * 1024 * 1024
+_ENV_MAX_SCAN_BYTES = 32 * 1024 * 1024
+
+
+def _is_trusted_env_binary_stat(info: os.stat_result) -> bool:
+    if not stat.S_ISREG(info.st_mode) or info.st_size > _ENV_MAX_SCAN_BYTES:
+        return False
+    if info.st_nlink == 1:
+        return True
+    # System multicall binaries (e.g. Ubuntu rust-coreutils) may hardlink root-owned utilities.
+    return info.st_uid == 0 and (info.st_mode & 0o022) == 0
 
 
 def _inspect_env_capabilities(
@@ -623,7 +701,7 @@ def _inspect_env_capabilities(
         return default_uncertain
     if sys.platform == "darwin" and target == "/usr/bin/env":
         return (False, frozenset(), frozenset({"i", "v"}), frozenset({"u", "S", "P"}))
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > _ENV_MAX_SCAN_BYTES:
+    if not _is_trusted_env_binary_stat(info):
         return default_uncertain
     cache_key = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
     if (cached := _ENV_CAP_CACHE.get(cache_key)) is not None:
@@ -638,10 +716,9 @@ def _inspect_env_capabilities(
         return default_uncertain
     try:
         opened = os.fstat(fd)
-        if (
-            not stat.S_ISREG(opened.st_mode)
-            or opened.st_nlink != 1
-            or opened.st_size > _ENV_MAX_SCAN_BYTES
+        if not _is_trusted_env_binary_stat(opened) or (opened.st_dev, opened.st_ino) != (
+            info.st_dev,
+            info.st_ino,
         ):
             return default_uncertain
         chunks: list[bytes] = []
@@ -661,7 +738,22 @@ def _inspect_env_capabilities(
         return default_uncertain
     finally:
         os.close(fd)
-    if b"GNU coreutils" in data:
+    if b"(uutils coreutils)" in data:
+        # Check uutils before GNU because uutils help text can mention "GNU coreutils",
+        # while Rust option strings in .rodata are not NUL-delimited like C getopt tables.
+        longs = frozenset(name for name in _ENV_OPTION_SPECS if name.encode("ascii") in data) | {
+            "help",
+            "version",
+        }
+        short_no_arg = frozenset({"i"} | ({"v"} if "debug" in longs else set()))
+        short_req = frozenset(
+            {"u"}
+            | ({"C"} if "chdir" in longs else set())
+            | ({"S"} if "split-string" in longs else set())
+            | ({"a"} if "argv0" in longs else set())
+        )
+        result = (True, longs, short_no_arg, short_req)
+    elif b"GNU coreutils" in data:
         longs = frozenset(
             name for name in _ENV_OPTION_SPECS if (b"\x00" + name.encode("ascii") + b"\x00") in data
         )
@@ -817,7 +909,9 @@ _MACH_O_MAGICS = (
 
 _ELF_MAX_PHDR_BYTES = 65536
 _ELF_MAX_INTERP_BYTES = 4096
-_ENV_MULTICALL_NAMES = frozenset({"busybox", "coreutils", "toybox"})
+_ENV_MULTICALL_NAMES = frozenset(
+    {"busybox", "coreutils", "rust-coreutils", "toybox", "uutils-coreutils"}
+)
 _EXECVP_CONTINUE_ERRNOS = frozenset({errno.ENOENT, errno.EACCES, errno.ENOTDIR})
 _LINUX_ELF_ABIS: dict[str, frozenset[tuple[int, int, int]]] = {
     "x86_64": frozenset({(2, 1, 62), (1, 1, 3)}),
@@ -1919,7 +2013,7 @@ def inspect_sibling_shim_conflicts_with_state_readonly(
     """Report conflicting launchers plus whether the export directory could not be inspected."""
     directory, required_mode = resolve_bin_dir(env, loaded_config)
     targets: dict[str, tuple[HostId, ProfileConfig | None]] = {
-        f"sheba-{host.value}": (host, None) for host in HostId
+        f"sheba-{host.value}": (host, None) for host in DEFAULT_SHIM_HOSTS
     }
     if loaded_config is not None:
         for profile in sorted(loaded_config.profiles.values(), key=lambda item: item.name):

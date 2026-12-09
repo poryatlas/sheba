@@ -35,6 +35,9 @@ sessions/
 **/[vV]1/[lL][eE][dD][gG][eE][rR].*.[jJ][sS][oO][nN]
 **/[vV]1/[sS][hH][iI][mM][sS].[jJ][sS][oO][nN]
 **/[vV]1/[sS][hH][iI][mM][sS].*.[jJ][sS][oO][nN]
+**/[vV]1/[pP][rR][oO][jJ][eE][cC][tT][iI][oO][nN][sS].[jJ][sS][oO][nN]
+**/[vV]1/[pP][rR][oO][jJ][eE][cC][tT][iI][oO][nN][sS].*.[jJ][sS][oO][nN]
+[pP][rR][oO][jJ][eE][cC][tT][eE][dD]/
 **/[rR][eE][vV][iI][eE][wW][sS]/*.[rR][eE][qQ][uU][eE][sS][tT].[jJ][sS][oO][nN]
 **/[rR][eE][vV][iI][eE][wW][sS]/*.[rR][eE][sS][uU][lL][tT].[jJ][sS][oO][nN]
 *.db

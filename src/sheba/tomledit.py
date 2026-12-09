@@ -1,15 +1,15 @@
-"""Edit the grant and clone identity tables in a private host.toml."""
+"""Edit grant tables and selected TOML fields by source span."""
 
 from __future__ import annotations
 
 import re
 import tomllib
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import NamedTuple
 
-from sheba.safeio import atomic_write_bytes, ensure_private_dir, safe_read_bytes
-from sheba.types import HEX32_RE, InvalidInputError
+from sheba.safeio import atomic_write_bytes, ensure_private_dir, parse_native_toml, safe_read_bytes
+from sheba.types import HEX32_RE, ConflictOrDeniedError, HostId, InvalidInputError
 
 _SECTIONS = {"grants", "clone_identities"}
 _MISSING = object()
@@ -156,13 +156,17 @@ def _scan_statement(text: str, start: int, code_start: int, *, inline: bool = Fa
     return _Statement(start, code_start, equals, code_end, end, inner_trivia)
 
 
-def _statement_path(text: str, stmt: _Statement) -> tuple[str, ...]:
+def _statement_path(
+    text: str,
+    stmt: _Statement,
+    parse: Callable[[str], dict[str, object]] = parse_toml_redacted,
+) -> tuple[str, ...]:
     if stmt.equals is None:
         source = text[stmt.code_start : stmt.code_end]
     else:
         source = text[stmt.code_start : stmt.equals + 1] + "0"
     # Isolated headers and keys parse to chains of single-key dictionaries.
-    node: object = parse_toml_redacted(source)
+    node: object = parse(source)
     names = []
     while isinstance(node, dict) and node:
         name, node = next(iter(node.items()))
@@ -171,7 +175,9 @@ def _statement_path(text: str, stmt: _Statement) -> tuple[str, ...]:
 
 
 def _section_spans(
-    text: str, paths: set[tuple[str, ...]]
+    text: str,
+    paths: set[tuple[str, ...]],
+    parse: Callable[[str], dict[str, object]] = parse_toml_redacted,
 ) -> dict[tuple[str, ...], list[_LocatedStatement]]:
     spans: dict[tuple[str, ...], list[_LocatedStatement]] = {}
     scope: tuple[str, ...] = ()
@@ -184,9 +190,9 @@ def _section_spans(
         stmt = _scan_statement(text, start, code_start)
         start = stmt.end
         if stmt.equals is None:
-            scope = path = _statement_path(text, stmt)
+            scope = path = _statement_path(text, stmt, parse)
         elif not scope or scope[:2] in paths:
-            path = scope + _statement_path(text, stmt)
+            path = scope + _statement_path(text, stmt, parse)
         else:
             continue
         if path[:2] in paths:
@@ -422,6 +428,8 @@ def _record_edits(
     before: dict[str, object],
     fields: dict[str, object] | None,
     newline: str,
+    *,
+    preserve_nested: bool = False,
 ) -> tuple[list[_Patch], str | None]:
     patches: list[_Patch] = []
     covered: set[str] = set()
@@ -432,6 +440,8 @@ def _record_edits(
             patches.append((stmt.start, stmt.end, _keep_comments(text, stmt)))
         elif path == target:
             if stmt.equals is not None:
+                if preserve_nested:
+                    raise _unsupported_layout()
                 return [_inline_patch(text, stmt, before, fields)], None
             anchor = entry
         else:
@@ -446,6 +456,17 @@ def _record_edits(
                     replacement += _format_replacement_value(text, start, fields[name])
                     replacement += text[stmt.code_end : stmt.end]
                     patches.append((stmt.start, stmt.end, replacement))
+            elif preserve_nested and len(path) > len(target) + 1:
+                parent_key = path[len(target)]
+                if parent_key not in fields or not _same_value(
+                    before[parent_key], fields[parent_key]
+                ):
+                    raise _unsupported_layout()
+                covered.add(parent_key)
+            elif preserve_nested and stmt.equals is None:
+                if name not in fields or not _same_value(before[name], fields[name]):
+                    raise _unsupported_layout()
+                covered.add(name)
             else:
                 patches.append((stmt.start, stmt.end, _keep_comments(text, stmt)))
 
@@ -559,6 +580,183 @@ def _apply_edits(
             "host.toml semantic diff verification failed", code="tomledit_semantic_mismatch"
         )
     return new_text
+
+
+def apply_toml_pointer_updates(raw: bytes | None, updates: dict[str, object]) -> bytes:
+    """Apply scalar and MCP updates to native TOML spans and prove the resulting values."""
+    from sheba.jsonedit import parse_json_pointer
+
+    try:
+        text = (raw or b"").decode("utf-8")
+        bom = "\ufeff" if text.startswith("\ufeff") else ""
+        text = text.removeprefix(bom)
+        before = parse_native_toml(text)
+        expected = before.copy()
+        paths = {parse_json_pointer(pointer): value for pointer, value in updates.items()}
+        server_changes = {}
+        roots = {}
+        for parts, value in sorted(paths.items()):
+            if len(parts) == 1 and parts[0] != "mcp_servers":
+                if isinstance(before.get(parts[0]), (dict, list)):
+                    raise _unsupported_layout()
+                roots[parts] = value
+                expected[parts[0]] = value
+                continue
+            if len(parts) not in (2, 3) or parts[0] != "mcp_servers":
+                raise _unsupported_layout()
+            servers = before.get("mcp_servers", {})
+            if not isinstance(servers, dict):
+                raise _unsupported_layout()
+            target = parts[:2]
+            old = servers.get(parts[1], {})
+            if not isinstance(old, dict):
+                raise _unsupported_layout()
+            if len(parts) == 2:
+                if not isinstance(value, dict):
+                    raise _unsupported_layout()
+                server_changes[target] = value.copy()
+            elif target in paths:
+                raise _unsupported_layout()
+            else:
+                server_changes.setdefault(target, old.copy())[parts[2]] = value
+
+        sections = {**roots, **server_changes}
+        if server_changes:
+            sections["mcp_servers",] = None
+            expected["mcp_servers"] = servers | {
+                name: value for (_, name), value in server_changes.items()
+            }
+        spans = _section_spans(text, set(sections), parse_native_toml)
+        if server_changes and any(
+            record.span.equals is not None for record in spans.get(("mcp_servers",), ())
+        ):
+            raise _unsupported_layout()
+        newline = "\r\n" if "\r\n" in text else "\n"
+        patches = []
+        prepend = []
+        for path, value in roots.items():
+            if _same_value(before.get(path[0], _MISSING), value):
+                continue
+            found = spans.get(path, ())
+            if not found:
+                prepend.append(_format_field(path[0], value))
+                continue
+            [record] = found
+            stmt = record.span
+            start = _value_start(text, stmt)
+            patches.append((start, stmt.code_end, _format_replacement_value(text, start, value)))
+
+        append = []
+        for target, fields in server_changes.items():
+            old = servers.get(target[1], {})
+            if target[1] in servers and _same_value(old, fields):
+                continue
+            edits, block = _record_edits(
+                text, target, spans.get(target, []), old, fields, newline, preserve_nested=True
+            )
+            patches.extend(edits)
+            if block is not None:
+                append.append(block)
+
+        pieces = [newline.join(prepend) + newline] if prepend else []
+        cursor = 0
+        for start, end, replacement in sorted(patches):
+            if start < cursor:
+                raise _unsupported_layout()
+            pieces.extend((text[cursor:start], replacement))
+            cursor = end
+        pieces.append(text[cursor:])
+        edited = "".join(pieces)
+        if append:
+            if edited and not edited.endswith("\n"):
+                edited += newline
+            if edited and not _BLANK_TAIL.search(edited):
+                edited += newline
+            edited += (newline * 2).join(append) + newline
+        if not _same_value(parse_native_toml(edited), expected):
+            raise _unsupported_layout()
+        return (bom + edited).encode("utf-8")
+    except (InvalidInputError, ValueError, TypeError, KeyError, RecursionError):
+        raise ConflictOrDeniedError(
+            "native TOML layout cannot be edited safely", code="unsupported_native_toml_layout"
+        ) from None
+
+
+def edit_project_model(raw: bytes | None, model: str, host: HostId | None) -> bytes:
+    """Edit only the project selector, preserving unrelated bytes and TOML values."""
+    try:
+        text = "schema_version = 1\n" if raw is None else raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise InvalidInputError("invalid UTF-8 in sheba.toml") from None
+    before = parse_toml_redacted(text)
+    path = ("default_model",) if host is None else ("hosts", host.value, "default_model")
+    if _same_value(_value_at_path(before, path), model):
+        assert raw is not None
+        return raw
+
+    expected = before.copy()
+    table = expected
+    for name in path[:-1]:
+        child = table.get(name, {})
+        if not isinstance(child, dict):
+            raise InvalidInputError("invalid project host selector layout")
+        table[name] = child.copy()
+        table = table[name]
+    table[path[-1]] = model
+    spans = _section_spans(text, {path[:1], path[:2], ("schema_version",)})
+    statements = [*spans.get(path[:1], ())]
+    if len(path) > 1:
+        statements.extend(spans.get(path[:2], ()))
+    newline = "\r\n" if "\r\n" in text else "\n"
+    assignment = next(
+        (record for record in statements if record.path == path and record.span.equals is not None),
+        None,
+    )
+    inline = next(
+        (
+            record
+            for record in statements
+            if record.path == path[: len(record.path)]
+            and len(record.path) < len(path)
+            and record.span.equals is not None
+        ),
+        None,
+    )
+    if assignment is not None:
+        stmt = assignment.span
+        start, end = _value_start(text, stmt), stmt.code_end
+        replacement = _format_replacement_value(text, start, model)
+    elif inline is not None:
+        start, end, replacement = _inline_patch(
+            text,
+            inline.span,
+            _value_at_path(before, inline.path),
+            _value_at_path(expected, inline.path),
+        )
+    else:
+        # An existing host table or dotted declaration determines where its siblings belong.
+        anchors = [record for record in statements if record.path[:2] == path[:2]]
+        if host is None:
+            anchors = spans.get(("schema_version",), [])
+        if anchors:
+            anchor = max(anchors, key=lambda record: record.span.end)
+            start = end = anchor.span.end
+            key = ".".join(map(_format_key, path[len(anchor.scope) :]))
+            replacement = f"{key} = {_format_toml_value(model)}" + newline
+        elif host is None:
+            start = end = 0
+            replacement = _format_field(path[-1], model) + newline
+        else:
+            start = end = len(text)
+            replacement = newline + f"[hosts.{host}]" + newline
+            replacement += _format_field(path[-1], model) + newline
+        if start and text[start - 1] != "\n":
+            replacement = newline + replacement
+
+    edited = text[:start] + replacement + text[end:]
+    if not _same_value(parse_toml_redacted(edited), expected):
+        raise InvalidInputError("project TOML semantic diff verification failed")
+    return edited.encode("utf-8")
 
 
 def upsert_table_fields(text: str, section: str, key: str, fields: dict[str, object]) -> str:

@@ -31,6 +31,7 @@ from sheba.hosts._pi_catalog import (
     bundled_provider_ids,
 )
 from sheba.hosts.base import (
+    AUTH_HEADERS,
     HostAdapter,
     LaunchProjection,
     ManagedFieldSpec,
@@ -39,21 +40,26 @@ from sheba.hosts.base import (
     NativeObservation,
     NativeReadiness,
     ParsedHostArgs,
+    ResourceRenderInput,
+    ResourceRenderPlan,
+    guard_native_roots,
+    guard_native_roots_before_private_denial,
     validate_host_adapter_capability,
 )
-from sheba.jsonedit import parse_json_object
-from sheba.policy import authorize_native_defaults
+from sheba.jsonedit import json_pointer_get, parse_json_object
+from sheba.policy import authorize_native_defaults, native_defaults_require_grant
 from sheba.safeio import (
     JS_TRIM_CHARS,
     _directory_fd,
+    contains_native_label_credential,
     defer_termination_signals,
     is_host_env_value_usable,
     is_protected_segment,
+    path_contains_projection_root,
     path_exists_preserving_io,
     path_from_utf8_surrogateescape,
     path_to_utf8_surrogateescape,
     realpath_preserving_io,
-    redact_secret_label,
     reject_protected_path,
     reraise_if_io_error,
     resolve_existing_dir,
@@ -70,25 +76,31 @@ from sheba.shim_state import (
     resolve_trusted_host_binary,
 )
 from sheba.types import (
+    HOST_ENTRY_MODES,
     VALID_PI_THINKING_LEVELS,
     CapabilityState,
     ConflictOrDeniedError,
     EffectiveResolution,
     ExitCode,
+    GlobalConfig,
     HostAdapterCapability,
     HostId,
     HostInstance,
     HostUnavailableError,
+    ImportHostProposal,
     InvalidInputError,
     JsonValueType,
     LoadedConfig,
     MachineConfig,
+    McpTransport,
     MissingBindingError,
     ModelBinding,
     PathError,
     PiModelNativeCompat,
     PluginDeclaration,
+    ProjectionGeneration,
     ProviderRoute,
+    ResourceKind,
     ShebaError,
     SourceLayer,
     TargetPurpose,
@@ -97,6 +109,17 @@ from sheba.types import (
 )
 
 _PINNED_VERSION = "0.85.1"
+_RESOURCE_PATH_OPTIONS = frozenset({"--skill", "--prompt-template", "--theme", "--extension"})
+_PROMPT_INPUT_OPTIONS = frozenset({"--system-prompt", "--append-system-prompt"})
+_RESOURCE_DISCOVERY_OPTIONS = {
+    "--skill",
+    "--prompt-template",
+    "--no-skills",
+    "-ns",
+    "--no-context-files",
+    "-nc",
+} | _PROMPT_INPUT_OPTIONS
+_SESSION_DIR_ENV = "PI_CODING_AGENT_SESSION_DIR"
 _LLAMA_CPP_PROVIDER = "llama.cpp"
 _CREDENTIAL_FILTERED_PROVIDERS = frozenset({"github-copilot"})
 # defaultModelPerProvider in the pinned model resolver.
@@ -347,43 +370,10 @@ _SESSION_WORKSPACE_FLAGS = {
     "--continue",
     "-c",
 }
-_AUTH_HEADERS = {"api-key", "authorization", "proxy-authorization", "x-api-key"}
 _EXTENSION_SUFFIXES = (".ts", ".js")
 _EXTENSION_INDEXES = ("index.ts", "index.js")
 _PACKAGE_INDEXES = (*_EXTENSION_INDEXES, "index.mjs")
 _LOCAL_EXTENSION_SUFFIXES = (*_EXTENSION_SUFFIXES, ".mjs", ".cjs", ".mts", ".cts")
-_SECRET_LABEL_PREFIXES = (
-    "aiza",
-    "akia",
-    "asia",
-    "bearer",
-    "eaab",
-    "eyj",
-    "gho_",
-    "ghp_",
-    "ghr_",
-    "ghs_",
-    "ghu_",
-    "github_pat_",
-    "gldt-",
-    "gloas-",
-    "glpat-",
-    "glrt-",
-    "hf_",
-    "key-",
-    "npm_",
-    "pat-",
-    "pk-",
-    "pypi-",
-    "rk-",
-    "sec-",
-    "sk-",
-    "sq0",
-    "tok-",
-    "whsec_",
-    "xai-",
-    "xox",
-)
 
 
 def _reject_constant(_value: str) -> None:
@@ -661,14 +651,16 @@ def _validate_models_json_schema(parsed: dict[str, object]) -> _ModelRegistry:
     return parsed["providers"]
 
 
+def _parse_model_registry_document(text: str) -> dict[str, object]:
+    return _parse_json_object(text, pi_comments=True, allow_duplicates=True)
+
+
 def _read_model_registry(root: str, path: str) -> _ModelRegistry:
     try:
         text, _ = safe_read_text(root, path)
     except FileNotFoundError:
         return {}
-    return _validate_models_json_schema(
-        _parse_json_object(text, pi_comments=True, allow_duplicates=True)
-    )
+    return _validate_models_json_schema(_parse_model_registry_document(text))
 
 
 def _uses_radius_catalog(provider_id: str, route: Mapping[str, object] | None) -> bool:
@@ -1467,17 +1459,10 @@ def _sanitize_native_label(value: object) -> str | None:
         or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}", value)
         or "://" in value
         or re.match(r"[A-Za-z]:", value)
+        or contains_native_label_credential(value)
     ):
         return "<redacted>"
-    for segment in re.split(r"[./:]", value):
-        if segment.lower().startswith(_SECRET_LABEL_PREFIXES) or (
-            len(segment) >= 32
-            and re.search(r"[A-Z]", segment)
-            and re.search(r"[a-z]", segment)
-            and re.search(r"[0-9]", segment)
-        ):
-            return "<redacted>"
-    return redact_secret_label(value)
+    return value
 
 
 def _machine_denied_instance_roots(
@@ -3425,7 +3410,7 @@ def _auth_pointers(config: dict[str, object], prefix: str) -> Iterator[str]:
         yield from (
             f"{prefix}/headers/{_pointer_part(key)}"
             for key in headers
-            if key.lower() in _AUTH_HEADERS
+            if key.lower() in AUTH_HEADERS
         )
 
 
@@ -3488,6 +3473,7 @@ def _authorize_native_selection(
     *,
     public_only: bool,
     preserve_selected_authorization: bool,
+    grant_usage: list[bool] | None = None,
 ) -> dict[ProviderRoute, ModelBinding | None]:
     routes = _native_selection_bindings(config, provider_id, model_id)
     for route in routes:
@@ -3503,6 +3489,14 @@ def _authorize_native_selection(
         native_model=model_id,
         preserve_selected_authorization=preserve_selected_authorization,
     )
+    if grant_usage is not None and native_defaults_require_grant(
+        config,
+        resolution,
+        native_provider=provider_id,
+        native_model=model_id,
+        preserve_selected_authorization=preserve_selected_authorization,
+    ):
+        grant_usage.append(True)
     return routes
 
 
@@ -3517,6 +3511,7 @@ def _authorize_explicit_cli_model(
     has_explicit_thinking: bool = False,
     has_active_extensions: bool = False,
     blockers: dict[str, None] | None = None,
+    grant_usage: list[bool] | None = None,
 ) -> None:
     route = resolution.provider
     if config is None or route is None or not model_id:
@@ -3564,6 +3559,14 @@ def _authorize_explicit_cli_model(
                 native_model=winner_id,
                 authorize_explicit_aliases=True,
             )
+            if grant_usage is not None and native_defaults_require_grant(
+                config,
+                resolution,
+                native_provider=route.id,
+                native_model=winner_id,
+                authorize_explicit_aliases=True,
+            ):
+                grant_usage.append(True)
         except (ConflictOrDeniedError, MissingBindingError) as exc:
             if blockers is None:
                 raise
@@ -3578,6 +3581,7 @@ def _native_route_bindings(
     *,
     public_only: bool = False,
     blockers: dict[str, None] | None = None,
+    grant_usage: list[bool] | None = None,
 ) -> Iterator[tuple[EffectiveResolution, tuple[str | None, ...] | None]]:
     """Yield inherited routes (None) and each scoped or fallback route's model IDs."""
     if config is None:
@@ -3599,6 +3603,7 @@ def _native_route_bindings(
                 model_id,
                 public_only=public_only,
                 preserve_selected_authorization=preserve_selected_authorization,
+                grant_usage=grant_usage,
             )
         except (ConflictOrDeniedError, MissingBindingError) as exc:
             if blockers is None:
@@ -3629,6 +3634,8 @@ def _authorize_auth_request(
     config: LoadedConfig | None,
     agent_dir: str,
     env: Mapping[str, str],
+    *,
+    grant_usage: list[bool] | None = None,
 ) -> None:
     options = {flag: value or None for flag, value, _ in parsed.parsed_groups}
     if not options:
@@ -3711,8 +3718,11 @@ def _authorize_auth_request(
             model_id,
             public_only=False,
             preserve_selected_authorization=resolution.authorization_verdict == "allowed",
+            grant_usage=grant_usage,
         )
-    for effective, model_ids in _native_route_bindings(config, resolution, (), tuple(selections)):
+    for effective, model_ids in _native_route_bindings(
+        config, resolution, (), tuple(selections), grant_usage=grant_usage
+    ):
         _check_pi_endpoint_lock(
             effective,
             catalogs,
@@ -4083,6 +4093,29 @@ def _local_extension_path(
         if not path.is_relative_to(Path(relative_root).absolute()):
             return None
     return path
+
+
+def _caller_path(value: str, cwd: str, home: str) -> Path:
+    if value.startswith("file://"):
+        path = _local_extension_path(value, cwd, home)
+        if path is None:
+            raise ConflictOrDeniedError(
+                "Pi file URL cannot be verified", code="invalid_native_path"
+            )
+        return path
+    return Path(_local_path(value, cwd, home))
+
+
+def _check_pi_session_dirs(session_paths: tuple[Path, ...], agent_dir: str) -> None:
+    if any(
+        not Path(os.path.abspath(path)).is_relative_to(os.path.abspath(agent_dir))
+        or not Path(realpath_preserving_io(path)).is_relative_to(realpath_preserving_io(agent_dir))
+        for path in session_paths
+    ):
+        raise ConflictOrDeniedError(
+            "Pi session directory must stay inside the authorized agent directory",
+            code="session_directory_outside_agent_root",
+        )
 
 
 def _verified_extension_entry(path: Path) -> _PackageEntry | None:
@@ -4567,15 +4600,286 @@ def _project_extensions(
     return (*injected, *groups)
 
 
+_SKILL_YAML_ENTRY = re.compile(r"( *)([a-zA-Z_][a-zA-Z0-9_.-]*):(?:[ \t]+(.*))?")
+_SKILL_YAML_BLOCK = re.compile(r"[|>](?:[+-]([1-9])?|([1-9])[+-]?)?")
+_SKILL_YAML_NON_STRING = re.compile(
+    r"~|[Nn]ull|NULL|[Tt]rue|TRUE|[Ff]alse|FALSE|0x[0-9a-fA-F]+|0o[0-7]+"
+    r"|[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
+    r"|[+-]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN)"
+)
+
+
+def _skill_yaml_scalar(raw: str) -> str | None:
+    if raw.startswith(('"', "'")):
+        if raw.startswith('"'):
+            value, end = json.JSONDecoder().raw_decode(raw)
+        else:
+            match = re.match(r"'((?:[^']|'')*)'", raw)
+            if match is None:
+                raise ValueError("unterminated quoted scalar")
+            value, end = match[1].replace("''", "'"), match.end()
+        if not re.fullmatch(r"(?:[ \t]+#.*|[ \t]*)", raw[end:]):
+            raise ValueError("invalid quoted scalar suffix")
+        return value
+    value = re.split(r"[ \t]+#", raw, maxsplit=1)[0].rstrip()
+    if re.search(r"^[][{},&*!|>%@`#]|^[-?](?:[ \t]|$)|:(?:[ \t]|$)", value):
+        raise ValueError("invalid or unsupported plain scalar")
+    return None if _SKILL_YAML_NON_STRING.fullmatch(value) else value
+
+
+def _has_pi_skill_description(markdown: bytes) -> bool:
+    from sheba.resources.collect import skill_frontmatter
+
+    # Recognize the skill format's block mapping without a runtime YAML dependency.
+    # Ambiguous syntax is rejected before Pi can silently omit the skill.
+    frontmatter = skill_frontmatter(markdown)
+    if re.search(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", frontmatter):
+        return False
+    lines = iter(frontmatter.split("\n"))
+    levels: list[tuple[int, set[str]]] = [(0, set())]
+    line = next(lines, None)
+    can_open_mapping = False
+    has_description = False
+    try:
+        while line is not None:
+            if not line.strip() or line.lstrip().startswith("#"):
+                line = next(lines, None)
+                continue
+            entry = _SKILL_YAML_ENTRY.fullmatch(line)
+            if entry is None:
+                return False
+            indent, key, raw = len(entry[1]), entry[2], entry[3] or ""
+            if can_open_mapping and indent > levels[-1][0]:
+                levels.append((indent, set()))
+            while indent < levels[-1][0]:
+                levels.pop()
+            level, keys = levels[-1]
+            if indent != level or key in keys or _SKILL_YAML_NON_STRING.fullmatch(key):
+                return False
+            keys.add(key)
+            line = next(lines, None)
+            can_open_mapping = not raw or raw.startswith("#")
+            if block := _SKILL_YAML_BLOCK.fullmatch(
+                re.split(r"[ \t]+#", raw, maxsplit=1)[0].rstrip()
+            ):
+                explicit_indent = int(block[1] or block[2] or "0")
+                block_indent = indent + explicit_indent
+                leading_blank_max = 0
+                value = ""
+                while line is not None:
+                    if "\t" in line[: len(line) - len(line.lstrip(" \t"))]:
+                        return False
+                    width = len(line) - len(line.lstrip(" "))
+                    if line.strip():
+                        if width <= indent:
+                            break
+                        if block_indent == indent:
+                            block_indent = width
+                        if leading_blank_max > block_indent:
+                            return False
+                        if width < block_indent:
+                            return False
+                        value = line.strip()
+                    elif not value:
+                        leading_blank_max = max(leading_blank_max, len(line))
+                        if explicit_indent and leading_blank_max > block_indent:
+                            return False
+                    line = next(lines, None)
+            elif not can_open_mapping:
+                value = _skill_yaml_scalar(raw)
+                if not raw.startswith(('"', "'")):
+                    parts = [value] if value is not None else []
+                    while line is not None:
+                        if not line.strip():
+                            line = next(lines, None)
+                            continue
+                        width = len(line) - len(line.lstrip(" "))
+                        if width <= indent:
+                            break
+                        stripped = line.lstrip(" ")
+                        if stripped.startswith("#"):
+                            line = next(lines, None)
+                            continue
+                        cont = _skill_yaml_scalar(stripped)
+                        if cont is None:
+                            # Continuation line with non-string token turns the whole multiline
+                            # plain scalar into a string in YAML.
+                            cont = re.split(r"[ \t]+#", stripped, maxsplit=1)[0].rstrip()
+                        parts.append(cont)
+                        line = next(lines, None)
+                    if len(parts) > 1:
+                        value = " ".join(parts)
+            else:
+                value = None
+            if indent == 0 and key == "description":
+                has_description = bool(value and value.strip(JS_TRIM_CHARS))
+    except ValueError:
+        return False
+    return has_description
+
+
+def _render_pi_resources(
+    generation_root: str, items: tuple[ResourceRenderInput, ...]
+) -> ResourceRenderPlan:
+    args = ["--no-skills"] if items else []
+    if any(entry.item.kind is ResourceKind.RULE for entry in items):
+        args.append("--no-context-files")
+    for entry in items:
+        if entry.item.kind is ResourceKind.SKILL:
+            skill_root = Path("items") / entry.item.item_key
+            (markdown,) = (
+                out.content
+                for out in entry.files
+                if Path(out.relative_path) == skill_root / "SKILL.md"
+            )
+            if not _has_pi_skill_description(markdown):
+                raise InvalidInputError(
+                    "Pi skill SKILL.md requires a non-empty string description in YAML frontmatter",
+                    code="invalid_pi_skill_description",
+                )
+            args.extend(("--skill", str(Path(generation_root) / "items" / entry.item.item_key)))
+        elif entry.item.kind is ResourceKind.RULE:
+            (rule,) = entry.files
+            args.extend(("--append-system-prompt", str(Path(generation_root) / rule.relative_path)))
+        else:
+            raise HostUnavailableError(
+                "Pi has no native MCP resource renderer", code="resource_capability_unmet"
+            )
+    return ResourceRenderPlan(
+        item_outputs=tuple(output for entry in items for output in entry.files),
+        args=tuple(args),
+    )
+
+
 class PiAdapter(HostAdapter):
     host_id = HostId.PI
     binary_name = "pi"
+
+    def prepare_import_observations(
+        self,
+        env: dict[str, str],
+        machine_config: MachineConfig | None,
+        global_config: GlobalConfig | None = None,
+    ) -> object:
+        from sheba.hosts.import_config import (
+            ImportProposalBuilder,
+            _auth_header_values,
+            first_auth_header,
+            import_table,
+            prepare_import_host,
+        )
+
+        def collect(
+            builder: ImportProposalBuilder, documents: dict[str, dict[str, object]]
+        ) -> None:
+            settings = documents.get("settings.json", {})
+            registry = documents.get("models.json", {})
+            native_providers = import_table(registry.get("providers"))
+            builder.collect_credentials(
+                json_pointer_get(document, spec.pointer)[1]
+                for file, document in ((_PROJECT_SETTINGS, settings), (_PROJECT_MODELS, registry))
+                for spec in self.native_auth_fields(file, native_config=document)
+            )
+            for raw in native_providers.values():
+                route = import_table(raw)
+                builder.collect_endpoint_credentials(route.get("baseUrl"))
+                builder.collect_credentials((route.get("apiKey"),))
+                builder.collect_credentials(_auth_header_values(route.get("headers")))
+
+        def extract(
+            builder: ImportProposalBuilder, documents: dict[str, dict[str, object]]
+        ) -> None:
+            settings = documents.get("settings.json", {})
+            registry = documents.get("models.json", {})
+            providers = {}
+            native_providers = import_table(registry.get("providers"))
+            for name, route in builder.entries(native_providers, "providers"):
+                field = f"providers.{name}"
+                credential = builder.credential(
+                    field + ".apiKey",
+                    inline=route.get("apiKey") or first_auth_header(route.get("headers")),
+                )
+                provider = builder.provider(
+                    name,
+                    field,
+                    url=route.get("baseUrl"),
+                    credential=credential,
+                    protocol="anthropic-messages"
+                    if route.get("api") == "anthropic-messages"
+                    else "openai-compatible",
+                )
+                providers[name] = provider
+                models = route.get("models")
+                if isinstance(models, list):
+                    for model in models:
+                        builder.model(import_table(model).get("id"), provider, field + ".models")
+
+            selected = settings.get("defaultProvider")
+            if (
+                isinstance(selected, str)
+                and selected in bundled_provider_ids()
+                and selected not in native_providers
+            ):
+                providers[selected] = builder.provider(
+                    selected, "defaultProvider", protocol="native-oauth", auth_kind="oauth"
+                )
+            provider = providers.get(selected) if isinstance(selected, str) else None
+            builder.model(settings.get("defaultModel"), provider, "defaultModel", default=True)
+            extensions = settings.get("extensions")
+            if isinstance(extensions, list):
+                for extension in extensions:
+                    builder.extension(extension)
+
+        return prepare_import_host(
+            self.host_id,
+            env,
+            machine_config,
+            global_config,
+            files={
+                "settings.json": _parse_json_object,
+                "models.json": _parse_model_registry_document,
+            },
+            collect=collect,
+            extract=extract,
+        )
+
+    def extract_import_observations(
+        self,
+        env: dict[str, str],
+        machine_config: MachineConfig | None,
+        global_config: GlobalConfig | None = None,
+    ) -> ImportHostProposal:
+        from sheba.hosts.import_config import PreparedImportHost, finalize_import_host
+
+        prepared = self.prepare_import_observations(env, machine_config, global_config)
+        if isinstance(prepared, PreparedImportHost):
+            return finalize_import_host(prepared)
+        assert isinstance(prepared, ImportHostProposal)
+        return prepared
 
     def capability(self) -> HostAdapterCapability:
         return validate_host_adapter_capability(
             HostAdapterCapability(
                 host=self.host_id,
                 pinned_version=_PINNED_VERSION,
+                accepted_launch_versions=(_PINNED_VERSION,),
+                renderer_format_version=1,
+                # Isolated 0.85.1 runs exercised 0500/0400 discovery and native session writes.
+                discovery_tree_read_only={
+                    (_PINNED_VERSION, mode): True for mode in HOST_ENTRY_MODES[self.host_id]
+                },
+                version_resource_capabilities={
+                    (_PINNED_VERSION, mode): {
+                        ResourceKind.SKILL: CapabilityState.PASSED,
+                        ResourceKind.RULE: CapabilityState.PASSED,
+                    }
+                    for mode in HOST_ENTRY_MODES[self.host_id]
+                },
+                version_mcp_transport_capabilities={
+                    (_PINNED_VERSION, mode, transport): CapabilityState.UNMET
+                    for mode in HOST_ENTRY_MODES[self.host_id]
+                    for transport in McpTransport
+                },
                 subcommand_matrix={"": _STANDALONE_KIND},
                 launch_projection_state=CapabilityState.PASSED,
                 plugin_toggle_state=CapabilityState.PASSED,
@@ -4596,11 +4900,43 @@ class PiAdapter(HostAdapter):
             )
         )
 
+    def validate_resource_args(self, parsed: ParsedHostArgs) -> None:
+        if any(
+            option.partition("=")[0] in _RESOURCE_DISCOVERY_OPTIONS
+            for option, _, _ in parsed.parsed_groups
+        ):
+            raise ConflictOrDeniedError(
+                "caller Pi discovery overrides conflict with resource isolation",
+                code="resource_discovery_override",
+            )
+
+    def plan_resource_projection(
+        self,
+        parsed_args: ParsedHostArgs,
+        resolution: EffectiveResolution,
+        generation_root: str,
+        items: tuple[ResourceRenderInput, ...],
+    ) -> ResourceRenderPlan:
+        self.validate_resource_args(parsed_args)
+        return _render_pi_resources(generation_root, items)
+
+    def render_retained_projection(
+        self,
+        generation: ProjectionGeneration,
+        generation_root: str,
+        retained_items: tuple[ResourceRenderInput, ...],
+    ) -> ResourceRenderPlan:
+        return _render_pi_resources(generation_root, retained_items)
+
     def managed_fields(self, target_relpath: str) -> tuple[ManagedFieldSpec, ...]:
         return _MANAGED_FIELDS if target_relpath == _PROJECT_SETTINGS else ()
 
     def native_auth_fields(
-        self, target_relpath: str, *, native_config: dict[str, object] | None = None
+        self,
+        target_relpath: str,
+        *,
+        native_config: dict[str, object] | None = None,
+        declared_mcp_env_vars: frozenset[str] = frozenset(),
     ) -> tuple[NativeAuthFieldSpec, ...]:
         if target_relpath == _PROJECT_SETTINGS:
             return (NativeAuthFieldSpec(target_relpath, "/apiKey"),)
@@ -4649,13 +4985,15 @@ class PiAdapter(HostAdapter):
             instances, authorized_instance=authorized_instance
         )
         worktree_root = _worktree_root(cwd)
+        project_roots = (
+            _local_path(_PROJECT_DIR, cwd, home),
+            os.path.join(worktree_root, _PROJECT_DIR),
+        )
+        guard_native_roots_before_private_denial(
+            (ambient, agent_dir, *project_roots), env, denied_roots
+        )
         if path_uses_denied_instance_root(
-            (
-                ambient,
-                agent_dir,
-                _local_path(_PROJECT_DIR, cwd, home),
-                _local_path(_PROJECT_DIR, worktree_root, home),
-            ),
+            (ambient, agent_dir, *project_roots),
             denied_roots,
             check_overlap=True,
         ):
@@ -4793,6 +5131,36 @@ class PiAdapter(HostAdapter):
             ),
         )
 
+    def guard_native_write_roots(
+        self,
+        cwd: str,
+        env: dict[str, str],
+        loaded_config: LoadedConfig | None,
+        *,
+        authorized_instance: HostInstance | None = None,
+    ) -> None:
+        """Authorize Pi discovery roots before a ledger operation reads a target."""
+        machine = loaded_config.machine_config if loaded_config is not None else None
+        home = env.get("HOME") or os.path.expanduser("~")
+        default = os.path.join(home, ".pi", "agent")
+        roots = (
+            _local_path(env.get("PI_CODING_AGENT_DIR") or default, cwd, home),
+            _local_path(
+                _agent_dir_override(env, machine, authorized_instance) or default, cwd, home
+            ),
+            _local_path(_PROJECT_DIR, cwd, home),
+            os.path.join(_worktree_root(cwd), _PROJECT_DIR),
+        )
+        denied = denied_private_instance_roots(
+            loaded_config.instances.values() if loaded_config is not None else (),
+            authorized_instance=authorized_instance,
+        )
+        guard_native_roots_before_private_denial(roots, env, denied)
+        if denied and path_uses_denied_instance_root(roots, denied, check_overlap=True):
+            raise ConflictOrDeniedError(
+                "native instance root requires authorization", code="private_instance_denied"
+            )
+
     def effective_native_providers_readonly(
         self,
         cwd: str,
@@ -4824,13 +5192,15 @@ class PiAdapter(HostAdapter):
         )
         ambient = _local_path(env.get("PI_CODING_AGENT_DIR") or default_agent_dir, cwd, home)
         denied_roots = denied_private_instance_roots(instances, authorized_instance=instance)
+        project_roots = (
+            _local_path(_PROJECT_DIR, cwd, home),
+            _local_path(_PROJECT_DIR, _worktree_root(cwd), home),
+        )
+        guard_native_roots_before_private_denial(
+            (ambient, agent_dir, *project_roots), env, denied_roots
+        )
         if denied_roots and path_uses_denied_instance_root(
-            (
-                ambient,
-                agent_dir,
-                _local_path(_PROJECT_DIR, cwd, home),
-                _local_path(_PROJECT_DIR, _worktree_root(cwd), home),
-            ),
+            (ambient, agent_dir, *project_roots),
             denied_roots,
             check_overlap=True,
         ):
@@ -5143,13 +5513,39 @@ class PiAdapter(HostAdapter):
             )
         ambient = _local_path(env.get("PI_CODING_AGENT_DIR") or default_agent_dir, cwd, home)
         denied_roots = denied_private_instance_roots(instances, authorized_instance=instance)
+        project_roots = (
+            _local_path(_PROJECT_DIR, cwd, home),
+            _local_path(_PROJECT_DIR, _worktree_root(cwd), home),
+        )
+        session_paths = tuple(
+            _caller_path(value, cwd, home)
+            for value in (
+                env.get(_SESSION_DIR_ENV),
+                *(
+                    value
+                    for option, value, _ in parsed_args.parsed_groups
+                    if option == "--session-dir"
+                ),
+            )
+            if value
+        )
+        discovery_paths = tuple(
+            _caller_path(_js_trim(value), cwd, home)
+            if option in _RESOURCE_PATH_OPTIONS
+            else Path(cwd, value)
+            for option, value, _ in parsed_args.parsed_groups
+            if value and option in _RESOURCE_PATH_OPTIONS | _PROMPT_INPUT_OPTIONS
+        )
+        candidates = (
+            ambient,
+            effective_agent_dir,
+            *project_roots,
+            *session_paths,
+            *discovery_paths,
+        )
+        guard_native_roots_before_private_denial(candidates, env, denied_roots)
         if denied_roots and path_uses_denied_instance_root(
-            (
-                ambient,
-                effective_agent_dir,
-                _local_path(_PROJECT_DIR, cwd, home),
-                _local_path(_PROJECT_DIR, _worktree_root(cwd), home),
-            ),
+            candidates,
             denied_roots,
             check_overlap=True,
         ):
@@ -5159,6 +5555,20 @@ class PiAdapter(HostAdapter):
                 "native root overlaps an unauthorized private instance",
                 code="private_instance_denied",
             )
+        if discovery_paths:
+            try:
+                contains_projection = path_contains_projection_root(
+                    discovery_paths, env, denied_roots=denied_roots
+                )
+            except ConflictOrDeniedError as exc:
+                if public_only and exc.code == "private_instance_denied":
+                    raise _session_workspace_denied() from None
+                raise
+            if contains_projection:
+                raise ConflictOrDeniedError(
+                    "native root overlaps a Sheba projection", code="projected_root_reuse_denied"
+                )
+        _check_pi_session_dirs(session_paths, effective_agent_dir)
         if parsed_args.subcommand == "auth":
             if parsed_args.parsed_groups and path_uses_denied_instance_root(
                 (Path(effective_agent_dir) / "auth.json",), denied_roots
@@ -5167,13 +5577,20 @@ class PiAdapter(HostAdapter):
                     "Pi credential store overlaps an unauthorized private instance",
                     code="private_instance_denied",
                 )
+            auth_grant_usage: list[bool] = []
             _authorize_auth_request(
-                parsed_args, resolution, loaded_config, effective_agent_dir, startup_env
+                parsed_args,
+                resolution,
+                loaded_config,
+                effective_agent_dir,
+                startup_env,
+                grant_usage=auth_grant_usage,
             )
             return LaunchProjection(
                 argv=(real_binary, *parsed_args.passthrough_args),
                 env_updates=env_updates,
                 effective_cwd=cwd,
+                uses_clone_grant=bool(auth_grant_usage),
             )
         if parsed_args.subcommand in _PACKAGE_COMMANDS:
             args = parsed_args.passthrough_args
@@ -5227,6 +5644,41 @@ class PiAdapter(HostAdapter):
         )
         trust = _effective_project_trust(cwd, effective_agent_dir, groups, home=home)
         agent_settings, candidates = _native_settings_candidates(cwd, effective_agent_dir, trust)
+        startup_settings: tuple[dict[str, object], ...] = (agent_settings, *candidates)
+        if trust == "untrusted":
+            try:
+                project_startup, _ = _read_json_object(
+                    cwd, _PROJECT_SETTINGS, allow_empty=True, allow_duplicates=True
+                )
+            except FileNotFoundError:
+                project_startup = {}
+            except (ValueError, RecursionError):
+                project_startup = {}
+            except (PathError, OSError) as exc:
+                reraise_if_io_error(exc)
+                raise ConflictOrDeniedError(
+                    "native Pi session directory settings could not be verified",
+                    code="session_directory_outside_agent_root",
+                ) from None
+            if project_startup:
+                startup_settings = (*startup_settings, project_startup)
+        settings_session_paths = tuple(
+            _caller_path(raw.strip(), cwd, home)
+            for settings in startup_settings
+            if isinstance(raw := settings.get("sessionDir"), str) and raw.strip()
+        )
+        if settings_session_paths:
+            guard_native_roots_before_private_denial(settings_session_paths, env, denied_roots)
+            if denied_roots and path_uses_denied_instance_root(
+                settings_session_paths, denied_roots, check_overlap=True
+            ):
+                if public_only:
+                    raise _session_workspace_denied()
+                raise ConflictOrDeniedError(
+                    "native root overlaps an unauthorized private instance",
+                    code="private_instance_denied",
+                )
+            _check_pi_session_dirs(settings_session_paths, effective_agent_dir)
         # Pi loads agent extensions even when project settings override defaults.
         has_active_extensions = _has_active_extensions(
             cwd,
@@ -5283,8 +5735,14 @@ class PiAdapter(HostAdapter):
         )
         inherited_providers: dict[ProviderRoute, None] = {}
         scoped_providers: dict[ProviderRoute, None] = {}
+        grant_usage: list[bool] = []
         for effective, model_ids in _native_route_bindings(
-            loaded_config, resolution, defaults, selections, public_only=public_only
+            loaded_config,
+            resolution,
+            defaults,
+            selections,
+            public_only=public_only,
+            grant_usage=grant_usage,
         ):
             _check_pi_endpoint_lock(
                 effective,
@@ -5344,6 +5802,7 @@ class PiAdapter(HostAdapter):
             public_only=public_only,
             has_explicit_thinking=has_explicit_thinking,
             has_active_extensions=has_active_extensions,
+            grant_usage=grant_usage,
         )
         return LaunchProjection(
             argv=tuple(argv),
@@ -5353,6 +5812,7 @@ class PiAdapter(HostAdapter):
             or route
             or next(iter(scoped_providers), None),
             effective_providers=tuple(dict.fromkeys((*inherited_providers, *scoped_providers))),
+            uses_clone_grant=bool(grant_usage),
         )
 
     def check_multi_instance_models(
@@ -5445,6 +5905,7 @@ class PiAdapter(HostAdapter):
                 reason="affected Pi instance root is not authorized",
                 models_json_digests={},
             )
+        guard_native_roots((root for root, _ in instance_roots), env)
 
         digests = {}
         registry_digests = {}

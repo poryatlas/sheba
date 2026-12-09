@@ -22,7 +22,7 @@
 
 ---
 
-> **当前状态**：`v0.1` 核心启动与控制面实现已通过 Launch Release Gate 验收（已通过固定版本 **Pi `0.85.1`** 与 **Codex `0.172.0`** 启动/插件投影、`sheba export-bin` 启动器导出及双层零秘密打开审计）。受能力门控保护的共享原生文件写入（`claim`/`release`/`sync`/`recover`）目前**仅**对固定版本 **`pi@0.85.1` 的 `.pi/settings.json`** 开放，其余未验证版本及其他原生目标（含 Codex `config.toml` 与 Pi `models.json`）保持只读/脱敏预览，`dsh`/`agy` 仍按计划归属 `v0.2`。架构设计、路线图与贡献规范以英文版为唯一权威来源。
+> **当前状态。** Pi `0.85.1` 与 Codex `0.172.0` 已通过 `v0.1` 启动发布门禁。`v0.2` 命令和四种宿主适配器已实现，发布门禁仍为 **BLOCKED**，等待 AGY 原生运行时选择证据及固定版本的独立 `dsh` 二进制。
 
 ## Sheba 解决什么问题？
 
@@ -36,7 +36,7 @@ Sheba 提供一套离线优先、不修改上游宿主二进制、不向 Git 泄
 - **统一 `skill` / `mcp` / `rule` 与内置协作技能（`v0.2`）**：单一规范注册表、可撤销的私有授权隔离投影、平铺 preset、诚实字节占用报告，以及内置多模型协作（`multi-model-collab`）、对抗评审与 AI diff review 技能。
 - **可插拔终端复用器桥接与 AI Diff Review 接口（`v0.3`）**：先围绕“AI 可操作、高性能、低资源开销与远程接续”完成多路复用器选型评估，首批并行落地 `rex`（跨设备/内置 Tailscale 首选）与 `tmux`（开源/纯 SSH 基线）双一等后端（显式选择、不静默回退）并预留 `zellij`/`wezterm` 接口；通过零注入 `ReviewBridge v1` 契约对接自研 Neovim AI diff review 插件。
 - **Neovim 交互式管理前端（`v0.4`）**：基于 `sheba --json` 构建轻量 `sheba.nvim`（`0.10+`）管理界面，不重复实现配置核心逻辑，不做独立全屏 TUI。
-- **零秘密打开与诚实证据边界**：Git 仓库与导出启动器零明文密钥，默认永不读取 `auth.json`/钥匙串/`sessions/`，测试执行状态与能力实证状态严格分离。
+- **零秘密打开与诚实证据边界**。Git 仓库与导出启动器零明文密钥，凭据、会话记录文件与用户自有会话目录始终保持关闭。Sheba 仅在清理退役投影时枚举该投影的临时会话目录。执行状态与能力状态分别记录。
 
 ## 首日使用路径（`v0.1`）
 
@@ -87,6 +87,36 @@ sheba check --host pi --entry t3:sheba-pi --json
   "next_action": "Supply redacted thread readout via `sheba check --host pi --entry t3:sheba-pi --evidence -` to verify runtime selection."
 }
 ```
+
+## v0.2 资源与命令
+
+在统一注册表的 `skills`、`mcps`、`rules` 中声明资源。Profile 使用平铺资源 ID 列表，worktree 可在 `sheba.toml` 中启停资源，私有资源须经 clone 授权。`check --json` 报告可见资源的字节占用，动态 MCP schema 大小标为 `unknown`。内置 `multi-model-collab`、`adversarial-review`、`ai-diff-review` 默认关闭。
+
+```sh
+sheba import --dry-run --json
+sheba model set team-fast --scope project --host codex --json
+sheba completion zsh  # 也支持 bash 和 fish
+sheba sync --host pi --target project_settings --profile pi-corp --json
+sheba sync --prune-retired-tombstones --json
+```
+
+`import --dry-run` 输出脱敏 TOML 建议。`model set --scope project` 保存模型声明并报告下次启动的生效模型。`sync --target` 选择原生目标，`--profile` 指定清理已被替代投影的 profile。运行跨宿主和 profile 压缩退役记录的 `sync --prune-retired-tombstones` 前，请先重启旧宿主进程。
+
+使用 `uv` 安装 wheel 时指定 `--link-mode copy`，使内置技能文件通过单硬链接检查。[离线安装与验证](specs/002-v02-resources-hosts/quickstart.md#2-offline-l0--l1-core-suites--wheel-packaging-check)。
+
+```sh
+uv venv
+uv pip install --offline --no-build --link-mode copy dist/sheba-*.whl
+```
+
+### 宿主能力状态
+
+- Pi `0.85.1` 的 standalone 和 RPC 技能、规则均为 `PASS` / `passed`，两种 MCP 传输均为 `PASS` / `unmet`。启用面向 Pi 的 MCP 会使启动退出 `5`。
+- Codex `0.174.0` 在 standalone 和 `app-server` 的八项资源探测均为 `PASS` / `passed`，覆盖两种 MCP 传输。
+- AGY `1.5.25` 的 ACP 和 standalone 均为 `BLOCKED` / `unverified`，隔离环境下的运行时选择需要原生认证。
+- `dsh` 为 `BLOCKED` / `unverified`，需要未经修改的独立二进制。
+
+共享原生文件写入按宿主版本和具体目标独立准入。Pi `0.85.1` 的 `.pi/settings.json` 已准入。Pi `.pi/models.json`、Codex `0.174.0` 的 `config.toml`、AGY `1.5.25` 的 `user_mcp_config` 和 `user_plugins` 以及 `dsh` 均未准入。[Phase 8 门禁证据](specs/002-v02-resources-hosts/tasks.md#final-gate-evidence-summary)。
 
 ## 交付计划速览
 

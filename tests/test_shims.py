@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import hashlib
+import inspect
 import json
 import os
 import pty
@@ -30,10 +31,12 @@ import pytest
 from conftest import (
     DualAuditResult,
     HermeticEnv,
+    SkillTreeFactory,
     _assert_no_canary_opens,
     create_canary_files,
     create_codex_fixture_marketplace,
     create_pi_fixture_extension,
+    ensure_isolated_tools,
     init_git_repo,
     make_fake_host_binary,
     run_cli_with_dual_audit,
@@ -70,7 +73,12 @@ from test_sync_recover import _linux_elf
 
 _CONFIG_V1 = "schema_version = 1\n"
 _MARKER = "# managed-by: sheba export-bin"
-_DEFAULT_SHIMS = {"sheba-pi": "pi", "sheba-codex": "codex"}
+_DEFAULT_SHIMS = {
+    "sheba-pi": "pi",
+    "sheba-codex": "codex",
+    "sheba-dsh": "dsh",
+    "sheba-agy": "agy",
+}
 _PROBES = ("--version", "-V", "--help", "-h")
 _NATIVE_STDOUT = '{"type":"native","ok":true}\n'
 _PINNED_CODEX = "codex-cli 0.172.0"
@@ -133,13 +141,9 @@ def _install_sheba(henv: HermeticEnv, directory: Path) -> Path:
 @pytest.fixture
 def isolated_cli(hermetic_env: HermeticEnv, monkeypatch: pytest.MonkeyPatch) -> HermeticEnv:
     henv = hermetic_env
-    tools = henv.root / "tools"
+    tools, templates_dir = ensure_isolated_tools(henv)
     _install_sheba(henv, tools)
     monkeypatch.setattr(shim_state, "find_installed_sheba_bin", lambda _env=None: None)
-    git = shutil.which("git")
-    assert git is not None, "Git is required for the shim contract tests"
-    (tools / "git").symlink_to(Path(git).resolve())
-    (henv.root / "git-templates").mkdir()
     isolated = {
         key: henv.env[key]
         for key in (
@@ -161,7 +165,7 @@ def isolated_cli(hermetic_env: HermeticEnv, monkeypatch: pytest.MonkeyPatch) -> 
         XDG_CACHE_HOME=str(henv.root / "cache"),
         GIT_CONFIG_GLOBAL=os.devnull,
         GIT_CONFIG_NOSYSTEM="1",
-        GIT_TEMPLATE_DIR=str(henv.root / "git-templates"),
+        GIT_TEMPLATE_DIR=str(templates_dir),
         PYTHONDONTWRITEBYTECODE="1",
         PYTHONNOUSERSITE="1",
     )
@@ -1550,7 +1554,7 @@ def test_forced_export_restores_original_after_interrupt(
     original_info = target.stat()
     link_file = os.link
     replace_file = os.replace
-    file_identity = shims._file_identity
+    file_identity = shim_state._file_identity
     interrupt_message = "interrupted during forced shim replacement"
 
     def interrupt_with_backup(*, replaced: bool) -> None:
@@ -1596,7 +1600,7 @@ def test_forced_export_restores_original_after_interrupt(
         elif boundary == "replace":
             fault.setattr(safeio.os, "replace", interrupt_after_replace)
         else:
-            fault.setattr(shims, "_file_identity", interrupt_while_recording)
+            fault.setattr(shim_state, "_file_identity", interrupt_while_recording)
         shims.export_shims(henv.root, henv.env, force=True)
 
     restored_info = target.stat()
@@ -1965,7 +1969,7 @@ def test_export_reconciles_post_mutation_fsync_failure(
     before_shims = shim_contents()
     fsync_directory = safeio._fsync_directory
     fault_directory = (manifest.parent if manifest_committed else bin_dir).stat()
-    calls_until_failure = 2 if operation == "create" else 1
+    calls_until_failure = len(_DEFAULT_SHIMS) if operation == "create" else 1
 
     def fail_after_mutation(dir_fd: int) -> None:
         nonlocal calls_until_failure
@@ -4257,7 +4261,10 @@ def test_l2_codex_pin_blocks_on_execute_only_binary(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("flag", _PROBES)
-@pytest.mark.parametrize("host,profile", [("pi", "pi-corp"), ("codex", "corp")])
+@pytest.mark.parametrize(
+    "host,profile",
+    [("pi", "pi-corp"), ("codex", "corp"), ("dsh", "dsh-private"), ("agy", "agy-private")],
+)
 @pytest.mark.parametrize("broken_project", [False, True], ids=["ungranted", "invalid-project"])
 def test_standalone_probes_bypass_project_and_grant_checks_with_minimal_env(
     launch_catalog: HermeticEnv,
@@ -12606,7 +12613,10 @@ def test_codex_standalone_launch_resolves_pin_probe_path(
 
     _assert_exit(result, ExitCode.SUCCESS)
     assert result.stdout == f"{_PINNED_CODEX}\n"
-    assert json.loads(capture.read_bytes())["argv"] == [str(native), "--no-daemon", "--version"]
+    captured = json.loads(capture.read_bytes())
+    assert Path(captured["cwd"]) == clone_a
+    assert (Path(captured["cwd"]) / captured["argv"][0]).resolve() == native.resolve()
+    assert captured["argv"][1:] == ["--no-daemon", "--version"]
 
 
 @pytest.mark.parametrize("path", ["tools:/usr/bin:/bin", ""], ids=["relative", "empty"])
@@ -12771,7 +12781,7 @@ def test_codex_launch_preserves_home_and_isolates_pin_probe(
     [
         pytest.param(_PINNED_CODEX, ExitCode.SUCCESS, None, id="pinned"),
         pytest.param(
-            "codex-cli 0.174.0",
+            "codex-cli 0.173.0",
             ExitCode.CONFLICT_OR_DENIED,
             "unsupported_codex_backend",
             id="wrong-pin",
@@ -12853,7 +12863,7 @@ def test_codex_pin_probe_with_relative_shebang_interpreter(
     "version",
     [
         pytest.param(_PINNED_CODEX, id="pinned"),
-        pytest.param("codex-cli 0.174.0", id="wrong-pin"),
+        pytest.param("codex-cli 0.173.0", id="wrong-pin"),
         pytest.param(None, id="missing"),
     ],
 )
@@ -12929,7 +12939,7 @@ def test_codex_pin_probe_retries_relative_env_command(
     ("version", "expected_exit"),
     [
         pytest.param(_PINNED_CODEX, ExitCode.SUCCESS, id="pinned-after-chdir"),
-        pytest.param("codex-cli 0.174.0", ExitCode.CONFLICT_OR_DENIED, id="wrong-pin-after-chdir"),
+        pytest.param("codex-cli 0.173.0", ExitCode.CONFLICT_OR_DENIED, id="wrong-pin-after-chdir"),
     ],
 )
 def test_codex_pin_probe_preserves_path_after_env_chdir(
@@ -13111,8 +13121,6 @@ def test_codex_launch_reports_io_error_creating_version_probe_directory(
         pytest.param(
             "0.173.0", ("app-server", "--stdio"), "foreground app-server", id="newer-foreground"
         ),
-        pytest.param("0.174.0", (), "standalone", id="0.174.0-standalone"),
-        pytest.param("0.174.0", ("app-server",), "foreground app-server", id="0.174.0-foreground"),
     ],
 )
 def test_codex_launch_requires_pinned_version_before_handoff(
@@ -13247,3 +13255,3158 @@ def test_sc001_day_one_check_init_export_and_check_entry(
     }
     assert _snapshot(henv.root) == after_export
     assert not pi_host.capture.exists()
+
+
+@pytest.mark.parametrize("host", ["dsh", "agy"])
+def test_phase5_adapters_register_independently_of_native_installation(host, isolated_cli):
+    from sheba.hosts import get_adapter, list_adapters
+    from sheba.types import CapabilityState, ResourceKind
+
+    adapter = get_adapter(host)
+    assert set(list_adapters()) == set(HostId)
+    assert adapter.host_id == host
+    assert adapter.capability().resource_state(None, "standalone", ResourceKind.SKILL) is (
+        CapabilityState.UNVERIFIED
+    )
+    report = _report(
+        run_sheba_subprocess(
+            ["doctor", "--host", host, "--json"], isolated_cli.env, cwd=isolated_cli.root
+        )
+    )
+    assert report["readiness"]["host_binary"]["version"] is None
+
+
+def test_builtin_adapters_accept_host_adapter_protocol_calls() -> None:
+    import typing
+
+    from sheba.hosts import list_adapters
+    from sheba.hosts.base import HostAdapter, NativeAuthFieldSpec
+
+    required_overrides = frozenset(
+        {
+            "capability",
+            "managed_fields",
+            "native_auth_fields",
+            "observe_readonly",
+            "parse_args",
+            "build_launch_projection",
+            "check_multi_instance_models",
+            "verify_write_window",
+        }
+    )
+    exact_signature_checks = frozenset(
+        {
+            (HostId.PI, "native_auth_fields"),
+            (HostId.DSH, "managed_fields"),
+            (HostId.DSH, "native_auth_fields"),
+        }
+    )
+
+    adapters = list_adapters()
+    assert set(adapters) == set(HostId)
+    for host, adapter in adapters.items():
+        for name, method in inspect.getmembers(HostAdapter, inspect.isfunction):
+            if name.startswith("_"):
+                continue
+            if name in required_overrides:
+                assert getattr(type(adapter), name) is not method, (
+                    f"{host.value}.{name} inherits HostAdapter stub instead of implementing it"
+                )
+
+            proto_params = tuple(inspect.signature(method).parameters.values())[1:]
+            bound_method = getattr(adapter, name)
+            adapter_signature = inspect.signature(bound_method)
+            adapter_params = adapter_signature.parameters
+            proto_hints = typing.get_type_hints(method)
+            adapter_hints = typing.get_type_hints(bound_method)
+
+            if (host, name) in exact_signature_checks:
+                assert tuple(adapter_params.values()) == proto_params
+                assert adapter_hints == proto_hints
+            else:
+                for param in proto_params:
+                    assert param.name in adapter_params, f"{host.value}.{name} missing {param.name}"
+                    actual = adapter_params[param.name]
+                    assert actual.kind is param.kind
+                    assert actual.default == param.default
+                    assert adapter_hints.get(param.name) == proto_hints.get(param.name)
+                assert adapter_hints.get("return") == proto_hints.get("return")
+
+            pos_only = [p for p in proto_params if p.kind is inspect.Parameter.POSITIONAL_ONLY]
+            pos_or_kw = [
+                p for p in proto_params if p.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+            ]
+            kw_only = [p for p in proto_params if p.kind is inspect.Parameter.KEYWORD_ONLY]
+            has_var_pos = any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in proto_params)
+            has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in proto_params)
+            min_pos_only = sum(p.default is inspect.Parameter.empty for p in pos_only)
+            max_pos = len(pos_only) + len(pos_or_kw)
+
+            for include_optional in (False, True):
+                min_pos = len(pos_only) if include_optional else min_pos_only
+                for count in range(min_pos, max_pos + 1):
+                    extra_pos = 1 if (include_optional and has_var_pos and count == max_pos) else 0
+                    args = (None,) * (count + extra_pos)
+                    remaining_pos_or_kw = pos_or_kw[max(0, count - len(pos_only)) :]
+                    kwargs = {
+                        param.name: None
+                        for param in (*remaining_pos_or_kw, *kw_only)
+                        if include_optional or param.default is inspect.Parameter.empty
+                    }
+                    if include_optional and has_var_kw:
+                        kwargs["__protocol_extra_kw__"] = None
+                    try:
+                        adapter_signature.bind(*args, **kwargs)
+                    except TypeError as exc:
+                        pytest.fail(
+                            f"{host.value}.{name} rejects a HostAdapter call: {exc}", pytrace=False
+                        )
+
+        assert (
+            adapter.native_auth_fields(
+                "target", native_config=None, declared_mcp_env_vars=frozenset({"DEMO_TOKEN"})
+            )
+            == ()
+        )
+
+    assert adapters[HostId.DSH].managed_fields("target") == ()
+    assert adapters[HostId.PI].native_auth_fields(
+        ".pi/settings.json",
+        native_config=None,
+        declared_mcp_env_vars=frozenset({"DEMO_TOKEN"}),
+    ) == (NativeAuthFieldSpec(".pi/settings.json", "/apiKey"),)
+
+
+@pytest.mark.parametrize("hosts", [("pi", "codex"), ("dsh", "agy")])
+def test_phase2_manifest_decodes_same_record_schema_for_each_host(
+    hosts: tuple[str, str], tmp_path: Path
+) -> None:
+    records = {
+        f"sheba-{host}": {
+            "name": f"sheba-{host}",
+            "host": host,
+            "profile": None,
+            "sha256": "a" * 64,
+            "sheba_bin": str(tmp_path / "sheba"),
+        }
+        for host in hosts
+    }
+    path = str(tmp_path / "bin")
+    raw = json.dumps({"schema_version": 1, "directories": {path: records}}).encode()
+    decoded = shim_state.parse_shim_manifest(raw)
+    assert [record.host.value for record in decoded.directories[path].values()] == list(hosts)
+    assert json.loads(shims.serialize_shim_manifest(decoded)) == json.loads(raw)
+
+
+@pytest.mark.parametrize("host", ["pi", "codex", "dsh", "agy"])
+def test_phase2_trusted_binary_lookup_uses_only_own_version_reader(
+    host: str, hermetic_env: HermeticEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sheba.types import HostHostConfig, MachineConfig
+
+    henv = hermetic_env
+    binary = henv.root / host
+    binary.write_bytes(b"#!/bin/sh\nexit 0\n")
+    binary.chmod(0o700)
+    os.link(binary, henv.root / "hardlink")
+    readers = {"pi": Mock(return_value="0.85.1"), "codex": Mock(return_value="0.172.0")}
+    monkeypatch.setattr(shim_state, "read_pi_package_version", readers["pi"])
+    monkeypatch.setattr(shim_state, "read_codex_package_version", readers["codex"])
+    host_id = HostId(host)
+    machine = MachineConfig(hosts={host_id: HostHostConfig(binary=str(binary))})
+
+    if host in readers:
+        path = shim_state.resolve_trusted_host_binary(
+            host_id, host, str(henv.root), henv.env, machine
+        )
+        assert path == str(binary.resolve())
+    else:
+        with pytest.raises(ConflictOrDeniedError) as exc:
+            shim_state.resolve_trusted_host_binary(host_id, host, str(henv.root), henv.env, machine)
+        assert exc.value.code == "ambiguous_host_binary"
+    assert {name: reader.call_count for name, reader in readers.items()} == {
+        name: int(name == host) for name in readers
+    }
+
+
+def test_phase2_scoped_private_umask_restores_after_error() -> None:
+    previous = os.umask(0o777)
+    try:
+        with pytest.raises(RuntimeError), safeio.scoped_private_umask():
+            assert os.umask(0o077) == 0o077
+            raise RuntimeError
+        assert os.umask(0o777) == 0o777
+    finally:
+        os.umask(previous)
+
+
+def test_phase2_private_state_is_born_under_private_umask(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original_open, original_mkdir = os.open, os.mkdir
+
+    def open_private(path: str, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+        fd = original_open(path, flags, mode, dir_fd=dir_fd)
+        if flags & os.O_CREAT and path in {"state.lock", ".phase2-temp"}:
+            assert stat.S_IMODE(os.fstat(fd).st_mode) == 0o600
+            assert flags & os.O_CLOEXEC
+        return fd
+
+    def mkdir_private(path: str, mode: int = 0o777, *, dir_fd: int | None = None) -> None:
+        original_mkdir(path, mode, dir_fd=dir_fd)
+        if path in {"sheba", "v1", "elsewhere"}:
+            assert stat.S_IMODE(os.lstat(path, dir_fd=dir_fd).st_mode) == 0o700
+
+    monkeypatch.setattr(os, "open", open_private)
+    monkeypatch.setattr(os, "mkdir", mkdir_private)
+    state_dir = tmp_path / "sheba"
+    previous = os.umask(0o777)
+    try:
+        with acquire_state_lock(state_dir) as fd:
+            assert os.get_inheritable(fd) is False
+            assert os.umask(0o777) == 0o777
+            safeio.atomic_write_bytes(
+                state_dir, "v1/manifest.json", b"{}", create_parents=True, temp_name=".phase2-temp"
+            )
+            assert os.umask(0o777) == 0o777
+        safeio.ensure_private_dir(tmp_path / "elsewhere")
+        assert os.umask(0o777) == 0o777
+    finally:
+        os.umask(previous)
+
+
+@pytest.mark.parametrize(
+    ("parent_mode", "child_mode", "populated", "recoverable"),
+    [
+        (0o2700, 0o2700, False, True),
+        (0o700, 0o2700, False, False),
+        (0o2700, 0o2700, True, False),
+        (0o2700, 0o2750, False, False),
+        (0o2700, 0o2755, False, False),
+    ],
+)
+def test_phase2_interrupted_setgid_state_bootstrap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    parent_mode: int,
+    child_mode: int,
+    populated: bool,
+    recoverable: bool,
+) -> None:
+    tmp_path.chmod(parent_mode)
+    state_dir = tmp_path / "sheba"
+    state_dir.mkdir()
+    state_dir.chmod(child_mode)
+    if populated:
+        (state_dir / "unexpected").touch()
+    assert stat.S_IMODE(state_dir.stat().st_mode) == child_mode
+
+    with monkeypatch.context() as readonly:
+        readonly.setattr(os, "fchmod", Mock(side_effect=AssertionError("read-only probe")))
+        with pytest.raises(InvalidInputError) as exc:
+            safeio.check_private_dir(state_dir)
+        assert exc.value.exit_code == 2
+        if recoverable:
+            with safeio.try_acquire_existing_state_lock(state_dir) as fd:
+                assert fd is None
+            with pytest.raises(FileNotFoundError):
+                safeio.safe_read_bytes(state_dir, "v1/manifest.json", require_root_mode=0o700)
+        else:
+            with (
+                pytest.raises(InvalidInputError),
+                safeio.try_acquire_existing_state_lock(state_dir),
+            ):
+                pytest.fail("accepted unsafe root")
+            with pytest.raises(InvalidInputError):
+                safeio.safe_read_bytes(state_dir, "v1/manifest.json", require_root_mode=0o700)
+    assert stat.S_IMODE(state_dir.stat().st_mode) == child_mode
+    assert not (state_dir / "state.lock").exists()
+    if recoverable:
+        with acquire_state_lock(state_dir):
+            assert stat.S_IMODE(state_dir.stat().st_mode) == 0o700
+            assert stat.S_IMODE((state_dir / "state.lock").stat().st_mode) == 0o600
+    else:
+        with pytest.raises(InvalidInputError):
+            safeio.ensure_private_dir(state_dir)
+        with pytest.raises(InvalidInputError), acquire_state_lock(state_dir):
+            pytest.fail("accepted unsafe root")
+
+
+def test_phase2_owned_dir_normalization_uses_fchmod(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owned = tmp_path / "owned"
+    owned.mkdir()
+    owned.chmod(0o755)
+    parent_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        monkeypatch.setattr(os, "chmod", Mock(side_effect=AssertionError("path chmod")))
+        fd = safeio._open_and_normalize_owned_dir_fd(parent_fd, owned.name)
+        try:
+            assert os.path.samestat(os.fstat(fd), owned.stat())
+            assert stat.S_IMODE(os.fstat(fd).st_mode) == 0o700
+        finally:
+            os.close(fd)
+    finally:
+        os.close(parent_fd)
+
+
+@pytest.mark.parametrize("fd_chmod_available", [True, False])
+def test_phase2_unreadable_owned_dir_requires_fd_bound_normalization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fd_chmod_available: bool
+) -> None:
+    if fd_chmod_available and (not hasattr(os, "O_PATH") or not Path("/proc/self/fd").is_dir()):
+        pytest.skip("requires Linux O_PATH and procfs")
+    owned = tmp_path / "owned"
+    owned.mkdir()
+    owned.chmod(0)
+    parent_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    original_open, original_chmod = os.open, os.chmod
+    opath = getattr(os, "O_PATH", 0)
+
+    def open_dir(path: str, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+        if path == owned.name and not flags & opath and stat.S_IMODE(owned.stat().st_mode) == 0:
+            raise PermissionError(errno.EACCES, "unreadable")
+        return original_open(path, flags, mode, dir_fd=dir_fd)
+
+    def chmod_fd_path(path: str, mode: int) -> None:
+        assert fd_chmod_available
+        assert path.startswith("/proc/self/fd/")
+        assert os.path.samestat(os.stat(path), owned.stat())
+        original_chmod(path, mode)
+
+    try:
+        with monkeypatch.context() as fault:
+            fault.setattr(os, "open", open_dir)
+            fault.setattr(os, "chmod", chmod_fd_path)
+            if fd_chmod_available:
+                fd = safeio._open_and_normalize_owned_dir_fd(parent_fd, owned.name)
+                try:
+                    assert stat.S_IMODE(os.fstat(fd).st_mode) == 0o700
+                finally:
+                    os.close(fd)
+            else:
+                fault.delattr(os, "O_PATH", raising=False)
+                with pytest.raises(StateIOError) as exc:
+                    safeio._open_and_normalize_owned_dir_fd(parent_fd, owned.name)
+                assert exc.value.code == "corrupt_projection_index"
+                assert stat.S_IMODE(owned.stat().st_mode) == 0
+    finally:
+        os.close(parent_fd)
+        owned.chmod(0o700)
+
+
+@pytest.mark.parametrize(
+    "unsafe_entry",
+    [".env", "sessions", "auth.json", "fifo", "symlink", "symlink-dir", "hardlink", "non-utf8"],
+)
+def test_phase2_skill_tree_rejects_unsafe_entries(
+    skill_tree_factory: SkillTreeFactory, unsafe_entry: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = skill_tree_factory.unsafe(unsafe_entry)
+    original_open = os.open
+    unsafe_names = {
+        "auth.json",
+        "sessions",
+        ".env",
+        "pipe",
+        "link.md",
+        "link-dir",
+        "linked-license",
+    }
+    if unsafe_entry == "hardlink":
+        unsafe_names.add("LICENSE")
+
+    def reject_unsafe_open(
+        path: str, flags: int, mode: int = 0o777, *, dir_fd: int | None = None
+    ) -> int:
+        assert path not in unsafe_names
+        return original_open(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", reject_unsafe_open)
+    with pytest.raises(PathError) as exc:
+        safeio.safe_read_skill_tree(root.parent, root.name)
+    assert exc.value.exit_code == 2
+
+
+@pytest.mark.parametrize(
+    "limit", ["file-size", "package-size", "file-count", "entry-count", "depth"]
+)
+def test_phase2_skill_tree_enforces_inclusive_bounds(
+    skill_tree_factory: SkillTreeFactory, limit: str
+) -> None:
+    within = skill_tree_factory.boundary(limit)
+    entries = safeio.safe_read_skill_tree(within.parent, within.name)
+    assert [name for name, _, _ in entries] == sorted(name for name, _, _ in entries)
+    over = skill_tree_factory.boundary(limit, over=True)
+    with pytest.raises(PathError) as exc:
+        safeio.safe_read_skill_tree(over.parent, over.name)
+    assert exc.value.exit_code == 2
+
+
+def test_phase2_skill_tree_stops_streaming_at_entry_513(
+    skill_tree_factory: SkillTreeFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = skill_tree_factory.wide_shallow()
+    real_scandir = os.scandir
+    visited = 0
+
+    class BoundedScandir:
+        def __init__(self, fd: int) -> None:
+            assert isinstance(fd, int)
+            self.entries = real_scandir(fd)
+
+        def __enter__(self) -> BoundedScandir:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            self.entries.close()
+
+        def __iter__(self) -> BoundedScandir:
+            return self
+
+        def __next__(self) -> os.DirEntry[str]:
+            nonlocal visited
+            entry = next(self.entries)
+            visited += 1
+            assert visited <= 513
+            return entry
+
+    monkeypatch.setattr(os, "scandir", BoundedScandir)
+    with pytest.raises(PathError):
+        safeio.safe_read_skill_tree(root.parent, root.name)
+    assert visited == 513
+
+
+def _phase2_projection_record() -> Any:
+    from sheba import types as t
+
+    return t.ProjectionGeneration(
+        generation="gen_" + "1" * 16,
+        namespace_kind=t.ProjectionNamespaceKind.GRANT,
+        namespace_dir="g-" + "2" * 16,
+        clone_id="4" * 32,
+        common_dir_realpath="/repo/.git",
+        common_dir_dev=1,
+        common_dir_ino=2,
+        worktree_key="wt-" + "3" * 16,
+        host=t.HostId.CODEX,
+        host_version="0.174.0",
+        entry_mode="standalone",
+        renderer_format_version=1,
+        profile_key="prof-default",
+        selection_digest="a" * 64,
+        host_writable_native=False,
+        state=t.ProjectionGenerationState.RETIRING,
+        pending_narrow=None,
+        items=(),
+        outputs=(),
+    )
+
+
+def _phase2_projection_path(gen: Any) -> str:
+    return f"{gen.namespace_dir}/{gen.worktree_key}/{gen.host}/{gen.profile_key}/{gen.generation}"
+
+
+def _phase2_directory_opens_only(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    original_open = os.open
+    opened: list[str] = []
+
+    def open_dir(path: str, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+        assert flags & os.O_DIRECTORY and flags & os.O_NOFOLLOW
+        opened.append(os.fspath(path))
+        return original_open(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", open_dir)
+    return opened
+
+
+def test_phase2_whole_projection_removal_requires_exactly_one_authorization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sheba.types import ProjectionGenerationState
+
+    gen = _phase2_projection_record()
+    root = tmp_path / "projected"
+    rel = _phase2_projection_path(gen)
+    tree = root / rel
+    (tree / "native").mkdir(parents=True, mode=0o700)
+    root.chmod(0o700)
+    for prefix in (tree, *tree.parents):
+        if prefix == root:
+            break
+        prefix.chmod(0o700)
+    payload = tree / "native" / "config.toml"
+    payload.write_bytes(b"data")
+    payload.chmod(0o400)
+
+    opened = _phase2_directory_opens_only(monkeypatch)
+    for path, authorization in (
+        (rel, {}),
+        (rel, {"generation": gen, "retired_tombstones": (rel,)}),
+        (rel, {"retired_tombstones": ()}),
+        (rel, {"retired_tombstones": f"prefix/{rel}/suffix"}),
+        (rel + ".staging", {"retired_tombstones": (rel + ".staging",)}),
+        (rel + "/native", {"generation": gen}),
+        (rel, {"generation": replace(gen, state=ProjectionGenerationState.LIVE)}),
+    ):
+        with pytest.raises(StateIOError) as exc:
+            safeio.safe_remove_owned_projection_tree(root, path, **authorization)
+        assert exc.value.code == "corrupt_projection_index"
+        assert payload.exists()
+        assert opened == []
+    safeio.safe_remove_owned_projection_tree(root, rel, generation=gen)
+    assert not tree.exists()
+    assert stat.S_IMODE(tree.parent.stat().st_mode) == 0o500
+
+
+def test_phase2_writable_retirement_contention_reseals_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gen = replace(_phase2_projection_record(), host_writable_native=True)
+    root = tmp_path / "projected"
+    rel = _phase2_projection_path(gen)
+    tree = root / rel
+    sessions = tree / "native" / "sessions"
+    sessions.mkdir(parents=True)
+    root.chmod(0o700)
+    for prefix in tree.parents:
+        if prefix == root:
+            break
+        prefix.chmod(0o700)
+    transcript = sessions / "synthetic.jsonl"
+    transcript.write_bytes(b"synthetic\n")
+    original_rmdir = os.rmdir
+
+    def contended_rmdir(path: str, *, dir_fd: int | None = None) -> None:
+        if path == "sessions":
+            raise OSError(errno.ENOTEMPTY, "injected writer contention")
+        original_rmdir(path, dir_fd=dir_fd)
+
+    opened = _phase2_directory_opens_only(monkeypatch)
+    with monkeypatch.context() as fault:
+        fault.setattr(os, "rmdir", contended_rmdir)
+        with pytest.raises(safeio.ActiveHostWriterContentionError) as exc:
+            safeio.safe_remove_owned_projection_tree(root, rel, generation=gen)
+        assert exc.value.code == "active_host_writer_contention"
+        assert exc.value.exit_code == 4
+    assert not transcript.exists()
+    assert "sessions" in opened
+    assert stat.S_IMODE(tree.parent.stat().st_mode) == 0o500
+    safeio.safe_remove_owned_projection_tree(root, rel, retired_tombstones=(rel,))
+    assert not tree.exists()
+    assert stat.S_IMODE(tree.parent.stat().st_mode) == 0o500
+
+
+def test_phase2_subtree_removal_only_allows_narrowing_targets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sheba.types import PendingNarrowIntent, ProjectionGenerationState
+
+    keep, remove = "it_" + "a" * 16, "it_" + "b" * 16
+    gen = replace(
+        _phase2_projection_record(),
+        state=ProjectionGenerationState.NARROWING,
+        pending_narrow=PendingNarrowIntent((keep,), (remove,), ()),
+    )
+    root = tmp_path / "projected"
+    tree = root / _phase2_projection_path(gen)
+    for rel in ("native", "native.narrowing", f"items/{keep}", f"items/{remove}"):
+        sub = tree / rel
+        sub.mkdir(parents=True, mode=0o700)
+        payload = sub / "data"
+        payload.write_bytes(b"data")
+        payload.chmod(0o400)
+        sub.chmod(0o500)
+    for path in (tree / "items", tree, *tree.parents):
+        path.chmod(0o700)
+        if path == root:
+            break
+    (tree / "items").chmod(0o500)
+
+    opened = _phase2_directory_opens_only(monkeypatch)
+    for record, rel in (
+        (gen, "items"),
+        (gen, f"items/{keep}"),
+        (gen, f"items/{remove}/data"),
+        (replace(gen, state=ProjectionGenerationState.LIVE), "native"),
+        (replace(gen, pending_narrow=None), "native"),
+        (replace(gen, generation=gen.generation + ".staging"), "native"),
+        (replace(gen, host_writable_native=True), "native"),
+    ):
+        with pytest.raises(StateIOError):
+            safeio.safe_remove_owned_projection_subtree(root, record, rel)
+        assert opened == []
+    for rel in ("native", "native.narrowing", f"items/{remove}"):
+        safeio.safe_remove_owned_projection_subtree(root, gen, rel)
+        assert not (tree / rel).exists()
+    assert (tree / "items" / keep / "data").exists()
+    assert keep not in opened
+    assert stat.S_IMODE((tree / "items").stat().st_mode) == 0o500
+
+
+def test_phase2_git_worktree_detection_uses_both_ancestor_chains_without_opening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stray = tmp_path / "stray"
+    (stray / ".git").mkdir(parents=True)
+    outer = tmp_path / "outer"
+    (outer / ".git" / "objects").mkdir(parents=True)
+    inner = outer / "inner"
+    (inner / ".git").mkdir(parents=True)
+    linked = tmp_path / "linked"
+    linked.mkdir()
+    (linked / ".git").write_bytes(b"gitdir: ../outer/.git/worktrees/linked\n")
+    alias = tmp_path / "alias"
+    alias.symlink_to(inner, target_is_directory=True)
+    link_out = outer / "leave"
+    link_out.symlink_to(stray, target_is_directory=True)
+    loop = outer / "loop"
+    loop.symlink_to(loop.name)
+    binary = inner / "binary"
+    binary.touch()
+
+    monkeypatch.setattr(os, "open", Mock(side_effect=AssertionError("opened metadata")))
+    for path in (
+        outer,
+        binary,
+        inner / "missing",
+        linked,
+        alias / "missing",
+        link_out / "missing",
+        loop / "missing",
+    ):
+        assert safeio.is_inside_any_git_worktree(path), path
+    assert not safeio.is_inside_any_git_worktree(stray / "missing")
+
+
+def test_phase2_projected_root_overlap_three_checks_are_zero_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_home = tmp_path / "local-state"
+    env = {"HOME": str(tmp_path / "home"), "XDG_STATE_HOME": str(state_home)}
+    current = state_home / "sheba" / "projected"
+    foreign = tmp_path / "foreign-state" / "sheba"
+    (foreign / "projected").mkdir(parents=True)
+    (foreign / "state.lock").touch()
+    foreign_link = tmp_path / "foreign-link"
+    foreign_link.symlink_to(foreign / "projected", target_is_directory=True)
+    grammar = tmp_path / "unmarked" / "projected"
+
+    monkeypatch.setattr(os, "open", Mock(side_effect=AssertionError("opened metadata")))
+    for path in (
+        current,
+        current.parent,
+        current / "missing",
+        foreign_link / "missing",
+        foreign,
+        foreign.parent,
+        foreign / "projected" / "prefix",
+        grammar / "g-0123456789abcdef",
+        grammar / "w-0123456789abcdef" / "other",
+        grammar / "public" / "agy" / "prof-default" / ("gen_" + "a" * 16 + ".staging"),
+    ):
+        assert safeio.paths_overlap_projection_root((None, path), env), path
+    for path in (
+        tmp_path / "home" / ".codex",
+        current.parent / "unrelated",
+        foreign / "sibling",
+        foreign.parent / "sibling",
+        grammar / "public" / "other",
+        grammar / "w-0123456789abcdeg",
+    ):
+        assert not safeio.paths_overlap_projection_root((path,), env), path
+
+
+def test_phase2_projected_root_grammar_can_deny_without_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = {"XDG_STATE_HOME": str(tmp_path / "state")}
+    candidate = tmp_path / "foreign" / "projected" / "w-0123456789abcdef" / "native"
+    monkeypatch.setattr(os, "lstat", Mock(side_effect=AssertionError("inspected metadata")))
+    assert safeio.paths_overlap_projection_root((candidate,), env)
+
+
+def test_phase2_interrupted_transitional_projection_cleanup_modes(tmp_path: Path) -> None:
+    from sheba.types import PendingNarrowIntent, ProjectionGenerationState
+
+    # PREPARING (.staging and <gen>) and read-only RETIRING allow 0400/0500/0600/0700 files.
+    for idx, (state, suffix, writable) in enumerate(
+        (
+            (ProjectionGenerationState.PREPARING, ".staging", False),
+            (ProjectionGenerationState.PREPARING, "", True),
+            (ProjectionGenerationState.RETIRING, "", False),
+        )
+    ):
+        root = tmp_path / f"case-{idx}" / "projected"
+        gen = replace(_phase2_projection_record(), state=state, host_writable_native=writable)
+        rel = _phase2_projection_path(gen) + suffix
+        tree = root / rel
+        sub = tree / "native"
+        sub.mkdir(parents=True, exist_ok=True)
+        for path in (tree, *tree.parents):
+            path.chmod(0o700)
+            if path == root:
+                break
+        sub.chmod(0o700)
+        for mode in (0o400, 0o500, 0o600, 0o700):
+            leaf = sub / f"f-{mode:o}"
+            leaf.write_bytes(b"payload")
+            leaf.chmod(mode)
+        safeio.safe_remove_owned_projection_tree(root, rel, generation=gen)
+        assert not tree.exists()
+        assert stat.S_IMODE(tree.parent.stat().st_mode) == 0o500
+
+    # Narrowing native/ and native.narrowing/ accept 0600/0700; items/<removed> stays 0400/0500.
+    root = tmp_path / "narrow" / "projected"
+    keep, remove = "it_" + "a" * 16, "it_" + "b" * 16
+    narrow = replace(
+        _phase2_projection_record(),
+        state=ProjectionGenerationState.NARROWING,
+        host_writable_native=False,
+        pending_narrow=PendingNarrowIntent((keep,), (remove,), ()),
+    )
+    tree = root / _phase2_projection_path(narrow)
+    for rel, mode in (
+        ("native", 0o600),
+        ("native.narrowing", 0o600),
+        (f"items/{remove}", 0o600),
+    ):
+        sub = tree / rel
+        sub.mkdir(parents=True, exist_ok=True)
+        sub.chmod(0o700)
+        leaf = sub / "data"
+        leaf.write_bytes(b"payload")
+        leaf.chmod(mode)
+    for path in (tree / "items", tree, *tree.parents):
+        path.chmod(0o700)
+        if path == root:
+            break
+    safeio.safe_remove_owned_projection_subtree(root, narrow, "native")
+    safeio.safe_remove_owned_projection_subtree(root, narrow, "native.narrowing")
+    assert not (tree / "native").exists()
+    assert not (tree / "native.narrowing").exists()
+    with pytest.raises(StateIOError):
+        safeio.safe_remove_owned_projection_subtree(root, narrow, f"items/{remove}")
+    assert (tree / "items" / remove / "data").exists()
+
+
+@pytest.mark.parametrize("host_name", ["pi", "codex"])
+def test_phase2_projected_root_precedes_private_instance_denial(
+    v02_env: HermeticEnv, host_name: str
+) -> None:
+    from sheba.hosts import get_adapter
+    from sheba.types import EffectiveResolution, HostId
+
+    host_id = HostId(host_name)
+    projected_native = (
+        v02_env.xdg_state
+        / "sheba"
+        / "projected"
+        / "g-0123456789abcdef"
+        / "wt-0123456789abcdef"
+        / host_name
+        / "prof-default"
+        / "gen_0123456789abcdef"
+        / "native"
+    )
+    projected_native.mkdir(parents=True)
+    v02_env.write_host_toml(
+        "schema_version = 1\n\n"
+        f"[hosts.{host_name}.instances.corp]\n"
+        f"root_dir = {json.dumps(str(projected_native))}\n"
+        'visibility = "granted-projects"\n'
+    )
+    env = dict(v02_env.env)
+    if host_id is HostId.PI:
+        env["PI_CODING_AGENT_DIR"] = str(projected_native)
+    else:
+        env["CODEX_HOME"] = str(projected_native)
+    loaded = load_config(env=env, cwd=v02_env.root)
+    assert loaded is not None
+    assert (host_id, "corp") in loaded.instances
+    adapter = get_adapter(host_id)
+    with pytest.raises(ConflictOrDeniedError) as obs_exc:
+        adapter.observe_readonly(str(v02_env.root), env, loaded)
+    assert obs_exc.value.code == "projected_root_reuse_denied"
+    resolution = EffectiveResolution(
+        host=host_id,
+        effective_cwd=str(v02_env.root),
+        subcommand="interactive",
+        provider=None,
+        model=None,
+        instance=None,
+        plugins_enabled=(),
+        plugins_disabled=(),
+        provenance={},
+        env_vars_to_scrub=frozenset(),
+        authorization_verdict="allowed",
+    )
+    with pytest.raises(ConflictOrDeniedError) as ready_exc:
+        adapter.effective_native_readiness_readonly(str(v02_env.root), env, loaded, resolution)
+    assert ready_exc.value.code == "projected_root_reuse_denied"
+
+
+def test_phase2_skill_tree_utf8_filename_under_ascii_locale(tmp_path: Path) -> None:
+    pkg = tmp_path / "pkg"
+    notes = pkg / "notes"
+    notes.mkdir(parents=True)
+    (notes / "résumé.md").write_bytes("Summary: café\n".encode())
+    bad = tmp_path / "bad"
+    bad.mkdir()
+    fd = os.open(os.fsencode(bad) + b"/bad-\xff.md", os.O_CREAT | os.O_WRONLY, 0o600)
+    os.close(fd)
+
+    script = (
+        "from sheba.safeio import PathError, safe_read_skill_tree\n"
+        f"entries = safe_read_skill_tree({str(tmp_path)!r}, 'pkg')\n"
+        "assert [(rel, data) for rel, data, _ in entries] == "
+        "[('notes/r\\u00e9sum\\u00e9.md', 'Summary: caf\\u00e9\\n'.encode('utf-8'))]\n"
+        "try:\n"
+        f"    safe_read_skill_tree({str(tmp_path)!r}, 'bad')\n"
+        "except PathError:\n"
+        "    pass\n"
+        "else:\n"
+        "    raise AssertionError('non-UTF-8 entry should fail')\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-X", "utf8=0", "-c", script],
+        env={"PATH": os.environ.get("PATH", ""), "LC_ALL": "C", "LANG": "C"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_phase2_evidence_not_run_and_closed_serialization_and_version_validation() -> None:
+    from sheba.hosts.base import serialize_host_resource_evidence
+    from sheba.types import (
+        CapabilityState,
+        ExecutionStatus,
+        HostAdapterCapability,
+        HostId,
+        HostResourceEvidence,
+        InvalidInputError,
+        ResourceKind,
+    )
+
+    with pytest.raises(InvalidInputError):
+        serialize_host_resource_evidence(
+            HostResourceEvidence(
+                host=HostId.CODEX,
+                version=None,
+                binary_sha256=None,
+                entry_mode="standalone",
+                resource_kind=ResourceKind.SKILL,
+                mcp_transport=None,
+                projected=CapabilityState.UNVERIFIED,
+                enumerated=CapabilityState.UNVERIFIED,
+                selected=CapabilityState.PASSED,
+                execution_status=ExecutionStatus.NOT_RUN,
+                capability_state=CapabilityState.UNVERIFIED,
+                unmet_reason=None,
+                evidence_notes="not executed",
+            )
+        )
+
+    @dataclass(frozen=True)
+    class ExtendedEvidence(HostResourceEvidence):
+        debug_context: str = "internal"
+
+    serialized = serialize_host_resource_evidence(
+        ExtendedEvidence(
+            host=HostId.DSH,
+            version=None,
+            binary_sha256=None,
+            entry_mode="standalone",
+            resource_kind=ResourceKind.SKILL,
+            mcp_transport=None,
+            projected=CapabilityState.UNVERIFIED,
+            enumerated=CapabilityState.UNVERIFIED,
+            selected=CapabilityState.UNVERIFIED,
+            execution_status=ExecutionStatus.NOT_RUN,
+            capability_state=CapabilityState.UNVERIFIED,
+            unmet_reason=None,
+            evidence_notes="not executed",
+        )
+    )
+    assert "debug_context" not in serialized
+    assert len(serialized) == 13
+
+    for bad_versions in (("",), ("0.172.0-β",), ("0.172.0 extra",)):
+        with pytest.raises(InvalidInputError):
+            HostAdapterCapability(
+                host=HostId.CODEX,
+                pinned_version="0.172.0",
+                subcommand_matrix={},
+                accepted_launch_versions=bad_versions,
+            )
+    with pytest.raises(InvalidInputError):
+        HostAdapterCapability(host=HostId.CODEX, pinned_version="", subcommand_matrix={})
+
+
+@pytest.mark.parametrize("changed", ["global", "machine", "project", "skill"])
+def test_projected_launch_rechecks_exact_bound_inputs(
+    v02_env, worktree_fixtures, fake_hosts, skill_tree_factory, changed
+) -> None:
+    from test_resources import (
+        _fixture_codex_cli,
+        _projection_resource_catalog,
+        _projection_selection,
+    )
+
+    env, repo = v02_env, worktree_fixtures.main
+    skill = skill_tree_factory.corp_runbook()
+    _projection_resource_catalog(env, skill)
+    _projection_selection(repo, "skill")
+    _assert_exit(run_sheba_subprocess(["grant"], env.env, cwd=repo), 0)
+    changed_path = {
+        "global": env.sheba_global_dir / "config.toml",
+        "machine": env.sheba_config_dir / "host.toml",
+        "project": repo / "sheba.toml",
+        "skill": skill / "SKILL.md",
+    }[changed]
+    setup = f"""
+from contextlib import contextmanager
+from pathlib import Path
+from sheba import shims
+original_lock = shims.acquire_state_lock
+
+@contextmanager
+def lock_with_changed_input(path):
+    with original_lock(path) as fd:
+        with Path({str(changed_path)!r}).open("ab") as source:
+            source.write(b"\\n# Changed after planning\\n")
+        yield fd
+
+shims.acquire_state_lock = lock_with_changed_input
+"""
+    result = _fixture_codex_cli(
+        env.env,
+        repo,
+        fake_hosts["codex"].version,
+        "_launch",
+        "--host",
+        "codex",
+        "--",
+        extra_setup=setup,
+    )
+    _assert_exit(result, 4)
+    assert "launch inputs changed" in result.stderr
+    assert not fake_hosts["codex"].capture.exists()
+    assert not (env.sheba_state_dir / "projected").exists()
+    assert not (env.sheba_state_dir / "v1/projections.json").exists()
+
+
+@pytest.mark.parametrize("preexisting", ["live", "retiring", "stale", "recreated-tombstone"])
+def test_projected_launch_missing_mcp_env_only_commits_existing_cleanup(
+    v02_env, worktree_fixtures, fake_hosts, skill_tree_factory, preexisting
+) -> None:
+    from sheba.resources import projections
+    from sheba.tomledit import commit_host_toml_edits
+    from sheba.types import ProjectionGenerationState
+    from test_resources import (
+        _fixture_codex_cli,
+        _generation_directory,
+        _projection_index,
+        _projection_resource_catalog,
+        _projection_selection,
+    )
+
+    env, repos = v02_env, worktree_fixtures
+    host = fake_hosts["codex"]
+    _projection_resource_catalog(env, skill_tree_factory.corp_runbook())
+    _projection_selection(repos.main, "skill")
+    _projection_selection(repos.unrelated, "mcp")
+    _assert_exit(run_sheba_subprocess(["grant"], env.env, cwd=repos.main), 0)
+    _assert_exit(
+        run_sheba_subprocess(
+            ["grant", "--scope", "mcp_env:corp_jira"], env.env, cwd=repos.unrelated
+        ),
+        0,
+    )
+    launch_args = ("_launch", "--host", "codex", "--")
+    _assert_exit(_fixture_codex_cli(env.env, repos.main, host.version, *launch_args), 0)
+    index = _projection_index(env)
+    (old,) = index.generations
+    path = _generation_directory(env, old)
+    if preexisting == "retiring":
+        with acquire_state_lock(env.sheba_state_dir):
+            projections.save_projection_index_locked(
+                env.sheba_state_dir,
+                replace(
+                    index, generations=(replace(old, state=ProjectionGenerationState.RETIRING),)
+                ),
+            )
+    elif preexisting == "stale":
+        commit_host_toml_edits(env.sheba_config_dir, remove_tables=[("grants", old.clone_id)])
+    elif preexisting == "recreated-tombstone":
+        with acquire_state_lock(env.sheba_state_dir):
+            projections.retire_projection_locked(env.sheba_state_dir, old.generation)
+        path.parent.chmod(0o700)
+        (path / "native").mkdir(parents=True, mode=0o700)
+        path.chmod(0o700)
+        (path / "native/config.toml").write_text("# Writer recreated this\n", encoding="utf-8")
+
+    host_toml = env.sheba_config_dir / "host.toml"
+    with host_toml.open("a", encoding="utf-8") as stream:
+        stream.write(f"""
+[mcps.disabled-private]
+transport = "stdio"
+command = {json.dumps(str(host.binary))}
+env_var = "CORP_JIRA_TOKEN"
+""")
+    index_path = env.sheba_state_dir / "v1/projections.json"
+    before, capture = index_path.read_bytes(), host.capture.read_bytes()
+    failed = _fixture_codex_cli(
+        env.env | {"CORP_JIRA_TOKEN": "synthetic-ticket-value"},
+        repos.unrelated,
+        host.version,
+        *launch_args,
+    )
+    _assert_exit(failed, 3)
+    assert "MCP environment variable" in failed.stderr
+    assert host.capture.read_bytes() == capture
+    if preexisting == "live":
+        assert index_path.read_bytes() == before
+        assert _projection_index(env) == index
+        assert path.is_dir()
+    else:
+        assert _projection_index(env).generations == ()
+        assert not path.exists()
+        assert stat.S_IMODE(path.parent.stat().st_mode) == 0o500
+    assert not list((env.sheba_state_dir / "projected").rglob("*.staging"))
+    assert {p.name for p in (env.sheba_state_dir / "projected").rglob("gen_*")} == (
+        {old.generation} if preexisting == "live" else set()
+    )
+
+
+@pytest.mark.parametrize(
+    ("with_interrupted_projection", "grant_dependent"),
+    [(False, False), (True, False), (True, True)],
+)
+def test_resource_free_launch_scrubs_disabled_private_direct_mcp(
+    v02_env, worktree_fixtures, fake_hosts, with_interrupted_projection, grant_dependent
+) -> None:
+    from sheba.resources import projections
+    from sheba.types import ProjectionGenerationState
+    from test_resources import _fixture_codex_cli, _generation_directory, _projection_index
+
+    env, repo = v02_env, worktree_fixtures.main
+    host = fake_hosts["codex"]
+    args = ("_launch", "--host", "codex", "--")
+    config = env.write_host_toml(f"""
+[mcps.disabled-private]
+transport = "stdio"
+command = {json.dumps(str(host.binary))}
+env_var = "PRIVATE_MCP_ENV"
+""")
+    if grant_dependent:
+        with config.open("a", encoding="utf-8") as stream:
+            stream.write(
+                '\n[mcp_env.inactive]\nenv_var = "RETAINED_FIXTURE_REF"\nvisibility = '
+                '"granted-projects"\n'
+            )
+        _assert_exit(
+            run_sheba_subprocess(["grant", "--scope", "mcp_env:inactive"], env.env, cwd=repo), 0
+        )
+    index_path = env.sheba_state_dir / "v1/projections.json"
+    before = None
+    if with_interrupted_projection:
+        source = env.write_global_config(
+            '[rules.notes]\ntext = "Public rule"\nenabled_by_default = true\n'
+        )
+        _assert_exit(_fixture_codex_cli(env.env, repo, host.version, *args), 0)
+        index = _projection_index(env)
+        live = index.generations[0]
+        with acquire_state_lock(env.sheba_state_dir):
+            projections.save_projection_index_locked(
+                env.sheba_state_dir,
+                replace(
+                    index, generations=(replace(live, state=ProjectionGenerationState.RETIRING),)
+                ),
+            )
+        before = index_path.read_bytes()
+        source.unlink()
+    final_env = env.env | {"PRIVATE_MCP_ENV": "fixture-only"}
+    if grant_dependent:
+        final_env["RETAINED_FIXTURE_REF"] = "granted-fixture"
+    result = _fixture_codex_cli(final_env, repo, host.version, *args)
+    _assert_exit(result, 0)
+    captured = json.loads(host.capture.read_bytes())["env"]
+    assert captured["CODEX_HOME"] == str(env.codex_home)
+    assert "PRIVATE_MCP_ENV" not in captured
+    assert ("RETAINED_FIXTURE_REF" in captured) is grant_dependent
+    if with_interrupted_projection:
+        assert index_path.read_bytes() == before
+        assert _generation_directory(env, live).exists()
+    else:
+        assert not env.sheba_state_dir.exists()
+
+
+@pytest.mark.parametrize("same_state", [True, False])
+def test_projection_root_reuse_is_denied_before_any_native_open(
+    v02_env, worktree_fixtures, fake_hosts, skill_tree_factory, same_state
+) -> None:
+    from sheba.hosts import get_adapter
+    from test_resources import (
+        _fixture_codex_cli,
+        _generation_directory,
+        _projection_index,
+        _projection_resource_catalog,
+        _projection_selection,
+    )
+
+    env, repos = v02_env, worktree_fixtures
+    host = fake_hosts["codex"]
+    _projection_resource_catalog(env, skill_tree_factory.corp_runbook())
+    _projection_selection(repos.main, "skill")
+    _assert_exit(run_sheba_subprocess(["grant"], env.env, cwd=repos.main), 0)
+    _assert_exit(
+        _fixture_codex_cli(env.env, repos.main, host.version, "_launch", "--host", "codex", "--"), 0
+    )
+    root = _generation_directory(env, _projection_index(env).generations[0])
+    (root / "native/config.toml").write_text("# guarded canary\n", encoding="utf-8")
+    original_capture = host.capture.read_bytes()
+    alternate = env.env.copy()
+    if not same_state:
+        alternate["XDG_STATE_HOME"] = str(env.root / "disjoint-state-home")
+    injected = alternate | {"CODEX_HOME": str(root / "native")}
+    for command in (
+        ["_launch", "--host", "codex", "--"],
+        ["check", "--host", "codex", "--json"],
+        ["doctor", "--host", "codex", "--json"],
+    ):
+        result = run_cli_with_dual_audit(
+            command,
+            injected,
+            cwd=repos.unrelated,
+            log_dir=env.root,
+            stop_at_binary=host.binary,
+        )
+        assert result.returncode == 4, result.stderr
+        if command[0] != "_launch":
+            assert json.loads(result.stderr)["error"]["code"] == "projected_root_reuse_denied"
+        assert not result.strace_handoff
+        assert not any(
+            event.resolved_path and Path(event.resolved_path).is_relative_to(root)
+            for event in (*result.audit_events, *result.strace_events)
+        )
+    assert host.capture.read_bytes() == original_capture
+
+    alias = env.root / "symlink-native"
+    alias.symlink_to(root / "native", target_is_directory=True)
+    for kind, key, location in (
+        (HostId.CODEX, "CODEX_HOME", alias),
+        (HostId.PI, "PI_CODING_AGENT_DIR", root / "native"),
+    ):
+        adapter = get_adapter(kind)
+        environment = alternate | {key: str(location)}
+        resolution = resolve_effective(
+            None,
+            effective_cwd=str(repos.unrelated),
+            env=environment,
+            host=kind,
+        )
+        for hook, args in (
+            (adapter.observe_readonly, ()),
+            (adapter.effective_native_readiness_readonly, (resolution,)),
+        ):
+            with pytest.raises(ConflictOrDeniedError) as caught:
+                hook(str(repos.unrelated), environment, None, *args)
+            assert caught.value.code == "projected_root_reuse_denied"
+        _assert_exit(
+            run_sheba_subprocess(
+                ["_launch", "--host", kind, "--"], environment, cwd=repos.unrelated
+            ),
+            4,
+        )
+
+    with (env.sheba_config_dir / "host.toml").open("a", encoding="utf-8") as config:
+        config.write(f"\n[hosts.codex]\ncodex_home = {json.dumps(str(root / 'native'))}\n")
+    result = run_sheba_subprocess(
+        ["check", "--host", "codex", "--json"],
+        alternate,
+        cwd=repos.unrelated,
+    )
+    _assert_exit(result, 4)
+    assert json.loads(result.stderr)["error"]["code"] == "projected_root_reuse_denied"
+
+
+def test_projection_marker_only_reuse_check_never_opens_candidate_files(v02_env) -> None:
+    env = v02_env
+    other_state = env.xdg_state
+    prior = env.sheba_state_dir
+    projected = prior / "projected"
+    custom = projected / "custom-subdir"
+    harmless = prior / "harmless-sibling"
+    default_codex = env.home / ".codex"
+    for directory in (custom, harmless, default_codex):
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "config.toml").write_bytes(b"# candidate open canary\n")
+    (prior / "state.lock").touch()
+    current_env = env.env | {"XDG_STATE_HOME": str(env.root / "new-state")}
+    setup = f"""
+from sheba.safeio import paths_overlap_projection_root
+for path in {tuple(map(str, (prior, other_state, custom)))!r}:
+    assert paths_overlap_projection_root((path,), os.environ)
+for path in {tuple(map(str, (harmless, default_codex)))!r}:
+    assert not paths_overlap_projection_root((path,), os.environ)
+raise SystemExit(0)
+"""
+    result = run_cli_with_dual_audit(
+        ["check"],
+        current_env,
+        cwd=env.root,
+        log_dir=env.root,
+        subprocess_setup=setup,
+    )
+    assert result.returncode == 0, result.stderr
+    assert not any(
+        event.resolved_path and Path(event.resolved_path).name == "config.toml"
+        for event in (*result.audit_events, *result.strace_events)
+    )
+
+
+@pytest.mark.parametrize("mode", ["granted-model", "granted-env", "projection"])
+@pytest.mark.parametrize("launch_first", [True, False], ids=["launch-first", "revoke-first"])
+def test_revoke_serializes_with_cloexec_launch_handoff(
+    v02_env, worktree_fixtures, fake_hosts, cross_process_pause, mode, launch_first
+) -> None:
+    from conftest import install_fixture_sheba_launcher
+
+    env, repo = v02_env, worktree_fixtures.main
+    host = fake_hosts["codex"]
+    env.write_global_config("""
+[providers.openai]
+protocol = "openai-compatible"
+auth_kind = "none"
+""")
+    private = {
+        "granted-model": """
+[models.private]
+provider = "openai"
+remote_id = "fixture-model"
+visibility = "granted-projects"
+""",
+        "granted-env": """
+[mcp_env.inactive]
+env_var = "REVOKABLE_FIXTURE_REF"
+visibility = "granted-projects"
+""",
+        "projection": """
+[rules.private]
+text = "Private fixture projection"
+visibility = "granted-projects"
+""",
+    }
+    selections = {
+        "granted-model": 'default_model = "private"\n',
+        "granted-env": "",
+        "projection": 'rules_enable = ["private"]\n',
+    }
+    env.write_host_toml(private[mode])
+    (repo / "sheba.toml").write_text("schema_version = 1\n" + selections[mode], encoding="utf-8")
+    _assert_exit(run_sheba_subprocess(["grant"], env.env, cwd=repo), 0)
+    handoff_env = env.env | {"REVOKABLE_FIXTURE_REF": "fixture-value"}
+    pause = cross_process_pause
+    setup = f"""
+from pathlib import Path
+from conftest import CrossProcessPause
+pause = CrossProcessPause(Path({str(pause.reached_file)!r}), Path({str(pause.release_file)!r}))
+"""
+    wait_for_host_exit = env.root / "host-exit"
+    if launch_first:
+        # Keep the native process alive after exec so revocation must depend on CLOEXEC.
+        host.binary.write_text(
+            host.binary.read_text(encoding="utf-8").rsplit("raise SystemExit(0)", 1)[0]
+            + f"""
+import time
+deadline = time.monotonic() + 10
+while not os.path.exists({str(wait_for_host_exit)!r}):
+    assert time.monotonic() < deadline
+    time.sleep(0.01)
+""",
+            encoding="utf-8",
+        )
+        setup += """
+original = os.execve
+
+def wait_for_revoke(binary, argv, environment):
+    pause.checkpoint()
+    original(binary, argv, environment)
+
+os.execve = wait_for_revoke
+"""
+    else:
+        setup += """
+from sheba import shims
+original = shims.acquire_state_lock
+
+def wait_for_revoke(state):
+    pause.checkpoint()
+    return original(state)
+
+shims.acquire_state_lock = wait_for_revoke
+"""
+    launcher = install_fixture_sheba_launcher(
+        env.root / "handoff",
+        codex_version=host.version,
+        extra_setup=setup,
+    )
+    proc = subprocess.Popen(
+        [str(launcher), "_launch", "--host", "codex", "--"],
+        env=handoff_env,
+        cwd=repo,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        pause.wait_until_reached()
+        first = run_sheba_subprocess(["grant", "--revoke", "--json"], env.env, cwd=repo)
+        assert first.returncode == (4 if launch_first else 0), first.stderr
+        if launch_first:
+            assert json.loads(first.stderr)["error"]["code"] == "lock_busy"
+        pause.release()
+        if launch_first:
+            replace(pause, reached_file=host.capture).wait_until_reached()
+            assert proc.poll() is None
+            second = run_sheba_subprocess(["grant", "--revoke", "--json"], env.env, cwd=repo)
+            _assert_exit(second, 0)
+            wait_for_host_exit.touch()
+        stdout, stderr = proc.communicate(timeout=15)
+        assert proc.returncode == (0 if launch_first else 4), stderr
+        assert not stdout
+        if not launch_first:
+            assert not host.capture.exists()
+        elif mode == "granted-env":
+            assert (
+                json.loads(host.capture.read_bytes())["env"]["REVOKABLE_FIXTURE_REF"]
+                == "fixture-value"
+            )
+        if mode != "projection" or not launch_first:
+            assert not (env.sheba_state_dir / "projected").exists()
+            assert not (env.sheba_state_dir / "v1/projections.json").exists()
+    finally:
+        pause.release()
+        wait_for_host_exit.touch()
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate(timeout=10)
+
+
+@pytest.mark.parametrize(
+    "location",
+    ["active-worktree", "unrelated-worktree", "root-uid", "exec-error", "destination-swap"],
+)
+def test_projected_handoff_guards_and_exec_failure_retirement(
+    v02_env, worktree_fixtures, fake_hosts, location
+) -> None:
+    from test_resources import _fixture_codex_cli, _projection_index
+
+    env, repos = v02_env, worktree_fixtures
+    env.write_global_config('[rules.fixture]\ntext = "Fixture rule"\nenabled_by_default = true\n')
+    launch_env = env.env.copy()
+    setup = ""
+    if location.endswith("-worktree"):
+        directory = (repos.main if location == "active-worktree" else repos.unrelated) / ".state"
+        directory.mkdir(mode=0o700)
+        launch_env["XDG_STATE_HOME"] = str(directory)
+    elif location == "root-uid":
+        setup = """
+from functools import partial
+from sheba import shims
+shims.launch_host = partial(shims.launch_host, effective_uid_fn=lambda: 0)
+"""
+    elif location == "destination-swap":
+        directory = repos.unrelated / ".state-swap"
+        directory.mkdir(mode=0o700)
+        setup = f"""
+from pathlib import Path
+from sheba import shims
+original = shims._verify_launch_environment
+state_home = Path({str(env.xdg_state)!r})
+
+def swap_state_destination(plan):
+    original(plan)
+    state_home.rename(state_home.with_name("prior-state"))
+    state_home.symlink_to({str(directory)!r}, target_is_directory=True)
+
+shims._verify_launch_environment = swap_state_destination
+"""
+    else:
+        setup = """
+import errno
+def fail(*args):
+    raise OSError(errno.ENOENT, "fixture failure")
+os.execve = fail
+"""
+    result = _fixture_codex_cli(
+        launch_env,
+        repos.main,
+        fake_hosts["codex"].version,
+        "_launch",
+        "--host",
+        "codex",
+        "--",
+        extra_setup=setup,
+    )
+    assert not result.stdout
+    if location == "exec-error":
+        _assert_exit(result, 5)
+        index = _projection_index(env)
+        assert index.generations == ()
+        (retired,) = index.retired_writable_generations
+        retired_path = env.sheba_state_dir / "projected" / retired
+        assert not retired_path.exists()
+        assert stat.S_IMODE(retired_path.parent.stat().st_mode) == 0o500
+    else:
+        _assert_exit(result, 4)
+        assert (
+            "root execution" in result.stderr
+            if location == "root-uid"
+            else "Git worktree" in result.stderr
+        )
+        state_dir = Path(launch_env["XDG_STATE_HOME"]) / "sheba"
+        assert not (state_dir / "v1/projections.json").exists()
+        assert not (state_dir / "projected").exists()
+        if location != "root-uid":
+            assert not state_dir.exists()
+
+
+@pytest.mark.parametrize("entry_mode", ["standalone", "app-server"])
+def test_projected_non_git_launch_namespace_is_entry_specific(v02_env, fake_hosts, entry_mode):
+    from sheba.resources.projections import worktree_key
+    from test_resources import _fixture_codex_cli, _projection_index
+
+    env = v02_env
+    env.write_global_config('[rules.fixture]\ntext = "Fixture rule"\nenabled_by_default = true\n')
+    for directory_name in ("standalone-a", "standalone-b"):
+        directory = env.root / directory_name
+        directory.mkdir()
+        args = ("_launch", "--host", "codex", "--")
+        if entry_mode == "app-server":
+            args += ("app-server",)
+        _assert_exit(
+            _fixture_codex_cli(
+                env.env, directory, fake_hosts["codex"].version, *args, entry_mode=entry_mode
+            ),
+            0,
+        )
+        gen = _projection_index(env).generations[-1]
+        if entry_mode == "standalone":
+            assert gen.namespace_dir == f"w-{worktree_key(directory)[3:]}"
+            assert gen.worktree_key == worktree_key(directory)
+        else:
+            assert gen.namespace_dir == "public"
+            assert gen.worktree_key is None
+    assert len(_projection_index(env).generations) == 2
+
+
+@pytest.mark.parametrize("http_state, exit_code", [("failed", 4), ("unmet", 5)])
+def test_projected_launch_uses_exact_mcp_transport_gate(
+    v02_env,
+    worktree_fixtures,
+    fake_hosts,
+    http_state,
+    exit_code,
+):
+    from test_resources import _fixture_codex_cli, _projection_index
+
+    env, repo = v02_env, worktree_fixtures.main
+    host = fake_hosts["codex"]
+    catalog = env.write_global_config("""
+[providers.docs]
+protocol = "openai-compatible"
+auth_kind = "none"
+base_url = "https://docs.example.invalid/mcp"
+
+[mcps.stdio-server]
+transport = "stdio"
+command = "fixture-mcp"
+
+[mcps.http-server]
+transport = "streamable-http"
+endpoint_ref = "docs"
+""")
+    make_fake_host_binary(catalog.parent, "fixture-mcp")
+    setup = f"""
+from dataclasses import replace
+from sheba.hosts import get_adapter
+from sheba.types import CapabilityState, McpTransport
+adapter = get_adapter("codex")
+capability = adapter.capability()
+states = capability.version_mcp_transport_capabilities.copy()
+key = ({host.version!r}, "standalone", McpTransport.STREAMABLE_HTTP)
+states[key] = CapabilityState({http_state!r})
+adapter.capability = lambda: replace(capability, version_mcp_transport_capabilities=states)
+"""
+    project = repo / "sheba.toml"
+    project.write_text('schema_version = 1\nmcps_enable = ["stdio-server"]\n', encoding="utf-8")
+    args = ("_launch", "--host", "codex", "--")
+    production = run_sheba_subprocess(list(args), env.env, cwd=repo)
+    _assert_exit(production, 4)
+    assert not env.sheba_state_dir.exists()
+    _assert_exit(_fixture_codex_cli(env.env, repo, host.version, *args, extra_setup=setup), 0)
+    pristine = _projection_index(env)
+    assert pristine.generations[0].items[0].id == "stdio-server"
+    project.write_text('schema_version = 1\nmcps_enable = ["http-server"]\n', encoding="utf-8")
+    refused = _fixture_codex_cli(env.env, repo, host.version, *args, extra_setup=setup)
+    _assert_exit(refused, exit_code)
+    assert "streamable-http" in refused.stderr
+    assert _projection_index(env) == pristine
+
+
+@pytest.mark.parametrize("interrupted", [False, True], ids=["pristine", "interrupted"])
+def test_projected_http_mcp_requires_endpoint_provider_env_var(isolated_cli, clone_a, interrupted):
+    from conftest import _fake_v02_host
+    from sheba.resources import projections
+    from sheba.types import ProjectionGenerationState
+    from test_resources import _generation_directory, _projection_index
+
+    env = isolated_cli
+    fake = _fake_v02_host(env.root / "tools", "codex", "0.174.0", env.root / "codex-capture.json")
+    capture_before = None
+    if interrupted:
+        env.write_global_config('[rules.fixture]\ntext = "Policy"\nenabled_by_default = true\n')
+        _assert_exit(_launch(env, "codex", cwd=clone_a), 0)
+        capture_before = fake.capture.read_bytes()
+        index = _projection_index(env)
+        (old,) = index.generations
+        generation_dir = _generation_directory(env, old)
+        assert generation_dir.is_dir()
+        with acquire_state_lock(env.sheba_state_dir):
+            projections.save_projection_index_locked(
+                env.sheba_state_dir,
+                replace(
+                    index, generations=(replace(old, state=ProjectionGenerationState.RETIRING),)
+                ),
+            )
+
+    env.write_global_config("""
+[providers.http_api]
+protocol = "openai-compatible"
+auth_kind = "api-key"
+base_url = "https://http.example.invalid/mcp"
+
+[mcps.http-server]
+transport = "streamable-http"
+endpoint_ref = "http_api"
+enabled_by_default = true
+""")
+
+    before = _snapshot(env.root)
+    with patch.object(projections, "publish_projection_locked") as publish:
+        error = _launch_error(env, "codex", clone_a, ())
+
+    assert (error.exit_code, error.code) == (3, "missing_env_var")
+    publish.assert_not_called()
+    if interrupted:
+        assert fake.capture.read_bytes() == capture_before
+        assert not generation_dir.exists()
+        assert _projection_index(env).generations == ()
+        assert not list((env.sheba_state_dir / "projected").rglob("gen_*"))
+    else:
+        assert not fake.capture.exists()
+        assert not env.sheba_state_dir.exists()
+        assert _snapshot(env.root) == before
+
+
+def test_phase5_export_all_hosts_and_profiles_without_native_installations(isolated_cli):
+    env = isolated_cli
+    env.write_global_config(
+        _CONFIG_V1
+        + "".join(
+            _shim_profile(f"{host}-profile", f"{host}-named", host)
+            for host in _DEFAULT_SHIMS.values()
+        )
+    )
+    report = _report(_export(env, "--json"))
+    expected = _DEFAULT_SHIMS | {f"{host}-named": host for host in _DEFAULT_SHIMS.values()}
+    assert {entry["name"]: entry["host"] for entry in report["entries"]} == expected
+    records = _manifest(env)["directories"][str(env.sheba_bin_dir)]
+    assert set(records) == expected.keys()
+    for name in expected:
+        data = (env.sheba_bin_dir / name).read_bytes()
+        assert _MARKER.encode() in data
+        assert records[name]["sha256"] == hashlib.sha256(data).hexdigest()
+
+
+@pytest.mark.parametrize("flags", [(), ("--dry-run",), ("--force",)])
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("retired", [False, True])
+def test_phase5_export_rejects_host_toml_before_lock(isolated_cli, flags, existing, retired):
+    env = isolated_cli
+    directory = env.sheba_config_dir
+    if existing:
+        env.write_host_toml(_CONFIG_V1)
+    if retired:
+        from sheba.types import ShimManifest, ShimRecord
+
+        record = ShimRecord("host.toml", HostId.PI, "old", "0" * 64, str(env.root / "tools/sheba"))
+        manifest = _manifest_path(env)
+        manifest.parent.mkdir(mode=0o700, parents=True)
+        env.sheba_state_dir.chmod(0o700)
+        manifest.write_bytes(
+            shims.serialize_shim_manifest(
+                ShimManifest(
+                    directories={str(directory): {"host.toml": record}},
+                )
+            )
+        )
+        manifest.chmod(0o600)
+    else:
+        env.write_global_config(_CONFIG_V1 + _shim_profile("unsafe", "host.toml"))
+    before = _snapshot(env.root)
+    args = (*flags, "--prune") if retired else flags
+    result = _export(env, "--bin-dir", str(directory), *args, "--json")
+    _assert_exit(result, 2)
+    assert json.loads(result.stderr)["error"]["code"] == "invalid_bin_dir"
+    assert not (env.sheba_state_dir / "state.lock").exists()
+    assert _snapshot(env.root) == before
+
+
+@pytest.mark.parametrize("flags", [(), ("--dry-run",), ("--force",), ("--prune", "--force")])
+@pytest.mark.parametrize("alias", [False, True])
+def test_phase5_export_protects_explicit_machine_config_before_lock(isolated_cli, flags, alias):
+    from sheba.types import ShimManifest, ShimRecord
+
+    env = isolated_cli
+    directory = env.root / "launchers"
+    directory.mkdir(mode=0o700)
+    destination = directory / "machine-settings"
+    config = env.write_host_toml(_CONFIG_V1)
+    if alias:
+        destination.symlink_to(config)
+    else:
+        config.rename(destination)
+        config = destination
+    env.env["SHEBA_HOST_CONFIG"] = str(config)
+    if "--prune" in flags:
+        record = ShimRecord(
+            destination.name, HostId.PI, "old", "0" * 64, str(env.root / "tools/sheba")
+        )
+        manifest = _manifest_path(env)
+        manifest.parent.mkdir(mode=0o700, parents=True)
+        env.sheba_state_dir.chmod(0o700)
+        manifest.write_bytes(
+            shims.serialize_shim_manifest(
+                ShimManifest(directories={str(directory): {destination.name: record}})
+            )
+        )
+        manifest.chmod(0o600)
+    else:
+        env.write_global_config(_CONFIG_V1 + _shim_profile("unsafe", destination.name))
+
+    before = _snapshot(env.root)
+    result = _export(env, "--bin-dir", str(directory), *flags, "--json")
+    _assert_exit(result, 2)
+    assert json.loads(result.stderr)["error"]["code"] == "invalid_bin_dir"
+    assert not result.stdout
+    assert not (env.sheba_state_dir / "state.lock").exists()
+    assert _snapshot(env.root) == before
+
+
+def test_phase5_export_rechecks_new_retired_name_with_lock(isolated_cli, monkeypatch):
+    from sheba.types import ShimManifest, ShimRecord
+
+    env = isolated_cli
+    directory = env.root / "launchers"
+    directory.mkdir(mode=0o700)
+    config = directory / "machine-settings"
+    env.write_host_toml(_CONFIG_V1).rename(config)
+    env.env["SHEBA_HOST_CONFIG"] = str(config)
+    record = ShimRecord(config.name, HostId.PI, "old", "0" * 64, str(env.root / "tools/sheba"))
+    manifests = iter(
+        (ShimManifest(), ShimManifest(directories={str(directory): {config.name: record}}))
+    )
+    monkeypatch.setattr(shim_state, "load_shim_manifest_readonly", lambda _: next(manifests))
+
+    before = _snapshot(directory)
+    with pytest.raises(InvalidInputError) as caught:
+        shims.export_shims(env.root, env.env, bin_dir=str(directory), prune=True, force=True)
+    assert caught.value.code == "invalid_bin_dir"
+    assert (env.sheba_state_dir / "state.lock").exists()
+    assert not _manifest_path(env).exists()
+    assert _snapshot(directory) == before
+
+
+@pytest.mark.parametrize("flags", [(), ("--dry-run",), ("--force",)])
+@pytest.mark.parametrize("protected", ["state.lock", "v1", "projected"])
+def test_phase5_export_rejects_state_directory_alias(isolated_cli, flags, protected):
+    env = isolated_cli
+    alias = env.root / "state-alias"
+    alias.symlink_to(env.sheba_state_dir)
+    before = _snapshot(env.root)
+    result = _export(env, "--bin-dir", str(alias / protected / "launchers"), *flags, "--json")
+    _assert_exit(result, 2)
+    assert json.loads(result.stderr)["error"]["code"] == "invalid_bin_dir"
+    assert _snapshot(env.root) == before
+
+
+@pytest.mark.parametrize("host", ["agy", "dsh"])
+@pytest.mark.parametrize(
+    "relation", ["equal", "public-child", "public-parent", "alias", "samefile"]
+)
+@pytest.mark.parametrize("private_slot", ["primary", "instance"])
+def test_phase5_public_root_config_rejects_private_overlap(
+    isolated_cli, monkeypatch, host, relation, private_slot
+):
+    from sheba.config import load_machine_host_settings
+
+    env = isolated_cli
+    private = env.root / "private"
+    public = {
+        "equal": private,
+        "public-child": private / "public",
+        "public-parent": private.parent,
+        "alias": env.root / "alias",
+        "samefile": env.root / "other-name",
+    }[relation]
+    private.mkdir()
+    if relation == "alias":
+        public.symlink_to(private)
+    if relation == "samefile":
+        samefile = os.path.samefile
+        monkeypatch.setattr(
+            os.path,
+            "samefile",
+            lambda first, second: (
+                {Path(first), Path(second)} == {private, public} or samefile(first, second)
+            ),
+        )
+    private_table = f"hosts.{host}"
+    if private_slot == "instance":
+        private_table += ".instances.private"
+    env.write_host_toml(f"""
+[{private_table}]
+root_dir = {json.dumps(str(private))}
+[hosts.{host}.public]
+root_dir = {json.dumps(str(public))}
+""")
+    with pytest.raises(InvalidInputError) as caught:
+        load_machine_host_settings(env.env)
+    assert caught.value.code == f"{host}_public_root_overlap"
+
+
+@pytest.mark.parametrize("host", ["agy", "dsh"])
+def test_phase5_reserved_public_instance(isolated_cli, host):
+    env = isolated_cli
+    env.write_host_toml(f'[hosts.{host}.instances.public]\nroot_dir = "{env.root}"\n')
+    result = run_sheba_subprocess(["check", "--host", host, "--json"], env.env, cwd=env.root)
+    _assert_exit(result, 2)
+
+
+@pytest.mark.parametrize("host", ["agy", "dsh"])
+@pytest.mark.parametrize("via", ["observe", "readiness", "check", "doctor"])
+def test_phase5_projected_native_root_refusal(isolated_cli, monkeypatch, host, via):
+    from sheba.hosts import get_adapter
+
+    env = isolated_cli
+    root = (
+        env.root
+        / "previous-state/sheba/projected/public/agy/p-0123456789abcdef/gen_0000000000000001"
+    )
+    root.mkdir(parents=True)
+    (root / "config.json").write_text("{}")
+    previous_state = root.parents[4]
+    (previous_state / "state.lock").touch()
+    env.write_host_toml(f"[hosts.{host}]\nroot_dir = {json.dumps(str(root))}\n")
+    if via in {"check", "doctor"}:
+        result = run_cli_with_dual_audit(
+            [via, "--host", host, "--json"], env.env, cwd=env.root, log_dir=env.root
+        )
+        assert result.returncode == 4, result.stderr
+        assert json.loads(result.stderr)["error"]["code"] == "projected_root_reuse_denied"
+        assert not any(
+            event.resolved_path and Path(event.resolved_path).is_relative_to(root)
+            for event in (*result.audit_events, *result.strace_events)
+        )
+        return
+
+    config = load_config(env.root, env.env)
+    resolution = resolve_effective(config, effective_cwd=str(env.root), env=env.env, host=host)
+    adapter = get_adapter(host)
+    call = (
+        adapter.observe_readonly
+        if via == "observe"
+        else adapter.effective_native_readiness_readonly
+    )
+    args = () if via == "observe" else (resolution,)
+    original_open = os.open
+
+    def guard_open(path, *args, **kwargs):
+        if isinstance(path, (str, Path)) and Path(path).is_relative_to(root):
+            pytest.fail("projection was opened as a native root")
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", guard_open)
+    with pytest.raises(ConflictOrDeniedError) as caught:
+        call(str(env.root), env.env, config, *args)
+    assert caught.value.code == "projected_root_reuse_denied"
+
+
+@pytest.mark.parametrize("primary", [False, True])
+@pytest.mark.parametrize("relation", ["equal", "public-child", "public-parent"])
+def test_phase5_agy_public_root_checks_ambient_home(isolated_cli, primary, relation):
+    env = isolated_cli
+    ambient = env.home / ".gemini"
+    public = {"equal": ambient, "public-child": ambient / "public", "public-parent": env.home}[
+        relation
+    ]
+    fake = _fake_host(env, "agy", "1.5.25")
+    env.write_host_toml(
+        (
+            f"[hosts.agy]\nroot_dir = {json.dumps(str(env.root / 'another-root'))}\n"
+            if primary
+            else ""
+        )
+        + f"[hosts.agy.public]\nroot_dir = {json.dumps(str(public))}\n"
+    )
+    _assert_no_handoff(env, fake, _launch(env, "agy", "acp"), 4)
+
+
+@pytest.mark.parametrize("host", ["agy", "dsh"])
+@pytest.mark.parametrize("relation", ["equal", "public-child", "public-parent"])
+def test_phase5_public_root_rechecked_at_use_time(isolated_cli, host, relation):
+    from sheba.hosts import get_adapter
+
+    env = isolated_cli
+    public = env.root / "public"
+    private = env.root / "private-parent" / "private"
+    fake = _fake_host(env, host, "1.5.25")
+    env.write_host_toml(f"""
+[hosts.{host}]
+root_dir = {json.dumps(str(private))}
+[hosts.{host}.public]
+root_dir = {json.dumps(str(public))}
+""")
+    config = load_config(env.root, env.env)
+    resolution = resolve_effective(config, effective_cwd=str(env.root), env=env.env, host=host)
+    private.mkdir(parents=True)
+    (private / "child").mkdir()
+    public.symlink_to(
+        {"equal": private, "public-child": private / "child", "public-parent": private.parent}[
+            relation
+        ]
+    )
+    adapter = get_adapter(host)
+    parsed = adapter.parse_args(["acp"] if host == "agy" else [], str(env.root))
+    with pytest.raises(ConflictOrDeniedError) as caught:
+        adapter.build_launch_projection(parsed, resolution, env.env, config, str(fake.binary))
+    assert caught.value.code == f"{host}_public_root_overlap"
+
+
+@pytest.mark.parametrize("host", ["dsh", "agy"])
+def test_phase5_new_host_mixed_probe_requires_authorization(isolated_cli, clone_a, host):
+    env = isolated_cli
+    env.write_global_config(
+        _CONFIG_V1
+        + f"""
+[profiles.private]
+host = "{host}"
+shim_name = "sheba-private"
+default_model = "restricted"
+[providers.restricted]
+protocol = "openai-compatible"
+base_url = "https://restricted.example.invalid/v1"
+visibility = "granted-projects"
+auth_kind = "none"
+[models.restricted]
+provider = "restricted"
+remote_id = "restricted"
+visibility = "granted-projects"
+"""
+    )
+    fake = _fake_host(env, host, "1.5.25")
+    _assert_exit(_export(env), 0)
+    _assert_no_handoff(
+        env, fake, _run_shim(env, "sheba-private", clone_a, "--version", "--help"), 4
+    )
+
+
+def test_phase5_dsh_rejects_agentcfg_wrapper(isolated_cli):
+    env = isolated_cli
+    fake = _fake_host(env, "dsh", "dsh 0.1.0")
+    fake.binary.write_text('#!/bin/sh\nexec /path/to/dsh-config run "$@"\n')
+    result = _launch(env, "dsh")
+    _assert_exit(result, 5)
+    assert "wrapper" in result.stderr
+    assert not fake.capture.exists()
+    report = _report(
+        run_sheba_subprocess(["doctor", "--host", "dsh", "--json"], env.env, cwd=env.root)
+    )
+    assert report["readiness"]["host_binary"] == {"status": "unverified", "version": None}
+    assert "incompatible_dsh_wrapper" in report["blockers"]
+    assert "dsh_standalone_binary_unverified" not in report["blockers"]
+    assert "standalone" in report["next_action"]
+
+
+@pytest.mark.parametrize(
+    ("status", "blocker"),
+    [("missing", "missing_host_binary"), ("unverified", "dsh_standalone_binary_unverified")],
+)
+def test_phase5_dsh_readiness_distinguishes_missing_and_unpinned(isolated_cli, status, blocker):
+    env = isolated_cli
+    if status == "unverified":
+        _fake_host(env, "dsh", "dsh 0.1.0")
+
+    report = _report(
+        run_sheba_subprocess(["check", "--host", "dsh", "--json"], env.env, cwd=env.root)
+    )
+
+    assert report["readiness"]["host_binary"] == {"status": status, "version": None}
+    assert blocker in report["blockers"]
+    assert not (env.root / "dsh-capture.json").exists()
+
+
+def test_dsh_observe_readonly_preserves_protected_binary_path_error(isolated_cli):
+    from sheba.hosts.dsh import DshAdapter
+
+    env = isolated_cli
+    binary = make_fake_host_binary(env.home / ".gnupg", "dsh")
+    env.write_host_toml(f"[hosts.dsh]\nbinary = {json.dumps(str(binary))}\n")
+    config = load_config(env.root, env.env)
+
+    observed = DshAdapter().observe_readonly(str(env.root), env.env, config)
+
+    assert observed.host_binary_status == "unverified"
+    assert observed.blockers == ("unsafe_path",)
+
+
+@pytest.mark.parametrize("prefix", ["sheba-skill-", "sheba-rule-"])
+def test_phase5_agy_disallows_reserved_plugin_ref(isolated_cli, prefix):
+    env = isolated_cli
+    env.write_global_config(f'[plugins.fixture]\nhost = "agy"\nnative_ref = "{prefix}fixture"\n')
+    with pytest.raises(InvalidInputError):
+        load_config(env.root, env.env)
+
+
+@pytest.mark.parametrize("kind", ["skills", "rules"])
+def test_phase5_agy_disallows_overlong_kind_qualified_plugin_id(isolated_cli, kind):
+    env = isolated_cli
+    env.write_host_toml(f'[hosts.agy.shared_resources.user_plugins]\n{kind} = ["{"a" * 55}"]\n')
+    with pytest.raises(InvalidInputError) as caught:
+        load_config(env.root, env.env)
+    assert caught.value.code == "invalid_shared_resource_selection"
+
+
+@pytest.mark.parametrize(
+    "invalid", ['effort = "urgent"', 'mode = "remote"', 'agent = "../other"', "extra = true"]
+)
+def test_phase5_agy_native_compat_is_closed(isolated_cli, invalid):
+    env = isolated_cli
+    env.write_global_config(_phase5_agy_catalog() + "\n" + invalid + "\n")
+    with pytest.raises(InvalidInputError):
+        load_config(env.root, env.env)
+
+
+def _phase5_agy_catalog():
+    return """
+[providers.default]
+protocol = "native-oauth"
+auth_kind = "oauth"
+[models.fixture]
+provider = "default"
+remote_id = "native-model"
+hosts = ["agy"]
+[models.fixture.native.agy]
+"""
+
+
+@pytest.mark.parametrize("same_state", [True, False], ids=["same-state", "disjoint-state"])
+def test_phase5_resource_free_launch_rejects_caller_projection_paths(
+    v02_env, worktree_fixtures, fake_hosts, skill_tree_factory, same_state
+):
+    from test_resources import (
+        _fixture_codex_cli,
+        _generation_directory,
+        _projection_index,
+        _projection_resource_catalog,
+        _projection_selection,
+    )
+
+    env, repos = v02_env, worktree_fixtures
+    _projection_resource_catalog(env, skill_tree_factory.corp_runbook())
+    _projection_selection(repos.main, "skill", "rule")
+    _assert_exit(run_sheba_subprocess(["grant"], env.env, cwd=repos.main), 0)
+    _assert_exit(
+        _fixture_codex_cli(
+            env.env, repos.main, fake_hosts["codex"].version, "_launch", "--host", "codex", "--"
+        ),
+        0,
+    )
+    generation = _generation_directory(env, _projection_index(env).generations[0])
+    skill = generation / "native/skills/corp-runbook"
+    rule = generation / "native/rules/AGENTS.md"
+    assert (skill / "SKILL.md").is_file() and rule.is_file()
+    original_capture = fake_hosts["codex"].capture.read_bytes()
+    projected_ancestor = env.sheba_state_dir.parent
+    if not same_state:
+        env = replace(env, env=env.env | {"XDG_STATE_HOME": str(env.root / "other-state-home")})
+    for host, args in (
+        ("pi", ("--skill", str(skill))),
+        ("pi", ("--skill", skill.as_uri())),
+        ("pi", ("--skill", str(projected_ancestor))),
+        ("pi", ("--system-prompt", str(rule))),
+        ("pi", ("--append-system-prompt", str(rule))),
+        ("pi", ("--prompt-template", str(rule))),
+        ("codex", ("-c", f"model_instructions_file={json.dumps(str(rule))}")),
+        ("codex", ("--add-dir", str(skill))),
+        ("codex", ("-c", f"skills.config=[{{path={json.dumps(str(skill / 'SKILL.md'))}}}]")),
+        ("codex", ("-c", f"project_doc_fallback_filenames={json.dumps([str(rule)])}")),
+    ):
+        denied = _launch_error(env, host, repos.unrelated, args)
+        assert denied.exit_code == 4 and denied.code == "projected_root_reuse_denied", args
+    for name, target in (("linked-directory", skill), ("SKILL.md", skill / "SKILL.md")):
+        discovery = repos.unrelated / f"discovery-{name}"
+        discovery.mkdir()
+        (discovery / name).symlink_to(target, target_is_directory=target == skill)
+        args = ("--skill", str(discovery))
+        denied = _launch_error(env, "pi", repos.unrelated, args)
+        assert (denied.exit_code, denied.code) == (4, "projected_root_reuse_denied")
+        _assert_exit(_launch(env, "pi", *args, cwd=repos.unrelated), 4)
+    assert not fake_hosts["pi"].capture.exists()
+    assert fake_hosts["codex"].capture.read_bytes() == original_capture
+
+
+@pytest.mark.parametrize(
+    ("target", "code"),
+    [("sessions", "protected_discovery_path"), ("absent", "unverifiable_discovery_path")],
+)
+def test_pi_caller_discovery_denies_unsafe_symlink(isolated_cli, clone_a, target, code):
+    env = isolated_cli
+    fake = _fake_host(env, "pi", "0.85.1")
+    canaries = create_canary_files(env)
+    discovery = clone_a / "discovery"
+    discovery.mkdir()
+    (discovery / "linked").symlink_to(env.codex_home / target, target_is_directory=True)
+    args = ("--skill", str(discovery))
+    denied = _launch_error(env, "pi", clone_a, args)
+    assert (denied.exit_code, denied.code) == (4, code)
+
+    result = run_cli_with_dual_audit(
+        ["_launch", "--host", "pi", "--", *args], env.env, cwd=clone_a, stop_at_binary=fake.binary
+    )
+    assert result.returncode == 4, result.stderr
+    _assert_no_canary_opens(result, canaries)
+    assert not result.strace_handoff
+    assert not fake.capture.exists()
+
+
+@pytest.mark.parametrize("source", ["flag", "environment", "agent-settings", "project-settings"])
+@pytest.mark.parametrize("alias", [False, True])
+def test_phase5_pi_session_directory_cannot_escape_agent_root(isolated_cli, source, alias):
+    env = isolated_cli
+    fake = _fake_host(env, "pi", "0.85.1")
+    outside = env.root / "external-sessions"
+    outside.mkdir()
+    (outside / "canary").write_text("preserve external state")
+    selected = outside
+    if alias:
+        selected = env.pi_agent_dir / "alias"
+        selected.symlink_to(outside, target_is_directory=True)
+    args = ("--session-dir", str(selected)) if source == "flag" else ()
+    if source == "environment":
+        env.env["PI_CODING_AGENT_SESSION_DIR"] = str(selected)
+    elif source == "agent-settings":
+        (env.pi_agent_dir / "settings.json").write_text(
+            json.dumps({"sessionDir": str(selected)}), encoding="utf-8"
+        )
+    elif source == "project-settings":
+        project_pi = env.root / ".pi"
+        project_pi.mkdir(exist_ok=True)
+        (project_pi / "settings.json").write_text(
+            json.dumps({"sessionDir": str(selected)}), encoding="utf-8"
+        )
+    before = _snapshot(outside)
+    _assert_no_handoff(env, fake, _launch(env, "pi", *args), 4)
+    assert _launch_error(env, "pi", env.root, args).code == "session_directory_outside_agent_root"
+    assert _snapshot(outside) == before
+
+
+def test_phase5_pi_accepts_contained_session_directory(isolated_cli):
+    env = isolated_cli
+    fake = _fake_host(env, "pi", "0.85.1")
+    contained = str(env.pi_agent_dir / "alternate-sessions")
+    env.env["PI_CODING_AGENT_SESSION_DIR"] = contained
+    _assert_exit(_launch(env, "pi", "--session-dir", contained), 0)
+    capture = _capture(fake)
+    assert _option_values(capture["argv"], "--session-dir") == [contained]
+    assert capture["env"]["PI_CODING_AGENT_SESSION_DIR"] == contained
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        "sqlite_home={path}",
+        "log_dir={path}",
+        "sqlite_home.path={path}",
+        "'log_dir'={{path={path}}}",
+        "profiles.evidence={{sqlite_home={path}}}",
+        "profiles={{evidence={{log_dir={path}}}}}",
+    ],
+)
+def test_phase5_projected_codex_rejects_caller_state_redirects(isolated_cli, override):
+    env = isolated_cli
+    fake = _fake_host(env, "codex", "codex-cli 0.174.0")
+    env.write_global_config('[rules.fixture]\ntext = "Policy"\nenabled_by_default = true\n')
+    outside = env.root / "external-codex-state"
+    outside.mkdir()
+    (outside / "canary").write_text("preserve external state")
+    before = _snapshot(outside)
+    args = ("-c", override.format(path=json.dumps(str(outside))))
+    _assert_no_handoff(env, fake, _launch(env, "codex", *args), 4)
+    assert _launch_error(env, "codex", env.root, args).code == "projected_state_override"
+    assert _snapshot(outside) == before
+    assert not env.sheba_state_dir.exists()
+
+
+def test_phase5_projected_codex_binds_ambient_sqlite_home(isolated_cli):
+    from conftest import _fake_v02_host
+
+    env = isolated_cli
+    fake = _fake_v02_host(env.root / "tools", "codex", "0.174.0", env.root / "codex-capture.json")
+    env.write_global_config('[rules.fixture]\ntext = "Policy"\nenabled_by_default = true\n')
+    outside = env.root / "external-codex-state"
+    outside.mkdir()
+    (outside / "canary").write_text("preserve external state")
+    before = _snapshot(outside)
+
+    # Conflicting ambient CODEX_SQLITE_HOME is rejected before handoff with zero state writes.
+    env.env["CODEX_SQLITE_HOME"] = str(outside)
+    _assert_no_handoff(env, fake, _launch(env, "codex"), 4)
+    assert _launch_error(env, "codex", env.root, ()).code == "projected_state_override"
+    assert _snapshot(outside) == before
+    assert not env.sheba_state_dir.exists()
+
+    # When unset, Sheba binds CODEX_SQLITE_HOME inside the disposable home.
+    env.env.pop("CODEX_SQLITE_HOME")
+    _assert_exit(_launch(env, "codex"), 0)
+    capture = _capture(fake)
+    native = Path(capture["env"]["CODEX_HOME"])
+    assert native.is_relative_to(env.sheba_state_dir / "projected")
+    assert capture["env"]["CODEX_SQLITE_HOME"] == str(native)
+    overrides = tomllib.loads("\n".join(_option_values(capture["argv"], "-c")))
+    assert overrides["sqlite_home"] == str(native)
+    assert overrides["log_dir"] == str(native / "log")
+    assert _snapshot(outside) == before
+
+    # Injected CODEX_SQLITE_HOME must NOT satisfy a missing MCP credential requirement.
+    env.write_host_toml(
+        "[mcps.docs]\n"
+        'transport = "stdio"\n'
+        'command = "/usr/bin/env"\n'
+        'env_var = "CODEX_SQLITE_HOME"\n'
+        'visibility = "public"\n'
+        "enabled_by_default = true\n"
+    )
+    assert _launch(env, "codex").returncode == 3
+
+
+@pytest.mark.parametrize(
+    ("markdown", "expected"),
+    [
+        ("# Missing frontmatter\n", 2),
+        ("---\nname: fixture\n---\n# Skill\n", 2),
+        ('---\nname: fixture\ndescription: "  "\n---\n', 2),
+        ("---\nname: fixture\ndescription: false\n---\n", 2),
+        ("---\nname: fixture\ndescription: 12.0\n---\n", 2),
+        ("---\nname: fixture\ndescription: [unclosed\n---\n", 2),
+        ("---\nname: fixture\ndescription: Valid\nmetadata: [unclosed\n---\n", 2),
+        ("---\nname: fixture\ndescription: Fixture skill\n---\n# Skill\n", 0),
+        ("---\r\nname: fixture\r\ndescription: 'true'\r\n---\r\n", 0),
+        (
+            "---\nname: fixture\ndescription: >-\n  Folded fixture.\n"
+            "metadata:\n  author: Unit\n---\n",
+            0,
+        ),
+        ("---\nname: fixture\ndescription: First line\n  second line\n---\n", 0),
+        ("---\nname: fixture\ndescription: |\n    \n  over-indented blank\n---\n", 2),
+    ],
+)
+def test_phase5_pi_skill_requires_native_description(
+    isolated_cli, pinned_pi_host, markdown, expected
+):
+    env, fake = isolated_cli, pinned_pi_host
+    env.write_global_config(
+        '[skills.fixture]\npath = "skills/fixture"\nenabled_by_default = true\n'
+    )
+    skill = env.sheba_global_dir / "skills/fixture"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_bytes(markdown.encode())
+    result = _launch(env, "pi")
+    if expected == 0:
+        _assert_exit(result, 0)
+        (root,) = _option_values(_capture(fake)["argv"], "--skill")
+        assert (Path(root) / "SKILL.md").read_bytes() == markdown.encode()
+    else:
+        _assert_no_handoff(env, fake, result, expected)
+        assert "non-empty string description" in result.stderr
+        assert not env.sheba_state_dir.exists()
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("--skill=other",),
+        ("--skill", "other"),
+        ("--no-skills",),
+        ("-ns",),
+        ("--append-system-prompt", "other"),
+        ("--system-prompt=other",),
+        ("--no-context-files",),
+        ("-nc",),
+        ("--prompt-template", "other"),
+    ],
+)
+def test_phase5_pi_rejects_caller_discovery_flags(isolated_cli, args):
+    env = isolated_cli
+    _fake_host(env, "pi", "0.85.1")
+    env.write_global_config('[rules.fixture]\ntext = "Policy"\nenabled_by_default = true\n')
+    error = _launch_error(env, "pi", env.root, args)
+    assert error.exit_code == 4
+    assert error.code == "resource_discovery_override"
+    assert not env.sheba_state_dir.exists()
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("-c", "skills.config=[]"),
+        ("-c", "mcp_servers.other.command='server'"),
+        ("--config=model_instructions_file='other'",),
+        ("-c", "developer_instructions='other'"),
+        ("-c", "instructions='other'"),
+        ("-c", "project_doc_fallback_filenames=['other']"),
+        ("--add-dir", "."),
+        ("app-server", "-c", "skills.config=[]"),
+    ],
+)
+def test_phase5_codex_rejects_caller_discovery_flags(isolated_cli, args):
+    env = isolated_cli
+    _fake_host(env, "codex", "codex-cli 0.174.0")
+    env.write_global_config('[rules.fixture]\ntext = "Policy"\nenabled_by_default = true\n')
+    error = _launch_error(env, "codex", env.root, args)
+    assert error.exit_code == 4
+    assert error.code == "resource_discovery_override"
+    assert not env.sheba_state_dir.exists()
+
+
+@pytest.mark.parametrize("version", ["0.172.0", "0.174.0"])
+def test_phase5_codex_versions_are_admitted_for_launch(isolated_cli, version):
+    env = isolated_cli
+    fake = _fake_host(env, "codex", f"codex-cli {version}")
+    _assert_exit(_launch(env, "codex", "--no-daemon"), 0)
+    assert "--no-daemon" in _capture(fake)["argv"]
+    cap = CodexAdapter().capability()
+    assert cap.accepted_launch_versions == ("0.172.0", "0.174.0")
+    assert set(cap.version_resource_capabilities) == {
+        (version, mode)
+        for version in cap.accepted_launch_versions
+        for mode in ("standalone", "app-server")
+    }
+
+
+@pytest.mark.parametrize("version", ["0.174.0", "0.172.0", "0.999.0"])
+def test_projected_launch_checks_standalone_codex_version(
+    isolated_cli, clone_a, tmp_path_factory, version
+):
+    env = isolated_cli
+    fake = _fake_host(env, "codex", f"codex-cli {version}")
+    expected_probe_env = {
+        "HOME": f"{os.devnull}/sheba-probe",
+        "CODEX_HOME": f"{os.devnull}/sheba-probe",
+        "XDG_CONFIG_HOME": f"{os.devnull}/sheba-probe",
+        "XDG_STATE_HOME": f"{os.devnull}/sheba-probe",
+        "XDG_DATA_HOME": f"{os.devnull}/sheba-probe",
+        "XDG_CACHE_HOME": f"{os.devnull}/sheba-probe",
+        "TMPDIR": f"{os.devnull}/sheba-probe",
+        "LC_ALL": "C",
+        "TERM": "dumb",
+        "PATH": "/usr/bin:/bin",
+    }
+    fake.binary.write_text(
+        f"#!{sys.executable} -B\n"
+        "import json, os, sys\n"
+        "if sys.argv[1:] == ['--version']:\n"
+        "    assert os.getcwd() == '/'\n"
+        f"    assert dict(os.environ) == {expected_probe_env!r}\n"
+        "    assert not os.path.lexists(os.environ['HOME'])\n"
+        f"    print({fake.version!r})\n"
+        "    raise SystemExit(0)\n"
+        f"with open({str(fake.capture)!r}, 'w', encoding='utf-8') as capture:\n"
+        "    json.dump({'argv': sys.argv, 'env': dict(os.environ)}, capture)\n"
+        f"sys.stdout.write({_NATIVE_STDOUT!r})\n",
+        encoding="utf-8",
+    )
+    env.write_global_config('[rules.fixture]\ntext = "Policy"\nenabled_by_default = true\n')
+    for name in ("package.json", "codex-package.json"):
+        assert not fake.binary.with_name(name).exists()
+    before = _snapshot(env.root)
+    report = _report(
+        run_sheba_subprocess(["check", "--host", "codex", "--json"], env.env, cwd=clone_a)
+    )
+    assert report["readiness"]["host_binary"]["version"] is None
+    assert _snapshot(env.root) == before
+
+    assert shims._probe_codex_version(str(fake.binary)) == version
+    with (
+        patch.object(shims, "_probe_codex_version", side_effect=AssertionError("probed as root")),
+        pytest.raises(ConflictOrDeniedError) as root_denied,
+    ):
+        launch_host("codex", None, [], env.env, clone_a, effective_uid_fn=lambda: 0)
+    assert root_denied.value.code == "root_execution_unsupported_for_writable_projection"
+    if version == "0.174.0":
+        launch = _launch(env, "codex", cwd=clone_a)
+        _assert_exit(launch, 0)
+        assert launch.stdout == _NATIVE_STDOUT and not launch.stderr
+        native = Path(_capture(fake)["env"]["CODEX_HOME"])
+        assert native.is_relative_to(env.sheba_state_dir / "projected")
+    else:
+        result = run_cli_with_dual_audit(
+            ["_launch", "--host", "codex", "--"],
+            env.env,
+            cwd=clone_a,
+            stop_at_binary=fake.binary,
+            log_dir=tmp_path_factory.mktemp("codex-probe-audit"),
+        )
+        assert result.returncode == 4, result.stderr
+        assert not result.strace_handoff
+        for event in (*result.audit_events, *result.strace_events):
+            assert not event.write_capable or event.resolved_path == os.devnull
+        assert not result.audit_mutations and not result.strace_mutations
+        assert _launch_error(env, "codex", clone_a, ()).code == "resource_projection_unverified"
+        assert not fake.capture.exists()
+        assert not env.sheba_state_dir.exists()
+        assert _snapshot(env.root) == before
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "malformed",
+        "wrong-package",
+        "wrong-entrypoint",
+        "symlink",
+        "dangling",
+        "hardlink",
+        "standalone",
+        "standalone-with-npm",
+    ],
+)
+def test_projected_launch_denies_invalid_codex_metadata_without_probing(isolated_cli, fault):
+    env = isolated_cli
+    fake = _fake_host(env, "codex", "codex-cli 0.174.0")
+    env.write_global_config('[rules.fixture]\ntext = "Policy"\nenabled_by_default = true\n')
+    metadata = fake.binary.with_name("package.json")
+    content = {
+        "name": "@openai/codex" if fault != "wrong-package" else "other-package",
+        "version": "0.174.0",
+        "bin": {"codex": "codex" if fault != "wrong-entrypoint" else "other-codex"},
+    }
+    if fault in ("symlink", "dangling", "hardlink"):
+        original = metadata.with_name("metadata.json")
+        if fault != "dangling":
+            original.write_text(json.dumps(content), encoding="utf-8")
+        if fault == "hardlink":
+            os.link(original, metadata)
+        else:
+            metadata.symlink_to(original)
+    elif fault in ("standalone", "standalone-with-npm"):
+        metadata.with_name("codex-package.json").write_text("{", encoding="utf-8")
+        if fault == "standalone-with-npm":
+            metadata.write_text(json.dumps(content), encoding="utf-8")
+    else:
+        metadata.write_text("{" if fault == "malformed" else json.dumps(content), encoding="utf-8")
+
+    denied = _launch_error(env, "codex", env.root, ())
+    assert (denied.exit_code, denied.code) == (4, "resource_projection_unverified")
+    _assert_exit(_launch(env, "codex"), 4)
+    assert not fake.capture.exists()
+    assert not env.sheba_state_dir.exists()
+
+
+@pytest.mark.parametrize("version", ["0.172.0", "0.174.0"])
+@pytest.mark.parametrize("entry_mode", ["standalone", "app-server"])
+def test_phase5_codex_versions_and_modes_gate_independently(
+    isolated_cli, monkeypatch, version, entry_mode
+):
+    from sheba.types import CapabilityState, ResourceKind
+
+    env = isolated_cli
+    fake = _fake_host(env, "codex", f"codex-cli {version}")
+    env.write_global_config('[rules.fixture]\ntext = "Policy"\nenabled_by_default = true\n')
+    cap = CodexAdapter().capability()
+    monkeypatch.setattr(
+        CodexAdapter,
+        "capability",
+        lambda _: replace(
+            cap,
+            version_resource_capabilities={
+                ("0.174.0", "app-server"): {ResourceKind.RULE: CapabilityState.PASSED}
+            },
+        ),
+    )
+    fake.binary.with_name("package.json").write_text(
+        json.dumps({"name": "@openai/codex", "version": version, "bin": {"codex": "codex"}}),
+        encoding="utf-8",
+    )
+    args = ["app-server"] if entry_mode == "app-server" else []
+    if (version, entry_mode) == ("0.174.0", "app-server"):
+        with (
+            patch.object(shims, "_exec_host", side_effect=RuntimeError("handoff")) as handoff,
+            pytest.raises(RuntimeError, match="handoff"),
+        ):
+            launch_host("codex", None, args, env.env, env.root, effective_uid_fn=lambda: 123)
+        argv, final_env, _ = handoff.call_args.args
+        assert argv[0] == str(fake.binary)
+        assert argv[-1] == "app-server"
+        assert Path(final_env["CODEX_HOME"]).is_relative_to(env.sheba_state_dir / "projected")
+    else:
+        error = _launch_error(env, "codex", env.root, tuple(args))
+        assert error.code == "resource_projection_unverified"
+        assert not env.sheba_state_dir.exists()
+
+
+@pytest.mark.parametrize("host", ["codex", "agy"])
+def test_phase5_daemon_rejects_private_resources_even_with_grant(isolated_cli, clone_a, host):
+    env = isolated_cli
+    _fake_host(env, host, "1.5.25")
+    env.write_global_config(
+        '[rules.fixture]\ntext = "Private rule"\nvisibility = "granted-projects"\n'
+    )
+    (clone_a / "sheba.toml").write_text('schema_version = 1\nrules_enable = ["fixture"]\n')
+    _assert_exit(run_sheba_subprocess(["grant"], env.env, cwd=clone_a), 0)
+    error = _launch_error(env, host, clone_a, ("app-server" if host == "codex" else "acp",))
+    assert error.exit_code == 4
+    assert not (env.sheba_state_dir / "projected").exists()
+
+
+@pytest.mark.parametrize(
+    "leaves,summary,exits",
+    [
+        (("passed", "unverified"), "passed", (0, 4)),
+        (("passed", "unmet"), "passed", (0, 5)),
+        (("unmet", "unmet"), "unmet", (5, 5)),
+        (("passed", "failed"), "failed", (0, 4)),
+        (("unmet", "unverified"), "unverified", (5, 4)),
+        (("unverified", "passed"), "passed", (4, 0)),
+        (("unverified", "unverified"), "unverified", (4, 4)),
+        (("unverified", "unmet"), "unverified", (4, 5)),
+        (("unverified", "failed"), "failed", (4, 4)),
+        (("failed", "passed"), "failed", (4, 0)),
+        (("failed", "unverified"), "failed", (4, 4)),
+        (("failed", "unmet"), "failed", (4, 5)),
+        (("failed", "failed"), "failed", (4, 4)),
+        (("unmet", "failed"), "failed", (5, 4)),
+        (("unmet", "passed"), "passed", (5, 0)),
+        (("passed", "passed"), "passed", (0, 0)),
+    ],
+)
+@pytest.mark.parametrize("filtered", [False, True])
+def test_phase5_runtime_uses_mcp_transport_leaves(
+    isolated_cli, monkeypatch, leaves, summary, exits, filtered
+):
+    from sheba.hosts.base import ResourceRenderPlan
+    from sheba.hosts.pi import PiAdapter
+    from sheba.types import CapabilityState, McpTransport, ResourceKind
+
+    env = isolated_cli
+    fake = _fake_host(env, "pi", "0.85.1")
+    cap = PiAdapter().capability()
+    cap = replace(
+        cap,
+        version_mcp_transport_capabilities={
+            ("0.85.1", "standalone", transport): CapabilityState(state)
+            for transport, state in zip(McpTransport, leaves, strict=True)
+        },
+    )
+    assert cap.resource_capabilities[ResourceKind.MCP] == summary
+    monkeypatch.setattr(PiAdapter, "capability", lambda _: cap)
+    monkeypatch.setattr(PiAdapter, "plan_resource_projection", lambda *args: ResourceRenderPlan())
+    monkeypatch.setattr(shim_state, "read_host_package_version", lambda *args, **kwargs: "0.85.1")
+
+    class Handoff(Exception):
+        pass
+
+    for transport, expected in zip(McpTransport, exits, strict=True):
+        native = (
+            f'command = "{fake.binary}"\n'
+            if transport is McpTransport.STDIO
+            else 'endpoint_ref = "local-mcp"\n'
+        )
+        hosts = 'hosts = ["codex"]\n' if filtered else 'hosts = ["pi"]\n'
+        env.write_host_toml(
+            f'[mcps.fixture]\ntransport = "{transport}"\n{native}{hosts}'
+            'visibility = "public"\nenabled_by_default = true\n'
+            '[providers.local-mcp]\nprotocol = "openai-compatible"\nauth_kind = "none"\n'
+            'visibility = "public"\nbase_url = "https://public.example.invalid/mcp"\n'
+        )
+        with patch.object(shims, "_exec_host", side_effect=Handoff) as handoff:
+            if filtered or expected == 0:
+                with pytest.raises(Handoff):
+                    launch_host("pi", None, [], env.env, env.root, effective_uid_fn=lambda: 123)
+                handoff.assert_called_once()
+            else:
+                with pytest.raises(ShebaError) as caught:
+                    launch_host("pi", None, [], env.env, env.root, effective_uid_fn=lambda: 123)
+                assert caught.value.exit_code == expected
+                assert all(part in caught.value.message for part in ("pi", "fixture", transport))
+                handoff.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("remote-control",),
+        ("--remote-agent",),
+        ("--remote-control=true",),
+        ("unknown-command",),
+        ("acp", "--gemini-dir=other"),
+        ("acp", "--gemini_dir", "other"),
+        ("acp", "--app_data_dir=other"),
+        ("acp", "--add-dir", "other"),
+        ("--settings", "{}"),
+        ("acp", "--include-default-customizations=true"),
+    ],
+)
+def test_phase5_agy_rejects_unsafe_launch_args(isolated_cli, args):
+    env = isolated_cli
+    fake = _fake_host(env, "agy", "1.5.25")
+    _assert_no_handoff(env, fake, _launch(env, "agy", *args), 4)
+
+
+def test_phase5_agy_write_free_pin_and_model_projection(isolated_cli, monkeypatch):
+    from sheba.hosts import agy, get_adapter
+
+    env = isolated_cli
+    fake = _fake_host(env, "agy", "1.5.25")
+    env.write_global_config(
+        _phase5_agy_catalog() + 'effort = "high"\nmode = "plan"\nagent = "analyst"\n'
+    )
+    adapter = get_adapter("agy")
+    before = _snapshot(env.root)
+    unknown = adapter.observe_readonly(str(env.root), env.env, None)
+    assert (unknown.host_binary_status, unknown.host_binary_version) == ("unverified", None)
+    assert _snapshot(env.root) == before
+    fake.binary.write_text('#!/bin/sh\nprintf "1.5.25\\n"\n')
+    monkeypatch.setattr(agy, "_PINNED_SHA256", hashlib.sha256(fake.binary.read_bytes()).hexdigest())
+    before = _snapshot(env.root)
+    known = adapter.observe_readonly(str(env.root), env.env, None)
+    assert (known.host_binary_status, known.host_binary_version) == ("available", "1.5.25")
+    assert _snapshot(env.root) == before
+
+    with (
+        patch.object(shims, "_exec_host", side_effect=RuntimeError("handoff")) as handoff,
+        pytest.raises(RuntimeError, match="handoff"),
+    ):
+        launch_host(
+            "agy",
+            None,
+            [
+                "--model=fixture",
+                "--effort",
+                "low",
+                "--print",
+                "prompt",
+                "--disable-slash-commands=true",
+            ],
+            env.env,
+            env.root,
+        )
+    argv, _, _ = handoff.call_args.args
+    assert _option_values(argv, "--model") == ["native-model"]
+    assert _option_values(argv, "--effort") == ["low"]
+    assert _option_values(argv, "--mode") == ["plan"]
+    assert _option_values(argv, "--agent") == ["analyst"]
+    assert "--disable-slash-commands" in argv
+
+
+@pytest.mark.parametrize(
+    ("route", "code"),
+    [
+        ('allowed_origins = ["https://public.example.invalid"]\n', "endpoint_lock_violation"),
+        ("", "unverifiable_native_provider"),
+    ],
+)
+def test_phase5_agy_standalone_rejects_unbound_provider(isolated_cli, route, code):
+    env = isolated_cli
+    fake = _fake_host(env, "agy", "1.5.25")
+    env.write_host_toml(
+        _phase5_agy_catalog()
+        .replace(
+            'protocol = "native-oauth"\nauth_kind = "oauth"\n',
+            'protocol = "openai-compatible"\nauth_kind = "none"\nvisibility = "public"\n'
+            'base_url = "https://public.example.invalid/v1"\n' + route,
+        )
+        .replace('remote_id = "native-model"', 'remote_id = "native-model"\nvisibility = "public"')
+    )
+    args = ("--model", "fixture", "--print", "prompt")
+    _assert_no_handoff(env, fake, _launch(env, "agy", *args), 4)
+    assert _launch_error(env, "agy", env.root, args).code == code
+
+
+def test_phase5_agy_standalone_denies_parent_of_private_native_root(isolated_cli):
+    env = isolated_cli
+    fake = _fake_host(env, "agy", "1.5.25")
+    private = env.home / ".gemini/config"
+    private.mkdir(parents=True)
+    (private / "config.json").write_text("{}")
+    env.write_host_toml(f'[hosts.agy.instances.private]\nroot_dir = "{private}"\n')
+    _assert_no_handoff(env, fake, _launch(env, "agy"), 4)
+    assert _launch_error(env, "agy", env.root, ()).code == "private_instance_denied"
+
+
+@pytest.mark.parametrize("enabled_by_default", [True, False])
+def test_phase5_agy_standalone_denies_unauthorized_native_plugin(isolated_cli, enabled_by_default):
+    env = isolated_cli
+    fake = _fake_host(env, "agy", "1.5.25")
+    native = env.home / ".gemini/config"
+    native.mkdir(parents=True)
+    (native / "config.json").write_text('{"plugins":{"private-plugin":{"enabled":true}}}')
+    env.write_host_toml(f"""
+[plugins.fixture]
+host = "agy"
+native_ref = "private-plugin"
+visibility = "granted-projects"
+enabled_by_default = {str(enabled_by_default).lower()}
+""")
+    _assert_no_handoff(env, fake, _launch(env, "agy"), 4)
+    assert _launch_error(env, "agy", env.root, ()).code == "unauthorized_plugin_override"
+
+
+def test_phase5_agy_handoff_keeps_verified_fd_after_path_replacement(isolated_cli, monkeypatch):
+    from sheba.hosts import agy
+
+    env = isolated_cli
+    fake = _fake_host(env, "agy", "1.5.25")
+    verified = b'#!/bin/sh\nprintf "1.5.25\\n"\n'
+    fake.binary.write_bytes(verified)
+    monkeypatch.setattr(agy, "_PINNED_SHA256", hashlib.sha256(verified).hexdigest())
+    replacement = fake.binary.with_name("replacement")
+    replacement.write_text("#!/bin/sh\nexit 77\n")
+    replacement.chmod(0o700)
+    observed = fake.binary.stat()
+    monkeypatch.chdir(env.root)
+    real_probe = subprocess.run
+
+    def replace_after_probe(*args, **kwargs):
+        (fd,) = kwargs["pass_fds"]
+        assert os.path.samestat(observed, os.fstat(fd))
+        result = real_probe(*args, **kwargs)
+        replacement.replace(fake.binary)
+        return result
+
+    def intercept_exec(fd, argv, final_env):
+        assert isinstance(fd, int) and not os.get_inheritable(fd)
+        assert argv[0] == str(fake.binary) and final_env["HOME"] == str(env.home)
+        assert os.path.samestat(observed, os.fstat(fd))
+        assert not os.path.samestat(observed, fake.binary.stat())
+        assert os.pread(fd, len(verified), 0) == verified
+        raise OSError(errno.ENOENT, "fixture handoff error")
+
+    with (
+        patch.object(agy.subprocess, "run", side_effect=replace_after_probe) as probe,
+        patch.object(os, "execve", side_effect=intercept_exec) as handoff,
+        pytest.raises(ShebaError) as caught,
+    ):
+        launch_host("agy", None, [], env.env, env.root)
+    assert caught.value.code == "invalid_host_binary"
+    handoff.assert_called_once()
+    assert handoff.call_args.args[0] == probe.call_args.kwargs["pass_fds"][0]
+    with pytest.raises(OSError) as closed:
+        os.fstat(handoff.call_args.args[0])
+    assert closed.value.errno == errno.EBADF
+
+
+@pytest.mark.parametrize(
+    ("transport", "state", "exit_code", "code"),
+    [
+        ("stdio", "unmet", 5, "resource_capability_unmet"),
+        ("streamable-http", "unverified", 4, "resource_projection_unverified"),
+    ],
+)
+def test_phase5_agy_standalone_checks_mcp_transport_before_isolation(
+    isolated_cli, monkeypatch, transport, state, exit_code, code
+):
+    from sheba.hosts import get_adapter
+    from sheba.types import CapabilityState, McpTransport
+
+    env = isolated_cli
+    fake = _fake_host(env, "agy", "1.5.25")
+    binding = (
+        f'command = "{fake.binary}"\n' if transport == "stdio" else 'endpoint_ref = "fixture"\n'
+    )
+    env.write_host_toml(f"""
+[providers.fixture]
+protocol = "openai-compatible"
+auth_kind = "none"
+visibility = "public"
+base_url = "https://public.example.invalid/mcp"
+[mcps.fixture]
+transport = "{transport}"
+{binding}visibility = "public"
+enabled_by_default = true
+""")
+    adapter = get_adapter("agy")
+    cap = adapter.capability()
+    monkeypatch.setattr(
+        adapter,
+        "capability",
+        lambda: replace(
+            cap,
+            version_mcp_transport_capabilities={
+                ("1.5.25", "standalone", McpTransport(transport)): CapabilityState(state),
+                ("1.5.25", "acp", McpTransport(transport)): CapabilityState.PASSED,
+            },
+        ),
+    )
+    monkeypatch.setattr(adapter, "inspect_binary_version", lambda *args: "1.5.25")
+    error = _launch_error(env, "agy", env.root, ())
+    assert error.exit_code == exit_code and error.code == code
+    assert f"MCP transport {transport} fixture" in error.message
+    assert "agy" in error.message and "standalone" in error.message
+    assert not env.sheba_state_dir.exists() and not fake.capture.exists()
+
+
+def test_phase5_agy_standalone_private_resources_fail_closed(isolated_cli, clone_a):
+    env = isolated_cli
+    _fake_host(env, "agy", "1.5.25")
+    env.write_global_config(
+        '[rules.fixture]\ntext = "Private rule"\nvisibility = "granted-projects"\n'
+    )
+    (clone_a / "sheba.toml").write_text('schema_version = 1\nrules_enable = ["fixture"]\n')
+    _assert_exit(run_sheba_subprocess(["grant"], env.env, cwd=clone_a), 0)
+    assert _launch_error(env, "agy", clone_a, ()).exit_code == 4
+    assert not (env.sheba_state_dir / "projected").exists()
+
+
+def test_phase5_agy_public_acp_renders_disposable_customizations(isolated_cli, monkeypatch):
+    from sheba.hosts import agy, get_adapter
+    from sheba.resources.projections import collect_projection_inputs
+    from sheba.types import CapabilityState, ResourceKind
+
+    env = isolated_cli
+    public = env.root / "agy-public"
+    public.mkdir(mode=0o700)
+    fake = _fake_host(env, "agy", "1.5.25")
+    env.write_host_toml(
+        f'[hosts.agy.public]\nroot_dir = "{public}"\n'
+        '[mcp_env.private]\nenv_var = "PRIVATE_AGY_CREDENTIAL"\n'
+    )
+    env.write_global_config("""
+[rules.fixture]
+text = "Public rule"
+enabled_by_default = true
+[plugins.extra]
+host = "agy"
+native_ref = "extra-public"
+enabled_by_default = true
+""")
+    config = load_config(env.root, env.env)
+    resolution = resolve_effective(
+        config, effective_cwd=str(env.root), env=env.env, host="agy", reused_daemon_public_only=True
+    )
+    adapter = get_adapter("agy")
+    parsed = adapter.parse_args(
+        ["acp", "--stdio", "--include-default-customizations=false"], str(env.root)
+    )
+    root = env.root / "disposable"
+    plan = adapter.plan_resource_projection(
+        parsed, resolution, str(root), collect_projection_inputs(config, resolution)
+    )
+    assert _option_values(list(plan.args), "--gemini-dir") == [str(root / "native")]
+    files = {out.relative_path: out.content for out in plan.native_outputs}
+    manifest = json.loads(files["native/config/plugins/sheba-rule-fixture/plugin.json"])
+    assert manifest["x-sheba-managed"] is True
+    assert manifest["x-sheba-resource-kind"] == "rule"
+    assert manifest["x-sheba-content-digest"] == hashlib.sha256(b"Public rule").hexdigest()
+    assert files["native/config/plugins/sheba-rule-fixture/rules/AGENTS.md"] == b"Public rule"
+    assert json.loads(files["native/config/config.json"])["plugins"] == {
+        "extra-public": {"enabled": True},
+        "sheba-rule-fixture": {"enabled": True},
+    }
+    native = adapter.build_launch_projection(parsed, resolution, env.env, config, "/usr/bin/agy")
+    (app_data,) = _option_values(list(plan.args), "--app-data-dir")
+    assert (root / "native" / app_data).resolve() == public / "antigravity-cli"
+    assert "--include-default-customizations=false" in native.argv
+    cap = replace(
+        adapter.capability(),
+        version_resource_capabilities={
+            ("1.5.25", "acp"): {
+                ResourceKind.RULE: CapabilityState.PASSED,
+            }
+        },
+    )
+    monkeypatch.setattr(adapter, "capability", lambda: cap)
+    fake.binary.write_text('#!/bin/sh\nprintf "1.5.25\\n"\n')
+    monkeypatch.setattr(agy, "_PINNED_SHA256", hashlib.sha256(fake.binary.read_bytes()).hexdigest())
+    with (
+        patch.object(shims, "_exec_host", side_effect=RuntimeError("handoff")) as handoff,
+        pytest.raises(RuntimeError, match="handoff"),
+    ):
+        launch_host(
+            "agy",
+            None,
+            ["acp", "--stdio"],
+            env.env | {"PRIVATE_AGY_CREDENTIAL": "synthetic-test-reference"},
+            env.root,
+            effective_uid_fn=lambda: 123,
+        )
+    argv, child_env, _ = handoff.call_args.args
+    assert argv[:2] == [str(fake.binary), "acp"]
+    (gemini_path,) = _option_values(argv, "--gemini-dir")
+    (app_data,) = _option_values(argv, "--app-data-dir")
+    assert Path(gemini_path).is_relative_to(env.sheba_state_dir / "projected")
+    assert (Path(gemini_path) / app_data).resolve() == public / "antigravity-cli"
+    assert "PRIVATE_AGY_CREDENTIAL" not in child_env
+    assert isinstance(handoff.call_args.kwargs["binary_fd"], int)
+
+
+@pytest.fixture
+def phase5_agy_targets(v02_env, worktree_fixtures, monkeypatch):
+    from sheba.hosts.agy import AgyAdapter
+    from sheba.hosts.base import NativeObservation
+    from sheba.resources.projections import collect_projection_inputs
+    from sheba.types import CapabilityState
+
+    env, repo = v02_env, worktree_fixtures.main
+    root = env.root / "agy-user"
+    (root / "config").mkdir(parents=True)
+    (root / "config/config.json").write_text(
+        '{"plugins":{"unrelated":{"enabled":false}, '
+        '"sheba-skill-shared-name":{"enabled":false}, '
+        '"sheba-rule-shared-name":{"enabled":false}}}\n'
+    )
+    (root / "config/mcp_config.json").write_text(
+        '{"mcpServers":{"fixture":{"command":"/bin/false","args":[]}},"unrelated":true}\n'
+    )
+    env.write_host_toml(f"""
+[hosts.agy]
+root_dir = "{root}"
+[hosts.agy.shared_resources.user_mcp_config]
+mcps = ["fixture"]
+[hosts.agy.shared_resources.user_plugins]
+skills = ["shared-name"]
+rules = ["shared-name"]
+[mcps.fixture]
+transport = "stdio"
+command = "/bin/true"
+visibility = "public"
+enabled_by_default = true
+""")
+    env.write_global_config("""
+[defaults]
+host = "agy"
+[rules.shared-name]
+text = "Public rule"
+enabled_by_default = true
+[skills.shared-name]
+path = "skills/shared-name"
+enabled_by_default = true
+""")
+    skill = env.sheba_global_dir / "skills/shared-name"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text(
+        "---\nname: shared-name\ndescription: Fixture\n---\nFixture skill\n"
+    )
+    adapter = AgyAdapter()
+    cap = adapter.capability()
+    cap = replace(
+        cap,
+        write_targets={
+            path: replace(
+                admission,
+                version_write_window_state=CapabilityState.PASSED,
+                real_state_changing_write_state=CapabilityState.PASSED,
+                admitted=True,
+                covers_plugin_packages=path == "config/config.json",
+            )
+            for path, admission in cap.write_targets.items()
+        },
+    )
+    monkeypatch.setattr(AgyAdapter, "capability", lambda _: cap)
+    monkeypatch.setattr(
+        AgyAdapter,
+        "observe_native_write_version",
+        lambda *args, **kwargs: NativeObservation(
+            host_binary_status="available",
+            host_binary_version="1.5.25",
+        ),
+    )
+    monkeypatch.setattr(AgyAdapter, "verify_write_window", lambda *args, **kwargs: True)
+    config = load_config(repo, env.env, worktree_root=str(repo))
+    resolution = resolve_effective(config, effective_cwd=str(repo), env=env.env, host="agy")
+    plan = adapter.plan_resource_projection(
+        adapter.parse_args([], str(repo)),
+        resolution,
+        str(env.root / "scratch"),
+        collect_projection_inputs(config, resolution),
+    )
+    for output in plan.native_outputs:
+        if output.relative_path.startswith("native/config/plugins/"):
+            path = root / output.relative_path.removeprefix("native/")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(output.content)
+    return env, repo, root
+
+
+@pytest.mark.parametrize("header", ["Proxy-Authorization", "pRoXy-AuThOrIzAtIoN"])
+def test_phase5_agy_proxy_authorization_blocks_sync_before_diff(phase5_agy_targets, capsys, header):
+    from test_sync_recover import _cli_in_env
+
+    env, repo, root = phase5_agy_targets
+    target = root / "config/mcp_config.json"
+    token = "-".join(("sk", "fixture", "proxy", "credential", "canary"))
+    target.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "fixture": {
+                        "serverUrl": "https://public.example.invalid/mcp",
+                        "headers": {header: f"Basic {token}"},
+                    }
+                }
+            }
+        )
+    )
+    before = _snapshot(root)
+    result = _cli_in_env(env.env, repo, capsys, "sync", "--target", "user_mcp_config")
+    _assert_exit(result, 4)
+    assert json.loads(result.stderr)["error"]["code"] == "plaintext_native_auth"
+    assert not result.stdout and token not in result.stderr
+    assert _snapshot(root) == before
+
+
+@pytest.mark.parametrize("target", ["user_plugins", None])
+def test_phase5_agy_targets_claim_sync_release_and_recover(phase5_agy_targets, capsys, target):
+    from sheba import state
+    from test_sync_recover import _cli_in_env, _stage
+
+    env, repo, root = phase5_agy_targets
+    plugins = root / "config/config.json"
+    mcp = root / "config/mcp_config.json"
+    old_mcp = mcp.read_bytes()
+    invalid = run_sheba_subprocess(
+        ["sync", "--host", "agy", "--target", "unknown", "--json"], env.env, cwd=repo
+    )
+    _assert_exit(invalid, 2)
+    assert not (env.sheba_state_dir / "state.lock").exists()
+    args = ("--target", target) if target is not None else ()
+    _assert_exit(_cli_in_env(env.env, repo, capsys, "claim", *args), 0)
+    report = _report(_cli_in_env(env.env, repo, capsys, "sync", "--yes", *args))
+    expected = ["user_plugins"] if target else ["user_mcp_config", "user_plugins"]
+    assert [entry["target"] for entry in report["target_results"]] == expected
+    assert [entry["target"] for entry in report["shared_resource_results"]] == expected
+    assert json.loads(plugins.read_bytes())["plugins"] == {
+        "unrelated": {"enabled": False},
+        "sheba-skill-shared-name": {"enabled": True},
+        "sheba-rule-shared-name": {"enabled": True},
+    }
+    if target:
+        assert mcp.read_bytes() == old_mcp
+    else:
+        assert json.loads(mcp.read_bytes())["mcpServers"]["fixture"]["command"] == os.path.realpath(
+            "/bin/true"
+        )
+    ledger = state.load_ledger_readonly(env.sheba_state_dir)
+    entry = next(value for value in ledger.values() if value.relative_path == "config/config.json")
+    ledger[entry.target_key] = _stage(plugins, entry)
+    with acquire_state_lock(env.sheba_state_dir):
+        state.save_ledger_locked(env.sheba_state_dir, ledger)
+    recovered = _report(_cli_in_env(env.env, repo, capsys, "recover", "--target", "user_plugins"))
+    assert recovered["status"] == "rolled_back"
+    config = env.sheba_config_dir / "host.toml"
+    config.write_text(
+        config.read_text()
+        .replace('skills = ["shared-name"]\n', "")
+        .replace('rules = ["shared-name"]\n', "")
+    )
+    _assert_exit(_cli_in_env(env.env, repo, capsys, "release", "--target", "user_plugins"), 0)
+    assert all(
+        value.relative_path != "config/config.json"
+        for value in state.load_ledger_readonly(env.sheba_state_dir).values()
+    )
+
+
+@pytest.mark.parametrize("operation", ["claim", "release", "sync"])
+def test_phase5_pending_second_agy_target_refuses_whole_invocation(
+    phase5_agy_targets, capsys, operation
+):
+    from sheba import state
+    from test_sync_recover import (
+        _cli_in_env,
+        _projection_generation,
+        _projection_plan,
+        _projection_publish,
+        _projection_root,
+        _projection_rule,
+        _stage,
+    )
+
+    env, repo, root = phase5_agy_targets
+    claim_args = ("--target", "user_plugins") if operation == "claim" else ()
+    _assert_exit(_cli_in_env(env.env, repo, capsys, "claim", *claim_args), 0)
+    config = env.sheba_config_dir / "host.toml"
+    original = config.read_text()
+    if operation == "release":
+        config.write_text(original.replace('mcps = ["fixture"]\n', ""))
+    item = _projection_rule(1)
+    old_generation = _projection_publish(
+        env.sheba_state_dir,
+        _projection_generation(repo, 1, (item,), host=HostId.AGY),
+        _projection_plan((item,)),
+    )
+    projected = _projection_root(env.sheba_state_dir, old_generation)
+    ledger = state.load_ledger_readonly(env.sheba_state_dir)
+    second = next(value for value in ledger.values() if value.relative_path == "config/config.json")
+    ledger[second.target_key] = _stage(root / second.relative_path, second)
+    with acquire_state_lock(env.sheba_state_dir):
+        state.save_ledger_locked(env.sheba_state_dir, ledger)
+    files = [root / "config/mcp_config.json", env.sheba_state_dir / "v1/ledger.json"]
+    before = [path.read_bytes() for path in files]
+    result = _cli_in_env(
+        env.env, repo, capsys, operation, *(("--yes",) if operation == "sync" else ())
+    )
+    _assert_exit(result, 4)
+    report = json.loads(result.stderr)
+    assert report["error"]["code"] == "pending_write"
+    if operation == "sync":
+        assert report["projections_reconciled"]["removed_generations"] == 1
+        assert not projected.exists()
+    else:
+        assert projected.exists()
+    assert [path.read_bytes() for path in files] == before
+    config.write_text(original)
+    if operation == "claim":
+        _assert_exit(_cli_in_env(env.env, repo, capsys, "claim", "--target", "user_mcp_config"), 0)
+    _assert_exit(
+        _cli_in_env(env.env, repo, capsys, "sync", "--yes", "--target", "user_mcp_config"), 0
+    )
+    recovered = _report(_cli_in_env(env.env, repo, capsys, "recover", "--target", "user_plugins"))
+    assert recovered["status"] == "rolled_back"
+
+
+@pytest.mark.parametrize("kind", ["skill", "rule"])
+def test_phase5_agy_shared_package_selection_uses_kind_qualified_id(
+    phase5_agy_targets, capsys, kind
+):
+    from test_sync_recover import _cli_in_env
+
+    env, repo, root = phase5_agy_targets
+    config = env.sheba_config_dir / "host.toml"
+    other_kind = "rule" if kind == "skill" else "skill"
+    config.write_text(config.read_text().replace(f'{other_kind}s = ["shared-name"]\n', ""))
+    target = ("--target", "user_plugins")
+    _assert_exit(_cli_in_env(env.env, repo, capsys, "claim", *target), 0)
+    _assert_exit(_cli_in_env(env.env, repo, capsys, "sync", "--yes", *target), 0)
+    plugins = json.loads((root / "config/config.json").read_bytes())["plugins"]
+    assert plugins[f"sheba-{kind}-shared-name"]["enabled"] is True
+    assert plugins[f"sheba-{other_kind}-shared-name"]["enabled"] is False
+
+
+@pytest.mark.parametrize(
+    "shape,code",
+    [
+        ("missing", "missing_managed_plugin_package"),
+        ("unowned", "unowned_native_plugin_collision"),
+        ("unknown-key", "plugin_package_payload_mismatch"),
+        ("oversize", "plugin_package_payload_mismatch"),
+        ("extra-mcp", "plugin_package_payload_mismatch"),
+        ("extra-skill", "plugin_package_payload_mismatch"),
+        ("extra-rule", "plugin_package_payload_mismatch"),
+        ("extra-directory", "plugin_package_payload_mismatch"),
+        ("hardlink", "plugin_package_payload_mismatch"),
+        ("symlink", "plugin_package_payload_mismatch"),
+        ("dot", "plugin_package_payload_mismatch"),
+        ("bad-bytes", "plugin_package_payload_mismatch"),
+    ],
+)
+def test_phase5_agy_rejects_unverified_package_layout(phase5_agy_targets, capsys, shape, code):
+    from test_sync_recover import _cli_in_env
+
+    env, repo, root = phase5_agy_targets
+    _phase5_mutate_agy_package(root, shape)
+    before = _snapshot(root)
+    result = _cli_in_env(env.env, repo, capsys, "sync", "--yes", "--target", "user_plugins")
+    _assert_exit(result, 4)
+    assert json.loads(result.stderr)["error"]["code"] == code
+    assert not result.stdout and _snapshot(root) == before
+    assert not (env.sheba_state_dir / "v1/ledger.json").exists()
+
+
+def _phase5_mutate_agy_package(root, shape):
+    packages = root / "config/plugins"
+    rule = packages / "sheba-rule-shared-name"
+    skill = packages / "sheba-skill-shared-name"
+    manifest = rule / "plugin.json"
+    if shape == "missing":
+        manifest.unlink()
+    elif shape == "unowned":
+        manifest.write_text('{"name":"custom"}')
+    elif shape == "unknown-key":
+        manifest.write_text(json.dumps(json.loads(manifest.read_bytes()) | {"hooks": []}))
+    elif shape == "oversize":
+        manifest.write_bytes(manifest.read_bytes() + b" " * (64 * 1024))
+    elif shape == "extra-mcp":
+        (rule / "mcp_config.json").write_text("{}")
+    elif shape == "extra-skill":
+        (rule / "skills/extra").mkdir(parents=True)
+        (rule / "skills/extra/SKILL.md").touch()
+    elif shape == "extra-rule":
+        (skill / "rules").mkdir()
+        (skill / "rules/AGENTS.md").touch()
+    elif shape == "extra-directory":
+        (skill / "skills/sneaky").mkdir()
+    elif shape == "hardlink":
+        os.link(manifest, packages / "alias.json")
+    elif shape == "symlink":
+        manifest.rename(packages / "alias.json")
+        manifest.symlink_to(packages / "alias.json")
+    elif shape == "dot":
+        (skill / "skills/shared-name/.extra").touch()
+    else:
+        (rule / "rules/AGENTS.md").write_text("Changed rule")
+
+
+@pytest.mark.parametrize("when", ["write-window", "before-replace"])
+@pytest.mark.parametrize("shape", ["unknown-key", "extra-mcp", "extra-rule", "bad-bytes"])
+def test_phase5_agy_rechecks_packages_through_publication(
+    phase5_agy_targets, capsys, monkeypatch, when, shape
+):
+    from sheba import state
+    from sheba.hosts.agy import AgyAdapter
+    from test_sync_recover import _cli_in_env
+
+    env, repo, root = phase5_agy_targets
+    path = root / "config/config.json"
+    before = path.read_bytes()
+    _assert_exit(_cli_in_env(env.env, repo, capsys, "claim", "--target", "user_plugins"), 0)
+    with monkeypatch.context() as fault:
+        if when == "write-window":
+
+            def verify(*args, **kwargs):
+                _phase5_mutate_agy_package(root, shape)
+                return True
+
+            fault.setattr(AgyAdapter, "verify_write_window", verify)
+        else:
+            replace_file = state.replace_staged_file
+
+            def replace_after_mutation(*args, **kwargs):
+                _phase5_mutate_agy_package(root, shape)
+                return replace_file(*args, **kwargs)
+
+            fault.setattr(state, "replace_staged_file", replace_after_mutation)
+        result = _cli_in_env(env.env, repo, capsys, "sync", "--yes", "--target", "user_plugins")
+    _assert_exit(result, 4)
+    assert json.loads(result.stderr)["error"]["code"] == "plugin_package_payload_mismatch"
+    assert path.read_bytes() == before
+    if when == "before-replace":
+        recovered = _report(
+            _cli_in_env(env.env, repo, capsys, "recover", "--target", "user_plugins")
+        )
+        assert recovered["status"] == "rolled_back"

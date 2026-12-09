@@ -7,19 +7,27 @@ import json
 import os
 import re
 import sys
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager, suppress
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
+from functools import partial
 from inspect import Parameter, signature
 from pathlib import Path, PureWindowsPath
 
-from sheba.config import load_config, load_machine_probe_settings
+from sheba.config import load_config, load_machine_probe_settings, merge_preferences
 from sheba.git_identity import read_clone_id, resolve_worktree_details
 from sheba.hosts import get_adapter, list_adapters
-from sheba.hosts.base import HostAdapter, ManagedFieldSpec
+from sheba.hosts.base import (
+    NATIVE_TARGET_IDS,
+    HostAdapter,
+    ManagedFieldSpec,
+    guard_native_roots,
+    shared_targets,
+)
 from sheba.safeio import (
     MAX_DATA_FILE_BYTES,
     _directory_fd,
+    _open_child_directory,
     acquire_state_lock,
     atomic_write_bytes,
     contains_secret_component,
@@ -34,11 +42,14 @@ from sheba.safeio import (
     path_exists_preserving_io,
     path_from_utf8_surrogateescape,
     path_to_utf8_surrogateescape,
+    realpath_preserving_io,
     redact_secret_component,
     replace_staged_file,
     reraise_if_io_error,
     resolve_state_dir,
     safe_read_bytes,
+    safe_read_bytes_at,
+    safe_read_skill_tree_at,
     safe_stat_at,
     sha256_bytes,
     stage_temp_file,
@@ -59,6 +70,7 @@ from sheba.types import (
     ExitCode,
     FieldBaseline,
     FieldDecisionState,
+    HostAdapterCapability,
     HostId,
     HostInstance,
     InvalidInputError,
@@ -66,11 +78,16 @@ from sheba.types import (
     LedgerTarget,
     LoadedConfig,
     MachineConfig,
+    McpResource,
+    McpTransport,
     MissingBindingError,
     PathError,
     PendingIntent,
+    ResourceKind,
     ShebaError,
+    SourceLayer,
     StateIOError,
+    TargetPurpose,
     Visibility,
     WorktreeIdentity,
     WriteTargetAdmission,
@@ -150,7 +167,7 @@ def _parse_fields(data: object) -> dict[str, FieldBaseline]:
 def _parse_pending(data: object, target_key: str) -> PendingIntent | None:
     if data is None:
         return None
-    if not isinstance(data, dict) or data.keys() != {
+    required = {
         "txid",
         "parent_dev",
         "parent_ino",
@@ -163,12 +180,14 @@ def _parse_pending(data: object, target_key: str) -> PendingIntent | None:
         "staged_ino",
         "temp_name",
         "next_fields",
-    }:
+    }
+    if not isinstance(data, dict) or not (required <= data.keys() <= required | {"physical_path"}):
         raise _corrupt_ledger()
 
     txid = data["txid"]
     pre_exists = data["pre_exists"]
     pre_dev, pre_ino, pre_digest = data["pre_dev"], data["pre_ino"], data["pre_digest"]
+    physical_path = data.get("physical_path")
     if (
         not _matches_hex(txid, HEX16_RE)
         or any(
@@ -178,6 +197,13 @@ def _parse_pending(data: object, target_key: str) -> PendingIntent | None:
         or type(pre_exists) is not bool
         or not _matches_hex(data["expected_digest"], HEX64_RE)
         or data["temp_name"] != f".sheba-tmp-{target_key[:8]}-{txid}"
+        or (
+            physical_path is not None
+            and (
+                not _is_canonical_absolute_path(physical_path)
+                or any(is_protected_segment(part) for part in physical_path.split("/"))
+            )
+        )
     ):
         raise _corrupt_ledger()
     if pre_exists:
@@ -203,6 +229,9 @@ def _parse_pending(data: object, target_key: str) -> PendingIntent | None:
         staged_ino=data["staged_ino"],
         temp_name=path_from_utf8_surrogateescape(data["temp_name"]),
         next_fields=_parse_fields(data["next_fields"]),
+        physical_path=(
+            path_from_utf8_surrogateescape(physical_path) if physical_path is not None else None
+        ),
     )
 
 
@@ -462,6 +491,8 @@ def _validate_ledger_persisted_paths(ledger: dict[str, LedgerTarget]) -> None:
         field_maps = (target.fields,)
         if target.pending is not None:
             paths += (target.pending.temp_name,)
+            if target.pending.physical_path is not None:
+                paths += (target.pending.physical_path,)
             field_maps += (target.pending.next_fields,)
         if any(map(has_secret_path_component, paths)):
             raise InvalidInputError(
@@ -482,25 +513,27 @@ def save_ledger_locked(
     *,
     before_replace: Callable[[], None] | None = None,
     on_committed: Callable[[os.stat_result], None] | None = None,
-) -> None:
+) -> str:
     """Validate and atomically save the v1 ledger while state.lock is held."""
     _validate_ledger_persisted_paths(ledger)
     serialized_targets = {}
     for key, entry in ledger.items():
-        pending = (
-            replace(entry.pending, temp_name=path_to_utf8_surrogateescape(entry.pending.temp_name))
-            if entry.pending is not None
-            else None
-        )
-        serialized_targets[key] = asdict(
+        data = asdict(
             replace(
                 entry,
                 worktree_root=path_to_utf8_surrogateescape(entry.worktree_root),
                 git_dir=path_to_utf8_surrogateescape(entry.git_dir),
                 relative_path=path_to_utf8_surrogateescape(entry.relative_path),
-                pending=pending,
             )
         )
+        if entry.pending is not None:
+            pending = data["pending"]
+            pending["temp_name"] = path_to_utf8_surrogateescape(entry.pending.temp_name)
+            if entry.pending.physical_path is None:
+                del pending["physical_path"]
+            else:
+                pending["physical_path"] = path_to_utf8_surrogateescape(entry.pending.physical_path)
+        serialized_targets[key] = data
     serialized = json.dumps(
         {"schema_version": 1, "targets": serialized_targets},
         sort_keys=True,
@@ -518,6 +551,7 @@ def save_ledger_locked(
         before_replace=before_replace,
         on_committed=on_committed,
     )
+    return sha256_bytes(data)
 
 
 _NEEDS_CLAIM = frozenset(
@@ -595,10 +629,23 @@ def evaluate_11_row_decisions(
 
 @dataclass(frozen=True)
 class TargetOperationResult:
-    status: Literal["claimed", "released", "noop", "preview", "committed", "rolled_back"]
+    status: Literal[
+        "claimed",
+        "released",
+        "noop",
+        "preview",
+        "committed",
+        "rolled_back",
+        "projections_pruned",
+        "error",
+        "ready",
+    ]
     exit_code: ExitCode = ExitCode.SUCCESS
     diff_lines: tuple[str, ...] = ()
     guidance: str | None = None
+    projections_reconciled: dict[str, int] | None = None
+    target_results: tuple[dict[str, object], ...] = ()
+    shared_resource_results: tuple[dict[str, object], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -610,8 +657,9 @@ class _TargetContext:
     adapter: HostAdapter
     config: LoadedConfig | None
     resolution: EffectiveResolution
-    admission: WriteTargetAdmission
+    admission: WriteTargetAdmission | None
     version_matches: bool
+    pinned_version: str | None
 
 
 def _require_worktree(cwd: str | Path) -> WorktreeIdentity:
@@ -640,11 +688,10 @@ def _guard_native_targets(
     target_root: str,
     relative_paths: Iterable[str],
     denied_roots: tuple[str, ...],
+    env: dict[str, str],
     *,
     worktree_cwd: str | Path | None = None,
 ) -> None:
-    if not denied_roots:
-        return
     root = Path(target_root)
     paths = tuple(map(Path, relative_paths))
     candidates = []
@@ -653,10 +700,13 @@ def _guard_native_targets(
         for directory in dict.fromkeys(path.parts[0] for path in paths):
             candidates.extend((root / directory, Path(worktree_cwd) / directory))
     candidates.extend(root / path for path in paths)
-    if path_uses_denied_instance_root(candidates, denied_roots, check_overlap=True):
+    if denied_roots and path_uses_denied_instance_root(
+        candidates, denied_roots, check_overlap=True
+    ):
         raise ConflictOrDeniedError(
             "native instance root requires authorization", code="private_instance_denied"
         )
+    guard_native_roots(candidates, env)
 
 
 def _fallback_target_path(
@@ -683,6 +733,94 @@ def _fallback_target_path(
     )
 
 
+def _validate_native_selection(
+    cwd: str | Path,
+    env: dict[str, str],
+    host: HostId | str | None,
+    target_id: str | None,
+    profile: str | None = None,
+) -> tuple[HostId, LoadedConfig | None, WorktreeIdentity | None, str | None]:
+    """Resolve selectors using declarations before acquiring any lock."""
+    from sheba.policy import _clone_authorization
+
+    if target_id is not None and (
+        target_id not in NATIVE_TARGET_IDS
+        or (host is not None and target_id not in shared_targets(HostId(host)))
+    ):
+        raise InvalidInputError("unknown native target", code="invalid_target")
+    worktree = resolve_worktree_details(cwd)
+    identity = worktree[0] if worktree is not None else None
+    config = load_config(
+        cwd,
+        env,
+        worktree_root=identity.worktree_root if identity else None,
+        validate_references=False,
+    )
+    if profile is not None:
+        selected = config.profiles.get(profile) if config is not None else None
+        if selected is None:
+            raise MissingBindingError("missing profile binding")
+        if host is not None and selected.host != host:
+            raise InvalidInputError(
+                "profile does not belong to the selected host", code="profile_host_mismatch"
+            )
+    clone_id, _, _ = _clone_authorization(identity, config.machine_config if config else None)
+    merged = merge_preferences(
+        config, host, cli_profile=profile, verified_clone_id=clone_id, validate_references=False
+    )
+    if target_id is not None and target_id not in shared_targets(merged.host):
+        raise InvalidInputError(
+            "native target does not belong to the selected host", code="invalid_target"
+        )
+    return merged.host, config, identity, clone_id
+
+
+def _shared_selections(config: LoadedConfig | None, host: HostId):
+    machine = config.machine_config if config is not None else None
+    settings = machine.hosts.get(host) if machine is not None else None
+    return settings.shared_resources if settings is not None else {}
+
+
+def _write_targets(
+    adapter: HostAdapter, config: LoadedConfig | None, capability: HostAdapterCapability | None
+) -> dict[str, WriteTargetAdmission | None]:
+    logical = shared_targets(adapter.host_id)
+    configured = _shared_selections(config, adapter.host_id)
+    if capability is None:
+        return {spec.target_relpath: None for spec in logical.values()}
+    targets = dict(capability.write_targets)
+    for target in configured:
+        path = logical[target].target_relpath
+        targets.setdefault(path, WriteTargetAdmission(path, TargetPurpose.SHARED_HOST_CONFIG))
+    return targets
+
+
+def _dispatch_target_paths(
+    host: HostId,
+    config: LoadedConfig | None,
+    target_id: str | None,
+    target_relpath: str | None,
+    *,
+    ledger_paths: set[str] | None = None,
+) -> tuple[str | None, ...]:
+    if target_id is not None:
+        return (shared_targets(host)[target_id].target_relpath,)
+    if target_relpath is not None:
+        return (target_relpath,)
+    if host is HostId.CODEX:
+        return ("config.toml",)
+    if host is HostId.PI:
+        return (None,)
+    if host is HostId.DSH:
+        return ()
+    return tuple(
+        spec.target_relpath
+        for target, spec in sorted(shared_targets(host).items())
+        if target in _shared_selections(config, host)
+        or (ledger_paths is not None and spec.target_relpath in ledger_paths)
+    )
+
+
 def _select_target(
     cwd: str | Path,
     env: dict[str, str],
@@ -692,6 +830,8 @@ def _select_target(
     target_relpath: str | None = None,
     check_version: bool = False,
     ledger: dict[str, LedgerTarget] | None = None,
+    profile: str | None = None,
+    ledger_only: bool = False,
 ) -> _TargetContext:
     from sheba.policy import resolve_effective
 
@@ -699,7 +839,12 @@ def _select_target(
     effective_cwd = str(cwd)
     config = load_config(cwd, env, worktree_root=root)
     resolution = resolve_effective(
-        config, effective_cwd=effective_cwd, env=env, host=host, raise_on_denied=False
+        config,
+        effective_cwd=effective_cwd,
+        env=env,
+        host=host,
+        cli_profile=profile,
+        raise_on_denied=False,
     )
     authorized_instance = (
         resolution.instance if resolution.authorization_verdict == "allowed" else None
@@ -709,13 +854,15 @@ def _select_target(
         authorized_instance=authorized_instance,
     )
     adapter = get_adapter(resolution.host)
-    capability = adapter.capability()
-    targets = capability.write_targets
+    capability = None if ledger_only else adapter.capability()
+    targets = _write_targets(adapter, config, capability)
     relative_path = next(iter(targets), None) if target_relpath is None else target_relpath
     if relative_path is None or relative_path not in targets:
         raise ConflictOrDeniedError("host has no matching native target", code="no_sync_target")
 
     target_root = root
+    if (guard_roots := getattr(adapter, "guard_native_write_roots", None)) is not None:
+        guard_roots(effective_cwd, env, config, authorized_instance=authorized_instance)
     native_config_root = getattr(adapter, "native_config_root", None)
     if native_config_root is not None:
         instance = resolution.instance
@@ -726,19 +873,27 @@ def _select_target(
         target_root,
         targets if target_relpath is None else (relative_path,),
         denied_roots,
+        env,
         worktree_cwd=cwd if native_config_root is None else None,
     )
 
-    pinned_version = capability.pinned_version if check_version else None
+    pinned_version = capability.pinned_version if check_version and capability else None
     version_matches = not check_version
-    if (target_relpath is None and len(targets) > 1) or pinned_version is not None:
+    if target_relpath is None and len(targets) > 1 and ledger_only:
+        relative_path = _fallback_target_path(identity, relative_path, targets, ledger)
+    elif (target_relpath is None and len(targets) > 1) or pinned_version is not None:
         try:
             observe_options = _write_window_options(
                 adapter.observe_readonly,
                 authorized_instance=authorized_instance,
                 scrubbed_vars=resolution.env_vars_to_scrub,
             )
-            observed = adapter.observe_readonly(effective_cwd, env, config, **observe_options)
+            if target_relpath is not None and hasattr(adapter, "observe_native_write_version"):
+                observed = adapter.observe_native_write_version(
+                    effective_cwd, env, config, **observe_options
+                )
+            else:
+                observed = adapter.observe_readonly(effective_cwd, env, config, **observe_options)
         except (PathError, OSError, ValueError, RecursionError) as exc:
             reraise_if_io_error(exc)
             raise ConflictOrDeniedError(
@@ -768,6 +923,35 @@ def _select_target(
         resolution,
         targets[relative_path],
         version_matches,
+        capability.pinned_version if capability else None,
+    )
+
+
+def _observe_target_version(context: _TargetContext, env: dict[str, str]) -> _TargetContext:
+    if context.pinned_version is None:
+        return replace(context, version_matches=False)
+    observe = getattr(
+        context.adapter, "observe_native_write_version", context.adapter.observe_readonly
+    )
+    resolution = context.resolution
+    kwargs = _write_window_options(
+        observe,
+        authorized_instance=(
+            resolution.instance if resolution.authorization_verdict == "allowed" else None
+        ),
+        scrubbed_vars=resolution.env_vars_to_scrub,
+    )
+    observed = observe(context.effective_cwd, env, context.config, **kwargs)
+    if "private_instance_denied" in observed.blockers:
+        raise ConflictOrDeniedError(
+            "native instance root requires authorization", code="private_instance_denied"
+        )
+    return replace(
+        context,
+        version_matches=(
+            observed.host_binary_status == "available"
+            and observed.host_binary_version == context.pinned_version
+        ),
     )
 
 
@@ -834,6 +1018,7 @@ def _identity(info: os.stat_result | None) -> tuple[int, int] | None:
 
 def _managed_plan(
     context: _TargetContext,
+    shared: _SharedPlan | None = None,
 ) -> tuple[tuple[ManagedFieldSpec, ...], dict[str, object]]:
     from sheba.jsonedit import parse_json_pointer
 
@@ -854,11 +1039,197 @@ def _managed_plan(
         if model is not None:
             model_id = resolution.remote_model_id or model.id
             projected.update({"/defaultModel": model_id, "/model": model_id})
+    if shared is not None:
+        projected.update(shared.fields)
+        specs += tuple(
+            ManagedFieldSpec(pointer, json_value_type(value))
+            for pointer, value in sorted(shared.fields.items())
+        )
     for spec in specs:
         parse_json_pointer(spec.pointer)
     return specs, {
         spec.pointer: projected[spec.pointer] for spec in specs if spec.pointer in projected
     }
+
+
+@dataclass(frozen=True)
+class _SharedPackage:
+    kind: ResourceKind
+    resource_id: str
+    digest: str
+
+    @property
+    def name(self) -> str:
+        return f"sheba-{self.kind}-{self.resource_id}"
+
+
+@dataclass(frozen=True)
+class _SharedPlan:
+    target_ids: tuple[str, ...] = ()
+    fields: dict[str, object] = field(default_factory=dict)
+    packages: tuple[_SharedPackage, ...] = ()
+
+
+def _check_package_entries(fd: int, names: set[str]) -> None:
+    remaining = names.copy()
+    with os.scandir(fd) as entries:
+        for entry in entries:
+            remaining.remove(entry.name)
+    if remaining:
+        raise ValueError("incomplete package")
+
+
+def _verify_shared_packages(context: _TargetContext, packages: tuple[_SharedPackage, ...]) -> None:
+    from sheba.hosts.agy import managed_plugin_manifest
+    from sheba.jsonedit import parse_json_object
+    from sheba.resources.collect import skill_snapshot
+
+    for package in packages:
+        rel = f"config/plugins/{package.name}"
+        payload_dir = f"{package.kind}s"
+        canonical_keys = managed_plugin_manifest(package.kind, package.resource_id, package.digest)
+        try:
+            with _directory_fd(context.target_root, tuple(rel.split("/"))) as fd:
+                try:
+                    raw, _ = safe_read_bytes_at(fd, "plugin.json", max_bytes=64 * 1024)
+                except FileNotFoundError:
+                    raise ConflictOrDeniedError(
+                        "required managed plugin manifest is missing",
+                        code="missing_managed_plugin_package",
+                    ) from None
+                manifest = parse_json_object(raw).value
+                if manifest.get("x-sheba-managed") is not True:
+                    raise ConflictOrDeniedError(
+                        "native plugin package has no Sheba ownership marker",
+                        code="unowned_native_plugin_collision",
+                    )
+                if (
+                    not canonical_keys.keys()
+                    <= manifest.keys()
+                    <= canonical_keys.keys() | {"version", "description"}
+                    or any(manifest[key] != value for key, value in canonical_keys.items())
+                    or any(
+                        key in manifest
+                        and (not isinstance(manifest[key], str) or len(manifest[key]) > limit)
+                        for key, limit in (("version", 64), ("description", 256))
+                    )
+                ):
+                    raise ValueError("invalid package manifest")
+                _check_package_entries(fd, {"plugin.json", payload_dir})
+                payload = _open_child_directory(fd, payload_dir, create=False, required_mode=None)
+                try:
+                    if package.kind is ResourceKind.RULE:
+                        _check_package_entries(payload, {"AGENTS.md"})
+                        raw, _ = safe_read_bytes_at(
+                            payload, "AGENTS.md", max_bytes=MAX_DATA_FILE_BYTES
+                        )
+                        raw.decode("utf-8")
+                        digest = sha256_bytes(raw)
+                    else:
+                        _check_package_entries(payload, {package.resource_id})
+                        skill_fd = _open_child_directory(
+                            payload, package.resource_id, create=False, required_mode=None
+                        )
+                        try:
+                            digest = skill_snapshot(
+                                package.resource_id,
+                                safe_read_skill_tree_at(skill_fd),
+                                SourceLayer.MACHINE,
+                            ).tree_sha256
+                        finally:
+                            os.close(skill_fd)
+                    if digest != package.digest:
+                        raise ValueError("payload digest mismatch")
+                except FileNotFoundError:
+                    raise ValueError("incomplete package payload") from None
+                finally:
+                    os.close(payload)
+        except FileNotFoundError:
+            raise ConflictOrDeniedError(
+                "required managed plugin package is missing", code="missing_managed_plugin_package"
+            ) from None
+        except (OSError, ShebaError, ValueError, KeyError, RecursionError) as exc:
+            reraise_if_io_error(exc)
+            if isinstance(exc, ShebaError) and exc.code in {
+                "missing_managed_plugin_package",
+                "unowned_native_plugin_collision",
+            }:
+                raise
+            raise ConflictOrDeniedError(
+                "native plugin package layout or payload does not match its declaration",
+                code="plugin_package_payload_mismatch",
+            ) from None
+
+
+def _shared_plan(context: _TargetContext, *, ledger_only: bool = False) -> _SharedPlan:
+    from sheba.hosts.agy import agy_mcp_fields
+    from sheba.hosts.codex import codex_mcp_fields
+    from sheba.policy import shared_public_resources
+    from sheba.resources.projections import collect_projection_input
+
+    config = context.config
+    selected = _shared_selections(config, context.adapter.host_id)
+    fields = {}
+    packages = []
+    target_ids = []
+    for target_id, spec in sorted(shared_targets(context.adapter.host_id).items()):
+        if target_id not in selected or spec.target_relpath != context.target.relative_path:
+            continue
+        assert config is not None
+        target_ids.append(target_id)
+        selection = selected[target_id]
+        if ledger_only:
+            # Orphan release relies on declarations alone, including when a source is gone.
+            for mcp_id in selection.mcps:
+                if context.adapter.host_id is HostId.CODEX:
+                    item = config.mcps.get(mcp_id)
+                    if item is not None:
+                        if item.transport is McpTransport.STDIO:
+                            keys = ["command", "args"]
+                            if item.env_var is not None or item.env_ref is not None:
+                                keys.append("env_vars")
+                        else:
+                            keys = ["url"]
+                            provider = (
+                                config.providers.get(item.endpoint_ref)
+                                if item.endpoint_ref is not None
+                                else None
+                            )
+                            if (
+                                item.env_var is not None
+                                or item.env_ref is not None
+                                or (
+                                    provider is not None
+                                    and provider.auth_kind == "api-key"
+                                    and provider.env_var is not None
+                                )
+                            ):
+                                keys.append("bearer_token_env_var")
+                        fields.update((f"/mcp_servers/{mcp_id}/{key}", None) for key in keys)
+                else:
+                    fields[f"/mcpServers/{mcp_id}"] = None
+            for kind, ids in (("skill", selection.skills), ("rule", selection.rules)):
+                fields.update((f"/plugins/sheba-{kind}-{name}/enabled", True) for name in ids)
+            continue
+        for item in shared_public_resources(config, context.resolution, selection):
+            collected = collect_projection_input(item, config, (), item_key="it_0000000000000000")
+            if isinstance(item, McpResource):
+                assert collected.mcp is not None
+                if context.adapter.host_id is HostId.CODEX:
+                    fields.update(
+                        (f"/mcp_servers/{item.id}/{key}", value)
+                        for key, value in codex_mcp_fields(collected.mcp).items()
+                    )
+                else:
+                    fields[f"/mcpServers/{item.id}"] = agy_mcp_fields(collected.mcp)
+            else:
+                package = _SharedPackage(item.kind, item.id, collected.item.content_digest)
+                packages.append(package)
+                fields[f"/plugins/{package.name}/enabled"] = True
+
+    plan = _SharedPlan(tuple(target_ids), fields, tuple(packages))
+    _verify_shared_packages(context, plan.packages)
+    return plan
 
 
 def _declared_mcp_env_vars(config: LoadedConfig | MachineConfig | None) -> frozenset[str]:
@@ -949,27 +1320,53 @@ def _require_no_pending(target: LedgerTarget | None) -> None:
         )
 
 
+def _canonical_target_path(root: str, relative_path: str) -> str:
+    return realpath_preserving_io(Path(root) / relative_path)
+
+
+def _guard_pending_slots(
+    ledger: dict[str, LedgerTarget], context: _TargetContext, target: LedgerTarget
+) -> None:
+    _require_no_pending(target)
+    others = tuple(
+        entry
+        for entry in ledger.values()
+        if entry.target_key != target.target_key and entry.pending is not None
+    )
+    if not others:
+        return
+    physical_path = _canonical_target_path(context.target_root, target.relative_path)
+    path = Path(context.target_root) / target.relative_path
+    try:
+        with _directory_fd(path.parent) as fd:
+            parent_id = _identity(os.fstat(fd))
+    except FileNotFoundError:
+        parent_id = None
+    for entry in others:
+        pending = entry.pending
+        assert pending is not None
+        same_parent = parent_id == (pending.parent_dev, pending.parent_ino)
+        if same_parent and Path(entry.relative_path).name == path.name:
+            _require_no_pending(entry)
+        if pending.physical_path is not None:
+            clashes = pending.physical_path == physical_path
+        elif entry.relative_path in (".pi/settings.json", ".pi/models.json"):
+            clashes = (
+                os.path.normpath(os.path.join(entry.worktree_root, entry.relative_path))
+                == physical_path
+            )
+        else:
+            clashes = entry.relative_path == target.relative_path
+        if clashes:
+            _require_no_pending(entry)
+
+
 def _candidate_write_targets(host: HostId | str | None) -> Iterator[tuple[HostAdapter, str]]:
     # Without an explicit host, config resolution can select any registered adapter.
     adapters = (get_adapter(host),) if host is not None else list_adapters().values()
     for adapter in adapters:
         for path in adapter.capability().write_targets:
             yield adapter, path
-
-
-def _find_pending_target(
-    ledger: dict[str, LedgerTarget],
-    identity: WorktreeIdentity,
-    candidates: Iterable[tuple[HostAdapter, str]],
-) -> LedgerTarget | None:
-    if not ledger:
-        return None
-    for _, path in candidates:
-        key = compute_target_key(identity.worktree_root, identity.git_dir, path)
-        target = ledger.get(key)
-        if target is not None and target.pending is not None:
-            return target
-    return None
 
 
 def _preflight_fallback_native_root_auth(
@@ -1044,6 +1441,7 @@ def _preflight_fallback_native_root_auth(
         target_root,
         paths if target_relpath is None else (target_relpath,),
         denied_roots,
+        env,
     )
     path = target_relpath or primary_path
     try:
@@ -1091,9 +1489,9 @@ def _preflight_native_auth(
     *,
     target_relpath: str | None,
     check_version: bool = False,
-) -> tuple[_TargetContext, LedgerTarget, _NativeRead, dict[str, object] | None]:
+    profile: str | None = None,
+) -> tuple[_TargetContext, LedgerTarget, _NativeRead, dict[str, object] | None, _SharedPlan]:
     candidates = tuple(_candidate_write_targets(host))
-    _require_no_pending(_find_pending_target(ledger, worktree, candidates))
     try:
         context = _select_target(
             cwd,
@@ -1101,8 +1499,8 @@ def _preflight_native_auth(
             host,
             worktree,
             target_relpath=target_relpath,
-            check_version=check_version,
             ledger=ledger,
+            profile=profile,
         )
     except MissingBindingError:
         # A target with an unambiguous host and authorized native root can still
@@ -1124,6 +1522,7 @@ def _preflight_native_auth(
                         worktree.worktree_root,
                         paths if target_relpath is None else (target_relpath,),
                         _denied_machine_instance_roots(machine, authorized_instance=None),
+                        env,
                         worktree_cwd=cwd,
                     )
                     path = target_relpath or _fallback_target_path(
@@ -1154,8 +1553,9 @@ def _preflight_native_auth(
                     )
         raise
 
+    shared = _shared_plan(context)
     target = ledger.get(context.target.target_key, context.target)
-    _require_no_pending(target)
+    _guard_pending_slots(ledger, context, target)
     native = _read_native(target, root=context.target_root)
     native_config = _guarded_native_document(
         context.adapter,
@@ -1163,11 +1563,27 @@ def _preflight_native_auth(
         native.raw,
         declared_mcp_env_vars=_declared_mcp_env_vars(context.config),
     )
-    return context, target, native, native_config
+    if check_version:
+        context = _observe_target_version(context, env)
+    return context, target, native, native_config, shared
+
+
+def _write_admitted(context: _TargetContext) -> bool:
+    evidence = context.admission
+    return (
+        evidence is not None
+        and evidence.admitted
+        and context.version_matches
+        and (
+            context.adapter.host_id is not HostId.AGY
+            or context.target.relative_path != "config/config.json"
+            or evidence.covers_plugin_packages
+        )
+    )
 
 
 def _require_claim_admission(context: _TargetContext) -> None:
-    if not context.admission.admitted or not context.version_matches:
+    if not _write_admitted(context):
         raise ConflictOrDeniedError(
             "native target is not admitted for this host version", code="target_not_admitted"
         )
@@ -1180,12 +1596,13 @@ def _plan_claim(
     native_config: dict[str, object] | None,
     *,
     accept_current: bool,
+    shared: _SharedPlan,
 ) -> LedgerTarget:
     _require_authorized(context.resolution)
     info = native.info
     if info is None:
         raise ConflictOrDeniedError("native target is missing", code="no_claimable_fields")
-    specs, desired = _managed_plan(context)
+    specs, desired = _managed_plan(context, shared)
     current = _managed_values(target, native_config, specs, desired)
     identity = (info.st_dev, info.st_ino)
     baselines = _valid_baselines(target, identity)
@@ -1238,55 +1655,120 @@ def _plan_claim(
     )
 
 
+def _prioritize_target_failure(failures: Sequence[ShebaError]) -> ShebaError:
+    return max(
+        failures,
+        key=lambda exc: (
+            exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE,
+            exc.exit_code == ExitCode.CONFLICT_OR_DENIED,
+        ),
+    )
+
+
+class NativeTargetError(ShebaError):
+    """A multi-target native command error carrying sorted per-target results."""
+
+    def __init__(self, cause: ShebaError, result: TargetOperationResult) -> None:
+        super().__init__(cause.message, code=cause.code, exit_code=cause.exit_code, hint=cause.hint)
+        self.result = result
+
+
 def claim_target(
     cwd: str | Path,
     env: dict[str, str],
     *,
     host: HostId | str | None = None,
     target_relpath: str | None = None,
+    target_id: str | None = None,
     accept_current: bool = False,
 ) -> TargetOperationResult:
-    """Record or explicitly advance baselines without editing native settings."""
+    """Record or explicitly advance all selected baselines in one ledger commit."""
     state_dir = resolve_state_dir(env)
-    ledger = load_ledger_readonly(state_dir) or {}
-    worktree = _require_worktree(cwd)
-    context, target, native, native_config = _preflight_native_auth(
-        cwd, env, ledger, worktree, host, target_relpath=target_relpath, check_version=True
-    )
-    _validate_ledger_persisted_paths(ledger | {target.target_key: target})
-    _require_claim_admission(context)
-    # Check the new pointers before locking, then replan from the locked inputs.
-    planned = _plan_claim(context, target, native, native_config, accept_current=accept_current)
-    _validate_ledger_pointers(planned.fields)
 
+    def plan(
+        ledger: dict[str, LedgerTarget],
+    ) -> tuple[dict[str, LedgerTarget], tuple[dict[str, object], ...] | None]:
+        resolved_host, config, worktree, _ = _validate_native_selection(cwd, env, host, target_id)
+        if worktree is None:
+            worktree = _require_worktree(cwd)
+        paths = _dispatch_target_paths(resolved_host, config, target_id, target_relpath)
+        if not paths:
+            raise ConflictOrDeniedError("host has no matching native target", code="no_sync_target")
+        multi = len(paths) > 1
+        planned = {}
+        results: list[dict[str, object]] = []
+        failures: list[ShebaError] = []
+        for path in paths:
+            try:
+                context, target, native, document, shared = _preflight_native_auth(
+                    cwd,
+                    env,
+                    ledger,
+                    worktree,
+                    resolved_host,
+                    target_relpath=path,
+                    check_version=True,
+                )
+                _require_claim_admission(context)
+                claimed = _plan_claim(
+                    context, target, native, document, accept_current=accept_current, shared=shared
+                )
+                planned[target.target_key] = claimed
+                if multi:
+                    results.append(_target_result(resolved_host, path, "claimed", ExitCode.SUCCESS))
+            except (ShebaError, OSError) as exc:
+                error = (
+                    exc
+                    if isinstance(exc, ShebaError)
+                    else StateIOError("filesystem operation failed", code="filesystem_error")
+                )
+                if not multi:
+                    raise error from None
+                results.append(
+                    _target_result(resolved_host, path, "error", error.exit_code, error=error)
+                )
+                failures.append(error)
+        if failures:
+            ordered = tuple(
+                sorted(
+                    (
+                        {**report, "status": "not_applied"}
+                        if report["status"] in {"claimed", "released"}
+                        else report
+                        for report in results
+                    ),
+                    key=lambda report: report["target"] or "",
+                )
+            )
+            primary = _prioritize_target_failure(failures)
+            raise NativeTargetError(
+                primary,
+                TargetOperationResult("error", primary.exit_code, target_results=ordered),
+            )
+        result = ledger | planned
+        _validate_ledger_persisted_paths(result)
+        ordered = (
+            tuple(sorted(results, key=lambda report: report["target"] or "")) if multi else None
+        )
+        return result, ordered
+
+    if target_id is not None:
+        _validate_native_selection(cwd, env, host, target_id)
+    plan(load_ledger_readonly(state_dir) or {})
     with acquire_state_lock(state_dir):
-        ledger = load_ledger_readonly(state_dir) or {}
-        worktree = _require_worktree(cwd)
-        context, target, native, native_config = _preflight_native_auth(
-            cwd, env, ledger, worktree, host, target_relpath=target_relpath, check_version=True
-        )
-        _require_claim_admission(context)
-        ledger[target.target_key] = _plan_claim(
-            context, target, native, native_config, accept_current=accept_current
-        )
-        save_ledger_locked(state_dir, ledger)
-    return TargetOperationResult("claimed")
+        updated, target_results = plan(load_ledger_readonly(state_dir) or {})
+        save_ledger_locked(state_dir, updated)
+    return TargetOperationResult("claimed", target_results=target_results)
 
 
 def _release_orphaned_fields(
-    cwd: str | Path,
-    env: dict[str, str],
-    host: HostId | str | None,
+    context: _TargetContext,
     ledger: dict[str, LedgerTarget],
-    *,
-    target_relpath: str | None,
 ) -> None:
-    worktree = _require_worktree(cwd)
-    _require_no_pending(_find_pending_target(ledger, worktree, _candidate_write_targets(host)))
-    context = _select_target(cwd, env, host, worktree, target_relpath=target_relpath, ledger=ledger)
     target = ledger.get(context.target.target_key, context.target)
-    _require_no_pending(target)
-    _, desired = _managed_plan(context)
+    _guard_pending_slots(ledger, context, target)
+    shared = _shared_plan(replace(context, target=target), ledger_only=True)
+    _, desired = _managed_plan(context, shared)
     retained = {pointer: field for pointer, field in target.fields.items() if pointer in desired}
     if len(retained) == len(target.fields):
         raise ConflictOrDeniedError(
@@ -1304,18 +1786,93 @@ def release_target(
     *,
     host: HostId | str | None = None,
     target_relpath: str | None = None,
+    target_id: str | None = None,
 ) -> TargetOperationResult:
     """Drop orphaned ownership using the ledger and declarations alone."""
     state_dir = resolve_state_dir(env)
-    ledger = load_ledger_readonly(state_dir) or {}
-    _release_orphaned_fields(cwd, env, host, ledger, target_relpath=target_relpath)
-    _validate_ledger_persisted_paths(ledger)
 
+    def plan(
+        ledger: dict[str, LedgerTarget],
+    ) -> tuple[dict[str, LedgerTarget], tuple[dict[str, object], ...] | None]:
+        resolved_host, config, worktree, _ = _validate_native_selection(cwd, env, host, target_id)
+        if worktree is None:
+            worktree = _require_worktree(cwd)
+        paths = _dispatch_target_paths(
+            resolved_host,
+            config,
+            target_id,
+            target_relpath,
+            ledger_paths={
+                entry.relative_path
+                for entry in ledger.values()
+                if entry.worktree_root == worktree.worktree_root
+                and entry.git_dir == worktree.git_dir
+            },
+        )
+        if not paths:
+            raise ConflictOrDeniedError("host has no matching native target", code="no_sync_target")
+        multi = len(paths) > 1
+        updated = dict(ledger)
+        results: list[dict[str, object]] = []
+        failures: list[ShebaError] = []
+        for path in paths:
+            try:
+                context = _select_target(
+                    cwd,
+                    env,
+                    resolved_host,
+                    worktree,
+                    target_relpath=path,
+                    ledger=updated,
+                    ledger_only=True,
+                )
+                _release_orphaned_fields(context, updated)
+                if multi:
+                    results.append(
+                        _target_result(resolved_host, path, "released", ExitCode.SUCCESS)
+                    )
+            except (ShebaError, OSError) as exc:
+                error = (
+                    exc
+                    if isinstance(exc, ShebaError)
+                    else StateIOError("filesystem operation failed", code="filesystem_error")
+                )
+                if not multi:
+                    raise error from None
+                results.append(
+                    _target_result(resolved_host, path, "error", error.exit_code, error=error)
+                )
+                failures.append(error)
+        if failures:
+            ordered = tuple(
+                sorted(
+                    (
+                        {**report, "status": "not_applied"}
+                        if report["status"] in {"claimed", "released"}
+                        else report
+                        for report in results
+                    ),
+                    key=lambda report: report["target"] or "",
+                )
+            )
+            primary = _prioritize_target_failure(failures)
+            raise NativeTargetError(
+                primary,
+                TargetOperationResult("error", primary.exit_code, target_results=ordered),
+            )
+        _validate_ledger_persisted_paths(updated)
+        ordered = (
+            tuple(sorted(results, key=lambda report: report["target"] or "")) if multi else None
+        )
+        return updated, ordered
+
+    if target_id is not None:
+        _validate_native_selection(cwd, env, host, target_id)
+    plan(load_ledger_readonly(state_dir) or {})
     with acquire_state_lock(state_dir):
-        ledger = load_ledger_readonly(state_dir) or {}
-        _release_orphaned_fields(cwd, env, host, ledger, target_relpath=target_relpath)
-        save_ledger_locked(state_dir, ledger)
-    return TargetOperationResult("released")
+        updated, target_results = plan(load_ledger_readonly(state_dir) or {})
+        save_ledger_locked(state_dir, updated)
+    return TargetOperationResult("released", target_results=target_results)
 
 
 @dataclass(frozen=True)
@@ -1506,7 +2063,17 @@ def _locked_snapshot(
     *,
     target_relpath: str | None = None,
     check_version: bool = False,
-) -> Iterator[tuple[dict[str, LedgerTarget], LedgerTarget, Callable[[], None] | None]]:
+    profile: str | None = None,
+    shared_plan: _SharedPlan | None = None,
+) -> Iterator[
+    tuple[
+        dict[str, LedgerTarget],
+        LedgerTarget,
+        Callable[[], None] | None,
+        _NativeRead,
+        dict[str, object] | None,
+    ]
+]:
     adapter, root, relative_path = (
         context.adapter,
         context.target.worktree_root,
@@ -1545,9 +2112,28 @@ def _locked_snapshot(
                 host,
                 _require_worktree(cwd),
                 target_relpath=target_relpath,
-                check_version=check_version,
+                check_version=check_version and shared_plan is None,
                 ledger=ledger,
+                profile=profile,
             )
+            if shared_plan is not None:
+                if _shared_plan(current) != shared_plan:
+                    raise _snapshot_changed()
+                _guard_pending_slots(ledger, current, target)
+            native = _read_native(
+                target,
+                root=current.target_root,
+                allow_interrupted_staged_link=preflight.pending_txid is not None,
+            )
+            document = None
+            if shared_plan is not None:
+                document = _guarded_native_document(
+                    current.adapter,
+                    target.relative_path,
+                    native.raw,
+                    declared_mcp_env_vars=_declared_mcp_env_vars(current.config),
+                )
+                current = _observe_target_version(current, env)
             if current != context:
                 raise _snapshot_changed()
             verified = _snapshot(
@@ -1555,10 +2141,17 @@ def _locked_snapshot(
                 env,
                 target,
                 ledger_digest,
-                allow_interrupted_staged_link=preflight.pending_txid is not None,
+                native_read=native,
             )
         except ShebaError as exc:
-            if exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
+            if exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE or exc.code in {
+                "pending_write",
+                "shared_resource_write_fenced",
+                "plaintext_native_auth",
+                "missing_managed_plugin_package",
+                "unowned_native_plugin_collision",
+                "plugin_package_payload_mismatch",
+            }:
                 raise
             raise _snapshot_changed() from None
         except OSError as exc:
@@ -1586,7 +2179,7 @@ def _locked_snapshot(
                 discovery_cwd=context.effective_cwd,
                 scrubbed_vars=resolution.env_vars_to_scrub,
             )
-        yield ledger, target, check_active
+        yield ledger, target, check_active, native, document
 
 
 def _redacted_diff(
@@ -1824,11 +2417,13 @@ def _commit_sync(
     check_window: Callable[[], None] | None,
     *,
     root: str,
-) -> None:
+    check_shared_packages: Callable[[], None] | None = None,
+) -> str:
     from secrets import token_hex
 
     assert native is None or isinstance(native[0], int)
     path = Path(root) / target.relative_path
+    physical_path = _canonical_target_path(root, target.relative_path)
     txid = token_hex(8)
     temp_name = f".sheba-tmp-{target.target_key[:8]}-{txid}"
     if check_window is not None:
@@ -1872,6 +2467,7 @@ def _commit_sync(
             staged_ino=staged.st_ino,
             temp_name=temp_name,
             next_fields=fields,
+            physical_path=physical_path,
         )
         ledger[target.target_key] = replace(target, pending=pending)
         save_ledger_locked(
@@ -1903,6 +2499,13 @@ def _commit_sync(
 
     if check_window is not None:
         check_window()
+
+    def before_replace() -> None:
+        if check_window is not None:
+            check_window()
+        if check_shared_packages is not None:
+            check_shared_packages()
+
     replace_staged_file(
         path.parent,
         pending.temp_name,
@@ -1915,12 +2518,231 @@ def _commit_sync(
         expected_pre_dev=pending.pre_dev,
         expected_pre_ino=pending.pre_ino,
         expected_pre_digest=pending.pre_digest,
-        before_replace=check_window,
+        before_replace=before_replace,
     )
     if check_window is not None:
         check_window()
     ledger[target.target_key] = _committed_target(target, pending)
-    save_ledger_locked(state_dir, ledger, before_replace=check_window)
+    return save_ledger_locked(state_dir, ledger, before_replace=check_window)
+
+
+@dataclass(frozen=True)
+class _SyncEdit:
+    result: TargetOperationResult
+    edited: bytes | None = None
+    fields: dict[str, FieldBaseline] = field(default_factory=dict)
+    confirmation: tuple[str, ...] = ()
+
+
+def _plan_sync_edit(
+    context: _TargetContext,
+    target: LedgerTarget,
+    native: _NativeRead,
+    native_config: dict[str, object] | None,
+    shared: _SharedPlan,
+    ledger: dict[str, LedgerTarget],
+) -> _SyncEdit:
+    from sheba.jsonedit import apply_pointer_updates
+    from sheba.policy import check_private_write_fence, references_private_item
+    from sheba.tomledit import apply_toml_pointer_updates
+
+    specs, desired = _managed_plan(context, shared)
+    current = _managed_values(target, native_config, specs, desired)
+    identity = _identity(native.info)
+    managed_pointers = {spec.pointer for spec in specs}
+    decisions = evaluate_11_row_decisions(
+        target, current, desired, observed_identity=identity, managed_pointers=managed_pointers
+    )
+    states = set(decisions.values())
+    if not shared.target_ids and (
+        (native.raw is None and not desired and not target.fields)
+        or (states == {FieldDecisionState.NOOP} and not _write_admitted(context))
+    ):
+        return _SyncEdit(TargetOperationResult("noop"))
+    if not _write_admitted(context):
+        if references_private_item(context.resolution):
+            guidance = (
+                "Shared and Git-tracked native files forbid writes of granted-projects items. "
+                "Use the host's native command for a session-level selection."
+            )
+        else:
+            guidance = "Use the host's native command or edit its settings manually."
+        return _SyncEdit(
+            TargetOperationResult(
+                "preview",
+                ExitCode.CONFLICT_OR_DENIED,
+                _redacted_diff(decisions, current, desired, managed_pointers),
+                guidance,
+            )
+        )
+
+    _require_authorized(context.resolution)
+    _require_writable_decisions(decisions)
+    updates = {
+        pointer: desired[pointer]
+        for pointer, decision in decisions.items()
+        if decision in _WRITABLE
+    }
+    if not updates:
+        return _SyncEdit(TargetOperationResult("noop"))
+
+    assert context.admission is not None
+    check_private_write_fence(context.admission.purpose, context.resolution)
+    _validate_ledger_persisted_paths(ledger | {target.target_key: target})
+    _validate_ledger_pointers(updates)
+    physical_path = _canonical_target_path(context.target_root, target.relative_path)
+    if has_secret_path_component(physical_path):
+        raise InvalidInputError(
+            "native target path cannot be persisted", code="invalid_persisted_path"
+        )
+
+    apply = (
+        apply_toml_pointer_updates
+        if target.relative_path.endswith(".toml")
+        else apply_pointer_updates
+    )
+    edited = apply(native.raw, updates)
+    _require_supported_size(edited)
+    _guarded_native_document(
+        context.adapter,
+        target.relative_path,
+        edited,
+        declared_mcp_env_vars=_declared_mcp_env_vars(context.config),
+    )
+    fields = _valid_baselines(target, identity) | {
+        pointer: _field_baseline(pointer, value) for pointer, value in updates.items()
+    }
+    return _SyncEdit(
+        TargetOperationResult("ready"),
+        edited,
+        fields,
+        _redacted_diff(decisions, current, desired, managed_pointers),
+    )
+
+
+@dataclass(frozen=True)
+class _SyncTarget:
+    relpath: str | None
+    context: _TargetContext
+    snapshot: _WriteSnapshot
+    shared: _SharedPlan
+    edit: _SyncEdit
+
+
+class NativeSyncError(ShebaError):
+    """A Phase B error carrying the outcome of the independent Step 0 cleanup."""
+
+    def __init__(self, cause: ShebaError, result: TargetOperationResult) -> None:
+        super().__init__(cause.message, code=cause.code, exit_code=cause.exit_code, hint=cause.hint)
+        self.result = result
+
+
+def _sync_projection_step(
+    cwd: str | Path,
+    env: dict[str, str],
+    state_dir: Path,
+    host: HostId,
+    profile: str | None,
+    prune_retired_tombstones: bool,
+) -> dict[str, int]:
+    from sheba.config import load_machine_config
+    from sheba.policy import resolve_effective
+    from sheba.resources.projections import (
+        ProjectionPruning,
+        collect_projection_inputs,
+        grant_namespace_dir,
+        observe_retained_renderer,
+        profile_key,
+        projection_reconciliation_counts,
+        projection_state_lock,
+        reconcile_projections_locked,
+        selection_digest,
+        worktree_key,
+    )
+    from sheba.types import ProjectionNamespaceKind
+
+    def grants():
+        machine, _ = load_machine_config(env, validate_references=False)
+        return machine.grants if machine is not None else {}
+
+    def pruning() -> ProjectionPruning:
+        details = resolve_worktree_details(cwd)
+        scope = details[0].worktree_root if details is not None else str(cwd)
+        config = load_config(cwd, env, worktree_root=scope, validate_references=False)
+        try:
+            resolved = resolve_effective(
+                config,
+                effective_cwd=str(cwd),
+                env=env,
+                host=host,
+                cli_profile=profile,
+                raise_on_denied=False,
+            )
+        except MissingBindingError:
+            # Phase B reports binding errors. Cleanup still validates the current grant map.
+            return ProjectionPruning(host, scope, profile, config)
+        selected_profile = resolved.profile.name if resolved.profile is not None else None
+        selected = None
+        if (
+            config is not None
+            and resolved.authorization_verdict == "allowed"
+            and (resolved.skills_enabled or resolved.mcps_enabled or resolved.rules_enabled)
+        ):
+            records = tuple(item.item for item in collect_projection_inputs(config, resolved))
+            grant = resolved.grant
+            if grant is not None and any(item.required_scopes for item in records):
+                namespace = grant_namespace_dir(
+                    grant.clone_id,
+                    grant.common_dir_realpath,
+                    grant.common_dir_dev,
+                    grant.common_dir_ino,
+                )
+                kind = ProjectionNamespaceKind.GRANT
+            else:
+                namespace = f"w-{worktree_key(scope)[3:]}"
+                kind = ProjectionNamespaceKind.WORKTREE
+            selected = (
+                namespace,
+                selection_digest(host, profile_key(selected_profile), kind, records),
+            )
+        return ProjectionPruning(host, scope, selected_profile, config, selected)
+
+    with projection_state_lock(state_dir) as lock:
+        if lock is None:
+            return projection_reconciliation_counts(None)
+        return projection_reconciliation_counts(
+            reconcile_projections_locked(
+                state_dir,
+                grants,
+                renderer_for_generation=lambda gen: observe_retained_renderer(gen, str(cwd), env),
+                prune_superseded=True,
+                pruning=pruning,
+                prune_retired_tombstones=prune_retired_tombstones,
+            )
+        )
+
+
+def _target_result(
+    host: HostId,
+    path: str | None,
+    status: str,
+    exit_code: ExitCode,
+    *,
+    error: ShebaError | None = None,
+) -> dict[str, object]:
+    target_id = next(
+        (name for name, spec in shared_targets(host).items() if spec.target_relpath == path),
+        path,
+    )
+    report = {
+        "target": target_id,
+        "target_relpath": path,
+        "status": status,
+        "exit_code": exit_code,
+    }
+    if error is not None:
+        report["error"] = {"code": error.code, "message": error.message}
+    return report
 
 
 def sync_target(
@@ -1929,99 +2751,165 @@ def sync_target(
     *,
     host: HostId | str | None = None,
     target_relpath: str | None = None,
+    target_id: str | None = None,
+    profile: str | None = None,
     yes: bool = False,
+    prune_retired_tombstones: bool = False,
 ) -> TargetOperationResult:
-    """Plan native field updates and commit them when the target is admitted."""
-    from sheba.jsonedit import apply_pointer_updates
-    from sheba.policy import check_private_write_fence, references_private_item
-
+    """Reconcile projections, preflight every selected file, then commit with its write window."""
+    requested_host = host
+    selection = _validate_native_selection(cwd, env, requested_host, target_id, profile)
+    host, config, worktree, _ = selection
     state_dir = resolve_state_dir(env)
-    raw_ledger = _read_ledger_bytes(state_dir)
-    ledger = _parse_ledger_bytes(raw_ledger) if raw_ledger is not None else {}
-    worktree = _require_worktree(cwd)
-    context, target, native, native_config = _preflight_native_auth(
-        cwd, env, ledger, worktree, host, target_relpath=target_relpath, check_version=True
-    )
-    specs, desired = _managed_plan(context)
-    current = _managed_values(target, native_config, specs, desired)
-    identity = _identity(native.info)
-    managed_pointers = {spec.pointer for spec in specs}
-    decisions = evaluate_11_row_decisions(
-        target,
-        current,
-        desired,
-        observed_identity=identity,
-        managed_pointers=managed_pointers,
-    )
+    counts = _sync_projection_step(cwd, env, state_dir, host, profile, prune_retired_tombstones)
+    results: dict[str | None, dict[str, object]] = {}
+    shared_results: dict[str, dict[str, object]] = {}
 
-    if not context.admission.admitted or not context.version_matches:
-        diff_lines = _redacted_diff(decisions, current, desired, managed_pointers)
-        if references_private_item(context.resolution):
-            guidance = (
-                "Shared and Git-tracked native files forbid writes of granted-projects items. "
-                "Use the host's native command for a session-level selection."
+    def complete(result: TargetOperationResult) -> TargetOperationResult:
+        return replace(
+            result,
+            projections_reconciled=counts,
+            target_results=tuple(
+                sorted(results.values(), key=lambda report: report["target"] or "")
+            ),
+            shared_resource_results=tuple(shared_results[name] for name in sorted(shared_results)),
+        )
+
+    def record(
+        path: str | None, status: str, code: ExitCode, error: ShebaError | None = None
+    ) -> None:
+        report = _target_result(host, path, status, code, error=error)
+        results[path] = report
+        if report["target"] in _shared_selections(config, host):
+            shared_results[report["target"]] = report
+
+    try:
+        # Phase A has released state.lock. Refresh dispatch inputs only now.
+        refreshed = _validate_native_selection(cwd, env, requested_host, target_id, profile)
+        if refreshed != selection:
+            raise _snapshot_changed()
+        host, config, worktree, _ = refreshed
+        paths = _dispatch_target_paths(host, config, target_id, target_relpath)
+        if worktree is None:
+            if target_id is not None or _shared_selections(config, host):
+                worktree = _require_worktree(cwd)
+            else:
+                paths = ()
+        if not paths:
+            return complete(
+                TargetOperationResult("projections_pruned" if any(counts.values()) else "noop")
             )
-        else:
-            guidance = "Use the host's native command or edit its settings manually."
-        return TargetOperationResult("preview", ExitCode.CONFLICT_OR_DENIED, diff_lines, guidance)
 
-    _require_authorized(context.resolution)
-    if set(decisions.values()) <= {FieldDecisionState.IGNORE, FieldDecisionState.UNMANAGED}:
-        return TargetOperationResult("noop")
-    _require_writable_decisions(decisions)
-    updates = {
-        pointer: desired[pointer]
-        for pointer, decision in decisions.items()
-        if decision in _WRITABLE
-    }
-    if updates:
-        _validate_ledger_persisted_paths(ledger | {target.target_key: target})
-        _validate_ledger_pointers(updates)
-        check_private_write_fence(context.admission.purpose, context.resolution)
-    preflight = _snapshot(context, env, target, _digest(raw_ledger), native_read=native)
-    edited = None
-    if updates:
-        edited = apply_pointer_updates(native.raw, updates)
-        _require_supported_size(edited)
-        _guarded_native_document(
-            context.adapter,
-            target.relative_path,
-            edited,
-            declared_mcp_env_vars=_declared_mcp_env_vars(context.config),
-        )
-        if not yes:
-            _confirm_sync(_redacted_diff(decisions, current, desired, managed_pointers))
+        raw_ledger = _read_ledger_bytes(state_dir)
+        ledger = _parse_ledger_bytes(raw_ledger) if raw_ledger is not None else {}
+        expected_ledger_digest = _digest(raw_ledger)
+        prepared = []
+        previews = []
+        failures = []
+        assert worktree is not None
+        for relpath in paths:
+            result_path = relpath
+            try:
+                context, target, native, document, shared = _preflight_native_auth(
+                    cwd,
+                    env,
+                    ledger,
+                    worktree,
+                    host,
+                    target_relpath=relpath,
+                    check_version=True,
+                    profile=profile,
+                )
+                result_path = target.relative_path
+                edit = _plan_sync_edit(context, target, native, document, shared, ledger)
+                if edit.result.status == "preview":
+                    previews.append(edit.result)
+                    record(result_path, "preview", edit.result.exit_code)
+                elif edit.edited is None:
+                    if _write_admitted(context) and (document is not None or target.fields):
+                        _snapshot(context, env, target, expected_ledger_digest, native_read=native)
+                    record(result_path, "noop", ExitCode.SUCCESS)
+                else:
+                    snapshot = _snapshot(
+                        context, env, target, expected_ledger_digest, native_read=native
+                    )
+                    prepared.append(_SyncTarget(relpath, context, snapshot, shared, edit))
+                    record(result_path, "not_applied", ExitCode.SUCCESS)
+            except (ShebaError, OSError) as exc:
+                error = (
+                    exc
+                    if isinstance(exc, ShebaError)
+                    else StateIOError("filesystem operation failed", code="filesystem_error")
+                )
+                record(result_path, "error", error.exit_code, error)
+                failures.append(error)
+        if failures:
+            # I/O errors outrank conflicts, while preserving the first sorted error at each rank.
+            raise max(
+                failures,
+                key=lambda exc: (
+                    exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE,
+                    exc.exit_code == ExitCode.CONFLICT_OR_DENIED,
+                ),
+            )
+        if previews:
+            diff_lines = tuple(line for preview in previews for line in preview.diff_lines)
+            return complete(replace(previews[0], diff_lines=diff_lines))
 
-    with _locked_snapshot(
-        cwd,
-        env,
-        host,
-        state_dir,
-        context,
-        preflight,
-        target_relpath=target_relpath,
-        check_version=True,
-    ) as (
-        ledger,
-        target,
-        check_window,
-    ):
-        if edited is None:
-            return TargetOperationResult("noop")
-        fields = _valid_baselines(target, identity) | {
-            pointer: _field_baseline(pointer, value) for pointer, value in updates.items()
-        }
-        _commit_sync(
-            state_dir,
-            ledger,
-            target,
-            preflight.native,
-            edited,
-            fields,
-            check_window,
-            root=context.target_root,
+        if prepared and not yes:
+            _confirm_sync(tuple(line for plan in prepared for line in plan.edit.confirmation))
+
+        for plan in prepared:
+            context = plan.context
+            path = context.target.relative_path
+            try:
+                with _locked_snapshot(
+                    cwd,
+                    env,
+                    host,
+                    state_dir,
+                    context,
+                    replace(plan.snapshot, ledger_digest=expected_ledger_digest),
+                    target_relpath=plan.relpath,
+                    profile=profile,
+                    shared_plan=plan.shared,
+                ) as (locked_ledger, target, check_window, native, document):
+                    edit = _plan_sync_edit(
+                        context, target, native, document, plan.shared, locked_ledger
+                    )
+                    if edit != plan.edit:
+                        raise _snapshot_changed()
+                    assert edit.edited is not None
+                    expected_ledger_digest = _commit_sync(
+                        state_dir,
+                        locked_ledger,
+                        target,
+                        plan.snapshot.native,
+                        edit.edited,
+                        edit.fields,
+                        check_window,
+                        root=context.target_root,
+                        check_shared_packages=partial(
+                            _verify_shared_packages, context, plan.shared.packages
+                        ),
+                    )
+                record(path, "committed", ExitCode.SUCCESS)
+            except (ShebaError, OSError) as exc:
+                error = (
+                    exc
+                    if isinstance(exc, ShebaError)
+                    else StateIOError("filesystem operation failed", code="filesystem_error")
+                )
+                record(path, "error", error.exit_code, error)
+                raise error from None
+        status = (
+            "committed" if prepared else ("projections_pruned" if any(counts.values()) else "noop")
         )
-    return TargetOperationResult("committed")
+        return complete(TargetOperationResult(status))
+    except ShebaError as exc:
+        raise NativeSyncError(
+            exc, complete(TargetOperationResult("error", exc.exit_code))
+        ) from None
 
 
 def _recovery_conflict() -> ConflictOrDeniedError:
@@ -2148,8 +3036,12 @@ def recover_target(
     *,
     host: HostId | str | None = None,
     target_relpath: str | None = None,
+    target_id: str | None = None,
 ) -> TargetOperationResult:
     """Reconcile one pending transaction using only its recorded physical states."""
+    if target_id is not None:
+        host, _, _, _ = _validate_native_selection(cwd, env, host, target_id)
+        target_relpath = shared_targets(host)[target_id].target_relpath
     state_dir = resolve_state_dir(env)
     raw_ledger = _read_ledger_bytes(state_dir)
     ledger = _parse_ledger_bytes(raw_ledger) if raw_ledger is not None else {}
@@ -2183,15 +3075,15 @@ def recover_target(
         return TargetOperationResult("noop")
     if len(matches) > 1:
         raise ConflictOrDeniedError(
-            "multiple pending native targets exist in this worktree; pass --host to select one",
-            code="ambiguous_pending_host",
+            "multiple pending native targets exist in this worktree; pass --host or --target",
+            code="ambiguous_pending_host" if host is None else "ambiguous_pending_target",
         )
 
     adapter, path, target = matches[0]
     context = _select_target(
         cwd, env, adapter.host_id, identity, target_relpath=path, check_version=True
     )
-    if not context.admission.admitted or not context.version_matches:
+    if not _write_admitted(context):
         raise ConflictOrDeniedError(
             "native settings recovery requires an admitted host version and target",
             code="write_window_unavailable",
@@ -2220,6 +3112,8 @@ def recover_target(
         ledger,
         target,
         check_window,
+        _native,
+        _document,
     ):
         if target.pending is None:
             raise _snapshot_changed()

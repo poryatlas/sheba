@@ -2,22 +2,28 @@
 
 from __future__ import annotations
 
+import ast
 import errno
 import hashlib
+import inspect
 import json
 import os
 import re
 import selectors
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
 import time
+import traceback
 from collections.abc import Iterator, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Thread
 from typing import Any
 from unittest.mock import patch
 
@@ -31,12 +37,18 @@ from conftest import (
     run_sheba_subprocess,
 )
 from sheba.hosts import get_adapter
+from sheba.hosts.base import serialize_host_resource_evidence
 from sheba.shims import launch_host
 from sheba.types import (
+    HOST_ENTRY_MODES,
     CapabilityState,
     ConflictOrDeniedError,
     ExecutionStatus,
     HostAdapterCapability,
+    HostId,
+    HostResourceEvidence,
+    McpTransport,
+    ResourceKind,
 )
 
 _TIMEOUT = 20
@@ -68,6 +80,7 @@ class _HostEvidence:
     version: str | None = None
     binary_sha256: str | None = None
     target: str | None = None
+    selection: str | None = None
 
 
 def record_host_evidence(
@@ -87,6 +100,13 @@ def record_host_evidence(
     }
     if evidence.target is not None:
         record["target"] = evidence.target
+    if evidence.selection is not None:
+        record["selection"] = evidence.selection
+        record["entry_mode"] = "standalone"
+    _print_evidence(request, record)
+
+
+def _print_evidence(request: pytest.FixtureRequest, record: dict[str, object]) -> None:
     line = json.dumps(record)
     capmanager = request.config.pluginmanager.get_plugin("capturemanager")
     reporter = request.config.pluginmanager.get_plugin("terminalreporter")
@@ -103,9 +123,13 @@ def record_host_evidence(
 
 @contextmanager
 def _host_evidence(
-    request: pytest.FixtureRequest, host: str, *, target: str | None = None
+    request: pytest.FixtureRequest,
+    host: str,
+    *,
+    target: str | None = None,
+    selection: str | None = None,
 ) -> Iterator[_HostEvidence]:
-    evidence = _HostEvidence(host, target=target)
+    evidence = _HostEvidence(host, target=target, selection=selection)
     try:
         yield evidence
     except _EvidenceUnavailable as exc:
@@ -125,35 +149,52 @@ def _host_evidence(
         )
         raise
     else:
-        reason = (
-            "Verified exclusive write window, state-changing sync and native reload"
-            if target is not None
-            else "Verified launch and plugin toggle"
-        )
+        if selection is not None:
+            reason = f"Verified native {selection} selection"
+        elif target is not None:
+            reason = "Verified exclusive write window, state-changing sync and native reload"
+        else:
+            reason = "Verified launch and plugin toggle"
         record_host_evidence(
             request, evidence, ExecutionStatus.PASS, CapabilityState.PASSED, reason
         )
 
 
-def _host_binary(host: str) -> Path:
-    variable = f"SHEBA_TEST_{host.upper()}_BIN"
+def _host_binary(host: str, *, v01: bool = False) -> Path:
+    suffix = "_V01" if v01 else ""
+    variable = f"SHEBA_TEST_{host.upper()}{suffix}_BIN"
     configured = os.environ.get(variable)
-    candidate = configured or (shutil.which("codex") if host == "codex" else None)
+    candidate = configured or (shutil.which(host) if not v01 else None)
     if candidate is None:
         reason = f"{variable} is unset"
-        if host == "codex":
-            reason += " and codex was not found on PATH"
+        if not v01:
+            reason += f" and {host} was not found on PATH"
         raise _EvidenceUnavailable(reason)
     path = Path(candidate).absolute()
     try:
         is_exec = path.is_file() and os.access(path, os.X_OK)
     except OSError as exc:
-        source = variable if configured else "codex on PATH"
+        source = variable if configured else f"{host} on PATH"
         raise _EvidenceUnavailable(f"{source} cannot be inspected: {exc}") from exc
     if not is_exec:
-        source = variable if configured else "codex on PATH"
+        source = variable if configured else f"{host} on PATH"
         raise _EvidenceUnavailable(f"{source} is not an executable file")
     return path
+
+
+def _dsh_pin_inputs(binary: Path) -> tuple[str, str]:
+    resolved = binary.resolve()
+    if "agentcfg" in resolved.parts:
+        raise _EvidenceUnavailable("the available dsh is the agentcfg wrapper")
+    with resolved.open("rb") as stream:
+        header = stream.read(4096)
+    if header.startswith(b"#!") and (b"agentcfg" in header or b"dsh-config" in header):
+        raise _EvidenceUnavailable("the available dsh is the agentcfg wrapper")
+    version = os.environ.get("SHEBA_TEST_DSH_EXPECTED_VERSION")
+    digest = os.environ.get("SHEBA_TEST_DSH_EXPECTED_SHA256")
+    if not version or not digest:
+        raise _EvidenceUnavailable("a pinned standalone dsh binary and its identity are required")
+    return version, digest
 
 
 def _synthetic_secret(label: str) -> str:
@@ -240,7 +281,7 @@ def _trace_prefix(
     strace = shutil.which("strace")
     if strace is None:
         raise _EvidenceUnavailable("strace is required to observe native launch arguments")
-    prefix = [strace, "-s", "4096", "-o", str(path), "-e", "trace=execve,connect"]
+    prefix = [strace, "-s", "4096", "-o", str(path), "-e", "trace=execve,execveat,connect"]
     if detached:
         # Keep the tracee as the Popen child so /proc gives us the native process's environment.
         prefix.append("-D")
@@ -254,8 +295,15 @@ def _trace_prefix(
 
 
 def _native_exec_lines(trace: str, binary: Path) -> list[str]:
-    prefixes = tuple(f"execve({json.dumps(str(path))}, [" for path in (binary, binary.resolve()))
-    return [line for line in trace.splitlines() if any(prefix in line for prefix in prefixes)]
+    names = tuple(json.dumps(str(path)) for path in (binary, binary.resolve()))
+    return [
+        line
+        for line in trace.splitlines()
+        if any(
+            f"execve({name}, [" in line or ("execveat(" in line and f', "", [{name},' in line)
+            for name in names
+        )
+    ]
 
 
 def _verify_pin(
@@ -268,14 +316,20 @@ def _verify_pin(
     *,
     expected_sha256: str | None = None,
 ) -> None:
-    probe_home = root / "codex-version-probe"
-    probe_home.mkdir(mode=0o700)
     try:
-        evidence.binary_sha256 = hashlib.sha256(binary.read_bytes()).hexdigest()
+        with binary.open("rb") as stream:
+            evidence.binary_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
     except OSError as exc:
         raise _EvidenceUnavailable(
             f"{evidence.host} binary is unreadable for SHA-256 verification: {exc}"
         ) from exc
+    if expected_sha256 is not None and evidence.binary_sha256 != expected_sha256.lower():
+        raise _EvidenceUnavailable(
+            f"{evidence.host} binary SHA-256 pin mismatch: "
+            f"expected {expected_sha256.lower()}, observed {evidence.binary_sha256}"
+        )
+    probe_home = root / "codex-version-probe"
+    probe_home.mkdir(mode=0o700)
     try:
         result = _run(
             [*offline, binary, "--version"],
@@ -293,7 +347,9 @@ def _verify_pin(
             f"(exit {result.returncode}): {detail}"
         )
     version_text = result.stdout.strip()
-    match = re.fullmatch(r"(?:codex-cli |pi )?(\d+\.\d+\.\d+(?:[-+][\w.+-]+)?)", version_text)
+    match = re.fullmatch(
+        r"(?:codex-cli |pi |agy |dsh )?(\d+\.\d+\.\d+(?:[-+][\w.+-]+)?)", version_text
+    )
     if match is None:
         raise _EvidenceUnavailable(f"Unexpected {evidence.host} --version output: {version_text!r}")
     evidence.version = match[1]
@@ -302,11 +358,21 @@ def _verify_pin(
             f"{evidence.host} binary version pin mismatch: "
             f"expected {expected_version}, observed {evidence.version}"
         )
-    if expected_sha256 and evidence.binary_sha256 != expected_sha256.lower():
-        raise _EvidenceUnavailable(
-            f"{evidence.host} binary SHA-256 pin mismatch: "
-            f"expected {expected_sha256.lower()}, observed {evidence.binary_sha256}"
-        )
+
+
+def test_verify_pin_rejects_wrong_digest_before_version(tmp_path: Path) -> None:
+    binary = tmp_path / "candidate"
+    binary.write_bytes(b"candidate bytes")
+    evidence = _HostEvidence("agy")
+    for expected in ("0" * 64, ""):
+        with (
+            patch(f"{__name__}._run") as run,
+            pytest.raises(_EvidenceUnavailable, match="SHA-256 pin mismatch"),
+        ):
+            _verify_pin(evidence, binary, [], {}, tmp_path, "1.5.25", expected_sha256=expected)
+        run.assert_not_called()
+        assert evidence.version is None
+        assert evidence.binary_sha256 == hashlib.sha256(binary.read_bytes()).hexdigest()
 
 
 def _verified_adapter_capability(evidence: _HostEvidence) -> HostAdapterCapability:
@@ -473,8 +539,8 @@ def test_pi_v01_launch(hermetic_env: HermeticEnv, request: pytest.FixtureRequest
     with _host_evidence(request, "pi") as evidence:
         binary = _host_binary("pi")
         expected_version = os.environ.get("SHEBA_TEST_PI_EXPECTED_VERSION") or None
-        expected_sha256 = os.environ.get("SHEBA_TEST_PI_EXPECTED_SHA256") or os.environ.get(
-            "SHEBA_TEST_PI_SHA256"
+        expected_sha256 = os.environ.get(
+            "SHEBA_TEST_PI_EXPECTED_SHA256", os.environ.get("SHEBA_TEST_PI_SHA256")
         )
         if not (expected_version or expected_sha256):
             raise _EvidenceUnavailable("pi binary unpinned")
@@ -696,8 +762,8 @@ def test_pi_settings_write_window(
     with _host_evidence(request, "pi", target=target) as evidence:
         binary = _host_binary("pi")
         expected_version = os.environ.get("SHEBA_TEST_PI_EXPECTED_VERSION") or None
-        expected_sha256 = os.environ.get("SHEBA_TEST_PI_EXPECTED_SHA256") or os.environ.get(
-            "SHEBA_TEST_PI_SHA256"
+        expected_sha256 = os.environ.get(
+            "SHEBA_TEST_PI_EXPECTED_SHA256", os.environ.get("SHEBA_TEST_PI_SHA256")
         )
         if not (expected_version or expected_sha256):
             raise _EvidenceUnavailable("pi binary unpinned")
@@ -947,8 +1013,15 @@ def _observe_codex_plugin(
     return config, plugins, skills
 
 
-def _trace_tui(argv: Sequence[str | Path], env: dict[str, str], cwd: Path) -> bytes:
-    """Run the interactive CLI through startup and Ctrl-D without submitting a prompt."""
+def _trace_tui(
+    argv: Sequence[str | Path],
+    env: dict[str, str],
+    cwd: Path,
+    *,
+    wait_for: bytes = b"",
+    timeout: float = _TIMEOUT,
+) -> bytes:
+    """Run the interactive CLI in a PTY and exit after the requested evidence appears."""
     import pty
     import termios
 
@@ -969,7 +1042,7 @@ def _trace_tui(argv: Sequence[str | Path], env: dict[str, str], cwd: Path) -> by
             selector.register(master, selectors.EVENT_READ)
             replied_to_cursor = False
             quit_sent = False
-            deadline = time.monotonic() + _TIMEOUT
+            deadline = time.monotonic() + timeout
             while proc.poll() is None:
                 remaining = deadline - time.monotonic()
                 assert remaining > 0 and selector.select(remaining), bytes(output[-1200:])
@@ -982,7 +1055,7 @@ def _trace_tui(argv: Sequence[str | Path], env: dict[str, str], cwd: Path) -> by
                 if not replied_to_cursor and b"\x1b[6n" in output:
                     os.write(master, b"\x1b[1;1R")
                     replied_to_cursor = True
-                if not quit_sent and b"state=idle:app=codex" in output:
+                if not quit_sent and wait_for in output and b"state=idle:app=codex" in output:
                     os.write(master, b"\x04")
                     quit_sent = True
         assert proc.wait(timeout=_TIMEOUT) == 0, bytes(output[-1200:])
@@ -1215,8 +1288,8 @@ def _assert_codex_native_profile_forwarding(
 def test_codex_v01_launch(hermetic_env: HermeticEnv, request: pytest.FixtureRequest) -> None:
     henv = hermetic_env
     with _host_evidence(request, "codex") as evidence:
-        binary = _host_binary("codex")  # Discover the ambient executable before replacing PATH.
-        expected_version = os.environ.get("SHEBA_TEST_CODEX_EXPECTED_VERSION")
+        binary = _host_binary("codex", v01=True)
+        expected_version = os.environ.get("SHEBA_TEST_CODEX_V01_EXPECTED_VERSION")
         private_home = henv.root / "c"  # The managed daemon uses a pathname Unix socket here.
         private_home.mkdir(mode=0o700)
         env = _host_env(henv) | {"CODEX_HOME": str(private_home)}
@@ -1229,7 +1302,7 @@ def test_codex_v01_launch(hermetic_env: HermeticEnv, request: pytest.FixtureRequ
             env,
             henv.root,
             _CODEX_VERSION if expected_version is None else expected_version,
-            expected_sha256=os.environ.get("SHEBA_TEST_CODEX_EXPECTED_SHA256"),
+            expected_sha256=os.environ.get("SHEBA_TEST_CODEX_V01_EXPECTED_SHA256"),
         )
         capability = _verified_adapter_capability(evidence)
         assert capability.launch_projection_state is CapabilityState.PASSED
@@ -1381,3 +1454,1577 @@ trust_level = "trusted"
             binary, offline, env, clone_a, henv, corp
         )
         _assert_codex_native_profile_forwarding(binary, offline, env, clone_b, henv)
+
+
+_RESOURCE_PINS = {"pi": "0.85.1", "codex": "0.174.0", "agy": "1.5.25"}
+_RESOURCE_NAME = "sheba-evidence"
+_RESOURCE_MARKER = "sheba-resource-body-5a6cd2"
+_MODEL_MARKER = "sheba-native-response-3dc24b"
+_MCP_NONCE = "sheba-mcp-nonce-8a35d4"
+_MCP_VAR = "FIXTURE_MCP_CREDENTIAL"
+_MCP_CREDENTIAL = _synthetic_secret("mcp-proof")
+_MODEL_VAR = "SHEBA_EVIDENCE_MODEL"
+_FIXTURE_TOOL = {
+    "name": "sheba_nonce",
+    "description": "Return the isolated fixture nonce.",
+    "inputSchema": {"type": "object", "properties": {}},
+}
+
+
+def _fixture_mcp_result(message: dict, *, credential_matches: bool) -> dict | None:
+    if "id" not in message:
+        return None
+    match message["method"]:
+        case "initialize":
+            result = {
+                "protocolVersion": message["params"]["protocolVersion"],
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "sheba-evidence", "version": "1"},
+            }
+        case "tools/list":
+            result = {"tools": [_FIXTURE_TOOL]}
+        case "resources/list":
+            result = {"resources": []}
+        case "resources/templates/list":
+            result = {"resourceTemplates": []}
+        case "tools/call":
+            assert message["params"]["name"] == _FIXTURE_TOOL["name"]
+            assert credential_matches, "native MCP did not forward the synthetic credential"
+            result = {"content": [{"type": "text", "text": _MCP_NONCE}], "isError": False}
+        case "ping":
+            result = {}
+        case other:
+            raise AssertionError(f"Unexpected MCP method {other}")
+    return {"jsonrpc": "2.0", "id": message["id"], "result": result}
+
+
+def _run_fixture_stdio() -> None:
+    for line in sys.stdin:
+        result = _fixture_mcp_result(
+            json.loads(line), credential_matches=os.environ.get(_MCP_VAR) == _MCP_CREDENTIAL
+        )
+        if result is not None:
+            print(json.dumps(result), flush=True)
+
+
+class _FixtureServer(ThreadingHTTPServer):
+    def __init__(self) -> None:
+        super().__init__(("127.0.0.1", 0), _FixtureHandler)
+        self.model_requests: list[dict] = []
+        self.mcp_requests: list[str] = []
+
+    @property
+    def origin(self) -> str:
+        return f"http://127.0.0.1:{self.server_port}"
+
+
+def _codex_response(body: dict, sequence: int) -> bytes:
+    output_item: dict[str, object] = {
+        "type": "message",
+        "id": f"msg_{sequence}",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": _MODEL_MARKER, "annotations": []}],
+    }
+    tools = [
+        child | {"namespace": spec["name"]}
+        for spec in body.get("tools", [])
+        if spec.get("type") == "namespace"
+        for child in spec["tools"]
+    ] + body.get("tools", [])
+    tool = next(
+        (spec for spec in tools if spec.get("name", "").endswith(_FIXTURE_TOOL["name"])), None
+    )
+    if tool is not None and sequence == 1:
+        output_item = {
+            "type": "function_call",
+            "id": f"function_{sequence}",
+            "call_id": "call_evidence",
+            "name": tool["name"],
+            "arguments": "{}",
+            "status": "completed",
+        }
+        if "namespace" in tool:
+            output_item["namespace"] = tool["namespace"]
+    response = {
+        "id": f"resp_{sequence}",
+        "object": "response",
+        "status": "completed",
+        "output": [output_item],
+        "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+    }
+    events = [
+        {
+            "type": "response.created",
+            "response": response | {"output": [], "status": "in_progress"},
+        },
+        {"type": "response.output_item.done", "output_index": 0, "item": output_item},
+        {"type": "response.completed", "response": response},
+    ]
+    return "".join(
+        f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events
+    ).encode()
+
+
+def _pi_response() -> bytes:
+    chunk = {
+        "id": "chatcmpl-evidence",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": _RESOURCE_NAME,
+        "choices": [
+            {
+                "index": 0,
+                "delta": {"role": "assistant", "content": _MODEL_MARKER},
+                "finish_reason": "stop",
+            }
+        ],
+    }
+    return f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode()
+
+
+class _FixtureHandler(BaseHTTPRequestHandler):
+    server: _FixtureServer
+
+    def log_message(self, *_args: object) -> None:
+        pass
+
+    def _send(self, status: int, content: bytes = b"", content_type: str = "application/json"):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(content)))
+        self.end_headers()
+        self.wfile.write(content)
+
+    def do_GET(self) -> None:
+        self._send(405)
+
+    def do_POST(self) -> None:
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/mcp":
+            self.server.mcp_requests.append(body["method"])
+            response = _fixture_mcp_result(
+                body,
+                credential_matches=self.headers.get("Authorization") == f"Bearer {_MCP_CREDENTIAL}",
+            )
+            self._send(202) if response is None else self._send(200, json.dumps(response).encode())
+            return
+        if self.path not in {"/v1/chat/completions", "/v1/responses"}:
+            self._send(404)
+            return
+        self.server.model_requests.append(body)
+        data = (
+            _pi_response()
+            if self.path.endswith("/chat/completions")
+            else _codex_response(body, len(self.server.model_requests))
+        )
+        self._send(200, data, "text/event-stream")
+
+
+@contextmanager
+def _fixture_server() -> Iterator[_FixtureServer]:
+    with _FixtureServer() as server:
+        service = Thread(target=server.serve_forever, daemon=True)
+        service.start()
+        try:
+            yield server
+        finally:
+            server.shutdown()
+            service.join(timeout=2)
+
+
+def _resource_catalog(
+    root: Path,
+    env: dict[str, str],
+    host: HostId,
+    kind: ResourceKind,
+    transport: str | None,
+    origin: str,
+) -> tuple[Path, Path]:
+    config = Path(env["XDG_CONFIG_HOME"]) / "sheba"
+    config.mkdir(mode=0o700, parents=True, exist_ok=True)
+    catalog = config / "global/config.toml"
+    catalog.parent.mkdir(parents=True, exist_ok=True)
+    details = f'[profiles.evidence]\nhost = "{host}"\n'
+    machine = config / "host.toml"
+    machine_text = ""
+    if kind is ResourceKind.SKILL:
+        skill = catalog.parent / "fixture/SKILL.md"
+        skill.parent.mkdir()
+        skill.write_text(
+            f"---\nname: {_RESOURCE_NAME}\ndescription: Isolated evidence skill\n---\n"
+            f"Return {_RESOURCE_MARKER}.\n",
+            encoding="utf-8",
+        )
+        details += f'skills = ["{_RESOURCE_NAME}"]\n[skills.{_RESOURCE_NAME}]\npath = "fixture"\n'
+    elif kind is ResourceKind.RULE:
+        details += (
+            f'rules = ["{_RESOURCE_NAME}"]\n[rules.{_RESOURCE_NAME}]\n'
+            f'text = "Return {_RESOURCE_MARKER}."\n'
+        )
+    else:
+        details += f'mcps = ["{_RESOURCE_NAME}"]\n'
+        machine_text += f"""
+[mcps.{_RESOURCE_NAME}]
+transport = "{transport}"
+visibility = "public"
+env_var = "{_MCP_VAR}"
+"""
+        if transport == McpTransport.STDIO:
+            script = root / "fixture_mcp.py"
+            script.write_text(
+                "import json, os, sys\n"
+                f"_MCP_VAR = {_MCP_VAR!r}\n_MCP_NONCE = {_MCP_NONCE!r}\n"
+                f"_MCP_CREDENTIAL = '-'.join({_MCP_CREDENTIAL.split('-')!r})\n"
+                f"_FIXTURE_TOOL = {_FIXTURE_TOOL!r}\n"
+                + inspect.getsource(_fixture_mcp_result)
+                + inspect.getsource(_run_fixture_stdio)
+                + "\n_run_fixture_stdio()\n",
+                encoding="utf-8",
+            )
+            machine_text += (
+                f"command = {json.dumps(sys.executable)}\nargs = [{json.dumps(str(script))}]\n"
+            )
+        else:
+            machine_text += f"""endpoint_ref = "fixture-http"
+[providers.fixture-http]
+protocol = "openai-compatible"
+base_url = "{origin}/mcp"
+auth_kind = "none"
+visibility = "public"
+"""
+    if host is HostId.AGY:
+        machine_text += f'\n[hosts.agy.public]\nroot_dir = "{root / "public"}"\n'
+    catalog.write_text(details, encoding="utf-8")
+    machine.write_text(machine_text, encoding="utf-8")
+    machine.chmod(0o600)
+    return catalog, machine
+
+
+def _materialize_resource_case(
+    root: Path,
+    cwd: Path,
+    env: dict[str, str],
+    host: HostId,
+    mode: str,
+    kind: ResourceKind,
+    transport: str | None,
+    version: str,
+    origin: str,
+    *,
+    enabled: bool,
+):
+    from sheba.config import load_config
+    from sheba.policy import resolve_effective
+    from sheba.resources.projections import (
+        build_projection_generation,
+        canonical_rel_gen_dir,
+        collect_projection_inputs,
+        publish_projection_locked,
+    )
+    from sheba.safeio import acquire_state_lock, resolve_state_dir
+
+    catalog, _ = _resource_catalog(root, env, host, kind, transport, origin)
+    config = load_config(cwd, env)
+    assert config is not None
+    resolution = resolve_effective(
+        config,
+        effective_cwd=str(cwd),
+        env=env,
+        host=host,
+        cli_profile="evidence" if enabled else None,
+        reused_daemon_public_only=mode in {"acp", "app-server"},
+    )
+    inputs = collect_projection_inputs(config, resolution)
+    native_args = {"rpc": ["--mode", "rpc"], "acp": ["acp"], "app-server": ["app-server"]}
+    adapter = get_adapter(host)
+    parsed = adapter.parse_args(native_args.get(mode, []), str(cwd))
+    if not enabled:
+        assert not inputs
+        empty = root / "disabled"
+        empty.mkdir()
+        plan = adapter.plan_resource_projection(parsed, resolution, str(empty), ())
+        (empty / "native").mkdir()
+        return empty, plan, catalog
+
+    (selected,) = inputs
+    assert selected.item.kind is kind
+    state = resolve_state_dir(env)
+    generation = build_projection_generation(
+        host=host,
+        host_version=version,
+        entry_mode=mode,
+        renderer_format_version=1,
+        profile_name="evidence",
+        scope_dir=cwd,
+        items=(selected.item,),
+        host_writable_native=host is not HostId.PI,
+    )
+    directory = state / "projected" / canonical_rel_gen_dir(generation)
+    plan = adapter.plan_resource_projection(parsed, resolution, str(directory), inputs)
+    with acquire_state_lock(state):
+        publish_projection_locked(state, generation, plan, effective_uid_fn=lambda: 1000)
+    assert all(
+        (directory / output.relative_path).read_bytes() == output.content
+        for output in (*plan.item_outputs, *plan.native_outputs)
+    )
+    return directory, plan, catalog
+
+
+def _trace_file_access(binary: Path, path: Path) -> list[str]:
+    tracer = shutil.which("strace")
+    if tracer is None:
+        raise _EvidenceUnavailable("strace is required to observe native reads and writes")
+    return [
+        tracer,
+        "-f",
+        "-qq",
+        "-yy",
+        "-s",
+        "4096",
+        "-o",
+        str(path),
+        "-e",
+        "trace=%file,%process,fchdir",
+        str(binary),
+    ]
+
+
+_FILE_MUTATION_PATHS = {
+    **dict.fromkeys(
+        (
+            "truncate",
+            "rmdir",
+            "unlink",
+            "mkdir",
+            "creat",
+            "mknod",
+            "chmod",
+            "open",
+            "utime",
+            "utimes",
+            "chown",
+            "lchown",
+            "setxattr",
+            "lsetxattr",
+            "removexattr",
+            "lremovexattr",
+        ),
+        (0,),
+    ),
+    **dict.fromkeys(
+        (
+            "unlinkat",
+            "mkdirat",
+            "openat",
+            "openat2",
+            "mknodat",
+            "fchmodat",
+            "fchmodat2",
+            "utimensat",
+            "futimesat",
+            "fchownat",
+        ),
+        (1,),
+    ),
+    **dict.fromkeys(("link", "rename"), (0, 1)),
+    **dict.fromkeys(("linkat", "renameat", "renameat2"), (1, 3)),
+    "symlink": (1,),
+    "symlinkat": (2,),
+}
+_TRACE_ARG = re.compile(r'("(?:[^"\\]|\\.)*"|<[^>]+>|[^,"<])+')
+_TRACE_CALL = re.compile(r"(\w+)\((.*)\)\s+=\s+(\d+)(.*)")
+_TRACE_FD_PATH = re.compile(r"(?:AT_FDCWD|\d+)<(/[^>]+)>")
+
+
+def _trace_path(operand: str, cwd: Path, dirfd: str = "AT_FDCWD") -> Path:
+    name = os.fsdecode(ast.literal_eval(f"b{operand}"))
+    if os.path.isabs(name):
+        return Path(os.path.normpath(name))
+    if match := _TRACE_FD_PATH.fullmatch(dirfd):
+        cwd = Path(match[1])
+    else:
+        assert dirfd == "AT_FDCWD", f"missing strace dirfd path: {dirfd}"
+    return Path(os.path.normpath(cwd / name))
+
+
+def _file_writes(trace: str, root: Path) -> set[Path]:
+    writes = set()
+    pending = {}
+    cwd_by_pid: dict[str, list[Path]] = {}
+    for line in trace.splitlines():
+        pid, _, call = line.partition(" ")
+        if not pid.isdecimal():
+            pid, call = "", line
+        call = call.lstrip()
+        if call.endswith("<unfinished ...>"):
+            pending[pid] = call.removesuffix("<unfinished ...>").rstrip()
+            continue
+        if call.startswith("<... "):
+            call = pending.pop(pid, "") + call.partition(" resumed>")[2]
+        match = _TRACE_CALL.fullmatch(call)
+        if match is None:
+            continue  # Failed calls, signals and process exits do not mutate files.
+        syscall, args, result, annotation = match.groups()
+        cwd = cwd_by_pid.setdefault(pid, [root])
+        if syscall in {"clone", "clone3", "fork", "vfork"} and result != "0":
+            cwd_by_pid[result] = cwd if "CLONE_FS" in args else cwd.copy()
+        if syscall == "chdir":
+            cwd[0] = _trace_path(args, cwd[0])
+        elif syscall == "fchdir":
+            fd = _TRACE_FD_PATH.fullmatch(args)
+            assert fd is not None, f"missing strace fchdir path: {args}"
+            cwd[0] = Path(os.path.normpath(fd[1]))
+        if syscall not in _FILE_MUTATION_PATHS:
+            continue
+
+        operands = [field[0].strip() for field in _TRACE_ARG.finditer(args)]
+        open_path = syscall in {"open", "openat", "openat2"}
+        indices = _FILE_MUTATION_PATHS[syscall]
+        if open_path and not re.search(
+            r"\bO_(WRONLY|RDWR|CREAT|TRUNC|TMPFILE)\b", " ".join(operands[indices[0] + 1 :])
+        ):
+            continue
+        paths = set()
+        for i in indices:
+            if i >= len(operands) or operands[i] == "NULL" or not operands[i].startswith('"'):
+                continue
+            dirfd = operands[i - 1] if i and syscall.endswith(("at", "at2")) else "AT_FDCWD"
+            paths.add(_trace_path(operands[i], cwd[0], dirfd))
+        # The open result identifies the actual target behind an existing symlink.
+        if (open_path or syscall == "creat") and (
+            opened := re.fullmatch(r"<(/[^>]+)>", annotation)
+        ):
+            paths.add(Path(os.path.normpath(opened[1])))
+        # Ignore terminal devices and user-namespace bookkeeping only on open.
+        writes.update(
+            path
+            for path in paths
+            if not (
+                open_path
+                and re.fullmatch(
+                    r"/dev/(?:null|tty|ptmx|pts/\d+)|/proc/\d+/(uid_map|gid_map|setgroups)",
+                    str(path),
+                )
+            )
+        )
+    return writes
+
+
+def _assert_contained_writes(trace: str, cwd: Path, allowed: Path) -> None:
+    writes = _file_writes(trace, cwd)
+    assert writes, "strace did not record any writes"
+    external = {path for path in writes if not path.is_relative_to(allowed)}
+    assert not external, external
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        'symlink("data", "/outside/link") = 0',
+        'link("/allowed/original", "/outside/link") = 0',
+        'truncate("/outside/data", 0) = 0',
+        'rmdir("/outside/subdir") = 0',
+        'open("../outside/data", O_WRONLY|O_CREAT, 0600) = 3',
+        'renameat2(AT_FDCWD, "data", 9</allowed/subdir>, "../../outside/data", 0) = 0',
+        'chdir("subdir") = 0\n5 mkdir("../../outside/subdir", 0700) = 0',
+        'fchdir(3</allowed/subdir>) = 0\n5 unlink("../../outside/file") = 0',
+        'openat2(AT_FDCWD, "../outside/data", {flags=O_WRONLY|O_CREAT}, 24) = 3',
+        'symlinkat("data", 9</allowed>, "../outside/link" <unfinished ...>\n'
+        "6 close(7) = 0\n5 <... symlinkat resumed>) = 0",
+        'utimensat(AT_FDCWD, "/outside/file", NULL, 0) = 0',
+        'setxattr("/outside/file", "user.test", "1", 1, 0) = 0',
+        'fchownat(AT_FDCWD, "../outside/file", 1000, 1000, 0) = 0',
+    ],
+)
+def test_file_write_containment_detects_external_mutations(mutation: str) -> None:
+    root = Path("/allowed")
+    baseline = (
+        '5 creat("fixture", 0600) = 3\n'
+        '5 openat(AT_FDCWD, "/proc/6/uid_map", O_WRONLY) = 4</proc/6/uid_map>'
+    )
+    _assert_contained_writes(baseline, root, root)
+    with pytest.raises(AssertionError, match="/outside/"):
+        _assert_contained_writes(f"{baseline}\n5 {mutation}", root, root)
+
+
+def _pi_native_case(
+    binary: Path,
+    mode: str,
+    kind: ResourceKind,
+    origin: str,
+    args: tuple[str, ...],
+    env: dict[str, str],
+    cwd: Path,
+    trace: Path,
+    *,
+    enabled: bool,
+) -> dict:
+    agent_dir = Path(env["PI_CODING_AGENT_DIR"])
+    (agent_dir / "models.json").write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "fixture": {
+                        "api": "openai-completions",
+                        "baseUrl": f"{origin}/v1",
+                        "apiKey": "$" + _MODEL_VAR,
+                        "models": [{"id": _RESOURCE_NAME}],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    prompt = (
+        f"/skill:{_RESOURCE_NAME} use the skill"
+        if enabled and kind is ResourceKind.SKILL
+        else "evidence prompt"
+    )
+    argv = [
+        *_trace_file_access(binary, trace),
+        "--no-extensions",
+        "--provider",
+        "fixture",
+        "--model",
+        _RESOURCE_NAME,
+        "--no-context-files",
+        *args,
+    ]
+    env = env | {"PI_OFFLINE": "1"}
+    if mode == "standalone":
+        result = _run([*argv, "--print", prompt], env, cwd)
+        assert result.returncode == 0 and _MODEL_MARKER in result.stdout, (
+            result.stderr or result.stdout
+        )
+        return {}
+    with _rpc_process([*argv, "--mode", "rpc"], env, cwd) as rpc:
+        state = rpc.pi("get_state")
+        assert state["model"]["id"] == _RESOURCE_NAME
+        commands = rpc.pi("get_commands")["commands"]
+        rpc.send({"id": "prompt", "type": "prompt", "message": prompt})
+        assert rpc._response("prompt")["success"]
+        deadline = time.monotonic() + _TIMEOUT
+        while (event := rpc._read(deadline)) is not None:
+            if event["type"] == "agent_end":
+                assert _MODEL_MARKER in json.dumps(event), event
+                break
+        else:
+            raise AssertionError("Pi closed RPC before the agent turn ended")
+    return {"commands": commands}
+
+
+def _pi_resource_case(
+    binary: Path,
+    mode: str,
+    kind: ResourceKind,
+    transport: str | None,
+    root: Path,
+    cwd: Path,
+    env: dict[str, str],
+    server: _FixtureServer,
+    stages: dict,
+    version: str,
+) -> None:
+    if kind is ResourceKind.MCP:
+        from sheba.config import load_config
+        from sheba.hosts.codex import codex_mcp_fields
+        from sheba.resources.projections import collect_projection_input
+
+        help_result = _run([binary, "--help"], env | {"PI_OFFLINE": "1"}, cwd)
+        assert help_result.returncode == 0 and "--skill" in help_result.stdout
+        assert not re.search(r"(?im)^\s*(?:--\S*mcp|mcp\b)", help_result.stdout)
+        _, machine = _resource_catalog(root, env, HostId.PI, kind, transport, server.origin)
+        config = load_config(cwd, env)
+        item = collect_projection_input(config.mcps[_RESOURCE_NAME], config, ())
+        assert item.mcp is not None and machine.is_file()
+        registry = {"mcpServers": {_RESOURCE_NAME: codex_mcp_fields(item.mcp)}}
+        agent_dir = Path(env["PI_CODING_AGENT_DIR"])
+        for name in ("mcp.json", "settings.json"):
+            (agent_dir / name).write_text(json.dumps(registry), encoding="utf-8")
+        trace = root / "pi-mcp.trace"
+        data = _pi_native_case(
+            binary, mode, kind, server.origin, (), env, cwd, trace, enabled=False
+        )
+        assert len(server.model_requests) == 1
+        assert _FIXTURE_TOOL["name"] not in json.dumps(server.model_requests[0].get("tools"))
+        assert not any("mcp" in item["name"].lower() for item in data.get("commands", []))
+        assert not server.mcp_requests
+        assert str(agent_dir / "mcp.json") not in trace.read_text(errors="replace")
+        if (
+            get_adapter(HostId.PI)
+            .capability()
+            .mcp_transport_state(version, mode, McpTransport(transport))
+            is CapabilityState.UNMET
+        ):
+            _assert_pi_mcp_runtime_denial(binary, mode, root, cwd, env, machine, transport)
+        raise _CapabilityUnmet(
+            "pinned native help, discovery and provider tool inventory expose no MCP surface"
+        )
+
+    for enabled in (True, False):
+        server.model_requests.clear()
+        iteration = root / ("enabled" if enabled else "control")
+        iteration.mkdir()
+        control_env = env | {"XDG_CONFIG_HOME": str(iteration / "xdg-config")}
+        old_trace = iteration / "pi.trace"
+        directory, plan, _ = _materialize_resource_case(
+            iteration,
+            cwd,
+            control_env,
+            HostId.PI,
+            mode,
+            kind,
+            transport,
+            version,
+            server.origin,
+            enabled=enabled,
+        )
+        if enabled:
+            stages["projected"] = CapabilityState.PASSED
+        for file in plan.item_outputs:
+            path = directory / file.relative_path
+            assert stat.S_IMODE(path.stat().st_mode) == 0o400
+            assert stat.S_IMODE(path.parent.stat().st_mode) == 0o500
+        args = plan.args or ("--no-skills",)
+        data = _pi_native_case(
+            binary, mode, kind, server.origin, args, env, cwd, old_trace, enabled=enabled
+        )
+        trace = old_trace.read_text(errors="replace")
+        (body,) = server.model_requests
+        messages = body["messages"]
+        assert body["model"] == _RESOURCE_NAME
+        if kind is ResourceKind.SKILL:
+            assert (_RESOURCE_NAME in messages[0]["content"]) is enabled
+            if mode == "rpc":
+                assert (
+                    any(
+                        command["name"] == f"skill:{_RESOURCE_NAME}" for command in data["commands"]
+                    )
+                    is enabled
+                )
+        elif enabled:
+            assert any(str(directory / item.relative_path) in trace for item in plan.item_outputs)
+        if enabled:
+            stages["enumerated"] = CapabilityState.PASSED
+        assert (_RESOURCE_MARKER in json.dumps(messages)) is enabled
+        _assert_contained_writes(trace, cwd, Path(env["PI_CODING_AGENT_DIR"]))
+    stages["selected"] = CapabilityState.PASSED
+
+
+def _assert_pi_mcp_runtime_denial(
+    binary: Path,
+    mode: str,
+    root: Path,
+    cwd: Path,
+    env: dict[str, str],
+    machine: Path,
+    transport: str,
+) -> None:
+    agent_dir = root / "shim-agent"
+    agent_dir.mkdir(mode=0o700)
+    registry = machine.read_text(encoding="utf-8").replace(
+        f"[mcps.{_RESOURCE_NAME}]\n", f"[mcps.{_RESOURCE_NAME}]\nenabled_by_default = true\n"
+    )
+    machine.write_text(
+        registry + f"\n[hosts.pi]\nbinary = {json.dumps(str(binary))}\n", encoding="utf-8"
+    )
+    launch_env = env | {"PI_CODING_AGENT_DIR": str(agent_dir)}
+    launchers = root / "launchers"
+    exported = run_sheba_subprocess(["export-bin", "--bin-dir", str(launchers)], launch_env, cwd)
+    assert exported.returncode == 0, exported.stderr
+    args = ("--mode", "rpc") if mode == "rpc" else ()
+    launch = _run([launchers / "sheba-pi", *args], launch_env, cwd)
+    assert launch.returncode == 5 and launch.stdout == "", launch.stderr or launch.stdout
+    assert f"pi does not support MCP transport {transport} {_RESOURCE_NAME}" in launch.stderr
+
+
+def _codex_native_case(
+    binary: Path,
+    mode: str,
+    kind: ResourceKind,
+    directory: Path,
+    args: tuple[str, ...],
+    env: dict[str, str],
+    cwd: Path,
+    trace: Path,
+    server: _FixtureServer,
+    *,
+    enabled: bool,
+) -> bool:
+    provider = (
+        '{name="Fixture",wire_api="responses",'
+        f'base_url="{server.origin}/v1",env_key="{_MODEL_VAR}"}}'
+    )
+    argv = [
+        *_trace_file_access(binary, trace),
+        *args,
+        "-c",
+        f"model_providers.fixture={provider}",
+        "-c",
+        'model_provider="fixture"',
+        "-m",
+        _RESOURCE_NAME,
+        "-c",
+        'approval_policy="never"',
+        "-c",
+        "features.shell_snapshot=false",
+    ]
+    native = directory / "native"
+    prompt = (
+        "Use $" + _RESOURCE_NAME + " for this evidence."
+        if enabled and kind is ResourceKind.SKILL
+        else "Evidence prompt"
+    )
+    if mode == "standalone":
+        if enabled and kind is ResourceKind.MCP:
+            # Approve only the fixture tool in this isolated native TUI probe.
+            tool = _FIXTURE_TOOL["name"]
+            argv.extend(
+                ("-c", f'mcp_servers.{_RESOURCE_NAME}.tools.{tool}.approval_mode="approve"')
+            )
+        _trace_tui(
+            [*argv, "--no-daemon", "--no-alt-screen", prompt],
+            env,
+            cwd,
+            wait_for=_MODEL_MARKER.encode(),
+            timeout=35,
+        )
+        (first, *_) = server.model_requests
+        if kind is ResourceKind.MCP:
+            return _FIXTURE_TOOL["name"] in json.dumps(first["tools"])
+        if kind is ResourceKind.SKILL:
+            return str(native / "skills" / _RESOURCE_NAME / "SKILL.md") in json.dumps(first)
+        return str(native / "rules/AGENTS.md") in trace.read_text(errors="replace")
+
+    with _codex_rpc(argv, env, cwd, native) as rpc:
+        skill = native / "skills" / _RESOURCE_NAME / "SKILL.md"
+        thread = rpc.codex("thread/start", cwd=str(cwd), model=_RESOURCE_NAME)["thread"]["id"]
+        if kind is ResourceKind.MCP:
+            listing = rpc.codex("mcpServerStatus/list", threadId=thread)["data"]
+            matches = [item for item in listing if item["name"] == _RESOURCE_NAME]
+            assert bool(matches) is enabled
+            if enabled:
+                assert _FIXTURE_TOOL["name"] in matches[0]["tools"]
+                result = rpc.codex(
+                    "mcpServer/tool/call",
+                    threadId=thread,
+                    server=_RESOURCE_NAME,
+                    tool=_FIXTURE_TOOL["name"],
+                    arguments={},
+                )
+                assert _MCP_NONCE in json.dumps(result)
+            return bool(matches)
+        if kind is ResourceKind.SKILL:
+            (item,) = rpc.codex("skills/list", cwds=[str(cwd)])["data"]
+            enumerated = any(
+                entry["name"] == _RESOURCE_NAME and entry["enabled"] for entry in item["skills"]
+            )
+        else:
+            config = rpc.codex("config/read", cwd=str(cwd))["config"]
+            enumerated = config.get("model_instructions_file") == str(native / "rules/AGENTS.md")
+        user_input = [{"type": "text", "text": prompt, "text_elements": []}]
+        if enabled and kind is ResourceKind.SKILL:
+            user_input.append({"type": "skill", "name": _RESOURCE_NAME, "path": str(skill)})
+        rpc.codex("turn/start", threadId=thread, input=user_input)
+        deadline = time.monotonic() + _TIMEOUT
+        while (event := rpc._read(deadline)) is not None:
+            if event.get("method") == "turn/completed":
+                assert event["params"]["turn"]["status"] == "completed", event
+                break
+        else:
+            raise AssertionError("Codex closed app-server before the agent turn ended")
+        return enumerated
+
+
+def _codex_resource_case(
+    binary: Path,
+    mode: str,
+    kind: ResourceKind,
+    transport: str | None,
+    root: Path,
+    cwd: Path,
+    env: dict[str, str],
+    server: _FixtureServer,
+    stages: dict,
+    version: str,
+) -> None:
+    from conftest import run_cli_with_dual_audit
+    from sheba.resources.projections import load_projection_index_readonly
+    from sheba.safeio import resolve_state_dir
+
+    original_home = Path(env["CODEX_HOME"])
+    original_files = {original_home / "auth.json", original_home / "sessions/canary.jsonl"}
+    for path in original_files:
+        path.parent.mkdir(exist_ok=True, parents=True)
+        path.write_text("private fixture canary", encoding="utf-8")
+    external_sqlite = root / "external-sqlite"
+    external_sqlite.mkdir()
+    canary = external_sqlite / "canary"
+    canary.write_text("external sqlite fixture")
+    for enabled in (True, False):
+        server.model_requests.clear()
+        server.mcp_requests.clear()
+        iteration = root / ("enabled" if enabled else "control")
+        iteration.mkdir()
+        launch_env = env | {
+            "XDG_CONFIG_HOME": str(iteration / "xdg-config"),
+            "CODEX_SQLITE_HOME": str(external_sqlite),
+        }
+        directory, plan, catalog = _materialize_resource_case(
+            iteration,
+            cwd,
+            launch_env,
+            HostId.CODEX,
+            mode,
+            kind,
+            transport,
+            version,
+            server.origin,
+            enabled=enabled,
+        )
+        native = directory / "native"
+        native.mkdir(exist_ok=True, mode=0o700)
+        assert not (native / "auth.json").exists() and not (native / "sessions").exists()
+        if enabled:
+            stages["projected"] = CapabilityState.PASSED
+        trace_file = iteration / "codex.trace"
+        visible = _codex_native_case(
+            binary,
+            mode,
+            kind,
+            directory,
+            plan.args,
+            launch_env | plan.env_updates,
+            cwd,
+            trace_file,
+            server,
+            enabled=enabled,
+        )
+        assert visible is enabled
+        if enabled:
+            stages["enumerated"] = CapabilityState.PASSED
+        requests = json.dumps(server.model_requests)
+        if kind is ResourceKind.MCP:
+            if mode == "standalone":
+                outputs = [
+                    item
+                    for body in server.model_requests
+                    for item in body.get("input", [])
+                    if item.get("type") == "function_call_output"
+                ]
+                assert (_MCP_NONCE in requests) is enabled, outputs
+            if transport == McpTransport.STREAMABLE_HTTP:
+                assert ("tools/call" in server.mcp_requests) is enabled
+        else:
+            assert (_RESOURCE_MARKER in requests) is enabled
+
+        trace = trace_file.read_text(encoding="utf-8", errors="replace")
+        assert all(str(path) not in trace for path in original_files)
+        _assert_contained_writes(trace, cwd, native)
+        assert list(external_sqlite.iterdir()) == [canary]
+        assert canary.read_text() == "external sqlite fixture"
+        if enabled:
+            # A deleted profile retires its disposable generation via the real sync path.
+            if mode == "standalone" or kind is not ResourceKind.MCP:
+                assert (native / "sessions").is_dir()
+            catalog.unlink()
+            result = run_cli_with_dual_audit(
+                ["sync", "--host", "codex", "--json"],
+                launch_env,
+                cwd=cwd,
+                log_dir=iteration,
+            )
+            assert result.returncode == 0, result.stderr
+            report = json.loads(result.stdout)["projections_reconciled"]
+            assert report["removed_generations"] == 1
+            assert not directory.exists()
+            assert not load_projection_index_readonly(resolve_state_dir(launch_env)).generations
+            assert result.strace_available, result.strace_blocked_reason
+            assert not any(
+                event.resolved_path
+                and Path(event.resolved_path).is_relative_to(native / "sessions")
+                and "O_DIRECTORY" not in str(event.flags)
+                for event in result.strace_events
+            )
+    stages["selected"] = CapabilityState.PASSED
+
+
+def _run_agy_auth_probe(
+    argv: Sequence[str | Path], env: dict[str, str], cwd: Path
+) -> subprocess.CompletedProcess[str]:
+    """Run AGY --print and stop promptly once the 60s interactive OAuth prompt appears."""
+    proc = subprocess.Popen(
+        argv,
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    assert proc.stdout is not None and proc.stderr is not None
+    stdout_buf = bytearray()
+    stderr_buf = bytearray()
+    interrupted = False
+    deadline = time.monotonic() + _TIMEOUT
+    try:
+        with selectors.DefaultSelector() as selector:
+            selector.register(proc.stdout, selectors.EVENT_READ, stdout_buf)
+            selector.register(proc.stderr, selectors.EVENT_READ, stderr_buf)
+            while selector.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    with suppress(OSError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    proc.wait(timeout=5)
+                    raise subprocess.TimeoutExpired(argv, _TIMEOUT)
+                for key, _ in selector.select(min(remaining, 0.2)):
+                    chunk = os.read(key.fd, 65536)
+                    if not chunk:
+                        selector.unregister(key.fileobj)
+                    else:
+                        key.data.extend(chunk)
+                combined = (stdout_buf + stderr_buf).lower()
+                if not interrupted and (
+                    b"waiting for authentication" in combined
+                    or b"authentication required" in combined
+                ):
+                    interrupted = True
+                    with suppress(OSError):
+                        os.killpg(proc.pid, signal.SIGINT)
+        returncode = proc.wait(timeout=5)
+    finally:
+        if proc.poll() is None:
+            with suppress(OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            with suppress(OSError, subprocess.TimeoutExpired):
+                proc.wait(timeout=5)
+        proc.stdout.close()
+        proc.stderr.close()
+    return subprocess.CompletedProcess(
+        argv,
+        returncode,
+        stdout_buf.decode("utf-8", errors="replace"),
+        stderr_buf.decode("utf-8", errors="replace"),
+    )
+
+
+def _agy_native_case(
+    binary: Path,
+    mode: str,
+    kind: ResourceKind,
+    root: Path,
+    cwd: Path,
+    env: dict[str, str],
+    directory: Path,
+    args: tuple[str, ...],
+    stages: dict,
+    *,
+    enabled: bool,
+) -> None:
+    native = directory / "native"
+    if mode == "acp":
+        app_data = (native / args[args.index("--app-data-dir") + 1]).resolve()
+        assert not app_data.is_relative_to(directory)
+        with _rpc_process(
+            [
+                binary,
+                "acp",
+                "--stdio",
+                "--include-default-customizations=false",
+                "--disable-telemetry",
+                *args,
+            ],
+            env,
+            cwd,
+        ) as rpc:
+            hello = rpc.codex("initialize", protocolVersion=1, clientCapabilities={})
+            assert hello["agentInfo"]["version"] == _RESOURCE_PINS["agy"]
+            rpc.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/new",
+                    "params": {"cwd": str(cwd), "mcpServers": []},
+                }
+            )
+            response = rpc._response(2)
+            error = response.get("error", {})
+            assert error.get("code") == -32000 and "Authentication required" in error.get(
+                "message", ""
+            ), response
+        assert (app_data / "conversations").is_dir()
+        assert not (native / "antigravity-cli").exists()
+        return
+
+    isolated_home = root / "standalone-home"
+    isolated_home.mkdir()
+    (isolated_home / ".gemini").symlink_to(native, target_is_directory=True)
+    native_env = env | {"HOME": str(isolated_home)}
+    if kind is ResourceKind.MCP:
+        result = _run([binary, "mcp", "list"], native_env, cwd)
+        assert result.returncode == 0 and (_RESOURCE_NAME in result.stdout) is enabled, (
+            result.stderr
+        )
+        if enabled:
+            stages["enumerated"] = CapabilityState.PASSED
+    else:
+        result = _run([binary, "plugin", "list", "--json"], native_env, cwd)
+        assert result.returncode == 0, result.stderr
+        # Package inventory is tracked here without treating it as native skill or rule discovery.
+        assert (f"sheba-{kind}-{_RESOURCE_NAME}" in result.stdout) is enabled, result.stdout
+    result = _run_agy_auth_probe(
+        [binary, "--print", "Evidence prompt", "--output-format", "json"], native_env, cwd
+    )
+    output = f"{result.stdout}\n{result.stderr}".lower()
+    assert result.returncode != 0 and "authentication" in output, output
+
+
+def _agy_resource_case(
+    binary: Path,
+    mode: str,
+    kind: ResourceKind,
+    transport: str | None,
+    root: Path,
+    cwd: Path,
+    env: dict[str, str],
+    server: _FixtureServer,
+    stages: dict,
+    version: str,
+) -> None:
+    for enabled in (True, False):
+        iteration = root / ("enabled" if enabled else "control")
+        iteration.mkdir()
+        launch_env = env | {"XDG_CONFIG_HOME": str(iteration / "xdg-config")}
+        directory, plan, _ = _materialize_resource_case(
+            iteration,
+            cwd,
+            launch_env,
+            HostId.AGY,
+            mode,
+            kind,
+            transport,
+            version,
+            server.origin,
+            enabled=enabled,
+        )
+        (directory / "native").mkdir(exist_ok=True, mode=0o700)
+        if enabled:
+            stages["projected"] = CapabilityState.PASSED
+        _agy_native_case(
+            binary,
+            mode,
+            kind,
+            iteration,
+            cwd,
+            launch_env,
+            directory,
+            plan.args,
+            stages,
+            enabled=enabled,
+        )
+    raise _EvidenceUnavailable(
+        "Pinned AGY requires native authentication before an isolated session can select resources"
+    )
+
+
+def _resource_worker(
+    binary_path: str,
+    host_id: str,
+    mode: str,
+    kind_name: str,
+    transport: str | None,
+    version: str,
+    root_path: str,
+) -> None:
+    binary, host, kind, root = (
+        Path(binary_path),
+        HostId(host_id),
+        ResourceKind(kind_name),
+        Path(root_path),
+    )
+    cwd = root / "work"
+    cwd.mkdir()
+    env = dict(os.environ) | {_MCP_VAR: _MCP_CREDENTIAL, _MODEL_VAR: _synthetic_secret("model")}
+    stages = dict.fromkeys(("projected", "enumerated", "selected"), CapabilityState.UNVERIFIED)
+    result = {
+        "execution_status": ExecutionStatus.PASS,
+        "capability_state": CapabilityState.PASSED,
+        "evidence_notes": "Enabled and disabled native controls verified",
+    }
+    observe = {
+        HostId.PI: _pi_resource_case,
+        HostId.CODEX: _codex_resource_case,
+        HostId.AGY: _agy_resource_case,
+    }[host]
+    try:
+        with _fixture_server() as server:
+            observe(binary, mode, kind, transport, root, cwd, env, server, stages, version)
+    except _CapabilityUnmet as exc:
+        result.update(
+            capability_state=CapabilityState.UNMET,
+            unmet_reason="missing_resource_surface",
+            evidence_notes=str(exc),
+        )
+        stages = dict.fromkeys(stages, CapabilityState.UNMET)
+    except _EvidenceUnavailable as exc:
+        result.update(
+            execution_status=ExecutionStatus.BLOCKED,
+            capability_state=CapabilityState.UNVERIFIED,
+            evidence_notes=str(exc),
+        )
+    except (Exception, pytest.fail.Exception):
+        traceback.print_exc()
+        result.update(
+            execution_status=ExecutionStatus.FAIL,
+            capability_state=CapabilityState.FAILED,
+            evidence_notes="Pinned native resource probe or control failed",
+        )
+    print(json.dumps(result | stages))
+
+
+def _loopback_prefix(env: dict[str, str], cwd: Path) -> list[str]:
+    offline = _offline_prefix(env, cwd)
+    ip, setpriv = shutil.which("ip"), shutil.which("setpriv")
+    if ip is None or setpriv is None:
+        raise _EvidenceUnavailable(
+            "ip and setpriv are required to isolate loopback with enforced file modes"
+        )
+    prefix = [
+        *offline,
+        "/bin/sh",
+        "-c",
+        'ip=$1; shift; "$ip" link set lo up && exec "$@"',
+        "sheba-loopback",
+        ip,
+        setpriv,
+        "--no-new-privs",
+        "--bounding-set=-all",
+        "--",
+    ]
+    probe = _run([*prefix, "/bin/true"], env, cwd)
+    if probe.returncode != 0:
+        raise _EvidenceUnavailable("cannot bring up capability-restricted isolated loopback")
+    return prefix
+
+
+_RESOURCE_MATRIX = [
+    pytest.param(
+        host, mode, kind, transport, id="-".join(filter(None, (host, mode, kind, transport)))
+    )
+    for host, modes in HOST_ENTRY_MODES.items()
+    for mode in modes
+    for kind in ResourceKind
+    for transport in (tuple(McpTransport) if kind is ResourceKind.MCP else (None,))
+]
+
+
+@pytest.mark.parametrize("host,mode,kind,transport", _RESOURCE_MATRIX)
+def test_pinned_resource_evidence(
+    host: HostId,
+    mode: str,
+    kind: ResourceKind,
+    transport: McpTransport | None,
+    hermetic_env: HermeticEnv,
+    request: pytest.FixtureRequest,
+) -> None:
+    henv = hermetic_env
+    pin = _HostEvidence(host)
+    observed = {}
+    stderr = ""
+    try:
+        binary = _host_binary(host)
+        variable = f"SHEBA_TEST_{host.upper()}"
+        version = _RESOURCE_PINS.get(host)
+        expected_version = os.environ.get(f"{variable}_EXPECTED_VERSION")
+        digest = os.environ.get(f"{variable}_EXPECTED_SHA256")
+        if host is HostId.PI and digest is None:
+            digest = os.environ.get("SHEBA_TEST_PI_SHA256")
+        if host is HostId.DSH:
+            expected_version, digest = _dsh_pin_inputs(binary)
+        if version is not None and expected_version not in {None, version}:
+            raise _EvidenceUnavailable("configured binary version does not match the v0.2 pin")
+        env = _host_env(henv)
+        prefix = _loopback_prefix(env, henv.root)
+        _verify_pin(
+            pin, binary, prefix, env, henv.root, version or expected_version, expected_sha256=digest
+        )
+        if host is HostId.DSH:
+            raise _EvidenceUnavailable("standalone dsh discovery and protocol are still unverified")
+        fields = (
+            str(binary),
+            str(host),
+            mode,
+            str(kind),
+            str(transport) if transport else None,
+            pin.version,
+            str(henv.root),
+        )
+        program = (
+            "import sys\n"
+            f"sys.path.insert(0, {str(Path(__file__).parent)!r})\n"
+            "from test_host_evidence import _resource_worker\n"
+            f"_resource_worker(*{fields!r})"
+        )
+        result = subprocess.run(
+            [*prefix, sys.executable, "-c", program],
+            env=env,
+            cwd=henv.root,
+            input="",
+            capture_output=True,
+            text=True,
+            timeout=80,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        observed = json.loads(result.stdout)
+        stderr = result.stderr
+    except _EvidenceUnavailable as exc:
+        observed = {
+            "execution_status": ExecutionStatus.BLOCKED,
+            "capability_state": CapabilityState.UNVERIFIED,
+            "evidence_notes": str(exc),
+        }
+    except subprocess.TimeoutExpired:
+        observed = {
+            "execution_status": ExecutionStatus.FAIL,
+            "capability_state": CapabilityState.FAILED,
+            "evidence_notes": "Pinned native resource evidence timed out",
+        }
+    evidence = HostResourceEvidence(
+        host=host,
+        version=pin.version,
+        binary_sha256=pin.binary_sha256,
+        entry_mode=mode,
+        resource_kind=kind,
+        mcp_transport=transport,
+        projected=CapabilityState(observed.get("projected", CapabilityState.UNVERIFIED)),
+        enumerated=CapabilityState(observed.get("enumerated", CapabilityState.UNVERIFIED)),
+        selected=CapabilityState(observed.get("selected", CapabilityState.UNVERIFIED)),
+        execution_status=ExecutionStatus(observed["execution_status"]),
+        capability_state=CapabilityState(observed["capability_state"]),
+        unmet_reason=observed.get("unmet_reason"),
+        evidence_notes=observed["evidence_notes"],
+    )
+    _print_evidence(request, serialize_host_resource_evidence(evidence))
+    if evidence.execution_status is ExecutionStatus.BLOCKED:
+        pytest.skip(f"BLOCKED/unverified: {evidence.evidence_notes}")
+    assert evidence.execution_status is ExecutionStatus.PASS, stderr or evidence.evidence_notes
+
+
+@pytest.mark.parametrize("host", ["agy", "dsh"])
+@pytest.mark.parametrize("selection", ["model", "profile", "plugin"])
+def test_pinned_native_selection_evidence(
+    host: str, selection: str, hermetic_env: HermeticEnv, request: pytest.FixtureRequest
+) -> None:
+    from sheba.hosts.agy import _PINNED_SHA256
+
+    henv = hermetic_env
+    with _host_evidence(request, host, selection=selection) as evidence:
+        binary = _host_binary(host)
+        if host == "dsh":
+            version, digest = _dsh_pin_inputs(binary)
+        else:
+            version = _RESOURCE_PINS[host]
+            digest = os.environ.get("SHEBA_TEST_AGY_EXPECTED_SHA256", _PINNED_SHA256)
+        env = _host_env(henv)
+        offline = _offline_prefix(env, henv.root)
+        _verify_pin(evidence, binary, offline, env, henv.root, version, expected_sha256=digest)
+        if host == "dsh":
+            repo = _git_repo(henv.root / "repo", env)
+            henv.write_host_toml(f"[hosts.dsh]\nbinary = {json.dumps(str(binary))}\n")
+            _export_shims(henv, repo, env)
+            probe = _run([*offline, henv.sheba_bin_dir / "sheba-dsh", "--version"], env, repo)
+            assert probe.returncode == 0, probe.stderr
+            raise _EvidenceUnavailable(
+                f"standalone dsh {selection} selection requires a verified launch contract"
+            )
+
+        repo = _git_repo(henv.root / "repo", env)
+        henv.write_host_toml(f"[hosts.agy]\nbinary = {json.dumps(str(binary))}\n")
+        first, second = "gemini-3.1-pro-high", "claude-sonnet-4-6"
+        catalog = f"""
+[defaults]
+host = "agy"
+model = "first"
+[providers.agy-native]
+protocol = "native-oauth"
+auth_kind = "oauth"
+hosts = ["agy"]
+[models.first]
+provider = "agy-native"
+remote_id = "{first}"
+[models.second]
+provider = "agy-native"
+remote_id = "{second}"
+[models.second.native.agy]
+effort = "low"
+mode = "plan"
+"""
+        if selection == "model":
+            henv.write_global_config(catalog)
+            controls = [("sheba-agy", (), first), ("sheba-agy", ("--model", "second"), second)]
+        elif selection == "profile":
+            henv.write_global_config(
+                catalog
+                + """
+[profiles.first]
+host = "agy"
+default_model = "first"
+[profiles.second]
+host = "agy"
+default_model = "second"
+"""
+            )
+            controls = [("agy-first", (), first), ("agy-second", (), second)]
+        else:
+            plugin = "fixture-user-plugin"
+            config = henv.home / ".gemini/config"
+            package = config / "plugins" / plugin
+            package.mkdir(parents=True)
+            (package / "plugin.json").write_text(json.dumps({"name": plugin, "version": "1.0.0"}))
+            henv.write_global_config(
+                catalog
+                + f"""
+[plugins.user-fixture]
+host = "agy"
+native_ref = "{plugin}"
+
+[profiles.enabled]
+host = "agy"
+default_model = "first"
+plugins_enable = ["user-fixture"]
+
+[profiles.disabled]
+host = "agy"
+default_model = "first"
+plugins_disable = ["user-fixture"]
+"""
+            )
+            controls = [("agy-enabled", ("enabled",), True), ("agy-disabled", ("disabled",), False)]
+        _export_shims(henv, repo, env)
+        for index, (shim, flags, expected) in enumerate(controls):
+            if selection == "plugin":
+                (profile,) = flags
+                checked = _run(
+                    [
+                        *offline,
+                        sys.executable,
+                        "-m",
+                        "sheba",
+                        "check",
+                        "--host",
+                        "agy",
+                        "--profile",
+                        profile,
+                        "--json",
+                    ],
+                    env,
+                    repo,
+                )
+                assert checked.returncode == 0, checked.stderr
+                declared = json.loads(checked.stdout)["declared"]
+                assert ("user-fixture" in declared["plugins_enabled"]) is expected
+                (config / "config.json").write_text(
+                    json.dumps({"plugins": {plugin: {"enabled": expected}}})
+                )
+                inventory = _run([*offline, binary, "plugin", "list", "--json"], env, repo)
+                assert inventory.returncode == 0, inventory.stderr
+                (entry,) = json.loads(inventory.stdout)
+                assert entry["name"] == plugin and entry["enabled"] is expected
+                launch_flags: tuple[str, ...] = ()
+            else:
+                launch_flags = flags
+            trace = henv.root / f"agy-{selection}-{index}.trace"
+            prefix = _trace_prefix(trace, offline, env, repo)
+            trial = _run_agy_auth_probe(
+                [
+                    *prefix,
+                    *offline,
+                    henv.sheba_bin_dir / shim,
+                    *launch_flags,
+                    "--print",
+                    "Evidence prompt",
+                    "--output-format",
+                    "json",
+                ],
+                env,
+                repo,
+            )
+            if selection == "plugin":
+                assert (
+                    trial.returncode == 4 and "isolation is unverified" in trial.stderr.lower()
+                ), trial.stderr
+                assert not _native_exec_lines(trace.read_text(), binary)
+            else:
+                output = f"{trial.stdout}\n{trial.stderr}".lower()
+                assert trial.returncode != 0 and "authentication" in output, output
+                (handoff,) = _native_exec_lines(trace.read_text(), binary)
+                assert f'"--model", "{expected}"' in handoff, handoff
+                if selection == "profile" and expected == second:
+                    assert '"--effort", "low"' in handoff and '"--mode", "plan"' in handoff
+        if selection == "plugin":
+            raise _EvidenceUnavailable(
+                "AGY check --profile and native plugin inventory matched both controls. "
+                "agy-enabled and agy-disabled standalone launches fail closed (exit 4) because "
+                "AGY standalone customization isolation is unverified"
+            )
+        raise _EvidenceUnavailable(
+            "AGY shim arguments matched both controls. "
+            f"Native authentication blocks runtime {selection} selection"
+        )
+
+
+def test_pinned_pi_launch_and_plugin_toggle(
+    hermetic_env: HermeticEnv, request: pytest.FixtureRequest
+) -> None:
+    henv = hermetic_env
+    with _host_evidence(request, "pi") as evidence:
+        binary = _host_binary("pi")
+        env = _host_env(henv) | {"PI_FIXTURE_API_KEY": _synthetic_secret("pi")}
+        offline = _offline_prefix(env, henv.root)
+        _verify_pin(
+            evidence,
+            binary,
+            offline,
+            env,
+            henv.root,
+            _RESOURCE_PINS["pi"],
+            expected_sha256=os.environ.get(
+                "SHEBA_TEST_PI_EXPECTED_SHA256", os.environ.get("SHEBA_TEST_PI_SHA256")
+            ),
+        )
+        repo = _git_repo(henv.root / "repo", env)
+        alternate = "fixture-alt"
+        command = "sheba-profile-fixture"
+        extension = _pi_auto_extension(henv.pi_agent_dir, command)
+        henv.write_host_toml(f"""schema_version = 1
+
+[hosts.pi]
+binary = {json.dumps(str(binary))}
+agent_dir = {json.dumps(str(henv.pi_agent_dir))}
+
+[plugins.fixture]
+host = "pi"
+native_ref = {json.dumps(str(extension))}
+visibility = "public"
+enabled_by_default = true
+""")
+        henv.write_global_config(
+            _public_catalog("pi")
+            + f"""
+[models.public-alt]
+provider = "{_PUBLIC_PROVIDER}"
+remote_id = "{alternate}"
+
+[profiles.alternate]
+host = "pi"
+default_model = "public-alt"
+plugins_disable = ["fixture"]
+"""
+        )
+        (henv.pi_agent_dir / "models.json").write_text(
+            json.dumps(
+                {
+                    "providers": {
+                        _PUBLIC_PROVIDER: {
+                            "api": "openai-completions",
+                            "baseUrl": _PUBLIC_URL,
+                            "apiKey": "$PI_FIXTURE_API_KEY",
+                            "models": [{"id": model} for model in (_MODEL, alternate)],
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        _export_shims(henv, repo, env)
+        for shim, flags, expected, enabled in (
+            ("sheba-pi", (), _MODEL, True),
+            ("sheba-pi", ("--model", "public-alt"), alternate, True),
+            ("pi-alternate", (), alternate, False),
+        ):
+            argv = [*offline, henv.sheba_bin_dir / shim, "--approve", "--mode", "rpc", *flags]
+            with _rpc_process(argv, env, repo) as rpc:
+                model = rpc.pi("get_state")["model"]
+                assert (model["provider"], model["id"]) == (_PUBLIC_PROVIDER, expected)
+                commands = {entry["name"] for entry in rpc.pi("get_commands")["commands"]}
+                assert (command in commands) is enabled
+
+
+def test_codex_v02_model_profile_and_plugin_launch(
+    hermetic_env: HermeticEnv, request: pytest.FixtureRequest
+) -> None:
+    henv = hermetic_env
+    with _host_evidence(request, "codex") as evidence:
+        binary = _host_binary("codex")
+        env = _host_env(henv)
+        offline = _offline_prefix(env, henv.root)
+        _verify_pin(
+            evidence,
+            binary,
+            offline,
+            env,
+            henv.root,
+            _RESOURCE_PINS["codex"],
+            expected_sha256=os.environ.get("SHEBA_TEST_CODEX_EXPECTED_SHA256"),
+        )
+        repo = _git_repo(henv.root / "repo", env).resolve()
+        public_home = henv.codex_public_home
+        fixture = create_codex_fixture_marketplace(public_home)
+        native_env = env | {"CODEX_HOME": str(public_home)}
+        _install_codex_fixture([*offline, binary], fixture, native_env, repo)
+        native_config = public_home / "config.toml"
+        enabled = _codex_native_config(_PUBLIC_PROVIDER) + native_config.read_text()
+        toggle = f'[plugins."{fixture["plugin_ref"]}"]\nenabled = '
+        disabled = enabled.replace(toggle + "true", toggle + "false")
+        assert enabled != disabled
+        henv.write_host_toml(f"""schema_version = 1
+
+[hosts.codex]
+binary = {json.dumps(str(binary))}
+
+[hosts.codex.public]
+codex_home = {json.dumps(str(public_home))}
+""")
+        enabled_model, disabled_model = "fixture-fast", "fixture-alt"
+        henv.write_global_config(
+            _public_catalog("codex")
+            + f"""
+[models.public-enabled]
+provider = "{_PUBLIC_PROVIDER}"
+remote_id = "{enabled_model}"
+
+[models.public-disabled]
+provider = "{_PUBLIC_PROVIDER}"
+remote_id = "{disabled_model}"
+
+[plugins.fixture]
+host = "codex"
+native_ref = "{fixture["plugin_ref"]}"
+
+[profiles.enabled]
+host = "codex"
+default_model = "public-enabled"
+plugins_enable = ["fixture"]
+
+[profiles.disabled]
+host = "codex"
+default_model = "public-disabled"
+plugins_disable = ["fixture"]
+"""
+        )
+        _export_shims(henv, repo, env)
+        for selected, initial, model in (
+            (True, disabled, enabled_model),
+            (False, enabled, disabled_model),
+        ):
+            native_config.write_text(initial, encoding="utf-8")
+            name = "codex-enabled" if selected else "codex-disabled"
+            with _codex_rpc([*offline, henv.sheba_bin_dir / name], env, repo, public_home) as rpc:
+                view, _, _ = _observe_codex_plugin(rpc, repo, fixture, enabled=selected)
+                assert (view["model_provider"], view["model"]) == (_PUBLIC_PROVIDER, model)
+                started = rpc.codex("thread/start", cwd=str(repo))
+                assert (started["modelProvider"], started["model"]) == (_PUBLIC_PROVIDER, model)
+            assert native_config.read_text() == initial

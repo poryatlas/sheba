@@ -22,7 +22,7 @@
 
 ---
 
-> **Status**: `v0.1` core launch implementation has passed the Launch Release Gate (pinned **Pi `0.85.1`** and **Codex `0.172.0`** launch/plugin projection, `sheba export-bin` launchers, and dual-layer zero-secret-open auditing). Capability-gated native-file sync (`claim`/`release`/`sync`/`recover`) is currently admitted **only** for pinned **`pi@0.85.1` `.pi/settings.json`**; unverified host versions and all other native targets (including Codex `config.toml` and Pi `models.json`) remain read-only/preview-only, and `dsh`/`agy` remain planned for `v0.2`.
+> **Status.** The `v0.1` Launch Release Gate passed for Pi `0.85.1` and Codex `0.172.0`. The `v0.2` commands and four host adapters are implemented. The `v0.2` Release Gate is **BLOCKED** pending AGY runtime selection and pinned standalone `dsh` evidence.
 
 ## What Sheba Solves
 
@@ -36,7 +36,7 @@ Sheba provides one clean, offline-first control plane without patching upstream 
 - **Unified `skill` / `mcp` / `rule` & Bundled Workflow Skills (`v0.2`)**: Maintain one canonical registry with revocable grant-scoped private projection, flat presets, honest byte-footprint reporting, and reusable workflow skills (`multi-model-collab`, `adversarial-review`, `ai-diff-review`).
 - **Pluggable Multiplexer Bridge & AI Diff Review Contract (`v0.3`)**: Open panes/windows on demand (`rex` & `tmux` first-class behind `MuxAdapter`, explicit backend selection with no silent fallback, plus interfaces for `zellij`/`wezterm`), view files/diffs in host-local Neovim, run visible commands, and integrate with a dedicated Neovim AI diff review plugin via injection-free `ReviewBridge v1`.
 - **Neovim Management Frontend (`v0.4`)**: Interactive `sheba.nvim` (`0.10+`) UI built over `sheba --json` — zero duplicated config logic, no standalone fullscreen TUI.
-- **Zero-Secret-Open & Honest Evidence**: Never stores plaintext keys in Git or shims, never opens credential/session files (`auth.json`, keychains, `sessions/`), and keeps execution statuses strictly separate from verified capabilities.
+- **Zero-Secret-Open & Honest Evidence**. Sheba keeps plaintext keys out of Git and shims and keeps credentials, transcripts, and user-owned session directories closed. It enumerates a disposable session directory only when retiring its projection. Execution statuses and capability states are reported separately.
 
 ## Configuration Layers at a Glance
 
@@ -95,6 +95,38 @@ sheba check --host pi --entry t3:sheba-pi --json
   "next_action": "Supply redacted thread readout via `sheba check --host pi --entry t3:sheba-pi --evidence -` to verify runtime selection."
 }
 ```
+
+## v0.2 Resources and Commands
+
+Define resources in the `skills`, `mcps`, and `rules` catalogs. Profiles use flat lists of resource IDs, and worktrees can enable or disable resources in `sheba.toml`. Private resources require a clone grant. `sheba check --json` reports visible byte footprints and records dynamic MCP schema size as `unknown`. The bundled `multi-model-collab`, `adversarial-review`, and `ai-diff-review` skills are disabled by default.
+
+```sh
+sheba import --dry-run --json
+sheba model set team-fast --scope project --host codex --json
+sheba completion zsh  # Also supports bash and fish
+sheba sync --host pi --target project_settings --profile pi-corp --json
+sheba sync --prune-retired-tombstones --json
+```
+
+`import --dry-run` proposes sanitized TOML. `model set --scope project` saves a declared model and reports the effective model for the next launch. `sync --target` selects a native target, and `--profile` selects the profile for superseded projection cleanup. Restart old host processes before `sync --prune-retired-tombstones`, which compacts retirement records across hosts and profiles.
+
+Use `--link-mode copy` when installing a wheel with `uv` so the bundled skills pass the single-link file check. [Offline installation and validation](specs/002-v02-resources-hosts/quickstart.md#2-offline-l0--l1-core-suites--wheel-packaging-check).
+
+```sh
+uv venv
+uv pip install --offline --no-build --link-mode copy dist/sheba-*.whl
+```
+
+### Host Capability Status
+
+| Host | Pinned version | Resource evidence |
+| --- | --- | --- |
+| Pi | `0.85.1` | Skills and rules are `PASS` / `passed` in standalone and RPC. Both MCP transports are `PASS` / `unmet`. An enabled Pi MCP request exits `5`. |
+| Codex | `0.174.0` | All eight resource probes are `PASS` / `passed` across standalone and `app-server`, including both MCP transports. |
+| AGY | `1.5.25` | `BLOCKED` / `unverified` in ACP and standalone. Isolated runtime selection requires native authentication. |
+| `dsh` | — | `BLOCKED` / `unverified`. An unmodified standalone binary is required. |
+
+Shared native writes are admitted per host version and target. Pi `0.85.1` `.pi/settings.json` is admitted. Pi `.pi/models.json`, Codex `0.174.0` `config.toml`, AGY `1.5.25` `user_mcp_config` and `user_plugins`, and `dsh` are unadmitted. [Phase 8 gate evidence](specs/002-v02-resources-hosts/tasks.md#final-gate-evidence-summary).
 
 ## Delivery Plan
 

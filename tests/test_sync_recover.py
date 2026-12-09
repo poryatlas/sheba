@@ -21,7 +21,7 @@ import sys
 import termios
 import time
 from collections.abc import Callable, Iterator
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, replace
 from dis import get_instructions
 from pathlib import Path
@@ -44,27 +44,58 @@ from conftest import (
 from sheba import safeio, state
 from sheba.cli import main
 from sheba.config import load_config
+from sheba.git_identity import resolve_worktree_identity, write_clone_id
 from sheba.hosts import clear_adapters, get_adapter, list_adapters, register_adapter
 from sheba.hosts import codex as codex_host
 from sheba.hosts import pi as pi_host
 from sheba.hosts._pi_catalog import PI_BUILTIN_MODEL_DATA_GENERATED_AT
-from sheba.hosts.base import ManagedFieldSpec, NativeAuthFieldSpec, NativeObservation
+from sheba.hosts.base import (
+    ManagedFieldSpec,
+    NativeAuthFieldSpec,
+    NativeObservation,
+    ResourceRenderInput,
+    ResourceRenderOutput,
+    ResourceRenderPlan,
+)
 from sheba.hosts.pi import PiAdapter
 from sheba.jsonedit import parse_json_object
 from sheba.policy import resolve_effective
+from sheba.resources import projections
 from sheba.state import json_value_type, load_ledger_readonly
 from sheba.types import (
     CapabilityState,
+    CloneGrant,
     ConflictOrDeniedError,
     ExitCode,
     FieldBaseline,
+    GlobalConfig,
     HostAdapterCapability,
+    HostId,
     LedgerTarget,
     LoadedConfig,
+    MachineConfig,
+    McpEnvBinding,
+    McpResource,
+    McpTransport,
+    ModelBinding,
     PendingIntent,
+    PendingNarrowIntent,
+    ProfileConfig,
+    ProjectConfig,
+    ProjectionGeneration,
+    ProjectionGenerationState,
+    ProjectionIndex,
+    ProjectionNamespaceKind,
+    ProjectionOutputRecord,
+    ProviderRoute,
+    ResourceKind,
+    RuleResource,
+    SkillResource,
+    SourceLayer,
     StateIOError,
     TargetPurpose,
     Visibility,
+    WorktreeIdentity,
     WriteTargetAdmission,
 )
 
@@ -6296,3 +6327,3358 @@ def test_admitted_write_has_zero_secret_opens_and_no_canary_leaks(
         record_property("strace_execution_status", "BLOCKED")
         record_property("strace_capability_state", "unverified")
         pytest.skip(f"BLOCKED/unverified: {reason}")
+
+
+def test_projection_empty_index_codec() -> None:
+    raw = b'{"generations":[],"retired_writable_generations":[],"schema_version":1}\n'
+    assert projections.serialize_projection_index(ProjectionIndex()) == raw
+    assert projections.decode_projection_index(raw) == ProjectionIndex()
+
+
+def test_projection_pristine_state_uses_no_lock(tmp_path: Path) -> None:
+    state_dir = tmp_path / "sheba"
+    with projections.projection_state_lock(state_dir) as lock:
+        assert lock is None
+    assert list(tmp_path.iterdir()) == []
+
+
+_PROJECTION_CLONE = "0123456789abcdef0123456789abcdef"
+_PROJECTION_VERSION = "0.174.0"
+_PROJECTION_LIMIT = 4_194_304
+
+
+def _projection_config(**values: object) -> LoadedConfig:
+    return replace(
+        LoadedConfig(None, None, None, None, None, None, {}, {}, {}, {}, {}, {}, {}),
+        **values,
+    )
+
+
+def _projection_identity(tmp_path: Path, clone_id: str = _PROJECTION_CLONE) -> WorktreeIdentity:
+    worktree = tmp_path / f"repo-{clone_id[:4]}"
+    return WorktreeIdentity(
+        str(worktree), False, str(worktree / ".git"), 11, 23, True, clone_id=clone_id
+    )
+
+
+def _projection_grant(identity: WorktreeIdentity, *scopes: str) -> CloneGrant:
+    return CloneGrant(
+        identity.clone_id,
+        identity.common_dir_realpath,
+        identity.common_dir_dev,
+        identity.common_dir_ino,
+        "2026-01-01T00:00:00Z",
+        scopes,
+    )
+
+
+def _projection_rule(key: int, *, private: bool = False) -> ResourceRenderInput:
+    name = f"rule-{key}"
+    rule = RuleResource(
+        id=name,
+        text=f"{name} café\n",
+        visibility=Visibility.GRANTED_PROJECTS if private else Visibility.PUBLIC,
+        source_layer=SourceLayer.MACHINE if private else SourceLayer.GLOBAL,
+        asset_root=None,
+    )
+    return projections.collect_projection_input(
+        rule, _projection_config(), (f"rule:{name}",) if private else (), item_key=f"it_{key:016x}"
+    )
+
+
+def _projection_generation(
+    scope: Path,
+    key: int,
+    inputs: tuple[ResourceRenderInput, ...],
+    *,
+    identity: WorktreeIdentity | None = None,
+    writable: bool = False,
+    host: HostId = HostId.CODEX,
+    mode: str = "standalone",
+    profile: str | None = None,
+) -> ProjectionGeneration:
+    return projections.build_projection_generation(
+        host=host,
+        host_version=_PROJECTION_VERSION,
+        entry_mode=mode,
+        renderer_format_version=1,
+        profile_name=profile,
+        scope_dir=scope,
+        items=tuple(item.item for item in inputs),
+        host_writable_native=writable,
+        identity=identity,
+        generation_id=f"gen_{key:016x}",
+    )
+
+
+def _projection_plan(
+    inputs: tuple[ResourceRenderInput, ...], path: str = "native/config.toml"
+) -> ResourceRenderPlan:
+    return ResourceRenderPlan(
+        item_outputs=tuple(out for item in inputs for out in item.files),
+        native_outputs=(
+            ResourceRenderOutput(
+                path, "café\n".encode(), tuple(item.item.item_key for item in inputs)
+            ),
+        ),
+    )
+
+
+def _projection_publish(
+    state_dir: Path, gen: ProjectionGeneration, plan: ResourceRenderPlan
+) -> ProjectionGeneration:
+    with safeio.acquire_state_lock(state_dir):
+        return projections.publish_projection_locked(
+            state_dir, gen, plan, effective_uid_fn=lambda: 1001
+        )
+
+
+def _projection_root(state_dir: Path, gen: ProjectionGeneration) -> Path:
+    return state_dir / "projected" / projections.canonical_rel_gen_dir(gen)
+
+
+def _projection_reconcile(
+    state_dir: Path, *grants: CloneGrant, **options: object
+) -> projections.ProjectionReconciliation:
+    with projections.projection_state_lock(state_dir) as lock:
+        if lock is None:
+            return projections.ProjectionReconciliation(ProjectionIndex())
+        return projections.reconcile_projections_locked(
+            state_dir, lambda: {grant.clone_id: grant for grant in grants}, **options
+        )
+
+
+def _projection_verify(state_dir: Path) -> projections.ProjectionDiskState:
+    with safeio.acquire_state_lock(state_dir):
+        return projections.verify_projection_index_locked(state_dir)
+
+
+def _projection_pending(
+    gen: ProjectionGeneration, retained: tuple[str, ...]
+) -> ProjectionGeneration:
+    removed = tuple(item.item_key for item in gen.items if item.item_key not in retained)
+    return replace(
+        gen,
+        state=ProjectionGenerationState.NARROWING,
+        pending_narrow=PendingNarrowIntent(
+            retained,
+            removed,
+            tuple(out.relative_path for out in gen.outputs if set(out.contributors) & set(removed)),
+        ),
+    )
+
+
+def _golden_projection_bytes() -> bytes:
+    schema = (
+        Path(__file__).resolve().parents[1]
+        / "specs/002-v02-resources-hosts/contracts/config-schema.md"
+    ).read_text(encoding="utf-8")
+    return schema.split("## 5.", 1)[1].split("```json\n", 1)[1].split("```", 1)[0].encode()
+
+
+def test_projection_canonical_golden_index(tmp_path: Path) -> None:
+    raw = _golden_projection_bytes()
+    index = projections.decode_projection_index(raw)
+    (gen,) = index.generations
+    assert (
+        gen.worktree_key
+        == projections.worktree_key("/home/user/repos/my-repo")
+        == "wt-e7b56b237c1d6a9c"
+    )
+    assert gen.profile_key == projections.profile_key("codex-work") == "prof-8ba94df433282cb8"
+    assert (
+        gen.namespace_dir
+        == projections.grant_namespace_dir(
+            _PROJECTION_CLONE, "/home/user/repos/my-repo/.git", 2049, 12345678
+        )
+        == "g-abdbb2c07470ba2b"
+    )
+    assert (
+        gen.selection_digest == "038d5f2172a4f6a005c6a4a4c4b42f2f3e2c9044171dcd302acf202dc8fe5f17"
+    )
+    assert (
+        gen.host_version,
+        gen.entry_mode,
+        gen.renderer_format_version,
+        gen.host_writable_native,
+    ) == (
+        "0.174.0",
+        "standalone",
+        1,
+        True,
+    )
+
+    compact = (
+        json.dumps(json.loads(raw), ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+        + "\n"
+    ).encode()
+    assert projections.serialize_projection_index(index) == compact
+    assert "notes/résumé.md".encode() in compact
+    assert projections.decode_projection_index(compact) == index
+    assert index.retired_writable_generations == ()
+
+    skill_files = {
+        "LICENSE": b"MIT License\n",
+        "SKILL.md": (
+            b"---\nname: corp-runbook\ndescription: Internal ops runbook\n---\n"
+            b"# Corp Runbook\nFollow standard procedures.\n"
+        ),
+        "notes/résumé.md": "Summary: café\n".encode(),
+        "scripts/check.sh": b"#!/bin/sh\nexit 0\n",
+    }
+    for relpath, content in skill_files.items():
+        path = tmp_path / "runbook" / relpath
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+        path.chmod(0o755 if relpath.endswith(".sh") else 0o644)
+    skill_item = next(item for item in gen.items if item.kind is ResourceKind.SKILL)
+    collected = projections.collect_projection_input(
+        SkillResource(
+            id="corp-runbook",
+            source_layer=SourceLayer.MACHINE,
+            visibility=Visibility.GRANTED_PROJECTS,
+            asset_root=str(tmp_path),
+            path="runbook",
+        ),
+        _projection_config(),
+        skill_item.required_scopes * 2,
+        item_key=skill_item.item_key,
+    )
+    assert collected.item == skill_item
+    assert (
+        skill_item.content_digest
+        == "d0e011703aeacebd2732896eda1be515e1c6b410b61a20ce682cb296b3c838f2"
+    )
+    native = (
+        b'[mcp_servers.corp-tickets]\nurl = "https://mcp.corp.example.invalid/mcp"\n'
+        b'bearer_token_env_var = "CORP_JIRA_TOKEN"\n'
+    )
+    assert len(native) == 113
+    by_path = (
+        {out.relative_path: out.content for out in collected.files}
+        | {f"native/skills/corp-runbook/{name}": content for name, content in skill_files.items()}
+        | {"native/config.toml": native}
+    )
+    assert {out.relative_path: out.sha256 for out in gen.outputs} == {
+        name: hashlib.sha256(content).hexdigest() for name, content in by_path.items()
+    }
+    mcp, skill = gen.items
+    assert (
+        projections.selection_digest(
+            gen.host,
+            gen.profile_key,
+            gen.namespace_kind,
+            (skill, replace(mcp, required_scopes=mcp.required_scopes[::-1] + mcp.required_scopes)),
+        )
+        == gen.selection_digest
+    )
+
+
+@pytest.mark.parametrize(
+    ("preimage", "digest"),
+    [
+        (
+            {
+                "args": ["--readonly"],
+                "command": "/home/user/.config/sheba/global/bin/docs-mcp",
+                "credential_env_var": None,
+                "transport": "stdio",
+            },
+            "f89cf0ac11a22a24368fb59a249fad01dc338704620ebc7d5705ff4ac1522c03",
+        ),
+        (
+            {
+                "args": ["--mode", "readonly"],
+                "command": "/home/user/.local/bin/corp-mcp",
+                "credential_env_var": "CORP_TOOL_TOKEN",
+                "transport": "stdio",
+            },
+            "f11b87bb8d2708c2848af67bedef1d0132e25a983707d7e3ad739e2eb5a4bfe1",
+        ),
+        (
+            {
+                "allowed_origins": ["https://mcp.corp.example.invalid"] * 2,
+                "auth_kind": "none",
+                "base_url": "https://mcp.corp.example.invalid/mcp",
+                "credential_env_var": "CORP_JIRA_TOKEN",
+                "protocol": "openai-compatible",
+                "transport": "streamable-http",
+            },
+            "8459cf8ccbc84244a4624b3d7740023aec801c164cea25bc2f4492a37375217e",
+        ),
+    ],
+)
+def test_projection_mcp_content_digest(preimage: dict, digest: str) -> None:
+    assert projections.mcp_content_digest(preimage) == digest
+
+
+def test_projection_non_utf8_posix_path_hashes() -> None:
+    index = projections.decode_projection_index(_golden_projection_bytes())
+    (gen,) = index.generations
+    root = os.fsdecode(b"/home/user/repos/my-repo\xff")
+    path = root + "/.git"
+    assert projections.worktree_key(root) == "wt-5fa85f4e10e1d71b"
+    assert (
+        projections.grant_namespace_dir(gen.clone_id, path, 2049, 12345678) == "g-ac2fe998f306206e"
+    )
+    record = replace(
+        gen,
+        worktree_key=projections.worktree_key(root),
+        common_dir_realpath=safeio.path_to_utf8_surrogateescape(path),
+        namespace_dir="g-ac2fe998f306206e",
+    )
+    changed = replace(index, generations=(record,))
+    raw = projections.serialize_projection_index(changed)
+    assert b"my-repo\\udcff/.git" in raw
+    assert projections.decode_projection_index(raw) == changed
+
+
+@pytest.mark.parametrize(
+    ("origin", "kind", "visibility", "scopes"),
+    [
+        ("cli", "rule", "public", ()),
+        ("profile", "rule", "public", ()),
+        ("machine_clone", "rule", "public", ()),
+        ("project", "mcp", "public", ()),
+        ("project", "skill", "public", ()),
+        ("project", "rule", "granted-projects", ("rule:corp-runbook",)),
+        ("bundled", "mcp", "public", ()),
+        ("bundled", "skill", "granted-projects", ("skill:corp-runbook",)),
+        ("global", "skill", "public", ("mcp_env:x",)),
+        ("machine", "mcp", "public", ("mcp:other",)),
+        ("machine", "mcp", "public", ("mcp:corp-runbook",)),
+        ("global", "mcp", "public", ("provider:a", "provider:b")),
+        ("global", "mcp", "public", ("mcp_env:a", "mcp_env:b")),
+        ("global", "mcp", "public", ("mcp_env:",)),
+        ("global", "mcp", "public", ("*",)),
+        ("global", "mcp", "public", ("provider:a", "mcp_env:b")),
+        ("global", "mcp", "public", ("provider:a", "provider:a")),
+        ("machine", "skill", "granted-projects", ()),
+    ],
+)
+def test_projection_rejects_invalid_origins_and_scopes(
+    origin: str, kind: str, visibility: str, scopes: tuple[str, ...]
+) -> None:
+    (gen,) = projections.decode_projection_index(_golden_projection_bytes()).generations
+    items = (
+        gen.items[0],
+        replace(
+            gen.items[1],
+            source_layer=origin,
+            kind=kind,
+            visibility=visibility,
+            required_scopes=scopes,
+        ),
+    )
+    candidate = replace(
+        gen,
+        items=items,
+        selection_digest=projections.selection_digest(
+            gen.host, gen.profile_key, gen.namespace_kind, items
+        ),
+    )
+    raw = projections.serialize_projection_index(ProjectionIndex(generations=(candidate,)))
+    with pytest.raises(projections.ProjectionIndexError, match="projection index") as exc:
+        projections.decode_projection_index(raw)
+    assert exc.value.exit_code is ExitCode.IO_OR_CORRUPT_STATE
+    assert exc.value.reason in ("invalid_item_scope_or_origin", "invalid_required_scopes")
+
+
+@pytest.mark.parametrize(
+    ("host", "mode", "public"),
+    [
+        (HostId.PI, "standalone", False),
+        (HostId.PI, "rpc", False),
+        (HostId.CODEX, "standalone", False),
+        (HostId.CODEX, "app-server", True),
+        (HostId.AGY, "standalone", False),
+        (HostId.AGY, "acp", True),
+        (HostId.DSH, "standalone", False),
+    ],
+)
+def test_projection_closed_entry_mode_partition(
+    tmp_path: Path, host: HostId, mode: str, public: bool
+) -> None:
+    gen = _projection_generation(tmp_path, 1, (_projection_rule(1),), host=host, mode=mode)
+    raw = json.loads(projections.serialize_projection_index(ProjectionIndex(generations=(gen,))))
+    assert projections.decode_projection_index(json.dumps(raw).encode()).generations == (gen,)
+    assert (gen.namespace_kind is ProjectionNamespaceKind.PUBLIC) is public
+    raw["generations"][0]["entry_mode"] = (
+        "standalone" if public else ("acp" if host is HostId.AGY else "app-server")
+    )
+    with pytest.raises(projections.ProjectionIndexError) as exc:
+        projections.decode_projection_index(json.dumps(raw).encode())
+    assert exc.value.reason == "invalid_projection_entry_mode"
+
+
+@pytest.mark.parametrize("fault", ["output-path", "intent-path", "mismatch"])
+def test_projection_protected_segments_precede_stage1_and_set_equality(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fault: str,
+) -> None:
+    (gen,) = projections.decode_projection_index(_golden_projection_bytes()).generations
+    gen = _projection_pending(replace(gen, host_writable_native=False), (gen.items[0].item_key,))
+    raw = json.loads(projections.serialize_projection_index(ProjectionIndex(generations=(gen,))))
+    entry = raw["generations"][0]
+    if fault == "output-path":
+        entry["outputs"][0]["relative_path"] = "native/sessions/entry.jsonl"
+    else:
+        entry["pending_narrow"]["affected_outputs"] = [
+            "native/sessions/entry.jsonl" if fault == "intent-path" else "native/other.toml"
+        ]
+
+    original = safeio._directory_fd
+    protected = safeio.is_protected_segment
+    seen = []
+
+    def inspect_segment(segment: str) -> bool:
+        seen.append(segment)
+        return protected(segment)
+
+    def inspect_dir(root: str | Path, *args: object, **kwargs: object):
+        assert Path(root).name != "projected"
+        return original(root, *args, **kwargs)
+
+    state_dir = tmp_path / "sheba"
+    with safeio.acquire_state_lock(state_dir):
+        safeio.atomic_write_bytes(
+            state_dir, "v1/projections.json", json.dumps(raw).encode(), create_parents=True
+        )
+        monkeypatch.setattr(safeio, "is_protected_segment", inspect_segment)
+        monkeypatch.setattr(safeio, "_directory_fd", inspect_dir)
+        with pytest.raises(projections.ProjectionIndexError) as exc:
+            projections.verify_projection_index_locked(state_dir)
+    assert exc.value.code == "corrupt_projection_index"
+    if fault == "mismatch":
+        assert exc.value.reason == "affected_outputs_mismatch"
+    else:
+        assert "sessions" in seen
+        assert exc.value.reason == "protected_output_path_segment"
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing-version",
+        "bad-version",
+        "bad-renderer",
+        "bool-renderer",
+        "bad-writable",
+        "item-owner",
+        "missing-owner",
+        "multi-owner",
+        "duplicate-output",
+        "duplicate-contributor",
+        "duplicate-generation",
+        "bad-selection",
+        "bad-namespace",
+        "unknown-field",
+        "staging-tombstone",
+        "overlapping-tombstone",
+        "duplicate-tombstone",
+        "unsorted-tombstones",
+        "too-many-tombstones",
+        "too-many-writable",
+    ],
+)
+def test_projection_decode_integrity_guards(fault: str) -> None:
+    raw = json.loads(_golden_projection_bytes())
+    gen = raw["generations"][0]
+    first = gen["outputs"][0]
+    mcp, skill = gen["items"]
+    path = "w-1111111111111111/codex/prof-default/gen_"
+    match fault:
+        case "missing-version":
+            del gen["host_version"]
+        case "bad-version":
+            gen["host_version"] = "\n"
+        case "bad-renderer":
+            gen["renderer_format_version"] = 0
+        case "bool-renderer":
+            gen["renderer_format_version"] = True
+        case "bad-writable":
+            gen["host_writable_native"] = 1
+        case "item-owner":
+            first["contributors"] = [mcp["item_key"]]
+        case "missing-owner":
+            first["relative_path"] = "items/it_0000000000000000/LICENSE"
+        case "multi-owner":
+            first["contributors"].append(mcp["item_key"])
+        case "duplicate-output":
+            gen["outputs"].append(first)
+        case "duplicate-contributor":
+            first["contributors"].append(skill["item_key"])
+        case "duplicate-generation":
+            raw["generations"].append(gen)
+        case "bad-selection":
+            gen["selection_digest"] = "0" * 64
+        case "bad-namespace":
+            gen["namespace_dir"] = "g-1111111111111111"
+        case "unknown-field":
+            gen["extra"] = None
+        case "staging-tombstone":
+            raw["retired_writable_generations"] = [path + "0" * 16 + ".staging"]
+        case "overlapping-tombstone":
+            raw["retired_writable_generations"] = [
+                f"{gen['namespace_dir']}/{gen['worktree_key']}/codex/{gen['profile_key']}/{gen['generation']}"
+            ]
+        case "duplicate-tombstone":
+            raw["retired_writable_generations"] = [path + "0" * 16] * 2
+        case "unsorted-tombstones":
+            raw["retired_writable_generations"] = [path + "1" * 16, path + "0" * 16]
+        case "too-many-tombstones" | "too-many-writable":
+            count = 4097 if fault == "too-many-tombstones" else 4096
+            raw["retired_writable_generations"] = [f"{path}{n:016x}" for n in range(count)]
+            if fault == "too-many-tombstones":
+                raw["generations"] = []
+    with pytest.raises(projections.ProjectionIndexError) as exc:
+        projections.decode_projection_index(json.dumps(raw).encode())
+    assert exc.value.exit_code is ExitCode.IO_OR_CORRUPT_STATE
+
+
+@pytest.mark.parametrize(
+    "fault", ["writable", "non-grant", "unscoped", "still-covered", "empty", "overlap", "state"]
+)
+def test_projection_narrowing_intent_decode_guards(tmp_path: Path, fault: str) -> None:
+    public = _projection_rule(1).item
+    private = _projection_rule(2, private=True).item
+    identity = _projection_identity(tmp_path)
+    retained, removed = public, private
+    if fault == "unscoped":
+        retained, removed = private, public
+    elif fault == "non-grant":
+        removed = replace(private, visibility=Visibility.PUBLIC, required_scopes=())
+    elif fault == "still-covered":
+        scopes = ("mcp_env:shared",)
+        retained = replace(public, kind=ResourceKind.MCP, required_scopes=scopes)
+        removed = replace(
+            private, kind=ResourceKind.MCP, visibility=Visibility.PUBLIC, required_scopes=scopes
+        )
+    inputs = tuple(ResourceRenderInput(item) for item in (retained, removed))
+    gen = _projection_generation(
+        tmp_path, 1, inputs, identity=identity, writable=fault == "writable"
+    )
+    gen = _projection_pending(gen, () if fault == "empty" else (retained.item_key,))
+    if fault == "overlap":
+        gen = replace(
+            gen,
+            pending_narrow=replace(
+                gen.pending_narrow, removed_item_keys=(retained.item_key, removed.item_key)
+            ),
+        )
+    elif fault == "state":
+        gen = replace(gen, state=ProjectionGenerationState.LIVE)
+    with pytest.raises(projections.ProjectionIndexError) as exc:
+        projections.decode_projection_index(
+            projections.serialize_projection_index(ProjectionIndex(generations=(gen,)))
+        )
+    assert exc.value.reason in (
+        "invalid_narrowing_state",
+        "invalid_narrowing_scope_withdrawal",
+        "invalid_narrowing_partition",
+    )
+
+
+def _projection_budget_index(count: int, effective_size: int) -> ProjectionIndex:
+    (gen,) = projections.decode_projection_index(_golden_projection_bytes()).generations
+    index = ProjectionIndex(
+        generations=tuple(replace(gen, generation=f"gen_{n:016x}") for n in range(count))
+    )
+    padding = effective_size - projections.effective_retirement_bytes(index)
+    assert padding >= 0
+    first = index.generations[0]
+    out = replace(first.outputs[-1], relative_path=first.outputs[-1].relative_path + "z" * padding)
+    return replace(
+        index,
+        generations=(replace(first, outputs=(*first.outputs[:-1], out)), *index.generations[1:]),
+    )
+
+
+@pytest.mark.parametrize(("count", "headroom"), [(1, 3), (1, 2), (1, 1), (1, 0), (1553, 0)])
+def test_projection_conserved_retirement_boundary(count: int, headroom: int) -> None:
+    size = _PROJECTION_LIMIT - headroom
+    initial = _projection_budget_index(count, size)
+    raw = projections.serialize_projection_index(initial)
+    assert len(raw) == size - 4 * count
+    assert projections.decode_projection_index(raw) == initial
+    retiring = replace(
+        initial,
+        generations=tuple(
+            replace(gen, state=ProjectionGenerationState.RETIRING) for gen in initial.generations
+        ),
+    )
+    assert (
+        projections.effective_retirement_bytes(retiring)
+        == projections.effective_retirement_bytes(initial)
+        == size
+    )
+    reencoded = projections.serialize_projection_index(retiring)
+    assert len(reencoded) == size
+    assert projections.decode_projection_index(reencoded) == retiring
+
+
+def test_projection_rejects_budget_overflow_on_decode_and_write(tmp_path: Path) -> None:
+    state_dir = tmp_path / "sheba"
+    allowed = _projection_budget_index(1, _PROJECTION_LIMIT)
+    with safeio.acquire_state_lock(state_dir):
+        projections.save_projection_index_locked(state_dir, allowed)
+        raw = (state_dir / "v1/projections.json").read_bytes()
+        for count, excess in ((1, 1), (1553, 4 * 1553)):
+            rejected = _projection_budget_index(count, _PROJECTION_LIMIT + excess)
+            encoded = projections.serialize_projection_index(rejected)
+            assert len(encoded) <= _PROJECTION_LIMIT
+            with pytest.raises(projections.ProjectionIndexError, match="projection index") as exc:
+                projections.decode_projection_index(encoded)
+            assert exc.value.reason == "projection_retirement_budget"
+            with pytest.raises(projections.ProjectionIndexError):
+                projections.save_projection_index_locked(state_dir, rejected)
+            assert (state_dir / "v1/projections.json").read_bytes() == raw
+        with pytest.raises(projections.ProjectionIndexError) as exc:
+            projections.decode_projection_index(raw + b" " * 5)
+        assert exc.value.reason == "projection_index_size"
+
+
+@pytest.mark.parametrize("existing_lock", [False, True])
+@pytest.mark.parametrize(
+    "case", ["P0", "P1", "P2", "P3-generation", "P3-prefix", "P3-symlink", "P3-mode"]
+)
+def test_projection_stage1_absent_index_classification(
+    tmp_path: Path,
+    existing_lock: bool,
+    case: str,
+) -> None:
+    state_dir = tmp_path / "sheba"
+    if existing_lock:
+        with safeio.acquire_state_lock(state_dir):
+            pass
+    root = state_dir / "projected"
+    profile = root / "public" / "codex" / "prof-default"
+    if case != "P0":
+        state_dir.mkdir(mode=0o700, exist_ok=True)
+        if case == "P3-symlink":
+            root.symlink_to(tmp_path / "missing")
+        else:
+            root.mkdir(mode=0o755 if case == "P3-mode" else 0o700)
+    if case in ("P2", "P3-generation"):
+        for path in (root / "public", root / "public/codex", profile):
+            path.mkdir(mode=0o700)
+        if case == "P3-generation":
+            (profile / "gen_0000000000000001").mkdir(mode=0o700)
+    elif case == "P3-prefix":
+        (root / "alien").mkdir(mode=0o700)
+
+    if case.startswith("P3"):
+        with pytest.raises(StateIOError) as exc:
+            _projection_reconcile(state_dir)
+        assert exc.value.code == "corrupt_projection_index"
+        assert os.path.lexists(root)
+    else:
+        assert _projection_reconcile(state_dir).index == ProjectionIndex()
+        if case == "P2":
+            for path in (root / "public", root / "public/codex", profile):
+                assert stat.S_IMODE(path.stat().st_mode) == 0o500
+            assert list(profile.iterdir()) == []
+    assert (state_dir / "state.lock").exists() == (existing_lock or case != "P0")
+    assert not (state_dir / "v1/projections.json").exists()
+
+
+def test_projection_pristine_reconcile_respects_existing_lock(tmp_path: Path) -> None:
+    state_dir = tmp_path / "sheba"
+    with safeio.acquire_state_lock(state_dir), pytest.raises(ConflictOrDeniedError) as exc:
+        _projection_reconcile(state_dir)
+    assert exc.value.code == "lock_busy"
+    assert [path.name for path in state_dir.iterdir()] == ["state.lock"]
+
+
+@pytest.mark.parametrize("writable", [False, True])
+def test_projection_publication_private_creation_and_seal_before_rename(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    writable: bool,
+) -> None:
+    state_dir = tmp_path / "sheba"
+    item = _projection_rule(1)
+    item = replace(item, files=(replace(item.files[0], exec_bits=0o100),))
+    gen = _projection_generation(tmp_path, 1, (item,), writable=writable)
+    original_rename = os.rename
+    observed_modes = []
+
+    def inspect_rename(src: str, dst: str, **kwargs: int) -> None:
+        if src == f"{gen.generation}.staging":
+            stage_fd = os.open(src, os.O_RDONLY | os.O_DIRECTORY, dir_fd=kwargs["src_dir_fd"])
+            try:
+                observed_modes.append(
+                    (
+                        stat.S_IMODE(os.fstat(stage_fd).st_mode),
+                        stat.S_IMODE(os.lstat("native/config.toml", dir_fd=stage_fd).st_mode),
+                        stat.S_IMODE(
+                            os.lstat(item.files[0].relative_path, dir_fd=stage_fd).st_mode
+                        ),
+                    )
+                )
+            finally:
+                os.close(stage_fd)
+        original_rename(src, dst, **kwargs)
+
+    monkeypatch.setattr(os, "rename", inspect_rename)
+    inherited = os.umask(0o777)
+    try:
+        live = _projection_publish(state_dir, gen, _projection_plan((item,)))
+    finally:
+        after = os.umask(inherited)
+    assert after == 0o777
+    assert observed_modes == ([(0o700, 0o600, 0o700)] if writable else [(0o500, 0o400, 0o500)])
+    assert stat.S_IMODE((state_dir / "v1").stat().st_mode) == 0o700
+    assert stat.S_IMODE((state_dir / "v1/projections.json").stat().st_mode) == 0o600
+    current = _projection_root(state_dir, gen).parent
+    while current.name != "projected":
+        assert stat.S_IMODE(current.stat().st_mode) == 0o500
+        current = current.parent
+    assert stat.S_IMODE(current.stat().st_mode) == 0o700
+    assert _projection_verify(state_dir).index.generations == (live,)
+
+
+@pytest.mark.parametrize("fault", ["root", "git", "live-bytes", "worst-case-bytes"])
+def test_projection_publication_admission_precedes_preparing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fault: str,
+) -> None:
+    state_dir = tmp_path / "sheba"
+    item = _projection_rule(1)
+    gen = _projection_generation(tmp_path, 1, (item,), writable=fault == "root")
+    expected = "projection_index_capacity_reached"
+    if fault == "root":
+        expected = "root_execution_unsupported_for_writable_projection"
+    elif fault == "git":
+        expected = "projection_destination_inside_git_worktree"
+    elif fault == "live-bytes":
+        monkeypatch.setattr(projections, "MAX_PROJECTION_INDEX_PUBLISH_BYTES", 1)
+    else:
+        monkeypatch.setattr(projections, "MAX_PROJECTION_INDEX_WORST_CASE_BYTES", 1)
+
+    with safeio.acquire_state_lock(state_dir):
+        if fault == "git":
+            subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+        with pytest.raises(ConflictOrDeniedError) as exc:
+            projections.publish_projection_locked(
+                state_dir, gen, _projection_plan((item,)), effective_uid_fn=lambda: 0
+            )
+    assert exc.value.code == expected
+    assert not (state_dir / "v1").exists()
+    assert not (state_dir / "projected").exists()
+
+
+def test_projection_destination_guard_precedes_lock_creation(tmp_path: Path) -> None:
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    state_dir = tmp_path / "sheba"
+    with pytest.raises(ConflictOrDeniedError) as exc:
+        projections.guard_projection_destination(state_dir)
+    assert exc.value.code == "projection_destination_inside_git_worktree"
+    assert not state_dir.exists()
+
+
+@pytest.mark.parametrize("lifecycle", ["live", "narrowing", "preparing", "retiring"])
+def test_projection_stage1_accepts_nested_directories(
+    tmp_path: Path,
+    lifecycle: str,
+) -> None:
+    state_dir = tmp_path / "sheba"
+    keep = _projection_rule(1)
+    keep = replace(
+        keep,
+        files=(
+            replace(keep.files[0], relative_path=f"items/{keep.item.item_key}/notes/deep/RULE.md"),
+        ),
+    )
+    items = (keep, _projection_rule(2, private=True))
+    gen = _projection_generation(tmp_path, 1, items, identity=_projection_identity(tmp_path))
+    live = _projection_publish(state_dir, gen, _projection_plan(items))
+    root = _projection_root(state_dir, gen)
+    if lifecycle == "preparing":
+        root.parent.chmod(0o700)
+        root.rename(root.with_suffix(".staging"))
+        root.parent.chmod(0o500)
+        root = root.with_suffix(".staging")
+    assert (root / f"items/{keep.item.item_key}").stat().st_nlink >= 2
+    current = (
+        _projection_pending(live, (keep.item.item_key,))
+        if lifecycle == "narrowing"
+        else replace(live, state=ProjectionGenerationState(lifecycle))
+    )
+    with safeio.acquire_state_lock(state_dir):
+        projections.save_projection_index_locked(state_dir, ProjectionIndex(generations=(current,)))
+    assert _projection_verify(state_dir).index.generations == (current,)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing-root",
+        "missing-indexed-gen",
+        "missing-output",
+        "orphan-generation",
+        "orphan-staging",
+        "foreign-item",
+        "extra-file",
+        "hardlink",
+        "symlink",
+        "wrong-file-mode",
+        "wrong-dir-mode",
+        "wrong-owner",
+        "live-narrowing-dir",
+        "preparing-narrowing-dir",
+        "writable-retiring-narrowing-dir",
+    ],
+)
+def test_projection_stage1_fails_closed_before_removal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fault: str,
+) -> None:
+    state_dir = tmp_path / "sheba"
+    inputs = (_projection_rule(1),)
+    gen = _projection_generation(
+        tmp_path, 1, inputs, writable=fault == "writable-retiring-narrowing-dir"
+    )
+    live = _projection_publish(state_dir, gen, _projection_plan(inputs))
+    root = _projection_root(state_dir, gen)
+    leaf = root / inputs[0].files[0].relative_path
+    index_path = state_dir / "v1/projections.json"
+    match fault:
+        case "missing-root":
+            (state_dir / "projected").rename(state_dir / "detached")
+        case "missing-indexed-gen":
+            root.parent.chmod(0o700)
+            root.chmod(0o700)
+            root.rename(state_dir / "detached")
+        case "missing-output":
+            leaf.parent.chmod(0o700)
+            leaf.unlink()
+            leaf.parent.chmod(0o500)
+        case "orphan-generation" | "orphan-staging":
+            root.parent.chmod(0o700)
+            name = (
+                "gen_0000000000000011" if fault == "orphan-generation" else root.name + ".staging"
+            )
+            (root.parent / name).mkdir(mode=0o500)
+        case "foreign-item":
+            (root / "items").chmod(0o700)
+            (root / "items/it_aaaaaaaaaaaaaaaa").mkdir(mode=0o500)
+            (root / "items").chmod(0o500)
+        case "extra-file" | "hardlink" | "symlink":
+            leaf.parent.chmod(0o700)
+            outside = tmp_path / "outside"
+            outside.write_bytes(b"outside")
+            outside.chmod(0o400)
+            if fault == "extra-file":
+                (leaf.parent / "foreign").write_bytes(b"foreign")
+            else:
+                leaf.unlink()
+                if fault == "symlink":
+                    leaf.symlink_to(outside)
+                else:
+                    os.link(outside, leaf)
+            leaf.parent.chmod(0o500)
+        case "wrong-file-mode":
+            leaf.chmod(0o600)
+        case "wrong-dir-mode":
+            leaf.parent.chmod(0o700)
+        case "wrong-owner":
+            original = os.lstat
+
+            def misowned(path: str | Path, **kwargs: int) -> os.stat_result:
+                info = original(path, **kwargs)
+                if path == leaf.name:
+                    values = list(info)
+                    values[4] = os.geteuid() + 1
+                    return os.stat_result(values)
+                return info
+
+            monkeypatch.setattr(os, "lstat", misowned)
+        case _:
+            if fault != "live-narrowing-dir":
+                state = (
+                    ProjectionGenerationState.PREPARING
+                    if fault == "preparing-narrowing-dir"
+                    else ProjectionGenerationState.RETIRING
+                )
+                with safeio.acquire_state_lock(state_dir):
+                    projections.save_projection_index_locked(
+                        state_dir,
+                        ProjectionIndex(generations=(replace(live, state=state),)),
+                    )
+            root.chmod(0o700)
+            (root / "native.narrowing").mkdir(mode=0o500)
+            root.chmod(0o700 if gen.host_writable_native else 0o500)
+    original_index = index_path.read_bytes()
+
+    def unexpected_remove(*args: object, **kwargs: object) -> None:
+        pytest.fail("Stage 1 must finish before any removal")
+
+    monkeypatch.setattr(safeio, "safe_remove_owned_projection_tree", unexpected_remove)
+    with pytest.raises(StateIOError) as exc:
+        _projection_reconcile(state_dir)
+    assert exc.value.code == "corrupt_projection_index"
+    assert index_path.read_bytes() == original_index
+
+
+@pytest.mark.parametrize("fault", ["none", "missing", "symlink", "hardlink", "wrong-owner"])
+def test_projection_stage1_writable_native_is_indexed_metadata_only(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fault: str,
+) -> None:
+    state_dir = tmp_path / "sheba"
+    items = (_projection_rule(1),)
+    gen = _projection_generation(tmp_path, 1, items, writable=True)
+    live = _projection_publish(state_dir, gen, _projection_plan(items, "native/conf/config.toml"))
+    native = _projection_root(state_dir, gen) / "native"
+    (native / "sessions").mkdir()
+    (native / "sessions/transcript.jsonl").write_bytes(b"host-owned data")
+    native_stat = native.stat()
+    leaf = native / "conf/config.toml"
+    leaf.chmod(0o644)
+
+    if fault in ("missing", "symlink", "hardlink"):
+        leaf.unlink()
+        outside = tmp_path / "unmanaged"
+        outside.touch()
+        if fault == "symlink":
+            leaf.symlink_to(outside)
+        elif fault == "hardlink":
+            os.link(outside, leaf)
+    elif fault == "wrong-owner":
+        original_lstat = os.lstat
+
+        def lstat(path: str, **kwargs: int) -> os.stat_result:
+            info = original_lstat(path, **kwargs)
+            if path == "config.toml":
+                values = list(info)
+                values[4] = os.geteuid() + 1
+                return os.stat_result(values)
+            return info
+
+        monkeypatch.setattr(os, "lstat", lstat)
+
+    original_open, original_scan = os.open, os.scandir
+
+    def audit_open(path: str | Path, flags: int, *args: int, **kwargs: int) -> int:
+        assert Path(path).name not in {"sessions", "transcript.jsonl", "config.toml", "RULE.md"}
+        return original_open(path, flags, *args, **kwargs)
+
+    def audit_scan(path: int):
+        assert not os.path.samestat(os.fstat(path), native_stat)
+        return original_scan(path)
+
+    monkeypatch.setattr(os, "open", audit_open)
+    monkeypatch.setattr(os, "scandir", audit_scan)
+    if fault == "none":
+        assert _projection_verify(state_dir).index.generations == (live,)
+        assert projections.live_projection_complete_readonly(state_dir, live)
+    else:
+        with pytest.raises(StateIOError) as exc:
+            _projection_verify(state_dir)
+        assert exc.value.code == "corrupt_projection_index"
+        assert not projections.live_projection_complete_readonly(state_dir, live)
+
+
+def test_projection_readonly_index_load_never_repairs_filesystem(tmp_path: Path) -> None:
+    state_dir = tmp_path / "sheba"
+    inputs = (_projection_rule(1),)
+    gen = _projection_publish(
+        state_dir, _projection_generation(tmp_path, 1, inputs), _projection_plan(inputs)
+    )
+    profile = _projection_root(state_dir, gen).parent
+    profile.chmod(0o700)
+    assert projections.load_projection_index_readonly(state_dir).generations == (gen,)
+    assert projections.live_projection_complete_readonly(state_dir, gen)
+    assert stat.S_IMODE(profile.stat().st_mode) == 0o700
+    _projection_verify(state_dir)
+    assert stat.S_IMODE(profile.stat().st_mode) == 0o500
+
+
+def _projection_recreate_home(profile: Path, leaf: str, mode: int = 0o700) -> Path:
+    initial_mode = stat.S_IMODE(profile.stat().st_mode)
+    profile.chmod(0o700)
+    try:
+        gen_dir = profile / leaf
+        gen_dir.mkdir(mode=0o700)
+        native = gen_dir / "native"
+        native.mkdir(mode=0o700)
+        (native / "sessions").mkdir(mode=0o755)
+        (native / "sessions/late.jsonl").write_bytes(b"disposable session")
+        native.chmod(mode)
+        gen_dir.chmod(mode)
+    finally:
+        profile.chmod(initial_mode)
+    return gen_dir
+
+
+def test_projection_full_writable_slots_still_admit_readonly(tmp_path: Path) -> None:
+    state_dir = tmp_path / "sheba"
+    inputs = (_projection_rule(1), _projection_rule(2, private=True))
+    identity = _projection_identity(tmp_path)
+    plan = _projection_plan(inputs)
+    first = _projection_publish(
+        state_dir,
+        _projection_generation(tmp_path, 1, inputs, identity=identity, writable=True),
+        plan,
+    )
+    # These tombstones are absent under the same sealed profile as the active projection.
+    prefix, _, _ = projections.canonical_rel_gen_dir(first).rpartition("/")
+    reserved = tuple(f"{prefix}/gen_{n:016x}" for n in range(10000, 14095))
+    with safeio.acquire_state_lock(state_dir):
+        projections.save_projection_index_locked(
+            state_dir, ProjectionIndex(generations=(first,), retired_writable_generations=reserved)
+        )
+        raw = (state_dir / "v1/projections.json").read_bytes()
+        new = replace(first, generation="gen_0000000000000002")
+        with pytest.raises(ConflictOrDeniedError) as exc:
+            projections.publish_projection_locked(
+                state_dir, new, plan, effective_uid_fn=lambda: 1001
+            )
+        assert exc.value.code == "projection_index_capacity_reached"
+        assert (state_dir / "v1/projections.json").read_bytes() == raw
+        assert not _projection_root(state_dir, new).exists()
+        new = projections.publish_projection_locked(
+            state_dir,
+            replace(new, host_writable_native=False),
+            plan,
+            effective_uid_fn=lambda: 1001,
+        )
+        retired = projections.retire_projection_locked(state_dir, first.generation)
+    assert len(retired.retired_writable_generations) == 4096
+    assert retired.generations == (new,)
+
+    grant = _projection_grant(identity)
+    reconciled = _projection_reconcile(state_dir, grant, effective_uid_fn=lambda: 0)
+    assert reconciled.index.retired_writable_generations == retired.retired_writable_generations
+    assert reconciled.removed_generations == 1
+    assert not _projection_root(state_dir, new).exists()
+
+    compacted = _projection_reconcile(state_dir, grant, prune_retired_tombstones=True)
+    assert compacted.pruned_tombstones == 4096
+    assert compacted.index == ProjectionIndex()
+
+
+@pytest.mark.parametrize("mode", [0o755, 0o000])
+def test_projection_owned_writable_retirement_normalizes_and_unlinks_without_file_opens(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: int,
+) -> None:
+    state_dir = tmp_path / "sheba"
+    inputs = (_projection_rule(1),)
+    gen = _projection_publish(
+        state_dir,
+        _projection_generation(tmp_path, 1, inputs, writable=True),
+        _projection_plan(inputs),
+    )
+    path = _projection_root(state_dir, gen)
+    native = path / "native"
+    (native / "sessions").mkdir(mode=0o755)
+    (native / "sessions/transcript.jsonl").write_bytes(b"host data")
+    native.chmod(mode)
+    path.chmod(mode)
+    with safeio.acquire_state_lock(state_dir):
+        projections.save_projection_index_locked(
+            state_dir,
+            ProjectionIndex(generations=(replace(gen, state=ProjectionGenerationState.RETIRING),)),
+        )
+    if mode == 0 and not (hasattr(os, "O_PATH") and Path("/proc/self/fd").is_dir()):
+        path.chmod(0o700)
+        native.chmod(0o700)
+        pytest.skip("identity-bound normalization requires Linux O_PATH and /proc/self/fd")
+    original_open = os.open
+
+    def audit_open(path: str | Path, flags: int, *args: int, **kwargs: int) -> int:
+        assert Path(path).name not in {"transcript.jsonl", "config.toml", "RULE.md"}
+        if Path(path).name == "sessions":
+            assert flags & os.O_DIRECTORY
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", audit_open)
+    result = _projection_reconcile(state_dir)
+    assert result.removed_generations == 1
+    assert result.index.retired_writable_generations == (projections.canonical_rel_gen_dir(gen),)
+    assert not path.exists()
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o500
+
+
+def test_projection_unreadable_tombstone_without_o_path_fails_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state_dir = tmp_path / "sheba"
+    inputs = (_projection_rule(1),)
+    live = _projection_publish(
+        state_dir,
+        _projection_generation(tmp_path, 1, inputs, writable=True),
+        _projection_plan(inputs),
+    )
+    root = _projection_root(state_dir, live)
+    with safeio.acquire_state_lock(state_dir):
+        projections.retire_projection_locked(state_dir, live.generation)
+    _projection_recreate_home(root.parent, root.name, 0o000)
+    original_open = os.open
+
+    def deny_open(path: str | Path, flags: int, *args: int, **kwargs: int) -> int:
+        if path == root.name:
+            raise PermissionError(errno.EACCES, "unreadable owned generation")
+        return original_open(path, flags, *args, **kwargs)
+
+    def reject_mutation(*args: object, **kwargs: object) -> None:
+        pytest.fail("unreadable generation must fail closed without chmod or unlink")
+
+    with monkeypatch.context() as patcher:
+        patcher.delattr(os, "O_PATH", raising=False)
+        patcher.setattr(os, "open", deny_open)
+        patcher.setattr(os, "chmod", reject_mutation)
+        patcher.setattr(os, "unlink", reject_mutation)
+        with pytest.raises(StateIOError) as exc:
+            _projection_reconcile(state_dir)
+        assert exc.value.code == "corrupt_projection_index"
+    assert stat.S_IMODE(root.stat().st_mode) == 0o000
+    root.chmod(0o700)
+    (root / "native").chmod(0o700)
+
+
+def test_projection_preparing_cleanup_preserves_preparing_authorization_and_order(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state_dir = tmp_path / "sheba"
+    inputs = (_projection_rule(1, private=True),)
+    identity = _projection_identity(tmp_path)
+    first, second = (
+        _projection_publish(
+            state_dir,
+            _projection_generation(
+                tmp_path, key, inputs, identity=identity, writable=True, profile=f"p{key}"
+            ),
+            _projection_plan(inputs),
+        )
+        for key in (1, 2)
+    )
+    partial = _projection_root(state_dir, second)
+    partial.parent.chmod(0o700)
+    (partial.parent / f"{partial.name}.staging").mkdir(mode=0o700)
+    partial.parent.chmod(0o500)
+    preparing = replace(second, state=ProjectionGenerationState.PREPARING)
+    seen = []
+    original = safeio.safe_remove_owned_projection_tree
+
+    def remove(
+        *args: object, generation: ProjectionGeneration | None = None, **kwargs: object
+    ) -> None:
+        seen.append((args[1], generation.state))
+        original(*args, generation=generation, **kwargs)
+
+    def grant_commit() -> dict:
+        assert not partial.exists()
+        assert not partial.with_suffix(".staging").exists()
+        assert projections.load_projection_index_readonly(state_dir).generations == (first,)
+        return {}
+
+    monkeypatch.setattr(safeio, "safe_remove_owned_projection_tree", remove)
+    with safeio.acquire_state_lock(state_dir):
+        projections.save_projection_index_locked(
+            state_dir, ProjectionIndex(generations=(first, preparing))
+        )
+        result = projections.reconcile_projections_locked(state_dir, grant_commit)
+    assert [state for _, state in seen] == [
+        ProjectionGenerationState.PREPARING,
+        ProjectionGenerationState.PREPARING,
+        ProjectionGenerationState.RETIRING,
+    ]
+    assert result.removed_generations == 2
+    assert result.index.retired_writable_generations == (projections.canonical_rel_gen_dir(first),)
+
+
+def test_projection_bulk_retirement_pass_zero_across_profiles(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state_dir = tmp_path / "sheba"
+    identity = _projection_identity(tmp_path)
+    inputs = (_projection_rule(1, private=True),)
+    generations = tuple(
+        _projection_publish(
+            state_dir,
+            _projection_generation(
+                tmp_path, i, inputs, identity=identity, profile=f"p{i % 5}", writable=True
+            ),
+            _projection_plan(inputs),
+        )
+        for i in range(10)
+    )
+    calls = []
+    original = safeio.safe_remove_owned_projection_tree
+
+    def remove(root: Path, path: str, **kwargs: object) -> None:
+        calls.append(path)
+        original(root, path, **kwargs)
+
+    monkeypatch.setattr(safeio, "safe_remove_owned_projection_tree", remove)
+    result = _projection_reconcile(state_dir)
+    paths = sorted(projections.canonical_rel_gen_dir(gen) for gen in generations)
+    assert result.removed_generations == len(generations)
+    assert calls == paths
+    assert result.index.retired_writable_generations == tuple(paths)
+    assert all(
+        stat.S_IMODE(_projection_root(state_dir, gen).parent.stat().st_mode) == 0o500
+        for gen in generations
+    )
+
+
+def test_projection_sweep_rescans_for_second_recreation_and_compaction_retains_observed_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state_dir = tmp_path / "sheba"
+    items = (_projection_rule(1),)
+    records = tuple(
+        _projection_publish(
+            state_dir,
+            _projection_generation(tmp_path, i, items, writable=True),
+            _projection_plan(items),
+        )
+        for i in range(1, 4)
+    )
+    with safeio.acquire_state_lock(state_dir):
+        for gen in records:
+            projections.retire_projection_locked(state_dir, gen.generation)
+    roots = tuple(_projection_root(state_dir, gen) for gen in records)
+    _projection_recreate_home(roots[0].parent, roots[0].name, 0o755)
+    original = safeio.safe_remove_owned_projection_tree
+    observed = []
+
+    def recreate_during_removal(root: Path, relpath: str, **kwargs: object) -> None:
+        observed.append(relpath)
+        original(root, relpath, **kwargs)
+        if len(observed) == 1:
+            _projection_recreate_home(roots[1].parent, roots[1].name, 0o755)
+
+    monkeypatch.setattr(safeio, "safe_remove_owned_projection_tree", recreate_during_removal)
+    result = _projection_reconcile(state_dir, prune_retired_tombstones=True)
+    expected = [projections.canonical_rel_gen_dir(gen) for gen in records[:2]]
+    assert observed == expected
+    assert result.pruned_tombstones == 1
+    assert result.index.retired_writable_generations == tuple(expected)
+    assert all(not path.exists() for path in roots)
+    assert stat.S_IMODE(roots[0].parent.stat().st_mode) == 0o500
+
+
+def test_projection_publication_sweeps_tombstone_recreated_in_same_profile(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state_dir = tmp_path / "sheba"
+    items = (_projection_rule(1),)
+    gone = _projection_publish(
+        state_dir,
+        _projection_generation(tmp_path, 1, items, writable=True),
+        _projection_plan(items),
+    )
+    with safeio.acquire_state_lock(state_dir):
+        projections.retire_projection_locked(state_dir, gone.generation)
+    old_path = _projection_root(state_dir, gone)
+    original = os.rename
+
+    def rename(src: str, dst: str, **kwargs: int) -> None:
+        original(src, dst, **kwargs)
+        if src.endswith(".staging"):
+            assert stat.S_IMODE(os.fstat(kwargs["dst_dir_fd"]).st_mode) == 0o700
+            _projection_recreate_home(old_path.parent, old_path.name, 0o755)
+
+    monkeypatch.setattr(os, "rename", rename)
+    new = _projection_publish(
+        state_dir, _projection_generation(tmp_path, 2, items), _projection_plan(items)
+    )
+    assert not old_path.exists()
+    assert _projection_verify(state_dir).index.generations == (new,)
+
+
+@pytest.mark.parametrize("failure", [errno.ENOTEMPTY, errno.EEXIST, None])
+def test_projection_bounded_sweep_contention_keeps_retiring_intent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: int | None,
+) -> None:
+    state_dir = tmp_path / "sheba"
+    identity = _projection_identity(tmp_path)
+    items = (_projection_rule(1, private=True),)
+    gen = _projection_publish(
+        state_dir,
+        _projection_generation(tmp_path, 1, items, writable=True, identity=identity),
+        _projection_plan(items),
+    )
+    path = _projection_root(state_dir, gen)
+    calls = []
+    original_rmdir = os.rmdir
+    original_remove = safeio.safe_remove_owned_projection_tree
+
+    def active_rmdir(name: str, **kwargs: object) -> None:
+        if name == gen.generation and failure is not None:
+            raise OSError(failure, "writer raced")
+        original_rmdir(name, **kwargs)
+
+    def remove(root: Path, relpath: str, **kwargs: object) -> None:
+        calls.append(relpath)
+        try:
+            original_remove(root, relpath, **kwargs)
+        finally:
+            assert stat.S_IMODE(path.parent.stat().st_mode) == 0o500
+        if failure is None:
+            _projection_recreate_home(path.parent, path.name, 0o755)
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(os, "rmdir", active_rmdir)
+        patcher.setattr(safeio, "safe_remove_owned_projection_tree", remove)
+        with pytest.raises(ConflictOrDeniedError) as exc:
+            _projection_reconcile(state_dir)
+        assert exc.value.code == "active_host_writer_contention"
+        assert len(calls) == 4
+        assert stat.S_IMODE(path.parent.stat().st_mode) == 0o500
+
+    before_retry = projections.load_projection_index_readonly(state_dir)
+    assert before_retry.generations == (replace(gen, state=ProjectionGenerationState.RETIRING),)
+    assert before_retry.retired_writable_generations == ()
+    completed = _projection_reconcile(state_dir)
+    assert completed.removed_generations == 1
+    assert completed.index.retired_writable_generations == (projections.canonical_rel_gen_dir(gen),)
+    assert not path.exists()
+
+
+class _ProjectionRenderer(codex_host.CodexAdapter):
+    def __init__(
+        self,
+        paths: tuple[str, ...] = ("native/config.toml",),
+        *,
+        read_only: bool = True,
+        renderer_format: int = 1,
+    ) -> None:
+        self.paths = paths
+        self.read_only = read_only
+        self.renderer_format = renderer_format
+        self.inputs: list[tuple[ResourceRenderInput, ...]] = []
+
+    def capability(self) -> HostAdapterCapability:
+        return replace(
+            super().capability(),
+            discovery_tree_read_only={(_PROJECTION_VERSION, "standalone"): self.read_only},
+            renderer_format_version=self.renderer_format,
+        )
+
+    def render_retained_projection(
+        self,
+        generation: ProjectionGeneration,
+        generation_root: str,
+        retained_items: tuple[ResourceRenderInput, ...],
+    ) -> ResourceRenderPlan:
+        self.inputs.append(retained_items)
+        contributors = tuple(item.item.item_key for item in retained_items)
+        content = "\n".join(item.item.id for item in retained_items).encode()
+        return ResourceRenderPlan(
+            native_outputs=tuple(
+                ResourceRenderOutput(path, content, contributors) for path in self.paths
+            )
+        )
+
+
+class _ProjectionCrash(BaseException):
+    """Inject termination between durable publication and filesystem boundaries."""
+
+
+@pytest.mark.parametrize("boundary", ["preparing", "staging", "renamed"])
+def test_projection_publication_crash_replay_discards_preparing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    boundary: str,
+) -> None:
+    state_dir = tmp_path / "sheba"
+    inputs = (_projection_rule(1),)
+    gen = _projection_generation(tmp_path, 1, inputs, writable=True)
+    plan = _projection_plan(inputs)
+    original_save, original_rename = projections.save_projection_index_locked, os.rename
+
+    def save(root: Path, next_index: ProjectionIndex) -> None:
+        original_save(root, next_index)
+        if boundary == "preparing":
+            raise _ProjectionCrash()
+
+    def rename(src: str, dst: str, **kwargs: int) -> None:
+        if boundary != "staging":
+            original_rename(src, dst, **kwargs)
+        raise _ProjectionCrash()
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(projections, "save_projection_index_locked", save)
+        patcher.setattr(os, "rename", rename)
+        with pytest.raises(_ProjectionCrash):
+            _projection_publish(state_dir, gen, plan)
+    durable = projections.load_projection_index_readonly(state_dir)
+    assert durable.generations[0].state is ProjectionGenerationState.PREPARING
+    path = _projection_root(state_dir, gen)
+    assert path.with_suffix(".staging").exists() is (boundary == "staging")
+    assert path.exists() is (boundary == "renamed")
+    result = _projection_reconcile(state_dir)
+    assert result.index == ProjectionIndex()
+    assert result.removed_generations == 1
+    assert not path.exists() and not path.with_suffix(".staging").exists()
+    assert _projection_reconcile(state_dir).removed_generations == 0
+
+
+@pytest.mark.parametrize("boundary", ["retiring", "deleted"])
+def test_projection_retirement_crash_replay_preserves_writable_reservation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    boundary: str,
+) -> None:
+    state_dir = tmp_path / "sheba"
+    identity = _projection_identity(tmp_path)
+    inputs = (_projection_rule(1, private=True),)
+    live = _projection_publish(
+        state_dir,
+        _projection_generation(tmp_path, 1, inputs, identity=identity, writable=True),
+        _projection_plan(inputs),
+    )
+    original = safeio.safe_remove_owned_projection_tree
+
+    def remove(*args: object, **kwargs: object) -> None:
+        durable = projections.load_projection_index_readonly(state_dir)
+        assert durable.generations == (replace(live, state=ProjectionGenerationState.RETIRING),)
+        assert durable.retired_writable_generations == ()
+        if boundary == "deleted":
+            original(*args, **kwargs)
+        raise _ProjectionCrash()
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(safeio, "safe_remove_owned_projection_tree", remove)
+        with pytest.raises(_ProjectionCrash):
+            _projection_reconcile(state_dir)
+    path = _projection_root(state_dir, live)
+    assert path.exists() is (boundary == "retiring")
+    result = _projection_reconcile(state_dir)
+    assert result.removed_generations == 1
+    assert result.index.retired_writable_generations == (projections.canonical_rel_gen_dir(live),)
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("boundary", ["intent", "staged", "swapped", "item-removed", "final-live"])
+def test_projection_narrowing_crash_replays_and_never_reads_old_native(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    boundary: str,
+) -> None:
+    state_dir = tmp_path / "sheba"
+    identity = _projection_identity(tmp_path)
+    first, second = _projection_rule(1), _projection_rule(2, private=True)
+    items = (first, second)
+    gen = _projection_publish(
+        state_dir,
+        _projection_generation(tmp_path, 1, items, identity=identity),
+        _projection_plan(items),
+    )
+    native_path = _projection_root(state_dir, gen) / "native/config.toml"
+    renderer = _ProjectionRenderer()
+    context = projections.RetainedProjectionRenderer(renderer, _PROJECTION_VERSION)
+    options = {"renderer_for_generation": lambda _: context, "effective_uid_fn": lambda: 1001}
+    original_save, original_rename = projections.save_projection_index_locked, os.rename
+    original_remove = safeio.safe_remove_owned_projection_subtree
+    original_open = os.open
+
+    def save(root: Path, next_index: ProjectionIndex) -> None:
+        original_save(root, next_index)
+        (current,) = next_index.generations
+        if (boundary == "intent" and current.state is ProjectionGenerationState.NARROWING) or (
+            boundary == "final-live" and current.state is ProjectionGenerationState.LIVE
+        ):
+            raise _ProjectionCrash()
+
+    def rename(src: str, dst: str, **kwargs: int) -> None:
+        assert src == "native.narrowing"
+        staged = os.lstat(src, dir_fd=kwargs["src_dir_fd"])
+        staged_file = os.lstat(f"{src}/config.toml", dir_fd=kwargs["src_dir_fd"])
+        assert stat.S_IMODE(staged.st_mode) == 0o500
+        assert stat.S_IMODE(staged_file.st_mode) == 0o400
+        if boundary == "staged":
+            raise _ProjectionCrash()
+        original_rename(src, dst, **kwargs)
+        if boundary == "swapped":
+            raise _ProjectionCrash()
+
+    def remove(root: Path, current: ProjectionGeneration, subtree: str) -> None:
+        original_remove(root, current, subtree)
+        if boundary == "item-removed" and subtree == f"items/{second.item.item_key}":
+            raise _ProjectionCrash()
+
+    def audit_open(path: str | Path, flags: int, *args: int, **kwargs: int) -> int:
+        if path == "config.toml":
+            assert flags & os.O_ACCMODE == os.O_WRONLY
+        return original_open(path, flags, *args, **kwargs)
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(os, "open", audit_open)
+        patcher.setattr(os, "rename", rename)
+        with monkeypatch.context() as interrupt:
+            interrupt.setattr(projections, "save_projection_index_locked", save)
+            interrupt.setattr(safeio, "safe_remove_owned_projection_subtree", remove)
+            with pytest.raises(_ProjectionCrash):
+                _projection_reconcile(state_dir, _projection_grant(identity), **options)
+        if boundary in ("staged", "swapped"):
+            patcher.setattr(os, "rename", original_rename)
+        durable = projections.load_projection_index_readonly(state_dir)
+        expected_state = (
+            ProjectionGenerationState.LIVE
+            if boundary == "final-live"
+            else ProjectionGenerationState.NARROWING
+        )
+        assert durable.generations[0].state is expected_state
+        # A re-granted scope cannot resurrect the removed item from the durable intent.
+        result = _projection_reconcile(state_dir, _projection_grant(identity, "*"), **options)
+
+    assert (
+        result.rewritten_generations
+        == result.removed_items
+        == (0 if boundary == "final-live" else 1)
+    )
+    assert result.removed_generations == 0
+    (current,) = result.index.generations
+    assert current.items == (first.item,)
+    assert current.state is ProjectionGenerationState.LIVE
+    assert current.pending_narrow is None
+    assert current.selection_digest != gen.selection_digest
+    assert current.namespace_dir == gen.namespace_dir
+    assert native_path.read_text() == first.item.id
+    assert not (_projection_root(state_dir, gen) / second.files[0].relative_path).exists()
+    assert _projection_verify(state_dir).index == result.index
+
+
+def test_projection_narrowing_replay_persists_further_shrink_before_deleting(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state_dir = tmp_path / "sheba"
+    identity = _projection_identity(tmp_path)
+    items = (
+        _projection_rule(1),
+        _projection_rule(2, private=True),
+        _projection_rule(3, private=True),
+    )
+    gen = _projection_publish(
+        state_dir,
+        _projection_generation(tmp_path, 1, items, identity=identity),
+        _projection_plan(items),
+    )
+    original = _projection_pending(gen, (items[0].item.item_key, items[1].item.item_key))
+    with safeio.acquire_state_lock(state_dir):
+        projections.save_projection_index_locked(
+            state_dir, ProjectionIndex(generations=(original,))
+        )
+    context = projections.RetainedProjectionRenderer(_ProjectionRenderer(), _PROJECTION_VERSION)
+
+    def remove(root: Path, current: ProjectionGeneration, subtree: str) -> None:
+        (durable,) = projections.load_projection_index_readonly(state_dir).generations
+        assert current == durable
+        assert durable.pending_narrow.retained_item_keys == (items[0].item.item_key,)
+        assert durable.pending_narrow.removed_item_keys == (
+            items[1].item.item_key,
+            items[2].item.item_key,
+        )
+        raise _ProjectionCrash()
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(safeio, "safe_remove_owned_projection_subtree", remove)
+        with pytest.raises(_ProjectionCrash):
+            _projection_reconcile(
+                state_dir,
+                _projection_grant(identity, "rule:rule-3"),
+                renderer_for_generation=lambda _: context,
+                effective_uid_fn=lambda: 1001,
+            )
+    result = _projection_reconcile(
+        state_dir,
+        _projection_grant(identity, "*"),
+        renderer_for_generation=lambda _: context,
+        effective_uid_fn=lambda: 1001,
+    )
+    assert result.removed_items == 2
+    assert result.index.generations[0].items == (items[0].item,)
+
+
+@pytest.mark.parametrize("writable,root", [(True, False), (False, True)])
+def test_projection_mixed_generation_without_writer_isolation_retires_without_renderer(
+    tmp_path: Path,
+    writable: bool,
+    root: bool,
+) -> None:
+    state_dir = tmp_path / "sheba"
+    identity = _projection_identity(tmp_path)
+    items = (_projection_rule(1), _projection_rule(2, private=True))
+    gen = _projection_publish(
+        state_dir,
+        _projection_generation(tmp_path, 1, items, identity=identity, writable=writable),
+        _projection_plan(items),
+    )
+
+    def unsupported(generation: ProjectionGeneration) -> None:
+        pytest.fail("writer isolation must be established before loading a renderer")
+
+    result = _projection_reconcile(
+        state_dir,
+        _projection_grant(identity),
+        renderer_for_generation=unsupported,
+        effective_uid_fn=lambda: 0 if root else 1001,
+    )
+    assert result.removed_generations == 1
+    assert result.rewritten_generations == 0
+    assert result.index.retired_writable_generations == (
+        (projections.canonical_rel_gen_dir(gen),) if writable else ()
+    )
+
+
+@pytest.mark.parametrize("state", ["live", "narrowing"])
+@pytest.mark.parametrize(
+    "failure", ["version", "format", "read-only", "layout", "leaf-digest", "item-digest", "git"]
+)
+def test_projection_stage2_gate_failure_retires_durably_before_deletion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    state: str,
+    failure: str,
+) -> None:
+    state_dir = tmp_path / "sheba"
+    identity = _projection_identity(tmp_path)
+    keep, remove = _projection_rule(1), _projection_rule(2, private=True)
+    items = (keep, remove)
+    gen = _projection_publish(
+        state_dir,
+        _projection_generation(tmp_path, 1, items, identity=identity),
+        _projection_plan(items),
+    )
+    gen_path = _projection_root(state_dir, gen)
+    if failure == "leaf-digest":
+        out = gen.outputs[0]
+        gen = replace(gen, outputs=(replace(out, sha256="0" * 64), *gen.outputs[1:]))
+    elif failure == "item-digest":
+        leaf = gen_path / keep.files[0].relative_path
+        leaf.chmod(0o600)
+        leaf.write_bytes(b"changed")
+        leaf.chmod(0o400)
+        gen = replace(
+            gen,
+            outputs=(
+                replace(gen.outputs[0], sha256=safeio.sha256_bytes(b"changed")),
+                *gen.outputs[1:],
+            ),
+        )
+    elif failure == "git":
+        subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    if state == "narrowing":
+        gen = _projection_pending(gen, (keep.item.item_key,))
+    with safeio.acquire_state_lock(state_dir):
+        projections.save_projection_index_locked(state_dir, ProjectionIndex(generations=(gen,)))
+
+    renderer = _ProjectionRenderer(
+        ("native/new.toml",) if failure == "layout" else ("native/config.toml",),
+        read_only=failure != "read-only",
+        renderer_format=2 if failure == "format" else 1,
+    )
+    context = projections.RetainedProjectionRenderer(
+        renderer,
+        "0.175.0" if failure == "version" else _PROJECTION_VERSION,
+    )
+    original_save, original_remove = (
+        projections.save_projection_index_locked,
+        safeio.safe_remove_owned_projection_tree,
+    )
+
+    def save(root: Path, index: ProjectionIndex) -> None:
+        assert (
+            not index.generations
+            or index.generations[0].state is ProjectionGenerationState.RETIRING
+        )
+        original_save(root, index)
+
+    def remove_generation(*args: object, **kwargs: object) -> None:
+        (durable,) = projections.load_projection_index_readonly(state_dir).generations
+        assert durable.state is ProjectionGenerationState.RETIRING
+        assert durable.pending_narrow is None
+        assert not (gen_path / "native.narrowing").exists()
+        original_remove(*args, **kwargs)
+
+    monkeypatch.setattr(projections, "save_projection_index_locked", save)
+    monkeypatch.setattr(safeio, "safe_remove_owned_projection_tree", remove_generation)
+    result = _projection_reconcile(
+        state_dir,
+        _projection_grant(identity),
+        renderer_for_generation=lambda _: context,
+        effective_uid_fn=lambda: 1001,
+    )
+    assert result.removed_generations == 1 and result.index == ProjectionIndex()
+    assert not gen_path.exists()
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_projection_final_live_budget_is_checked_even_when_raw_size_fits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    replay: bool,
+) -> None:
+    state_dir = tmp_path / "sheba"
+    identity = _projection_identity(tmp_path)
+    items = tuple(_projection_rule(i, private=i == 16) for i in range(1, 17))
+    retained = tuple(item.item for item in items[:-1])
+    native_paths = tuple(f"native/render-{i}.toml" for i in range(5))
+    initial_outputs = tuple(
+        ResourceRenderOutput(path, b"initial", (items[-1].item.item_key,)) for path in native_paths
+    )
+    plan = replace(_projection_plan(items), native_outputs=initial_outputs)
+    gen = _projection_publish(
+        state_dir, _projection_generation(tmp_path, 1, items, identity=identity), plan
+    )
+    intent = _projection_pending(gen, tuple(item.item_key for item in retained))
+    final = replace(
+        gen,
+        items=retained,
+        outputs=tuple(
+            out
+            for out in gen.outputs
+            if out.relative_path.startswith("items/")
+            and out.contributors[0] != items[-1].item.item_key
+        )
+        + tuple(
+            ProjectionOutputRecord(path, tuple(item.item_key for item in retained), "0" * 64)
+            for path in native_paths
+        ),
+        selection_digest=projections.selection_digest(
+            gen.host, gen.profile_key, gen.namespace_kind, retained
+        ),
+    )
+    final_index = ProjectionIndex(generations=(final,))
+    cap = len(projections.serialize_projection_index(final_index))
+    initial_index = ProjectionIndex(generations=(intent if replay else gen,))
+    assert projections.effective_retirement_bytes(initial_index) <= cap
+    assert projections.effective_retirement_bytes(ProjectionIndex(generations=(intent,))) <= cap
+    assert projections.effective_retirement_bytes(final_index) == cap + 4
+
+    with safeio.acquire_state_lock(state_dir):
+        projections.save_projection_index_locked(state_dir, initial_index)
+    context = projections.RetainedProjectionRenderer(
+        _ProjectionRenderer(native_paths), _PROJECTION_VERSION
+    )
+    original_save = projections.save_projection_index_locked
+
+    def save(root: Path, index: ProjectionIndex) -> None:
+        assert (
+            not index.generations
+            or index.generations[0].state is ProjectionGenerationState.RETIRING
+        )
+        original_save(root, index)
+
+    monkeypatch.setattr(safeio, "MAX_DATA_FILE_BYTES", cap)
+    monkeypatch.setattr(projections, "save_projection_index_locked", save)
+    result = _projection_reconcile(
+        state_dir,
+        _projection_grant(identity),
+        renderer_for_generation=lambda _: context,
+        effective_uid_fn=lambda: 1001,
+    )
+    assert result.removed_generations == 1 and result.index == ProjectionIndex()
+    assert projections.load_projection_index_readonly(state_dir) == ProjectionIndex()
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_projection_narrowing_intent_budget_overflow_retires_instead(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    replay: bool,
+) -> None:
+    state_dir = tmp_path / "sheba"
+    identity = _projection_identity(tmp_path)
+    keep, first, second = (
+        _projection_rule(1),
+        _projection_rule(2, private=True),
+        _projection_rule(3, private=True),
+    )
+    items = (keep, first, second)
+    gen = _projection_publish(
+        state_dir,
+        _projection_generation(tmp_path, 1, items, identity=identity),
+        _projection_plan(items),
+    )
+    initial = _projection_pending(gen, (keep.item.item_key, first.item.item_key)) if replay else gen
+    index = ProjectionIndex(generations=(initial,))
+    narrowed = _projection_pending(gen, (keep.item.item_key,))
+    limit = projections.effective_retirement_bytes(index)
+    assert projections.effective_retirement_bytes(ProjectionIndex(generations=(narrowed,))) > limit
+    with safeio.acquire_state_lock(state_dir):
+        projections.save_projection_index_locked(state_dir, index)
+    monkeypatch.setattr(safeio, "MAX_DATA_FILE_BYTES", limit)
+    original_save = projections.save_projection_index_locked
+
+    def save(root: Path, index: ProjectionIndex) -> None:
+        assert (
+            not index.generations
+            or index.generations[0].state is ProjectionGenerationState.RETIRING
+        )
+        original_save(root, index)
+
+    monkeypatch.setattr(projections, "save_projection_index_locked", save)
+    context = projections.RetainedProjectionRenderer(_ProjectionRenderer(), _PROJECTION_VERSION)
+    result = _projection_reconcile(
+        state_dir,
+        _projection_grant(identity),
+        renderer_for_generation=lambda _: context,
+        effective_uid_fn=lambda: 1001,
+    )
+    assert result.removed_generations == 1 and result.index == ProjectionIndex()
+
+
+@pytest.mark.parametrize(
+    "variant",
+    ["absent-items", "empty-items", "changed-binding", "unauthorized-binding", "wrong-worktree"],
+)
+def test_projection_native_only_retained_item_reverified_under_current_phase2(
+    tmp_path: Path,
+    variant: str,
+) -> None:
+    state_dir = tmp_path / "sheba"
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    identity = replace(resolve_worktree_identity(repo), clone_id=_PROJECTION_CLONE)
+    write_clone_id(identity, _PROJECTION_CLONE)
+    provider = ProviderRoute(
+        "tool",
+        "openai-compatible",
+        "none",
+        "https://tool.example.invalid/mcp",
+        visibility=Visibility.GRANTED_PROJECTS,
+    )
+    mcp = McpResource(
+        id="tool",
+        source_layer=SourceLayer.GLOBAL,
+        asset_root=None,
+        visibility=Visibility.PUBLIC,
+        transport=McpTransport.STREAMABLE_HTTP,
+        endpoint_ref="tool",
+        enabled_by_default=True,
+    )
+    grant = _projection_grant(identity, "provider:tool")
+    locked_config = _projection_config(
+        providers={provider.id: provider},
+        mcps={mcp.id: mcp},
+        machine_config=MachineConfig(grants={grant.clone_id: grant}),
+    )
+    retained = projections.collect_projection_input(
+        mcp,
+        locked_config,
+        ("provider:tool",),
+        item_key="it_0000000000000001",
+    )
+    removed = _projection_rule(2, private=True)
+    inputs = (retained, removed)
+    gen = _projection_publish(
+        state_dir,
+        _projection_generation(repo, 1, inputs, identity=identity),
+        _projection_plan(inputs),
+    )
+    # A crash after Step C leaves no materialized payloads when the only survivor is native-only.
+    pending = _projection_pending(gen, (retained.item.item_key,))
+    with safeio.acquire_state_lock(state_dir):
+        projections.save_projection_index_locked(state_dir, ProjectionIndex(generations=(pending,)))
+        path = _projection_root(state_dir, gen)
+        path.chmod(0o700)
+        safeio.safe_remove_owned_projection_subtree(
+            state_dir / "projected", pending, f"items/{removed.item.item_key}"
+        )
+        if variant != "empty-items":
+            (path / "items").rmdir()
+        path.chmod(0o500)
+    assert _projection_verify(state_dir).index.generations == (pending,)
+
+    if variant == "changed-binding":
+        drift = replace(provider, base_url="https://new-tool.example.invalid/mcp")
+        locked_config = replace(locked_config, providers={provider.id: drift})
+    elif variant == "unauthorized-binding":
+        locked_config = replace(
+            locked_config,
+            machine_config=MachineConfig(grants={grant.clone_id: replace(grant, scopes=())}),
+        )
+    renderer = _ProjectionRenderer()
+    context = projections.RetainedProjectionRenderer(
+        renderer,
+        _PROJECTION_VERSION,
+        locked_config,
+        str(tmp_path if variant == "wrong-worktree" else repo),
+    )
+    result = _projection_reconcile(
+        state_dir,
+        grant,
+        renderer_for_generation=lambda _: context,
+        effective_uid_fn=lambda: 1001,
+    )
+    if variant in ("absent-items", "empty-items"):
+        assert result.rewritten_generations == 1
+        assert result.index.generations[0].items == (retained.item,)
+        assert renderer.inputs == [(retained,)]
+        assert not (path / "items").exists()
+    else:
+        assert not renderer.inputs
+        assert result.removed_generations == 1
+        assert not path.exists()
+    assert _projection_verify(state_dir).index == result.index
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_projection_clone_rebind_reconciles_all_clones_and_preserves_siblings(
+    tmp_path: Path,
+    interrupted: bool,
+) -> None:
+    state_dir = tmp_path / "sheba"
+    a, b = _projection_identity(tmp_path), _projection_identity(tmp_path, "2" * 32)
+    inputs = (_projection_rule(1), _projection_rule(2, private=True))
+    first, second = (
+        _projection_publish(
+            state_dir,
+            _projection_generation(tmp_path, key, inputs, identity=identity),
+            _projection_plan(inputs),
+        )
+        for key, identity in enumerate((a, b), 1)
+    )
+    if interrupted:
+        with safeio.acquire_state_lock(state_dir):
+            pending = _projection_pending(first, (inputs[0].item.item_key,))
+            projections.save_projection_index_locked(
+                state_dir, ProjectionIndex(generations=(pending, second))
+            )
+    grant_a = replace(_projection_grant(a, "*"), common_dir_ino=a.common_dir_ino + 1)
+    grant_b = _projection_grant(b, "*")
+    sibling = _projection_root(state_dir, second) / "native/config.toml"
+    sibling_stat = sibling.stat()
+    result = _projection_reconcile(state_dir, grant_a, grant_b)
+    assert result.index.generations == (second,)
+    assert result.removed_generations == 1
+    assert sibling.stat() == sibling_stat
+    assert not _projection_root(state_dir, first).exists()
+
+
+@pytest.mark.parametrize("selection", ["grant", "worktree", "empty"])
+def test_projection_prune_superseded_across_grant_and_worktree_namespaces(
+    tmp_path: Path,
+    selection: str,
+) -> None:
+    state_dir = tmp_path / "sheba"
+    identity = _projection_identity(tmp_path)
+    scope = Path(identity.worktree_root)
+    scope.mkdir()
+    worktree_items = (_projection_rule(1),)
+    private_items = (_projection_rule(2, private=True),)
+    generations = []
+    for key, items in enumerate((worktree_items, private_items, worktree_items, private_items), 1):
+        generations.append(
+            _projection_publish(
+                state_dir,
+                _projection_generation(scope, key, items, identity=identity, profile="active"),
+                _projection_plan(items),
+            )
+        )
+    others = [
+        _projection_publish(
+            state_dir,
+            _projection_generation(other_scope, key, worktree_items, profile=profile),
+            _projection_plan(worktree_items),
+        )
+        for key, (other_scope, profile) in enumerate(
+            ((scope, "sibling"), (scope, "deleted"), (scope, "reassigned"), (tmp_path, "active")),
+            5,
+        )
+    ]
+    target = {"grant": generations[3], "worktree": generations[2], "empty": None}[selection]
+    cfg = _projection_config(
+        profiles={
+            "active": ProfileConfig("active", HostId.CODEX, "active-shim"),
+            "sibling": ProfileConfig("sibling", HostId.CODEX, "sibling-shim"),
+            "reassigned": ProfileConfig("reassigned", HostId.PI, "reassigned-shim"),
+        }
+    )
+    pruning = projections.ProjectionPruning(
+        HostId.CODEX,
+        str(scope),
+        "active",
+        cfg,
+        (target.namespace_dir, target.selection_digest) if target is not None else None,
+    )
+    result = _projection_reconcile(
+        state_dir,
+        _projection_grant(identity, "*"),
+        prune_superseded=True,
+        pruning=pruning,
+    )
+    expected = (target, others[0], others[3]) if target is not None else (others[0], others[3])
+    assert result.index.generations == expected
+    assert result.removed_generations == len(generations) + len(others) - len(expected)
+    assert not any(
+        _projection_root(state_dir, gen).exists()
+        for gen in (*generations, *others)
+        if gen not in expected
+    )
+
+
+def test_projection_public_daemon_pruning_is_uniform_across_default_and_named_profiles(
+    tmp_path: Path,
+) -> None:
+    state_dir = tmp_path / "sheba"
+    host = HostId.CODEX
+    rule = RuleResource(
+        id="public-rule",
+        source_layer=SourceLayer.GLOBAL,
+        visibility=Visibility.PUBLIC,
+        asset_root=None,
+        text="public rule",
+        enabled_by_default=True,
+    )
+    route = ProviderRoute(
+        "provider", "openai-compatible", "none", "https://public.example.invalid/v1"
+    )
+    public_model = ModelBinding("public-model", None, "public-model", route.id)
+    private_model = replace(
+        public_model, id="private-model", visibility=Visibility.GRANTED_PROJECTS
+    )
+    profiles = {
+        "active": ProfileConfig("active", host, "active-shim", default_model=public_model.id),
+        "sibling": ProfileConfig("sibling", host, "sibling-shim", default_model=public_model.id),
+        "private": ProfileConfig("private", host, "private-shim", default_model=private_model.id),
+        "empty": ProfileConfig(
+            "empty", host, "empty-shim", default_model=public_model.id, rules_disable=(rule.id,)
+        ),
+        "reassigned": ProfileConfig("reassigned", HostId.PI, "reassigned-shim"),
+    }
+    cfg = _projection_config(
+        global_config=GlobalConfig(default_model=private_model.id),
+        project_config=ProjectConfig(rules_disable=(rule.id,)),
+        providers={route.id: route},
+        models={public_model.id: public_model, private_model.id: private_model},
+        profiles=profiles,
+        rules={rule.id: rule},
+    )
+    assert {
+        name
+        for name in (None, *profiles)
+        if projections.has_active_public_daemon_projection(cfg, host, name, str(tmp_path))
+    } == {"active", "sibling"}
+
+    items = (projections.collect_projection_input(rule, cfg, (), item_key="it_0000000000000001"),)
+    published = tuple(
+        _projection_publish(
+            state_dir,
+            _projection_generation(
+                tmp_path, key, items, host=host, mode="app-server", profile=name
+            ),
+            _projection_plan(items),
+        )
+        for key, name in enumerate(
+            ("active", "active", None, "sibling", "empty", "private", "deleted", "reassigned"), 1
+        )
+    )
+    pruning = projections.ProjectionPruning(host, str(tmp_path), "active", cfg)
+    result = _projection_reconcile(state_dir, prune_superseded=True, pruning=pruning)
+    assert result.index.generations == (published[1], published[3])
+    assert result.removed_generations == 6
+    # An ineligible active profile is swept too, while both eligible siblings survive.
+    private_again = _projection_publish(
+        state_dir,
+        _projection_generation(
+            tmp_path, 50, items, host=host, mode="app-server", profile="private"
+        ),
+        _projection_plan(items),
+    )
+    result = _projection_reconcile(
+        state_dir,
+        prune_superseded=True,
+        pruning=replace(pruning, profile_name="private"),
+    )
+    assert result.index.generations == (published[1], published[3])
+    assert not _projection_root(state_dir, private_again).exists()
+
+
+def test_projection_retiring_index_at_exact_limit_replays_without_publication_caps(
+    tmp_path: Path,
+) -> None:
+    state_dir = tmp_path / "sheba"
+    index = _projection_budget_index(1, _PROJECTION_LIMIT)
+    retiring = replace(index.generations[0], state=ProjectionGenerationState.RETIRING)
+    with safeio.acquire_state_lock(state_dir):
+        projections.save_projection_index_locked(state_dir, replace(index, generations=(retiring,)))
+    assert (state_dir / "v1/projections.json").stat().st_size == _PROJECTION_LIMIT
+    result = _projection_reconcile(state_dir)
+    assert result.removed_generations == 1
+    assert result.index.retired_writable_generations == (
+        projections.canonical_rel_gen_dir(retiring),
+    )
+
+
+@pytest.mark.parametrize("credentialed", [False, True])
+def test_projection_collect_stdio_mcp_resolves_bound_command_and_credential_name(
+    tmp_path: Path,
+    credentialed: bool,
+) -> None:
+    catalog = tmp_path / os.fsdecode(b"catalog-\xff")
+    catalog.mkdir()
+    command = catalog / "tool"
+    command.write_bytes(b"#!/bin/sh\nexit 0\n")
+    command.chmod(0o700)
+    env_name = "TOOL_TOKEN" if credentialed else None
+    mcp = McpResource(
+        id="tool",
+        source_layer=SourceLayer.GLOBAL,
+        asset_root=str(catalog),
+        visibility=Visibility.PUBLIC,
+        transport=McpTransport.STDIO,
+        command="tool",
+        args=("--readonly",),
+        env_ref="tool-env" if credentialed else None,
+    )
+    config = _projection_config(
+        mcp_env={"tool-env": McpEnvBinding("tool-env", env_name)} if credentialed else {},
+    )
+    scopes = ("mcp_env:tool-env",) if credentialed else ()
+    collected = projections.collect_projection_input(mcp, config, scopes)
+    expected = {
+        "args": ["--readonly"],
+        "command": safeio.path_to_utf8_surrogateescape(command),
+        "credential_env_var": env_name,
+        "transport": "stdio",
+    }
+    assert collected.mcp == expected
+    preimage = json.dumps(
+        expected, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    ).encode()
+    assert collected.item.content_digest == hashlib.sha256(preimage).hexdigest()
+    assert collected.item.required_scopes == scopes
+
+
+@pytest.mark.parametrize("tampered", [False, True])
+def test_projection_retained_skill_rechecks_tree_digest_and_exec_bits(
+    tmp_path: Path,
+    tampered: bool,
+) -> None:
+    state_dir = tmp_path / "sheba"
+    identity = _projection_identity(tmp_path)
+    skill_path = tmp_path / "source"
+    (skill_path / "scripts").mkdir(parents=True)
+    (skill_path / "SKILL.md").write_bytes(b"# Skill\n")
+    (skill_path / "scripts/check").write_bytes(b"#!/bin/sh\nexit 0\n")
+    (skill_path / "scripts/check").chmod(0o700)
+    keep = projections.collect_projection_input(
+        SkillResource(
+            id="skill",
+            source_layer=SourceLayer.GLOBAL,
+            visibility=Visibility.PUBLIC,
+            asset_root=str(tmp_path),
+            path="source",
+        ),
+        _projection_config(),
+        (),
+        item_key="it_0000000000000001",
+    )
+    remove = _projection_rule(2, private=True)
+    items = (keep, remove)
+    live = _projection_publish(
+        state_dir,
+        _projection_generation(tmp_path, 1, items, identity=identity),
+        _projection_plan(items),
+    )
+    projected_script = (
+        _projection_root(state_dir, live) / f"items/{keep.item.item_key}/scripts/check"
+    )
+    if tampered:
+        projected_script.chmod(0o400)
+    assert _projection_verify(state_dir).index.generations == (live,)
+    renderer = _ProjectionRenderer()
+    context = projections.RetainedProjectionRenderer(renderer, _PROJECTION_VERSION)
+    result = _projection_reconcile(
+        state_dir,
+        _projection_grant(identity),
+        renderer_for_generation=lambda _: context,
+        effective_uid_fn=lambda: 1001,
+    )
+    if tampered:
+        assert result.removed_generations == 1 and result.index == ProjectionIndex()
+        assert renderer.inputs == []
+    else:
+        assert result.rewritten_generations == 1
+        assert renderer.inputs == [(keep,)]
+        assert stat.S_IMODE(projected_script.stat().st_mode) == 0o500
+
+
+class _WritableCodex(codex_host.CodexAdapter):
+    def __init__(self, version: str = "0.172.0"):
+        self.version = version
+        self.windows: list[str] = []
+
+    def capability(self) -> HostAdapterCapability:
+        cap = super().capability()
+        target = "config.toml"
+        return replace(
+            cap,
+            pinned_version=self.version,
+            accepted_launch_versions=(self.version, "0.174.0"),
+            write_targets={
+                target: WriteTargetAdmission(
+                    target,
+                    TargetPurpose.SHARED_HOST_CONFIG,
+                    CapabilityState.PASSED,
+                    CapabilityState.PASSED,
+                )
+            },
+        )
+
+    def check_multi_instance_models(self, *args, **kwargs):
+        from sheba.hosts.base import MultiInstanceModelsCheck
+
+        return MultiInstanceModelsCheck(True, None, {})
+
+    def verify_write_window(self, cwd, target_relpath, env, **kwargs) -> bool:
+        self.windows.append(target_relpath)
+        return True
+
+
+def _cli_in_env(env, repo, capsys, *args):
+    with patch.dict(os.environ, env, clear=True):
+        rc = main(list(args) + ["--cwd", str(repo), "--json"])
+    captured = capsys.readouterr()
+    return subprocess.CompletedProcess(args, rc, captured.out, captured.err)
+
+
+@pytest.fixture
+def grouped_codex(v02_env, worktree_fixtures, fake_hosts, monkeypatch):
+    env, repo = v02_env, worktree_fixtures.main
+    host = fake_hosts["codex"]
+    adapter = _WritableCodex(host.version)
+    from sheba.hosts import _ADAPTERS
+
+    monkeypatch.setitem(_ADAPTERS, HostId.CODEX, adapter)
+    global_file = env.write_global_config("""
+[defaults]
+host = "codex"
+model = "demo"
+
+[providers.openai]
+protocol = "openai-compatible"
+auth_kind = "none"
+
+[providers.docs]
+protocol = "openai-compatible"
+auth_kind = "none"
+base_url = "https://docs.example.invalid/mcp"
+
+[models.demo]
+remote_id = "next"
+provider = "openai"
+
+[mcps.docs]
+transport = "streamable-http"
+endpoint_ref = "docs"
+enabled_by_default = true
+""")
+    env.write_host_toml('[hosts.codex.shared_resources.user_config]\nmcps = ["docs"]\n')
+    target = env.codex_home / "config.toml"
+    unaffected = (
+        b"# keep BOM, comments, escaped values, and line endings\r\n"
+        b'model_provider = "openai"\r\n'
+        b'model  =  "old" # legacy model\r\n'
+        b"\r\n[mcp_servers.docs] # keep table comment\r\n"
+        b'url = "https://old.example.invalid/mcp" # keep URL comment\r\n'
+        b"http_headers = {\r\n"
+        b'  X-Trace = "request\\x34", # keep unrelated bytes\r\n'
+        b"}\r\n"
+        b"\r\n[features]\r\n"
+        b'untouched = """foo\r\nbar"""\r\n'
+    )
+    target.write_bytes(b"\xef\xbb\xbf" + unaffected)
+    return env, repo, host, adapter, target, global_file
+
+
+def test_sync_grouped_codex_toml11_and_projection_pruning(grouped_codex, monkeypatch, capsys):
+    env, repo, host, adapter, target, _ = grouped_codex
+    from test_resources import _fixture_codex_cli, _generation_directory, _projection_index
+
+    result = _cli_in_env(env.env, repo, capsys, "claim", "--target", "user_config")
+    _assert_exit(result, 0)
+    old_input = target.read_bytes()
+    for _ in range(2):
+        launched = _fixture_codex_cli(
+            env.env, repo, host.version, "_launch", "--host", "codex", "--"
+        )
+        _assert_exit(launched, 0)
+    redundant, newest = _projection_index(env).generations
+
+    reads = []
+    real_read = state.safe_read_bytes
+
+    def record_target_read(root, relpath, *args, **kwargs):
+        if (Path(root) / relpath) == target:
+            reads.append((root, relpath))
+        return real_read(root, relpath, *args, **kwargs)
+
+    real_window = adapter.verify_write_window
+
+    def check_step_zero_completed(cwd, target_relpath, env, **options):
+        if not adapter.windows:
+            assert not _generation_directory(v02, redundant).exists()
+            with safeio.try_acquire_existing_state_lock(v02.sheba_state_dir) as fd:
+                assert fd is not None
+        return real_window(cwd, target_relpath, env, **options)
+
+    v02 = env
+    monkeypatch.setattr(state, "safe_read_bytes", record_target_read)
+    monkeypatch.setattr(adapter, "verify_write_window", check_step_zero_completed)
+    result = _cli_in_env(env.env, repo, capsys, "sync", "--target", "user_config", "--yes")
+    _assert_exit(result, 0)
+    payload = json.loads(result.stdout)
+    assert payload["projections_reconciled"]["removed_generations"] == 1
+    assert payload["shared_resource_results"][0]["status"] == "committed"
+    assert [row["target"] for row in payload["target_results"]] == ["user_config"]
+    assert _projection_index(env).generations == (newest,)
+    assert len(reads) == 2
+    assert target.read_bytes() == (
+        old_input.replace(b'"old" # legacy', b'"next" # legacy').replace(
+            b"https://old.example.invalid/mcp", b"https://docs.example.invalid/mcp"
+        )
+    )
+    ledger = load_ledger_readonly(env.sheba_state_dir)
+    assert set(next(iter(ledger.values())).fields) == {
+        "/model",
+        "/model_provider",
+        "/mcp_servers/docs/url",
+    }
+
+
+def test_sync_grouped_codex_rejects_uneditable_inline_parent(grouped_codex, capsys):
+    env, repo, _, adapter, native, _ = grouped_codex
+    raw = b'model_provider = "openai"\nmodel = "old"\nmcp_servers = { docs = { url = "old" } }\n'
+    native.write_bytes(raw)
+    _assert_exit(_cli_in_env(env.env, repo, capsys, "claim"), 0)
+    ledger = env.sheba_state_dir / "v1/ledger.json"
+    before = ledger.read_bytes()
+    result = _cli_in_env(env.env, repo, capsys, "sync", "--yes")
+    _assert_exit(result, 4)
+    assert json.loads(result.stderr)["error"]["code"] == "unsupported_native_toml_layout"
+    assert native.read_bytes() == raw
+    assert ledger.read_bytes() == before
+    assert not adapter.windows
+
+
+def test_sync_grouped_codex_exact_version_is_independent_of_launch_pins(grouped_codex, capsys):
+    env, repo, host, adapter, native, _ = grouped_codex
+    _assert_exit(_cli_in_env(env.env, repo, capsys, "claim"), 0)
+    metadata = host.binary.with_name("codex-package.json")
+    metadata.write_bytes(metadata.read_bytes().replace(host.version.encode(), b"0.174.0"))
+    old = native.read_bytes()
+    path = env.sheba_state_dir / "v1/ledger.json"
+    ledger = path.read_bytes()
+    result = _cli_in_env(env.env, repo, capsys, "sync", "--yes")
+    _assert_exit(result, 4)
+    report = json.loads(result.stdout)
+    assert report["status"] == "preview"
+    assert report["projections_reconciled"]["removed_generations"] == 0
+    assert "https://" not in result.stdout
+    assert not adapter.windows
+    assert native.read_bytes() == old
+    assert path.read_bytes() == ledger
+
+
+def test_sync_grouped_codex_same_inode_change_then_rule3_and_rule1(
+    grouped_codex, capsys, monkeypatch
+):
+    env, repo, _, _, native, _ = grouped_codex
+    _assert_exit(_cli_in_env(env.env, repo, capsys, "claim"), 0)
+    before = native.read_bytes()
+    inode = native.stat().st_ino
+    injected = before + b"\r\n# external writer\r\n"
+    original = safeio._verify_target_pre_state_at
+
+    def edit_after_intent(*args, **kwargs):
+        native.write_bytes(injected)
+        return original(*args, **kwargs)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(safeio, "_verify_target_pre_state_at", edit_after_intent)
+        _assert_exit(_cli_in_env(env.env, repo, capsys, "sync", "--yes"), 4)
+    pending_ledger = load_ledger_readonly(env.sheba_state_dir)
+    (entry,) = pending_ledger.values()
+    pending = _intent(entry)
+    assert pending.physical_path == str(native)
+    assert pending.pre_digest == _sha256(before)
+    assert native.stat().st_ino == inode and native.read_bytes() == injected
+    expected_staging = native.with_name(pending.temp_name)
+    assert expected_staging.is_file()
+    conflict = _cli_in_env(env.env, repo, capsys, "recover", "--target", "user_config")
+    _assert_exit(conflict, 4)
+    assert json.loads(conflict.stderr)["error"]["code"] == "recovery_conflict"
+    assert load_ledger_readonly(env.sheba_state_dir) == pending_ledger
+    native.write_bytes(before)
+    recovered = _cli_in_env(env.env, repo, capsys, "recover", "--target", "user_config")
+    _assert_exit(recovered, 0)
+    assert json.loads(recovered.stdout)["status"] == "rolled_back"
+    assert not expected_staging.exists()
+    assert load_ledger_readonly(env.sheba_state_dir) == {
+        entry.target_key: replace(entry, pending=None),
+    }
+
+
+@pytest.mark.parametrize("operation", ["claim", "release", "sync"])
+def test_pending_same_worktree_slot_survives_codex_home_switch(grouped_codex, capsys, operation):
+    env, repo, _, _, target, _ = grouped_codex
+    original = state._target_for_path(resolve_worktree_identity(repo), "config.toml")
+    pending = _stage(target, original, data=target.read_bytes(), desired_fields={})
+    pending = replace(pending, pending=replace(_intent(pending), physical_path=str(target)))
+    with safeio.acquire_state_lock(env.sheba_state_dir):
+        state.save_ledger_locked(env.sheba_state_dir, {pending.target_key: pending})
+    alternate = env.root / "alternate"
+    alternate.mkdir(mode=0o700)
+    alternate_target = alternate / target.name
+    alternate_target.write_bytes(target.read_bytes())
+    before = alternate_target.read_bytes()
+    result = _cli_in_env(
+        env.env | {"CODEX_HOME": str(alternate)},
+        repo,
+        capsys,
+        operation,
+        "--target",
+        "user_config",
+        *(("--yes",) if operation == "sync" else ()),
+    )
+    _assert_exit(result, 4)
+    assert json.loads(result.stderr)["error"]["code"] == "pending_write"
+    assert alternate_target.read_bytes() == before
+    assert load_ledger_readonly(env.sheba_state_dir) == {pending.target_key: pending}
+
+
+@pytest.mark.parametrize("relationship", ["new-parent", "distinct-root", "legacy"])
+def test_pending_cross_worktree_checks_path_or_verified_parent(
+    grouped_codex, worktree_fixtures, capsys, relationship
+):
+    env, repo, _, _, target, _ = grouped_codex
+    original = state._target_for_path(resolve_worktree_identity(repo), "config.toml")
+    pending = _stage(target, original, data=target.read_bytes(), desired_fields={})
+    if relationship != "legacy":
+        pending = replace(pending, pending=replace(_intent(pending), physical_path=str(target)))
+    with safeio.acquire_state_lock(env.sheba_state_dir):
+        state.save_ledger_locked(env.sheba_state_dir, {pending.target_key: pending})
+    copy = target.read_bytes()
+    if relationship == "new-parent":
+        target.parent.rename(target.parent.with_name("old-home"))
+        target.parent.mkdir(mode=0o700)
+        current = target
+    else:
+        target_root = env.root / "distinct-home"
+        target_root.mkdir(mode=0o700)
+        current = target_root / target.name
+    current.write_bytes(copy)
+    result = _cli_in_env(
+        env.env | {"CODEX_HOME": str(current.parent)},
+        worktree_fixtures.unrelated,
+        capsys,
+        "claim",
+    )
+    if relationship == "distinct-root":
+        _assert_exit(result, 0)
+        assert len(load_ledger_readonly(env.sheba_state_dir)) == 2
+    else:
+        _assert_exit(result, 4)
+        assert json.loads(result.stderr)["error"]["code"] == "pending_write"
+        assert load_ledger_readonly(env.sheba_state_dir) == {pending.target_key: pending}
+    assert current.read_bytes() == copy
+
+
+class _TwoNativeTargets(_WritableCodex):
+    host_id = HostId.AGY
+    binary_name = "agy"
+    paths = ("config/mcp_config.json", "config/config.json")
+
+    def __init__(self, root: Path):
+        super().__init__(version="1.5.25")
+        self.root = root
+        self.admission = True
+        self.before_window: Callable[[str], None] | None = None
+
+    def capability(self) -> HostAdapterCapability:
+        evidence = CapabilityState.PASSED if self.admission else CapabilityState.UNVERIFIED
+        return HostAdapterCapability(
+            self.host_id,
+            self.version,
+            {},
+            write_targets={
+                path: WriteTargetAdmission(
+                    path,
+                    TargetPurpose.SHARED_HOST_CONFIG,
+                    evidence,
+                    evidence,
+                    covers_plugin_packages=True,
+                )
+                for path in self.paths
+            },
+        )
+
+    def native_config_root(self, *args, **kwargs) -> str:
+        return str(self.root)
+
+    def observe_native_write_version(self, *args, **kwargs) -> NativeObservation:
+        return NativeObservation(host_binary_status="available", host_binary_version=self.version)
+
+    def managed_fields(self, target_relpath: str) -> tuple[ManagedFieldSpec, ...]:
+        from sheba.types import JsonValueType
+
+        return (ManagedFieldSpec("/model", JsonValueType.STRING),)
+
+    def native_auth_fields(self, target_relpath, **kwargs):
+        return (NativeAuthFieldSpec(target_relpath, "/apiKey"),)
+
+    def verify_write_window(self, cwd, target_relpath, env, **kwargs) -> bool:
+        if target_relpath not in self.windows and self.before_window is not None:
+            self.before_window(target_relpath)
+        return super().verify_write_window(cwd, target_relpath, env, **kwargs)
+
+
+@pytest.fixture
+def multi_target(v02_env, worktree_fixtures, monkeypatch):
+    from sheba.hosts import _ADAPTERS
+
+    env, repo = v02_env, worktree_fixtures.main
+    adapter = _TwoNativeTargets(env.root / "agy")
+    monkeypatch.setitem(_ADAPTERS, HostId.AGY, adapter)
+    (adapter.root / "config").mkdir(parents=True)
+    for path in adapter.paths:
+        (adapter.root / path).write_bytes(b'{ "model": "old" }\n')
+    global_file = env.write_global_config("""
+[defaults]
+host = "agy"
+model = "demo"
+
+[providers.demo]
+protocol = "openai-compatible"
+auth_kind = "none"
+
+[models.demo]
+remote_id = "next"
+provider = "demo"
+""")
+    env.write_host_toml("""
+[hosts.agy.shared_resources.user_mcp_config]
+
+[hosts.agy.shared_resources.user_plugins]
+""")
+    return env, repo, adapter, global_file
+
+
+def test_two_target_claim_sync_and_admission_free_release(multi_target, capsys, monkeypatch):
+    env, repo, adapter, global_config = multi_target
+    _assert_exit(_cli_in_env(env.env, repo, capsys, "claim"), 0)
+    ledger_before = load_ledger_readonly(env.sheba_state_dir)
+    assert len(ledger_before) == 2
+    synced = _cli_in_env(env.env, repo, capsys, "sync", "--yes")
+    _assert_exit(synced, 0)
+    targets = json.loads(synced.stdout)["target_results"]
+    assert [(entry["target"], entry["status"]) for entry in targets] == [
+        ("user_mcp_config", "committed"),
+        ("user_plugins", "committed"),
+    ]
+    for path in adapter.paths:
+        target = adapter.root / path
+        assert target.read_bytes() == b'{ "model": "next" }\n'
+        target.unlink()
+    global_config.write_text('[defaults]\nhost = "agy"\n', encoding="utf-8")
+    adapter.admission = False
+
+    def admission_not_allowed():
+        pytest.fail("ledger-only release consulted write admission")
+
+    monkeypatch.setattr(adapter, "capability", admission_not_allowed)
+    _assert_exit(_cli_in_env(env.env, repo, capsys, "release"), 0)
+    assert load_ledger_readonly(env.sheba_state_dir) == {}
+
+
+@pytest.mark.parametrize("command", ["claim", "release", "sync"])
+def test_later_pending_target_prevents_any_earlier_native_or_ledger_write(
+    multi_target, capsys, command
+):
+    env, repo, adapter, global_config = multi_target
+    first_path, second_path = adapter.paths
+    first, second = (adapter.root / path for path in adapter.paths)
+    identity = resolve_worktree_identity(repo)
+    one = state._target_for_path(identity, first_path)
+    if command in {"release", "sync"}:
+        one = replace(
+            one,
+            target_dev=first.stat().st_dev,
+            target_ino=first.stat().st_ino,
+            fields=_baselines({"model": "old"}),
+        )
+    two = _stage(second, state._target_for_path(identity, second_path))
+    with safeio.acquire_state_lock(env.sheba_state_dir):
+        state.save_ledger_locked(env.sheba_state_dir, {one.target_key: one, two.target_key: two})
+    if command == "release":
+        global_config.write_text('[defaults]\nhost = "agy"\n', encoding="utf-8")
+    state_dir = env.sheba_state_dir
+    projected = _projection_publish(
+        state_dir,
+        _projection_generation(repo, 1, (_projection_rule(1),), host=HostId.AGY),
+        _projection_plan((_projection_rule(1),)),
+    )
+    before = (state_dir / "v1/ledger.json").read_bytes()
+    result = _cli_in_env(
+        env.env,
+        repo,
+        capsys,
+        command,
+        *(("--yes",) if command == "sync" else ()),
+    )
+    _assert_exit(result, 4)
+    error = json.loads(result.stderr)
+    assert error["error"]["code"] == "pending_write"
+    assert (state_dir / "v1/ledger.json").read_bytes() == before
+    assert first.read_bytes() == b'{ "model": "old" }\n'
+    assert second.read_bytes() == b'{ "model": "old" }\n'
+    assert not adapter.windows
+    if command == "sync":
+        assert error["projections_reconciled"]["removed_generations"] == 1
+        assert not _projection_root(state_dir, projected).exists()
+    else:
+        assert _projection_root(state_dir, projected).exists()
+
+
+def test_sync_rolling_digest_distinguishes_external_second_target_write(multi_target, capsys):
+    env, repo, adapter, _ = multi_target
+    _assert_exit(_cli_in_env(env.env, repo, capsys, "claim"), 0)
+    second_path = adapter.paths[1]
+    identity = resolve_worktree_identity(repo)
+    second_key = state._target_for_path(identity, second_path).target_key
+
+    def change_ledger(relative_path):
+        if relative_path == second_path:
+            with safeio.acquire_state_lock(env.sheba_state_dir):
+                ledger = load_ledger_readonly(env.sheba_state_dir)
+                staged = _stage(adapter.root / second_path, ledger[second_key])
+                ledger[second_key] = staged
+                state.save_ledger_locked(env.sheba_state_dir, ledger)
+
+    adapter.before_window = change_ledger
+    result = _cli_in_env(env.env, repo, capsys, "sync", "--yes")
+    _assert_exit(result, 4)
+    error = json.loads(result.stderr)
+    assert error["error"]["code"] == "write_snapshot_changed"
+    assert [(entry["target"], entry["status"]) for entry in error["target_results"]] == [
+        ("user_mcp_config", "committed"),
+        ("user_plugins", "error"),
+    ]
+    assert load_ledger_readonly(env.sheba_state_dir)[second_key].pending is not None
+    assert (adapter.root / adapter.paths[0]).read_bytes() == b'{ "model": "next" }\n'
+    assert (adapter.root / second_path).read_bytes() == b'{ "model": "old" }\n'
+
+
+@pytest.mark.parametrize(
+    ("selectors", "code"),
+    [
+        (("--target", "no_such_target"), 2),
+        (("--host", "codex", "--target", "user_plugins"), 2),
+        (("--target", "user_plugins"), 2),
+        (("--profile", "nonexistent"), 3),
+        (("--host", "codex", "--profile", "pi-only"), 2),
+    ],
+)
+def test_sync_validates_selectors_before_step_zero(
+    grouped_codex, capsys, monkeypatch, selectors, code
+):
+    env, repo, _, _, _, global_config = grouped_codex
+    with global_config.open("a", encoding="utf-8") as config:
+        config.write('\n[profiles.pi-only]\nhost = "pi"\nshim_name = "sheba-special-pi"\n')
+    inputs = (_projection_rule(1),)
+    gen = _projection_publish(
+        env.sheba_state_dir, _projection_generation(repo, 1, inputs), _projection_plan(inputs)
+    )
+    with safeio.acquire_state_lock(env.sheba_state_dir):
+        projections.save_projection_index_locked(
+            env.sheba_state_dir,
+            ProjectionIndex(generations=(replace(gen, state=ProjectionGenerationState.RETIRING),)),
+        )
+    index_path = env.sheba_state_dir / "v1/projections.json"
+    before = index_path.read_bytes()
+
+    def unexpected_lock(*args):
+        pytest.fail("invalid CLI selection attempted to lock state")
+
+    monkeypatch.setattr(fcntl, "flock", unexpected_lock)
+    _assert_exit(_cli_in_env(env.env, repo, capsys, "sync", "--yes", *selectors), code)
+    assert index_path.read_bytes() == before
+    assert _projection_root(env.sheba_state_dir, gen).exists()
+
+
+@pytest.mark.parametrize("command", ["claim", "claim-current", "release", "recover", "export-bin"])
+def test_projection_intent_is_unchanged_by_ledger_only_commands(
+    work,
+    cli,
+    production_pi_cli,
+    command,
+):
+    state_dir = work.env.sheba_state_dir
+    inputs = (_projection_rule(1),)
+    gen = _projection_publish(
+        state_dir, _projection_generation(work.repo, 1, inputs), _projection_plan(inputs)
+    )
+    with safeio.acquire_state_lock(state_dir):
+        projections.save_projection_index_locked(
+            state_dir,
+            ProjectionIndex(generations=(replace(gen, state=ProjectionGenerationState.RETIRING),)),
+        )
+    index_path = state_dir / "v1/projections.json"
+    tree = _projection_root(state_dir, gen)
+    before = (index_path.read_bytes(), {p: _fingerprint(p) for p in (tree, *tree.rglob("*"))})
+    if command == "claim":
+        work.target.write_bytes(_json_bytes(_settings()))
+        result = cli("claim")
+    elif command == "claim-current":
+        work.seed_owned()
+        work.target.write_bytes(_json_bytes(_settings(_NEW)))
+        result = cli("claim", "--accept-current")
+    elif command == "release":
+        work.seed_owned()
+        work.select(None)
+        result = cli("release")
+    elif command == "recover":
+        _interrupted_write(work)
+        result = cli("recover")
+    else:
+        launcher = conftest.install_fixture_sheba_launcher(work.env.root / "export-tool")
+        export_env = work.env.env | {"PATH": f"{launcher.parent}{os.pathsep}{work.env.env['PATH']}"}
+        result = run_sheba_subprocess(["export-bin"], export_env, cwd=work.repo)
+    _assert_exit(result, 0)
+    assert index_path.read_bytes() == before[0]
+    assert {p: _fingerprint(p) for p in (tree, *tree.rglob("*"))} == before[1]
+
+
+def test_pi_explicit_targets_and_ledger_first_ambiguous_recover(
+    work, production_pi_cli, monkeypatch
+):
+    from sheba.hosts.base import MultiInstanceModelsCheck
+
+    work.target.write_bytes(_json_bytes(_settings()))
+    model_target = work.repo / ".pi/models.json"
+    model_target.write_bytes(_json_bytes({"providers": {_PROVIDER: {"baseUrl": _PUBLIC_URL}}}))
+    _assert_exit(production_pi_cli("claim", "--target", "project_settings", "--json"), 0)
+    unadmitted = production_pi_cli("sync", "--target", "project_models", "--yes", "--json")
+    _assert_exit(unadmitted, 4)
+    assert json.loads(unadmitted.stdout)["status"] == "preview"
+    settings = next(iter(work.read().values()))
+    model = work.entry({}, ".pi/models.json")
+    pending_model = _stage(model_target, model, data=model_target.read_bytes(), desired_fields={})
+    work.save(settings, pending_model)
+    unqualified = production_pi_cli("recover", "--json", host=None)
+    _assert_exit(unqualified, 4)
+    assert json.loads(unqualified.stderr)["error"]["code"] == "write_window_unavailable"
+    # If dispatch had chosen settings instead, it would have returned a no-op.
+    two_pending = _stage(work.target, settings, txid=_OTHER_TXID)
+    work.save(two_pending, pending_model)
+    refused = production_pi_cli("recover", "--host", "pi", "--json", host=None)
+    _assert_exit(refused, 4)
+    assert json.loads(refused.stderr)["error"]["code"] == "ambiguous_pending_target"
+    adapter = get_adapter(HostId.PI)
+    capability = adapter.capability()
+    targets = capability.write_targets | {
+        ".pi/models.json": WriteTargetAdmission(
+            ".pi/models.json",
+            TargetPurpose.SHARED_HOST_CONFIG,
+            CapabilityState.PASSED,
+            CapabilityState.PASSED,
+        )
+    }
+
+    @contextmanager
+    def fixture_write_window(*args, **kwargs):
+        yield
+
+    monkeypatch.setattr(adapter, "capability", lambda: replace(capability, write_targets=targets))
+    monkeypatch.setattr(adapter, "acquire_write_window", fixture_write_window)
+    monkeypatch.setattr(adapter, "require_active_write_window", lambda: None)
+    monkeypatch.setattr(
+        adapter,
+        "check_multi_instance_models",
+        lambda *a, **kw: MultiInstanceModelsCheck(True, None, {}),
+    )
+    selected = production_pi_cli("recover", "--target", "project_settings", "--json")
+    _assert_exit(selected, 0)
+    assert json.loads(selected.stdout)["status"] == "rolled_back"
+    assert work.read()[pending_model.target_key] == pending_model
+    ledger_first = production_pi_cli("recover", "--json", host=None)
+    _assert_exit(ledger_first, 0)
+    assert json.loads(ledger_first.stdout)["status"] == "rolled_back"
+    assert work.read()[pending_model.target_key].pending is None
+
+
+@pytest.mark.parametrize("prefix", ["P0", "P1", "P2", "P3"])
+def test_sync_cli_projection_scaffolding_without_index(v02_env, capsys, prefix):
+    env = v02_env
+    state_dir = env.sheba_state_dir
+    projected = state_dir / "projected"
+    profile = projected / "public/codex/prof-default"
+    if prefix == "P1":
+        projected.mkdir(parents=True, mode=0o700)
+    elif prefix in {"P2", "P3"}:
+        profile.mkdir(parents=True, mode=0o700)
+        if prefix == "P3":
+            (profile / "gen_0000000000000001").mkdir(mode=0o700)
+    if prefix != "P0":
+        for directory in (state_dir, projected, *(() if prefix == "P1" else profile.parents[:2])):
+            directory.chmod(0o700)
+    before = set(projected.rglob("*"))
+    result = _cli_in_env(env.env, env.root, capsys, "sync", "--host", "dsh", "--yes")
+    _assert_exit(result, 6 if prefix == "P3" else 0)
+    assert (state_dir / "state.lock").exists() == (prefix != "P0")
+    assert not (state_dir / "v1/projections.json").exists()
+    assert set(projected.rglob("*")) == before
+    if prefix == "P2":
+        assert stat.S_IMODE(profile.stat().st_mode) == 0o500
+
+
+def test_cli_sync_tombstone_prune_is_index_wide_and_reports_recreated_paths(v02_env, capsys):
+    env, state_dir = v02_env, v02_env.sheba_state_dir
+    inputs = (_projection_rule(1),)
+    gens = tuple(
+        _projection_publish(
+            state_dir,
+            _projection_generation(env.root, i, inputs, writable=True, host=host),
+            _projection_plan(inputs),
+        )
+        for i, host in enumerate((HostId.CODEX, HostId.PI), start=1)
+    )
+    with safeio.acquire_state_lock(state_dir):
+        for gen in gens:
+            projections.retire_projection_locked(state_dir, gen.generation)
+    path = _projection_root(state_dir, gens[0])
+    _projection_recreate_home(path.parent, path.name)
+    result = _cli_in_env(
+        env.env,
+        env.root,
+        capsys,
+        "sync",
+        "--host",
+        "dsh",
+        "--prune-retired-tombstones",
+    )
+    _assert_exit(result, 0)
+    report = json.loads(result.stdout)
+    assert report["status"] == "projections_pruned"
+    assert report["projections_reconciled"]["pruned_tombstones"] == 1
+    assert not path.exists()
+    current = projections.load_projection_index_readonly(state_dir)
+    assert current.retired_writable_generations == (projections.canonical_rel_gen_dir(gens[0]),)
+    help_text = run_sheba_subprocess(["sync", "--help"], env.env, cwd=env.root)
+    _assert_exit(help_text, 0)
+    normalized = " ".join(help_text.stdout.lower().split())
+    assert "index-wide across all hosts and profiles" in normalized
+    assert "restart old host processes first" in normalized
+
+
+@pytest.mark.parametrize(
+    "classification", ["git-synced-public", "machine-public", "opt-in", "private", "untrusted"]
+)
+def test_shared_target_fence_runs_before_mcp_preview_and_credentials(
+    grouped_codex,
+    capsys,
+    classification,
+):
+    env, repo, _, adapter, target, global_config = grouped_codex
+    adapter.version = "0.174.0"  # The fake binary remains at the legacy version.
+    host_file = env.sheba_config_dir / "host.toml"
+    if classification in {"git-synced-public", "untrusted"}:
+        root = (
+            init_git_repo(env.root / "catalog", env=env.env)
+            if classification.startswith("git")
+            else repo
+        )
+        cmd = root / "server"
+        cmd.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        cmd.chmod(0o700)
+        definition = '[mcps.docs]\ntransport = "stdio"\nenabled_by_default = true\n'
+        if classification.startswith("git"):
+            (root / "config.toml").write_text(definition + 'command = "server"\n', encoding="utf-8")
+            env = replace(env, env=env.env | {"SHEBA_GLOBAL_CONFIG": str(root / "config.toml")})
+        else:
+            source = global_config.read_text(encoding="utf-8")
+            global_config.write_text(source.split("[mcps.docs]")[0], encoding="utf-8")
+            with host_file.open("a", encoding="utf-8") as stream:
+                stream.write(
+                    definition + f'command = {json.dumps(str(cmd))}\nvisibility = "public"\n'
+                )
+    else:
+        visibility = {
+            "machine-public": "public",
+            "private": "granted-projects",
+            "opt-in": "project-opt-in",
+        }[classification]
+        with host_file.open("a", encoding="utf-8") as stream:
+            stream.write(f'\n[mcps.docs]\nvisibility = "{visibility}"\n')
+    allowed = classification in {"git-synced-public", "machine-public"}
+    if not allowed:
+        # The fence must win over a plaintext credential on the same target.
+        target.write_text(
+            '[mcp_servers.docs.http_headers]\nAuthorization = "dummy-value"\n', encoding="utf-8"
+        )
+    before = target.read_bytes()
+    result = _cli_in_env(env.env, repo, capsys, "sync", "--host", "codex", "--yes")
+    _assert_exit(result, 4)
+    assert target.read_bytes() == before
+    assert not (env.sheba_state_dir / "v1/ledger.json").exists()
+    assert not adapter.windows
+    if allowed:
+        report = json.loads(result.stdout)
+        assert report["status"] == "preview"
+        assert report["diff_lines"][0] == "Redacted diff"
+        assert "native command" in report["guidance"]
+    else:
+        assert not result.stdout
+        error = json.loads(result.stderr)
+        assert error["error"]["code"] == "shared_resource_write_fenced"
+        assert "diff_lines" not in error
+
+
+@pytest.mark.parametrize(
+    "package_status", ["missing", "unowned", "extra", "changed", "before-replace"]
+)
+def test_user_plugins_fences_manifest_and_payload_at_every_write_boundary(
+    multi_target,
+    capsys,
+    monkeypatch,
+    package_status,
+):
+    env, repo, adapter, global_config = multi_target
+    with global_config.open("a", encoding="utf-8") as source:
+        source.write('\n[rules.notes]\ntext = "Trusted public rule"\nenabled_by_default = true\n')
+    with (env.sheba_config_dir / "host.toml").open("a", encoding="utf-8") as machine:
+        machine.write('rules = ["notes"]\n')
+    package = adapter.root / "config/plugins/sheba-rule-notes"
+    expected = b"Trusted public rule"
+    if package_status != "missing":
+        (package / "rules").mkdir(parents=True)
+        manifest = {
+            "name": package.name,
+            "x-sheba-managed": True,
+            "x-sheba-resource-kind": "rule",
+            "x-sheba-resource-id": "notes",
+            "x-sheba-content-digest": _sha256(expected),
+        }
+        if package_status == "unowned":
+            manifest.pop("x-sheba-managed")
+        (package / "plugin.json").write_bytes(_json_bytes(manifest))
+        (package / "rules/AGENTS.md").write_bytes(
+            b"modified payload" if package_status == "changed" else expected
+        )
+        if package_status == "extra":
+            (package / "commands").mkdir()
+    target = adapter.root / adapter.paths[1]
+    original = target.read_bytes()
+    results = {
+        "missing": "missing_managed_plugin_package",
+        "unowned": "unowned_native_plugin_collision",
+        "extra": "plugin_package_payload_mismatch",
+        "changed": "plugin_package_payload_mismatch",
+        "before-replace": "plugin_package_payload_mismatch",
+    }
+    if package_status == "before-replace":
+        _assert_exit(_cli_in_env(env.env, repo, capsys, "claim", "--target", "user_plugins"), 0)
+        real_replace = state.replace_staged_file
+
+        def replace_after_package_edit(*args, **kwargs):
+            (package / "rules/AGENTS.md").write_bytes(b"external package edit")
+            return real_replace(*args, **kwargs)
+
+        monkeypatch.setattr(state, "replace_staged_file", replace_after_package_edit)
+    else:
+        target.write_bytes(b'{ "model": "old", "apiKey": "dummy-value" }\n')
+        original = target.read_bytes()
+        adapter.admission = False
+    result = _cli_in_env(env.env, repo, capsys, "sync", "--target", "user_plugins", "--yes")
+    _assert_exit(result, 4)
+    assert not result.stdout
+    assert json.loads(result.stderr)["error"]["code"] == results[package_status]
+    assert target.read_bytes() == original
+    if package_status == "before-replace":
+        rolled_back = _cli_in_env(env.env, repo, capsys, "recover", "--target", "user_plugins")
+        _assert_exit(rolled_back, 0)
+        assert json.loads(rolled_back.stdout)["status"] == "rolled_back"
+    else:
+        assert not adapter.windows
+        assert not (env.sheba_state_dir / "v1/ledger.json").exists()
+
+
+def _crash_after_mkdir(name: str) -> str:
+    return f"""
+os.umask(0o777)
+original_mkdir = os.mkdir
+
+def interrupted_mkdir(path, mode=0o777, *, dir_fd=None):
+    original_mkdir(path, mode, dir_fd=dir_fd)
+    if {name!r} == os.fspath(path):
+        os._exit(86)
+
+os.mkdir = interrupted_mkdir
+"""
+
+
+@pytest.mark.parametrize("setgid", [False, True], ids=["ordinary-parent", "setgid-parent"])
+def test_cli_projection_recovers_umask_bootstrap_crash(v02_env, fake_hosts, setgid):
+    from test_resources import _fixture_codex_cli, _projection_index
+
+    env = v02_env
+    host = fake_hosts["codex"]
+    env.write_global_config('[rules.fixture]\ntext = "Fixture rule"\nenabled_by_default = true\n')
+    args = ("_launch", "--host", "codex", "--")
+    if setgid:
+        env.xdg_state.chmod(0o2700)
+        if stat.S_IMODE(env.xdg_state.stat().st_mode) != 0o2700:
+            pytest.skip("setgid parent mode is unavailable")
+    crashed = _fixture_codex_cli(
+        env.env,
+        env.root,
+        host.version,
+        *args,
+        extra_setup=_crash_after_mkdir("sheba"),
+    )
+    _assert_exit(crashed, 86)
+    state_dir = env.sheba_state_dir
+    assert stat.S_IMODE(state_dir.stat().st_mode) == (0o2700 if setgid else 0o700)
+    assert not list(state_dir.iterdir())
+    readonly = run_sheba_subprocess(["sync", "--host", "dsh", "--json"], env.env, cwd=env.root)
+    _assert_exit(readonly, 0)
+    assert not list(state_dir.iterdir())
+    before_exec = env.root / "handoff-umask"
+    setup = f"""
+os.umask(0o777)
+original_exec = os.execve
+
+def verify_umask(binary, argv, environment):
+    mode = os.umask(0o777)
+    os.umask(mode)
+    from pathlib import Path
+    assert mode == 0o777
+    os.umask(0o077)
+    Path({str(before_exec)!r}).touch()
+    os.umask(mode)
+    original_exec(binary, argv, environment)
+
+os.execve = verify_umask
+"""
+    result = _fixture_codex_cli(env.env, env.root, host.version, *args, extra_setup=setup)
+    _assert_exit(result, 0)
+    assert before_exec.exists()
+    assert stat.S_IMODE(state_dir.stat().st_mode) == 0o700
+    assert stat.S_IMODE((state_dir / "state.lock").stat().st_mode) == 0o600
+    assert stat.S_IMODE((state_dir / "v1").stat().st_mode) == 0o700
+    assert len(_projection_index(env).generations) == 1
+
+
+@pytest.mark.parametrize("writer", ["claim", "export-bin"])
+def test_other_cli_state_writers_bootstrap_v1_under_restrictive_umask(work, writer):
+    from test_resources import _fixture_codex_cli
+
+    env, repo = work.env, work.repo
+    setup = (
+        _crash_after_mkdir("v1")
+        + """
+from sheba.hosts import register_adapter
+from test_sync_recover import _TestPiAdapter
+register_adapter(_TestPiAdapter())
+"""
+    )
+    if writer == "claim":
+        work.target.write_bytes(_json_bytes(_settings()))
+    launcher = conftest.install_fixture_sheba_launcher(
+        env.root / "bootstrap-launcher",
+        codex_version="0.172.0",
+        extra_setup=setup,
+    )
+    result = subprocess.run(
+        [str(launcher), writer],
+        cwd=repo,
+        env=env.env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    _assert_exit(result, 86)
+    state_dir = env.sheba_state_dir
+    assert stat.S_IMODE((state_dir / "state.lock").stat().st_mode) == 0o600
+    assert stat.S_IMODE((state_dir / "v1").stat().st_mode) == 0o700
+    assert not list((state_dir / "v1").iterdir())
+    _assert_exit(
+        _fixture_codex_cli(env.env, repo, "0.172.0", "sync", "--host", "dsh", "--json"),
+        0,
+    )
+
+
+@pytest.mark.parametrize("boundary", ["staging-dir", "first-file", "renamed"])
+def test_cli_projection_replays_publication_crash_before_new_grant_edit(
+    v02_env,
+    worktree_fixtures,
+    fake_hosts,
+    boundary,
+):
+    from test_resources import _fixture_codex_cli, _projection_index, _projection_selection
+
+    env, repos = v02_env, worktree_fixtures
+    env.write_global_config('[rules.project-notes]\ntext = "Fixture rule"\n')
+    _projection_selection(repos.main, "rule")
+    setup = """
+os.umask(0o777)
+original_mkdir, original_open, original_rename = os.mkdir, os.open, os.rename
+"""
+    if boundary == "staging-dir":
+        setup += """
+def crash(path, mode=0o777, *, dir_fd=None):
+    original_mkdir(path, mode, dir_fd=dir_fd)
+    if os.fspath(path).endswith(".staging"):
+        os._exit(86)
+os.mkdir = crash
+"""
+    elif boundary == "first-file":
+        setup += """
+def crash(path, flags, mode=0o777, *, dir_fd=None):
+    fd = original_open(path, flags, mode, dir_fd=dir_fd)
+    if os.fspath(path) == "RULE.md" and flags & os.O_CREAT:
+        os._exit(86)
+    return fd
+os.open = crash
+"""
+    else:
+        setup += """
+def crash(src, dst, **kwargs):
+    original_rename(src, dst, **kwargs)
+    if os.fspath(src).endswith(".staging"):
+        os._exit(86)
+os.rename = crash
+"""
+    crashed = _fixture_codex_cli(
+        env.env,
+        repos.main,
+        fake_hosts["codex"].version,
+        "_launch",
+        "--host",
+        "codex",
+        "--",
+        extra_setup=setup,
+    )
+    _assert_exit(crashed, 86)
+    (gen,) = _projection_index(env).generations
+    assert gen.state is ProjectionGenerationState.PREPARING
+    expected = _projection_root(env.sheba_state_dir, gen)
+    staging = expected.with_name(expected.name + ".staging")
+    on_disk = expected if boundary == "renamed" else staging
+    assert stat.S_IMODE(on_disk.stat().st_mode) == 0o700
+    if boundary == "first-file":
+        (payload,) = on_disk.rglob("RULE.md")
+        assert stat.S_IMODE(payload.stat().st_mode) == 0o600
+
+    other = repos.unrelated
+    retried = run_sheba_subprocess(["grant", "--json"], env.env, cwd=other)
+    _assert_exit(retried, 0)
+    assert json.loads(retried.stdout)["projections_reconciled"]["removed_generations"] == 1
+    assert not on_disk.exists()
+    assert _projection_index(env).generations == ()
+
+
+@pytest.mark.parametrize("bad_surface", ["outputs", "pending"])
+def test_cli_corrupt_projection_record_is_rejected_before_projection_tree_open(
+    v02_env,
+    worktree_fixtures,
+    bad_surface,
+):
+    env, repo = v02_env, worktree_fixtures.main
+    identity = _projection_identity(repo)
+    inputs = (_projection_rule(1, private=True), _projection_rule(2, private=True))
+    gen = _projection_generation(repo, 1, inputs, identity=identity)
+    gen = _projection_publish(env.sheba_state_dir, gen, _projection_plan(inputs))
+    rel = _projection_root(env.sheba_state_dir, gen)
+    gen = _projection_pending(gen, (inputs[0].item.item_key,)) if bad_surface == "pending" else gen
+    raw = json.loads(projections.serialize_projection_index(ProjectionIndex(generations=(gen,))))
+    entry = raw["generations"][0]
+    if bad_surface == "pending":
+        entry["pending_narrow"]["affected_outputs"].append("native/sessions/session.jsonl")
+    else:
+        entry["outputs"][0]["relative_path"] = "native/sessions/session.jsonl"
+    index_file = env.sheba_state_dir / "v1/projections.json"
+    index_file.write_bytes(_json_bytes(raw))
+    before = _fingerprint(index_file)
+    result = run_cli_with_dual_audit(
+        ["sync", "--host", "dsh", "--json"],
+        env.env,
+        cwd=repo,
+        log_dir=env.root,
+    )
+    _assert_exit(result, 6)
+    assert json.loads(result.stderr)["error"]["code"] == "corrupt_projection_index"
+    projected = env.sheba_state_dir / "projected"
+    assert not any(
+        event.resolved_path and Path(event.resolved_path).is_relative_to(projected)
+        for event in (*result.audit_events, *result.strace_events)
+    )
+    assert _fingerprint(index_file) == before
+    assert rel.exists()
+
+
+def test_cli_narrowing_replays_after_private_umask_directory_bootstrap(
+    v02_env,
+    worktree_fixtures,
+    skill_tree_factory,
+    read_only_discovery_adapter,
+):
+    from test_resources import (
+        _fixture_codex_cli,
+        _projection_index,
+        _projection_resource_catalog,
+        _projection_selection,
+    )
+
+    env, repo = v02_env, worktree_fixtures.main
+    fixture = read_only_discovery_adapter
+    _projection_resource_catalog(env, skill_tree_factory.corp_runbook())
+    _projection_selection(repo, "skill", "mcp")
+    settings = fixture.env | {"CORP_JIRA_TOKEN": "fixture-value"}
+
+    def cli(*args, setup=""):
+        return _fixture_codex_cli(
+            settings,
+            repo,
+            fixture.host.version,
+            *args,
+            read_only=True,
+            extra_setup=setup,
+        )
+
+    _assert_exit(cli("grant", "--scope", "skill:corp-runbook", "mcp_env:corp_jira"), 0)
+    _assert_exit(cli("_launch", "--host", "codex", "--"), 0)
+    original = _projection_index(env).generations[0]
+    root = _projection_root(env.sheba_state_dir, original)
+    crash = cli(
+        "grant", "--scope", "skill:corp-runbook", setup=_crash_after_mkdir("native.narrowing")
+    )
+    _assert_exit(crash, 86)
+    partial = _projection_index(env).generations[0]
+    assert partial.state is ProjectionGenerationState.NARROWING
+    assert stat.S_IMODE((root / "native.narrowing").stat().st_mode) == 0o700
+    retry = cli("grant", "--scope", "skill:corp-runbook", "--json")
+    _assert_exit(retry, 0)
+    report = json.loads(retry.stdout)
+    assert report["status"] == "unchanged"
+    assert report["projections_reconciled"]["rewritten_generations"] == 1
+    (live,) = _projection_index(env).generations
+    assert live.generation == original.generation and live.state is ProjectionGenerationState.LIVE
+    assert not (root / "native.narrowing").exists()
+    assert stat.S_IMODE((root / "native").stat().st_mode) == 0o500
+    assert not (root / "native/config.toml").exists()
+
+
+@pytest.mark.parametrize("command", ["claim", "sync", "release", "recover"])
+def test_explicit_second_native_target_leaves_first_target_alone(multi_target, capsys, command):
+    env, repo, adapter, global_config = multi_target
+    first, second = (adapter.root / path for path in adapter.paths)
+    old_first = first.read_bytes()
+    if command != "claim":
+        _assert_exit(_cli_in_env(env.env, repo, capsys, "claim", "--target", "user_plugins"), 0)
+    if command == "release":
+        global_config.write_text('[defaults]\nhost = "agy"\n', encoding="utf-8")
+        second.unlink()
+    elif command == "recover":
+        ledger = load_ledger_readonly(env.sheba_state_dir)
+        (entry,) = ledger.values()
+        ledger[entry.target_key] = _stage(second, entry)
+        with safeio.acquire_state_lock(env.sheba_state_dir):
+            state.save_ledger_locked(env.sheba_state_dir, ledger)
+
+    extra = ("--yes",) if command == "sync" else ()
+    result = _cli_in_env(env.env, repo, capsys, command, "--target", "user_plugins", *extra)
+    _assert_exit(result, 0)
+    assert first.read_bytes() == old_first
+    if command == "sync":
+        report = json.loads(result.stdout)
+        assert report["target_results"][0]["target"] == "user_plugins"
+        assert second.read_bytes() == b'{ "model": "next" }\n'
+    elif command == "recover":
+        assert json.loads(result.stdout)["status"] == "rolled_back"
+    assert all(
+        e.relative_path == adapter.paths[1]
+        for e in load_ledger_readonly(env.sheba_state_dir).values()
+    )
+
+
+def test_sync_highest_status_wins_without_committing_the_earlier_preview(
+    multi_target,
+    capsys,
+    monkeypatch,
+):
+    env, repo, adapter, _ = multi_target
+    adapter.admission = False
+    original = state.safe_read_bytes
+
+    def fail_later(root, relpath, *args, **kwargs):
+        if relpath == adapter.paths[1]:
+            raise OSError(errno.EIO, "later target failed")
+        return original(root, relpath, *args, **kwargs)
+
+    monkeypatch.setattr(state, "safe_read_bytes", fail_later)
+    result = _cli_in_env(env.env, repo, capsys, "sync", "--yes")
+    _assert_exit(result, 6)
+    report = json.loads(result.stderr)
+    assert [target["status"] for target in report["target_results"]] == ["preview", "error"]
+    assert not adapter.windows
+    assert not (env.sheba_state_dir / "v1/ledger.json").exists()
+
+
+def test_shared_target_rejects_project_rule_before_inspecting_native_package(multi_target, capsys):
+    env, repo, adapter, _ = multi_target
+    (repo / "local.md").write_text("Repo-local rule", encoding="utf-8")
+    (repo / "sheba.toml").write_text(
+        'schema_version = 1\n[rules.local]\npath = "local.md"\n', encoding="utf-8"
+    )
+    with (env.sheba_config_dir / "host.toml").open("a", encoding="utf-8") as source:
+        source.write('rules = ["local"]\n')
+    result = _cli_in_env(env.env, repo, capsys, "sync", "--target", "user_plugins", "--yes")
+    _assert_exit(result, 4)
+    assert json.loads(result.stderr)["error"]["code"] == "shared_resource_write_fenced"
+    assert not result.stdout and not adapter.windows
+    assert not env.sheba_state_dir.exists()
+
+
+def test_projected_cli_enforces_capacity_before_recording_preparing(v02_env, fake_hosts):
+    from test_resources import _fixture_codex_cli, _projection_index
+
+    env = v02_env
+    host = fake_hosts["codex"]
+    env.write_global_config('[rules.fixture]\ntext = "Fixture rule"\nenabled_by_default = true\n')
+    args = ("_launch", "--host", "codex", "--")
+    _assert_exit(_fixture_codex_cli(env.env, env.root, host.version, *args), 0)
+    (live,) = _projection_index(env).generations
+    profile = _projection_root(env.sheba_state_dir, live).parent
+    prefix = projections.canonical_rel_gen_dir(live).rsplit("/", 1)[0]
+    reserved = tuple(f"{prefix}/gen_{n:016x}" for n in range(10000, 14095))
+    with safeio.acquire_state_lock(env.sheba_state_dir):
+        projections.save_projection_index_locked(
+            env.sheba_state_dir,
+            ProjectionIndex(generations=(live,), retired_writable_generations=reserved),
+        )
+    index = env.sheba_state_dir / "v1/projections.json"
+    before, listing = index.read_bytes(), set(profile.iterdir())
+    refused = _fixture_codex_cli(env.env, env.root, host.version, *args)
+    _assert_exit(refused, 4)
+    assert "capacity reached" in refused.stderr
+    assert index.read_bytes() == before
+    assert set(profile.iterdir()) == listing
+    _assert_exit(_fixture_codex_cli(env.env, env.root, host.version, *args, read_only=True), 0)
+    current = _projection_index(env)
+    assert current.retired_writable_generations == reserved
+    assert current.generations[0] == live
+    assert not current.generations[1].host_writable_native

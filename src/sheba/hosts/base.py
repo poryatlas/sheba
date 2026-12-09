@@ -2,30 +2,50 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from pathlib import PureWindowsPath
+from pathlib import Path, PureWindowsPath
 
+from sheba import safeio
 from sheba.types import (
+    HEX64_RE,
+    HOST_ENTRY_MODES,
+    ID_RE,
     VALID_SUBCOMMAND_KINDS,
+    VALID_UNMET_REASONS,
     CapabilityState,
+    ConflictOrDeniedError,
     EffectiveResolution,
+    ExecutionStatus,
     ExitCode,
+    GlobalConfig,
     HostAdapterCapability,
     HostId,
     HostInstance,
+    HostResourceEvidence,
+    ImportHostProposal,
     InvalidInputError,
     JsonValueType,
     LoadedConfig,
+    MachineConfig,
+    McpTransport,
     PathError,
+    ProjectionGeneration,
+    ProjectionItemRecord,
     ProviderRoute,
+    ResourceKind,
+    SharedResourceSelection,
     TargetPurpose,
     WriteTargetAdmission,
+    is_valid_host_version,
 )
+
+AUTH_HEADERS = frozenset({"api-key", "authorization", "proxy-authorization", "x-api-key"})
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
     from types import TracebackType
-    from typing import Protocol
+    from typing import Literal, Protocol
 else:
     Protocol = object
 
@@ -137,6 +157,202 @@ class LaunchProjection:
     effective_cwd: str = ""
     effective_provider: ProviderRoute | None = None
     effective_providers: tuple[ProviderRoute, ...] = ()
+    uses_clone_grant: bool = False
+
+
+@dataclass(frozen=True)
+class ResourceRenderOutput:
+    """Materialized bytes and owners at a generation-relative UTF-8+surrogateescape path."""
+
+    relative_path: str
+    content: bytes
+    contributors: tuple[str, ...]
+    exec_bits: int = 0
+
+
+@dataclass(frozen=True)
+class ResourceRenderInput:
+    """Collected and authorized inputs for an adapter's pure resource renderer."""
+
+    item: ProjectionItemRecord
+    files: tuple[ResourceRenderOutput, ...] = ()
+    mcp: Mapping[str, object] | None = None
+
+
+@dataclass(frozen=True)
+class ResourceRenderPlan:
+    """In-memory generation output and launch overrides for its final paths."""
+
+    item_outputs: tuple[ResourceRenderOutput, ...] = ()
+    native_outputs: tuple[ResourceRenderOutput, ...] = ()
+    args: tuple[str, ...] = ()
+    env_updates: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class SharedTargetSpec:
+    """A closed logical target and the configuration surface it can manage."""
+
+    target_relpath: str
+    root_kind: Literal["worktree", "native"]
+    allowed_kinds: tuple[ResourceKind, ...] = ()
+    managed_section: str | None = None
+
+
+_SHARED_TARGETS: dict[HostId, dict[str, SharedTargetSpec]] = {
+    HostId.PI: {
+        "project_settings": SharedTargetSpec(".pi/settings.json", "worktree"),
+        "project_models": SharedTargetSpec(".pi/models.json", "worktree"),
+    },
+    HostId.CODEX: {
+        "user_config": SharedTargetSpec(
+            "config.toml", "native", (ResourceKind.MCP,), "[mcp_servers.<id>]"
+        )
+    },
+    HostId.DSH: {},
+    HostId.AGY: {
+        "user_mcp_config": SharedTargetSpec(
+            "config/mcp_config.json", "native", (ResourceKind.MCP,), "/mcpServers/<id>"
+        ),
+        "user_plugins": SharedTargetSpec(
+            "config/config.json",
+            "native",
+            (ResourceKind.SKILL, ResourceKind.RULE),
+            "/plugins/sheba-<kind>-<id>/enabled",
+        ),
+    },
+}
+NATIVE_TARGET_IDS = tuple(
+    sorted({target for targets in _SHARED_TARGETS.values() for target in targets})
+)
+
+
+def shared_targets(host: HostId) -> dict[str, SharedTargetSpec]:
+    """Return the logical selectors for a host, including legacy Pi project targets."""
+    return _SHARED_TARGETS[host].copy()
+
+
+def validate_shared_resource_selection(
+    host: HostId, target_id: str, selection: SharedResourceSelection
+) -> SharedTargetSpec:
+    """Verify a host's opt-in lists against the target's closed resource surface."""
+    target = _SHARED_TARGETS[host].get(target_id)
+    code = "invalid_shared_resource_selection"
+    if (
+        target is None
+        or not target.allowed_kinds
+        or not isinstance(selection, SharedResourceSelection)
+    ):
+        raise InvalidInputError("invalid shared resource target", code=code)
+    for kind, selected in (
+        (ResourceKind.SKILL, selection.skills),
+        (ResourceKind.MCP, selection.mcps),
+        (ResourceKind.RULE, selection.rules),
+    ):
+        if (
+            not isinstance(selected, tuple)
+            or (selected and kind not in target.allowed_kinds)
+            or any(
+                not isinstance(name, str)
+                or not ID_RE.fullmatch(name)
+                or safeio.contains_secret_component(name)
+                or (target_id == "user_plugins" and len(f"sheba-{kind}-{name}") > 64)
+                for name in selected
+            )
+        ):
+            raise InvalidInputError("invalid shared resource IDs or kinds", code=code)
+    return target
+
+
+def guard_native_roots(
+    candidates: Iterable[str | Path | None],
+    env: dict[str, str],
+    *,
+    probe_descendants: bool = True,
+) -> None:
+    """Prevent ambient or selected native roots from adopting a Sheba projection."""
+    if safeio.paths_overlap_projection_root(candidates, env, probe_descendants=probe_descendants):
+        raise ConflictOrDeniedError(
+            "native root overlaps a Sheba projection", code="projected_root_reuse_denied"
+        )
+
+
+def guard_native_roots_before_private_denial(
+    candidates: Iterable[str | Path | None],
+    env: dict[str, str],
+    denied_roots: Sequence[str],
+) -> None:
+    """Enforce projection-root denial first without probing inside denied private roots."""
+    from sheba.shim_state import path_uses_denied_instance_root
+
+    items = tuple(candidates)
+    guard_native_roots(items, env, probe_descendants=False)
+    non_denied = tuple(
+        item
+        for item in items
+        if item is not None
+        and item != ""
+        and (
+            not denied_roots
+            or not path_uses_denied_instance_root(
+                (item, Path(item) / "sheba"), denied_roots, check_overlap=True
+            )
+        )
+    )
+    if non_denied:
+        guard_native_roots(non_denied, env, probe_descendants=True)
+
+
+def resolve_configured_native_root(
+    host: HostId,
+    env: dict[str, str],
+    config: LoadedConfig | None,
+    *,
+    ambient_root: str | None,
+    authorized_instance: HostInstance | None,
+) -> str | None:
+    """Resolve a root_dir-based host without opening content in its native directories."""
+    from sheba.shim_state import denied_private_instance_roots, path_uses_denied_instance_root
+
+    machine = config.machine_config if config is not None else None
+    settings = machine.hosts.get(host) if machine is not None else None
+    primary = settings.root_dir if settings is not None else None
+    public = settings.public_root_dir if settings is not None else None
+    instances = config.instances.values() if config is not None else ()
+    host_instances = tuple(inst for inst in instances if inst.host is host)
+    denied_roots = denied_private_instance_roots(instances, authorized_instance=authorized_instance)
+    selected = authorized_instance.root_dir if authorized_instance is not None else primary
+    selected = selected or ambient_root
+    guard_native_roots_before_private_denial(
+        (ambient_root, selected, primary, public, *(inst.root_dir for inst in host_instances)),
+        env,
+        denied_roots,
+    )
+    if public is not None:
+        private = (
+            ambient_root,
+            primary,
+            *(inst.root_dir for inst in host_instances if inst.id != "public"),
+        )
+        try:
+            overlaps = any(safeio.directories_overlap(public, root) for root in private if root)
+        except PathError as exc:
+            safeio.reraise_if_io_error(exc)
+            raise ConflictOrDeniedError(
+                f"{host} public root cannot be verified", code=f"{host}_public_root_unverified"
+            ) from None
+        if overlaps:
+            raise ConflictOrDeniedError(
+                f"{host} public root overlaps a private native root",
+                code=f"{host}_public_root_overlap",
+            )
+    if selected is not None and path_uses_denied_instance_root(
+        (selected,), denied_roots, check_overlap=True
+    ):
+        raise ConflictOrDeniedError(
+            "native instance root requires authorization", code="private_instance_denied"
+        )
+    return selected
 
 
 class WriteWindowHandle(Protocol):
@@ -182,6 +398,8 @@ def validate_write_target_admission(admission: WriteTargetAdmission) -> WriteTar
 
     if not isinstance(admission.purpose, TargetPurpose):
         raise InvalidInputError("write target purpose must be a TargetPurpose", code=code)
+    if type(admission.covers_plugin_packages) is not bool:
+        raise InvalidInputError("write window package coverage must be a bool", code=code)
 
     version_state = admission.version_write_window_state
     write_state = admission.real_state_changing_write_state
@@ -226,6 +444,103 @@ def validate_host_adapter_capability(cap: HostAdapterCapability) -> HostAdapterC
     return cap
 
 
+def validate_host_resource_evidence(evidence: HostResourceEvidence) -> HostResourceEvidence:
+    """Validate a pinned observation without promoting partial or blocked evidence."""
+    code = "invalid_host_resource_evidence"
+    if not isinstance(evidence, HostResourceEvidence):
+        raise InvalidInputError("invalid host resource evidence", code=code)
+    if (
+        not isinstance(evidence.host, HostId)
+        or evidence.entry_mode not in HOST_ENTRY_MODES[evidence.host]
+        or (
+            evidence.version is not None
+            and (
+                not is_valid_host_version(evidence.version)
+                or safeio.redact_host_version(evidence.version) != evidence.version
+            )
+        )
+        or (
+            evidence.binary_sha256 is not None
+            and (
+                not isinstance(evidence.binary_sha256, str)
+                or not HEX64_RE.fullmatch(evidence.binary_sha256)
+            )
+        )
+        or not isinstance(evidence.resource_kind, ResourceKind)
+        or not isinstance(evidence.execution_status, ExecutionStatus)
+        or not isinstance(evidence.evidence_notes, str)
+        or "\0" in evidence.evidence_notes
+        or safeio.contains_secret_component(evidence.evidence_notes)
+    ):
+        raise InvalidInputError("invalid host resource evidence fields", code=code)
+
+    stages = (evidence.projected, evidence.enumerated, evidence.selected)
+    state = evidence.capability_state
+    if any(not isinstance(value, CapabilityState) for value in (*stages, state)):
+        raise InvalidInputError("invalid host resource evidence states", code=code)
+    if evidence.resource_kind is ResourceKind.MCP:
+        if not (
+            isinstance(evidence.mcp_transport, McpTransport)
+            or (evidence.mcp_transport is None and state is CapabilityState.UNMET)
+        ):
+            raise InvalidInputError("invalid MCP evidence transport", code=code)
+    elif evidence.mcp_transport is not None:
+        raise InvalidInputError("only MCP evidence can specify a transport", code=code)
+
+    if state is CapabilityState.UNMET:
+        if not isinstance(evidence.unmet_reason, str) or evidence.unmet_reason not in (
+            VALID_UNMET_REASONS
+        ):
+            raise InvalidInputError("invalid host resource unmet reason", code=code)
+    elif evidence.unmet_reason is not None:
+        raise InvalidInputError("unmet reason requires an unmet capability", code=code)
+
+    status = evidence.execution_status
+    if (
+        (
+            state in (CapabilityState.PASSED, CapabilityState.UNMET)
+            and (
+                status is not ExecutionStatus.PASS
+                or evidence.version is None
+                or evidence.binary_sha256 is None
+            )
+        )
+        or (state is CapabilityState.PASSED and set(stages) != {CapabilityState.PASSED})
+        or (
+            status is ExecutionStatus.NOT_RUN
+            and (
+                state is not CapabilityState.UNVERIFIED
+                or any(stage is not CapabilityState.UNVERIFIED for stage in stages)
+            )
+        )
+        or (status is ExecutionStatus.BLOCKED and state is not CapabilityState.UNVERIFIED)
+    ):
+        raise InvalidInputError("host resource evidence does not support its capability", code=code)
+    return evidence
+
+
+def serialize_host_resource_evidence(evidence: HostResourceEvidence) -> dict[str, object]:
+    """Return a validated JSON-compatible record with the closed evidence field set."""
+    validated = validate_host_resource_evidence(evidence)
+    return {
+        "host": validated.host.value,
+        "version": validated.version,
+        "binary_sha256": validated.binary_sha256,
+        "entry_mode": validated.entry_mode,
+        "resource_kind": validated.resource_kind.value,
+        "mcp_transport": (
+            validated.mcp_transport.value if validated.mcp_transport is not None else None
+        ),
+        "projected": validated.projected.value,
+        "enumerated": validated.enumerated.value,
+        "selected": validated.selected.value,
+        "execution_status": validated.execution_status.value,
+        "capability_state": validated.capability_state.value,
+        "unmet_reason": validated.unmet_reason,
+        "evidence_notes": validated.evidence_notes,
+    }
+
+
 class HostAdapter(Protocol):
     """Host-specific behavior used by the CLI, launch, and native-file operations."""
 
@@ -233,6 +548,54 @@ class HostAdapter(Protocol):
     binary_name: str
 
     def capability(self) -> HostAdapterCapability: ...
+
+    def shared_targets(self) -> dict[str, SharedTargetSpec]:
+        return shared_targets(self.host_id)
+
+    def plan_resource_projection(
+        self,
+        parsed_args: ParsedHostArgs,
+        resolution: EffectiveResolution,
+        generation_root: str,
+        items: tuple[ResourceRenderInput, ...],
+    ) -> ResourceRenderPlan:
+        """Plan isolated discovery from verified inputs, with zero filesystem I/O."""
+        raise ConflictOrDeniedError(
+            "host resource projection is unverified", code="resource_projection_unverified"
+        )
+
+    def render_retained_projection(
+        self,
+        generation: ProjectionGeneration,
+        generation_root: str,
+        retained_items: tuple[ResourceRenderInput, ...],
+    ) -> ResourceRenderPlan:
+        """Return a pure plan whose native outputs use only verified retained inputs.
+
+        The engine preserves retained item files and only applies the plan's native outputs.
+        Their paths must be a subset of the generation's indexed native paths.
+        """
+        raise ConflictOrDeniedError(
+            "host resource projection is unverified", code="resource_projection_unverified"
+        )
+
+    def prepare_import_observations(
+        self,
+        env: dict[str, str],
+        machine_config: MachineConfig | None,
+        global_config: GlobalConfig | None = None,
+    ) -> object:
+        """Prepare allowlisted host import state for single- or multi-host dry-run import."""
+        return self.extract_import_observations(env, machine_config, global_config)
+
+    def extract_import_observations(
+        self,
+        env: dict[str, str],
+        machine_config: MachineConfig | None,
+        global_config: GlobalConfig | None = None,
+    ) -> ImportHostProposal:
+        """Extract allowlisted settings read-only. The default exposes no import surfaces."""
+        return ImportHostProposal(self.host_id, "absent", None, (), (), ExitCode.SUCCESS)
 
     def managed_fields(self, target_relpath: str) -> tuple[ManagedFieldSpec, ...]: ...
 

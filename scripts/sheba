@@ -126,5 +126,10 @@ for prefix in prefixes:
     if found:
         break
 sys.argv = [script, *sys.argv[5:]]
+if sys.argv[1:2] == ["completion"]:
+    from sheba.completion import try_completion
+    status = try_completion(sys.argv[1:])
+    if status is not None:
+        raise SystemExit(status)
 from sheba.cli import main
 raise SystemExit(main())' "${bindir%/}/sheba" "${logical_dir%/}" "$sheba_lc_ctype_state" "$sheba_lc_ctype_value" "$@"
