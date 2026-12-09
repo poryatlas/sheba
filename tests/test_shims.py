@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import hashlib
+import inspect
 import json
 import os
 import pty
@@ -13270,6 +13271,107 @@ def test_phase5_adapters_register_independently_of_native_installation(host, iso
         )
     )
     assert report["readiness"]["host_binary"]["version"] is None
+
+
+def test_builtin_adapters_accept_host_adapter_protocol_calls() -> None:
+    import typing
+
+    from sheba.hosts import list_adapters
+    from sheba.hosts.base import HostAdapter, NativeAuthFieldSpec
+
+    required_overrides = frozenset(
+        {
+            "capability",
+            "managed_fields",
+            "native_auth_fields",
+            "observe_readonly",
+            "parse_args",
+            "build_launch_projection",
+            "check_multi_instance_models",
+            "verify_write_window",
+        }
+    )
+    exact_signature_checks = frozenset(
+        {
+            (HostId.PI, "native_auth_fields"),
+            (HostId.DSH, "managed_fields"),
+            (HostId.DSH, "native_auth_fields"),
+        }
+    )
+
+    adapters = list_adapters()
+    assert set(adapters) == set(HostId)
+    for host, adapter in adapters.items():
+        for name, method in inspect.getmembers(HostAdapter, inspect.isfunction):
+            if name.startswith("_"):
+                continue
+            if name in required_overrides:
+                assert getattr(type(adapter), name) is not method, (
+                    f"{host.value}.{name} inherits HostAdapter stub instead of implementing it"
+                )
+
+            proto_params = tuple(inspect.signature(method).parameters.values())[1:]
+            bound_method = getattr(adapter, name)
+            adapter_signature = inspect.signature(bound_method)
+            adapter_params = adapter_signature.parameters
+            proto_hints = typing.get_type_hints(method)
+            adapter_hints = typing.get_type_hints(bound_method)
+
+            if (host, name) in exact_signature_checks:
+                assert tuple(adapter_params.values()) == proto_params
+                assert adapter_hints == proto_hints
+            else:
+                for param in proto_params:
+                    assert param.name in adapter_params, f"{host.value}.{name} missing {param.name}"
+                    actual = adapter_params[param.name]
+                    assert actual.kind is param.kind
+                    assert actual.default == param.default
+                    assert adapter_hints.get(param.name) == proto_hints.get(param.name)
+                assert adapter_hints.get("return") == proto_hints.get("return")
+
+            pos_only = [p for p in proto_params if p.kind is inspect.Parameter.POSITIONAL_ONLY]
+            pos_or_kw = [
+                p for p in proto_params if p.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+            ]
+            kw_only = [p for p in proto_params if p.kind is inspect.Parameter.KEYWORD_ONLY]
+            has_var_pos = any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in proto_params)
+            has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in proto_params)
+            min_pos_only = sum(p.default is inspect.Parameter.empty for p in pos_only)
+            max_pos = len(pos_only) + len(pos_or_kw)
+
+            for include_optional in (False, True):
+                min_pos = len(pos_only) if include_optional else min_pos_only
+                for count in range(min_pos, max_pos + 1):
+                    extra_pos = 1 if (include_optional and has_var_pos and count == max_pos) else 0
+                    args = (None,) * (count + extra_pos)
+                    remaining_pos_or_kw = pos_or_kw[max(0, count - len(pos_only)) :]
+                    kwargs = {
+                        param.name: None
+                        for param in (*remaining_pos_or_kw, *kw_only)
+                        if include_optional or param.default is inspect.Parameter.empty
+                    }
+                    if include_optional and has_var_kw:
+                        kwargs["__protocol_extra_kw__"] = None
+                    try:
+                        adapter_signature.bind(*args, **kwargs)
+                    except TypeError as exc:
+                        pytest.fail(
+                            f"{host.value}.{name} rejects a HostAdapter call: {exc}", pytrace=False
+                        )
+
+        assert (
+            adapter.native_auth_fields(
+                "target", native_config=None, declared_mcp_env_vars=frozenset({"DEMO_TOKEN"})
+            )
+            == ()
+        )
+
+    assert adapters[HostId.DSH].managed_fields("target") == ()
+    assert adapters[HostId.PI].native_auth_fields(
+        ".pi/settings.json",
+        native_config=None,
+        declared_mcp_env_vars=frozenset({"DEMO_TOKEN"}),
+    ) == (NativeAuthFieldSpec(".pi/settings.json", "/apiKey"),)
 
 
 @pytest.mark.parametrize("hosts", [("pi", "codex"), ("dsh", "agy")])

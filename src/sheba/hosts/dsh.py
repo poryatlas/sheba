@@ -8,7 +8,9 @@ from sheba import safeio
 from sheba.hosts.base import (
     HostAdapter,
     LaunchProjection,
+    ManagedFieldSpec,
     MultiInstanceModelsCheck,
+    NativeAuthFieldSpec,
     NativeObservation,
     NativeReadiness,
     ParsedHostArgs,
@@ -189,10 +191,16 @@ class DshAdapter(HostAdapter):
             "dsh native isolation has no pinned L2 evidence", code="dsh_isolation_unverified"
         )
 
-    def managed_fields(self, target_relpath: str):
+    def managed_fields(self, target_relpath: str) -> tuple[ManagedFieldSpec, ...]:
         return ()
 
-    def native_auth_fields(self, target_relpath: str, **kwargs):
+    def native_auth_fields(
+        self,
+        target_relpath: str,
+        *,
+        native_config: dict[str, object] | None = None,
+        declared_mcp_env_vars: frozenset[str] = frozenset(),
+    ) -> tuple[NativeAuthFieldSpec, ...]:
         return ()
 
     def check_multi_instance_models(

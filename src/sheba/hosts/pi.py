@@ -4932,7 +4932,11 @@ class PiAdapter(HostAdapter):
         return _MANAGED_FIELDS if target_relpath == _PROJECT_SETTINGS else ()
 
     def native_auth_fields(
-        self, target_relpath: str, *, native_config: dict[str, object] | None = None
+        self,
+        target_relpath: str,
+        *,
+        native_config: dict[str, object] | None = None,
+        declared_mcp_env_vars: frozenset[str] = frozenset(),
     ) -> tuple[NativeAuthFieldSpec, ...]:
         if target_relpath == _PROJECT_SETTINGS:
             return (NativeAuthFieldSpec(target_relpath, "/apiKey"),)

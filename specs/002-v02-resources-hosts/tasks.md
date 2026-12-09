@@ -268,17 +268,17 @@ T048 [P] [US5] skills/ai-diff-review/{SKILL.md,LICENSE}
 
 ### Merge Gate
 
-**PASS.** Isolated batches of `uv run --frozen --offline pytest` covered all 5,122 collected cases across the six suites.
+**PASS.** Recorded batches of `uv run --frozen --offline pytest` cover all 5,123 collected cases across the six suites. The counts combine the earlier suite results with the Phase 10 rerun of `test_shims.py`.
 
 | Suite | Passed | Failed | Blocked skips |
 | --- | ---: | ---: | ---: |
 | `test_config_visibility.py` | 1,876 | 0 | 0 |
-| `test_shims.py` | 1,837 | 0 | 0 |
+| `test_shims.py` | 1,838 | 0 | 0 |
 | `test_resources.py` | 183 | 0 | 0 |
 | `test_sync_recover.py` | 685 | 0 | 0 |
 | `test_secret_boundary.py` | 488 | 0 | 0 |
 | `test_host_evidence.py` | 34 | 0 | 19 |
-| **Total** | **5,103** | **0** | **19** |
+| **Total** | **5,104** | **0** | **19** |
 
 The 19 `L2` skips record `BLOCKED` / `unverified` for 11 AGY probes, seven `dsh` probes, and one optional Codex `0.172.0` regression with an unavailable pin.
 
@@ -379,3 +379,9 @@ Pi's pinned help, discovery, and provider tool inventory confirmed the missing M
 - [X] T060 Update `DshAdapter.observe_readonly` in `src/sheba/hosts/dsh.py` to report `host_binary_status = "missing"` when `resolve_trusted_host_binary` raises `missing_host_binary` and preserve concrete blocker codes (`missing_host_binary`, `incompatible_dsh_wrapper`, etc.) instead of collapsing all failures into `("dsh_standalone_binary_unverified",)`, with tests in `tests/test_shims.py` per spec.md Edge Cases / FR-006 / T035 (partial)
 - [X] T061 Support standalone `codex@0.174.0` binary version inspection (falling back to `CodexAdapter`'s version probe when adjacent `package.json`/`codex-package.json` is absent) on projected launches in `src/sheba/shims.py` and `src/sheba/hosts/codex.py` without breaking read-only write-free invariants, with regression coverage in `tests/test_shims.py` per FR-006 / T033 (partial)
 - [X] T062 Align `HostAdapter` protocol conformance on `src/sheba/hosts/dsh.py` (implement `check_multi_instance_models` and accept `*, authorized_instance: HostInstance | None = None` on `verify_write_window`) and `src/sheba/hosts/agy.py` (accept `*, authorized_instance: HostInstance | None = None` on `verify_write_window`) matching `src/sheba/hosts/base.py` per T007 / T034 / T035 (partial)
+
+---
+
+## Phase 10: Convergence
+
+- [X] T063 Align `PiAdapter.native_auth_fields` in `src/sheba/hosts/pi.py` to accept `declared_mcp_env_vars: frozenset[str] = frozenset()` matching `HostAdapter.native_auth_fields` in `src/sheba/hosts/base.py` (and align explicit typed signatures on `DshAdapter.managed_fields` and `DshAdapter.native_auth_fields` in `src/sheba/hosts/dsh.py`), adding an `inspect.signature` protocol-binding conformance test across all four built-in adapters in `tests/test_shims.py` per T007 / T032 / T062 (partial)
