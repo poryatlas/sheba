@@ -2261,11 +2261,12 @@ def test_pi_diagnostics_restrict_non_gnu_env_options(
     ("payload", "env_arg", "hardlinked", "status"),
     [
         pytest.param(
-            b"(uutils coreutils) 0.7.0ignore-environmentchdirsplit-stringdebugargv0block-signal",
+            b"GNU coreutils compat(uutils coreutils) 0.10.0"
+            b"ignore-environmentchdirsplit-stringdebugargv0block-signal",
             "-S --chd . --block-signal=TERM /bin/true",
             False,
             "available",
-            id="uutils-full",
+            id="uutils-full-with-gnu-mention",
         ),
         pytest.param(
             b"(uutils coreutils) 0.7.0ignore-environmentchdirsplit-string",

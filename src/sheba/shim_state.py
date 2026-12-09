@@ -738,10 +738,13 @@ def _inspect_env_capabilities(
         return default_uncertain
     finally:
         os.close(fd)
-    if b"GNU coreutils" in data:
-        longs = frozenset(
-            name for name in _ENV_OPTION_SPECS if (b"\x00" + name.encode("ascii") + b"\x00") in data
-        )
+    if b"(uutils coreutils)" in data:
+        # Check uutils before GNU because uutils help text can mention "GNU coreutils",
+        # while Rust option strings in .rodata are not NUL-delimited like C getopt tables.
+        longs = frozenset(name for name in _ENV_OPTION_SPECS if name.encode("ascii") in data) | {
+            "help",
+            "version",
+        }
         short_no_arg = frozenset({"i"} | ({"v"} if "debug" in longs else set()))
         short_req = frozenset(
             {"u"}
@@ -750,11 +753,10 @@ def _inspect_env_capabilities(
             | ({"a"} if "argv0" in longs else set())
         )
         result = (True, longs, short_no_arg, short_req)
-    elif b"(uutils coreutils)" in data:
-        longs = frozenset(name for name in _ENV_OPTION_SPECS if name.encode("ascii") in data) | {
-            "help",
-            "version",
-        }
+    elif b"GNU coreutils" in data:
+        longs = frozenset(
+            name for name in _ENV_OPTION_SPECS if (b"\x00" + name.encode("ascii") + b"\x00") in data
+        )
         short_no_arg = frozenset({"i"} | ({"v"} if "debug" in longs else set()))
         short_req = frozenset(
             {"u"}
