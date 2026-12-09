@@ -1373,6 +1373,8 @@ def _install_wheel(wheel: Path, python: str | Path, *options: str) -> None:
         "--no-build",
         "--no-deps",
         "--no-compile",
+        "--link-mode",
+        "copy",
         "--python",
         str(python),
         *options,
@@ -1392,10 +1394,10 @@ def sheba_wheel(tmp_path: Path) -> Path:
 def wheel_venv(boundary_env: HermeticEnv, sheba_wheel: Path) -> Path:
     install_root = boundary_env.root / "cold-install"
     python = install_root / "bin" / "python"
-    _run_wheel_setup("venv", "--python", sys.executable, str(install_root))
+    _run_wheel_setup("venv", "--offline", "--python", sys.executable, str(install_root))
     (site_packages,) = install_root.glob("lib/python*/site-packages")
     assert (site_packages / "_virtualenv.pth").is_file()
-    _install_wheel(sheba_wheel, python, "--link-mode", "copy")
+    _install_wheel(sheba_wheel, python)
     for directory in (install_root, site_packages, site_packages / "sheba"):
         assert directory.stat().st_mode & stat.S_IWUSR and os.access(directory, os.W_OK)
     for cache in list(install_root.rglob("__pycache__")):
@@ -1567,8 +1569,8 @@ def test_prefix_wheel_diagnostics_keep_cold_cache(
     python = venv / "bin" / "python"
     prefix = boundary_env.root / "wheel-prefix"
     venv_options = ("--system-site-packages",) if layout == "user-site" else ()
-    _run_wheel_setup("venv", "--python", sys.executable, *venv_options, str(venv))
-    _install_wheel(sheba_wheel, python, "--prefix", str(prefix), "--link-mode", "copy")
+    _run_wheel_setup("venv", "--offline", "--python", sys.executable, *venv_options, str(venv))
+    _install_wheel(sheba_wheel, python, "--prefix", str(prefix))
     (site_packages,) = prefix.glob("lib/python*/site-packages")
     assert (site_packages / "sheba" / "cli.py").is_file()
 
@@ -1621,7 +1623,7 @@ def test_prefix_wheel_console_takes_precedence_over_venv_installation(
         shared.mkdir()
         prefix.mkdir()
         (prefix / "bin").symlink_to(shared, target_is_directory=True)
-    _install_wheel(sheba_wheel, python, "--prefix", str(prefix), "--link-mode", "copy")
+    _install_wheel(sheba_wheel, python, "--prefix", str(prefix))
     (prefix_site,) = prefix.glob("lib/python*/site-packages")
     assert (prefix_site / "sheba" / "cli.py").is_file()
     console = prefix / "bin" / "sheba"
@@ -1692,7 +1694,7 @@ def test_prefix_wheel_preserves_symlinked_console_in_shims_and_next_actions(
     prefix.mkdir()
     shared.mkdir()
     bindir.symlink_to(shared, target_is_directory=True)
-    _install_wheel(sheba_wheel, python, "--prefix", str(prefix), "--link-mode", "copy")
+    _install_wheel(sheba_wheel, python, "--prefix", str(prefix))
     console = bindir / "sheba"
 
     def invoke(*argv: str | Path, first_on_path: Path = shared) -> subprocess.CompletedProcess[str]:
@@ -1739,7 +1741,7 @@ def test_user_site_wheel_preserves_bytecode_for_unrelated_scripts(
     _run_wheel_setup(
         "venv", "--offline", "--system-site-packages", "--python", sys.executable, str(venv)
     )
-    _install_wheel(sheba_wheel, python, "--prefix", str(prefix), "--link-mode", "copy")
+    _install_wheel(sheba_wheel, python, "--prefix", str(prefix))
     (site_packages,) = prefix.glob("lib/python*/site-packages")
     assert (site_packages / "00_sheba_no_bytecode.pth").is_file()
 
@@ -1811,7 +1813,7 @@ def test_prefix_wheel_console_uses_bound_python(
     python = venv / "bin" / "python"
     prefix = boundary_env.root / prefix_name
     bindir = prefix / "bin"
-    _run_wheel_setup("venv", "--python", sys.executable, str(venv))
+    _run_wheel_setup("venv", "--offline", "--python", sys.executable, str(venv))
     _install_wheel(sheba_wheel, python, "--prefix", str(prefix))
     assert (bindir / ".sheba-python").is_file()
     if with_stray_python:
@@ -3550,7 +3552,6 @@ def test_pi_launch_checks_package_extension_directories(
 def test_pi_launch_checks_siblings_of_package_main(
     audit_cli: AuditCLI,
     boundary_env: HermeticEnv,
-    canaries: CanaryFiles,
     configured_repo: Path,
     manifest_directory: bool,
 ) -> None:
@@ -3563,10 +3564,18 @@ def test_pi_launch_checks_siblings_of_package_main(
         )
     (directory / "package.json").write_text(json.dumps({"main": "first.js"}), encoding="utf-8")
     (directory / "first.js").write_text("export default function () {}\n", encoding="utf-8")
-    (directory / "second.js").symlink_to(canaries.pi_auth)
+    outside = boundary_env.root / "outside.js"
+    outside.write_text(CANARY_AUTH_TOKEN, encoding="utf-8")
+    (directory / "second.js").symlink_to(outside)
 
     result = _launch_boundary_host(
-        audit_cli, boundary_env, configured_repo, "pi", "-e", package.name
+        audit_cli,
+        boundary_env,
+        configured_repo,
+        "pi",
+        "-e",
+        package.name,
+        forbidden_paths=(outside,),
     )
 
     assert result.returncode == 4, result.stderr
@@ -3605,7 +3614,6 @@ def test_pi_launch_allows_manifest_glob_matching_an_empty_directory(
 def test_pi_launch_checks_nested_package_entry_points(
     audit_cli: AuditCLI,
     boundary_env: HermeticEnv,
-    canaries: CanaryFiles,
     configured_repo: Path,
     manifest: dict[str, object],
     escape: bool,
@@ -3615,15 +3623,23 @@ def test_pi_launch_checks_nested_package_entry_points(
     nested.mkdir(parents=True)
     (nested / "package.json").write_text(json.dumps(manifest), encoding="utf-8")
     entry = nested / "entry.js"
+    outside = boundary_env.root / "outside.js"
     if escape:
         # A valid sibling must not mask an unsafe declared entry.
         (nested.parent / "ext.js").write_text("export default function () {}\n", encoding="utf-8")
-        entry.symlink_to(canaries.pi_auth)
+        outside.write_text(CANARY_AUTH_TOKEN, encoding="utf-8")
+        entry.symlink_to(outside)
     else:
         entry.write_text("export default function () {}\n", encoding="utf-8")
 
     result = _launch_boundary_host(
-        audit_cli, boundary_env, configured_repo, "pi", "-e", package.name
+        audit_cli,
+        boundary_env,
+        configured_repo,
+        "pi",
+        "-e",
+        package.name,
+        forbidden_paths=(outside,) if escape else (),
     )
 
     if escape:
@@ -5547,6 +5563,101 @@ def test_v02_skill_traversal_keeps_protected_canaries_closed(
     assert result.returncode == 2, result.stderr
     assert not result.strace_handoff
     assert live_projection_audit.index.read_bytes() == index_before
+    _require_strace(result)
+
+
+@pytest.mark.parametrize("root", ["home", "codex_home"])
+def test_pi_caller_skill_directory_keeps_protected_directories_closed(
+    audit_cli: AuditCLI,
+    boundary_env: HermeticEnv,
+    configured_repo: Path,
+    root: str,
+) -> None:
+    henv = boundary_env
+    skill_root = getattr(henv, root)
+    protected = tuple(skill_root / name for name in (".gnupg", "keychains", "login.keychain-db"))
+    for directory in protected:
+        directory.mkdir()
+        (directory / "canary").write_text(CANARY_AUTH_TOKEN, encoding="utf-8")
+
+    result = audit_cli(
+        "_launch",
+        "--host",
+        "pi",
+        "--",
+        "--skill",
+        str(skill_root),
+        cwd=configured_repo,
+        stop_at_binary=henv.root / "tools" / "pi",
+        forbidden_dirs=protected,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "pi handoff\n"
+    assert not henv.sheba_state_dir.exists()
+    _require_strace(result)
+    assert result.strace_handoff
+
+
+@pytest.mark.parametrize("via_symlink", [False, True], ids=["explicit", "nested-symlink"])
+def test_pi_caller_skill_path_denies_protected_directory_without_opening_it(
+    audit_cli: AuditCLI,
+    boundary_env: HermeticEnv,
+    configured_repo: Path,
+    via_symlink: bool,
+) -> None:
+    henv = boundary_env
+    sessions = henv.codex_home / "sessions"
+    skill_path = sessions
+    if via_symlink:
+        skill_path = configured_repo / "discovery"
+        skill_path.mkdir()
+        (skill_path / "alias").symlink_to(sessions, target_is_directory=True)
+
+    result = audit_cli(
+        "_launch",
+        "--host",
+        "pi",
+        "--",
+        "--skill",
+        str(skill_path),
+        cwd=configured_repo,
+        stop_at_binary=henv.root / "tools" / "pi",
+        forbidden_dirs=(sessions,),
+    )
+
+    assert result.returncode == 4, result.stderr
+    assert "caller discovery path references a protected directory" in result.stderr
+    _assert_host_not_executed(result, henv, "pi")
+    _require_strace(result)
+
+
+def test_pi_caller_skill_directory_rejects_nested_cross_state_projection(
+    audit_cli: AuditCLI,
+    boundary_env: HermeticEnv,
+    configured_repo: Path,
+) -> None:
+    from sheba.shims import launch_host
+    from sheba.types import ConflictOrDeniedError
+
+    henv = boundary_env
+    skill_root = henv.codex_home
+    other_state = skill_root / "deep" / "other-state" / "sheba"
+    (other_state / "projected").mkdir(parents=True)
+    (other_state / "state.lock").touch()
+    args = ("--skill", str(skill_root))
+
+    result = _launch_boundary_host(audit_cli, henv, configured_repo, "pi", *args)
+
+    assert result.returncode == 4, result.stderr
+    _assert_host_not_executed(result, henv, "pi")
+    with (
+        patch("sheba.shims._exec_host") as handoff,
+        pytest.raises(ConflictOrDeniedError) as denied,
+    ):
+        launch_host("pi", None, list(args), henv.env, configured_repo)
+    handoff.assert_not_called()
+    assert denied.value.code == "projected_root_reuse_denied"
     _require_strace(result)
 
 

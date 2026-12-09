@@ -48,7 +48,6 @@ from sheba.hosts.base import (
 )
 from sheba.jsonedit import json_pointer_get, parse_json_object
 from sheba.policy import authorize_native_defaults, native_defaults_require_grant
-from sheba.resources.collect import skill_frontmatter
 from sheba.safeio import (
     JS_TRIM_CHARS,
     _directory_fd,
@@ -4629,6 +4628,8 @@ def _skill_yaml_scalar(raw: str) -> str | None:
 
 
 def _has_pi_skill_description(markdown: bytes) -> bool:
+    from sheba.resources.collect import skill_frontmatter
+
     # Recognize the skill format's block mapping without a runtime YAML dependency.
     # Ambiguous syntax is rejected before Pi can silently omit the skill.
     frontmatter = skill_frontmatter(markdown)
@@ -5550,10 +5551,19 @@ class PiAdapter(HostAdapter):
                 "native root overlaps an unauthorized private instance",
                 code="private_instance_denied",
             )
-        if discovery_paths and path_contains_projection_root(discovery_paths, env):
-            raise ConflictOrDeniedError(
-                "native root overlaps a Sheba projection", code="projected_root_reuse_denied"
-            )
+        if discovery_paths:
+            try:
+                contains_projection = path_contains_projection_root(
+                    discovery_paths, env, denied_roots=denied_roots
+                )
+            except ConflictOrDeniedError as exc:
+                if public_only and exc.code == "private_instance_denied":
+                    raise _session_workspace_denied() from None
+                raise
+            if contains_projection:
+                raise ConflictOrDeniedError(
+                    "native root overlaps a Sheba projection", code="projected_root_reuse_denied"
+                )
         _check_pi_session_dirs(session_paths, effective_agent_dir)
         if parsed_args.subcommand == "auth":
             if parsed_args.parsed_groups and path_uses_denied_instance_root(

@@ -2,23 +2,24 @@
 
 from __future__ import annotations
 
-import codecs
 import errno
 import fcntl
 import hashlib
 import json
 import os
 import re
-import signal
 import stat
 import sys
 import tomllib
+import unicodedata
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
 
+from sheba._stdio import discard_broken_stream as discard_broken_stream
+from sheba._stdio import write_text
 from sheba.types import (
     ConflictOrDeniedError,
     ExitCode,
@@ -192,26 +193,6 @@ def reraise_if_io_error(exc: BaseException) -> None:
         ) from None
 
 
-def discard_broken_stream(stream: object) -> None:
-    """Detach a failed real stdio fd so Python shutdown cannot override exit 6 to 120."""
-    if stream is None or (stream is not sys.__stdout__ and stream is not sys.__stderr__):
-        return
-    try:
-        fd = stream.fileno()  # type: ignore[attr-defined]
-    except (AttributeError, OSError, ValueError):
-        return
-    try:
-        devnull = os.open(os.devnull, os.O_WRONLY)
-    except OSError:
-        return
-    try:
-        os.dup2(devnull, fd)
-    except OSError:
-        pass
-    finally:
-        os.close(devnull)
-
-
 def is_nonblocking_stream(stream: object) -> bool:
     """Return True when stream wraps an OS file descriptor with O_NONBLOCK set."""
     try:
@@ -304,37 +285,8 @@ def write_bytes_checked(stream: object, data: bytes) -> None:
 def write_text_checked(stream: object, text: str) -> None:
     """Write text and verify every byte reaches the underlying stream."""
     try:
-        if stream is None:
-            raise OSError(errno.EBADF, "output stream is unavailable")
-        buf = getattr(stream, "buffer", None)
-        if buf is not None:
-            stream.flush()  # type: ignore[attr-defined]
-            encoding = getattr(stream, "encoding", None) or "utf-8"
-            errors = getattr(stream, "errors", None) or "strict"
-            if codecs.lookup(encoding).name in {"ascii", "utf-8"}:
-                try:
-                    data = text.encode("utf-8", errors="surrogateescape")
-                except UnicodeEncodeError:
-                    data = text.encode("utf-8", errors="backslashreplace")
-            else:
-                if errors == "strict":
-                    errors = "surrogateescape"
-                try:
-                    data = text.encode(encoding, errors=errors)
-                except UnicodeEncodeError:
-                    data = text.encode(encoding, errors="backslashreplace")
-            view = memoryview(data)
-            while view:
-                written = buf.write(view)
-                if written is None or written <= 0:
-                    raise OSError(errno.EAGAIN, "output stream write made no progress")
-                view = view[written:]
-            buf.flush()
-        else:
-            stream.write(text)  # type: ignore[attr-defined]
-            stream.flush()  # type: ignore[attr-defined]
+        write_text(stream, text)
     except (OSError, ValueError):
-        discard_broken_stream(stream)
         raise StateIOError("failed to write output stream", code="output_io_error") from None
 
 
@@ -734,10 +686,37 @@ def path_contains_projection_root(
     env: dict[str, str],
     *,
     max_depth: int = 8,
+    max_dirs: int = 2048,
+    denied_roots: Collection[str | Path] = (),
 ) -> bool:
     """Walk candidate directories safely to detect nested Sheba projection roots."""
-    if paths_overlap_projection_root(candidates, env):
-        return True
+    candidates = tuple(candidates)
+    denied_pairs = tuple(
+        (Path(os.path.abspath(root)), Path(realpath_preserving_io(root))) for root in denied_roots
+    )
+
+    def require_unprotected(path: Path) -> None:
+        if any(is_protected_segment(part) for part in path.parts):
+            raise ConflictOrDeniedError(
+                "caller discovery path references a protected directory",
+                code="protected_discovery_path",
+            )
+
+    def require_not_denied(path: Path) -> None:
+        if not denied_pairs:
+            return
+        lexical = Path(os.path.abspath(path))
+        canonical = Path(realpath_preserving_io(path))
+        for raw_denied, real_denied in denied_pairs:
+            for candidate_path in (lexical, canonical):
+                for denied_path in (raw_denied, real_denied):
+                    if candidate_path.is_relative_to(denied_path) or denied_path.is_relative_to(
+                        candidate_path
+                    ):
+                        raise ConflictOrDeniedError(
+                            "native root overlaps an unauthorized private instance",
+                            code="private_instance_denied",
+                        )
 
     def exists(path: Path) -> bool:
         try:
@@ -751,53 +730,103 @@ def path_contains_projection_root(
     def has_state_marker(base: Path) -> bool:
         return exists(base / "v1" / "projections.json") or exists(base / "state.lock")
 
+    visited: set[tuple[int, int]] = set()
+
+    def walk(current: Path, info: os.stat_result, depth: int, parent_fd: int | None = None) -> bool:
+        identity = _identity(info)
+        if identity in visited:
+            return False
+        if depth > max_depth or len(visited) >= max_dirs:
+            raise ConflictOrDeniedError(
+                "native discovery directory exceeds the projection scan limit",
+                code="projection_scan_limit",
+            )
+        visited.add(identity)
+        with ExitStack() as stack:
+            if parent_fd is None:
+                fd = stack.enter_context(_directory_fd(current))
+                if not os.path.samestat(info, os.fstat(fd)):
+                    raise PathError("discovery directory changed during open")
+            else:
+                fd = _open_verified_directory_at(parent_fd, current.name, info)
+                stack.callback(os.close, fd)
+            with os.scandir(fd) as entries:
+                for entry in entries:
+                    child = current / entry.name
+                    if entry.is_symlink():
+                        if walk_symlink(child, fd, depth + 1):
+                            return True
+                        continue
+                    if is_protected_segment(entry.name) or not entry.is_dir(follow_symlinks=False):
+                        continue
+                    if entry.name == "projected" and has_state_marker(current):
+                        return True
+                    if _PROJECTION_PATH_RE.search(child.as_posix()):
+                        return True
+                    if walk(child, entry.stat(follow_symlinks=False), depth + 1, fd):
+                        return True
+        return False
+
+    def walk_symlink(child: Path, parent_fd: int, depth: int) -> bool:
+        try:
+            target = Path(realpath_preserving_io(child, strict=True))
+            if paths_overlap_projection_root((child, target), env):
+                return True
+            require_unprotected(child)
+            require_unprotected(target)
+            require_not_denied(child)
+            require_not_denied(target)
+            info = os.stat(target, follow_symlinks=False)
+            if not os.path.samestat(info, os.stat(child.name, dir_fd=parent_fd)):
+                raise PathError("discovery symlink changed during resolution")
+            return stat.S_ISDIR(info.st_mode) and walk(target, info, depth)
+        except (OSError, PathError, ValueError, RecursionError):
+            raise ConflictOrDeniedError(
+                "caller discovery symlink target could not be verified",
+                code="unverifiable_discovery_path",
+            ) from None
+
     with _redact_os_errors():
+        starts = []
         for candidate in candidates:
             if candidate is None or candidate == "":
                 continue
-            start = Path(realpath_preserving_io(candidate))
+            raw_path = Path(candidate)
+            require_unprotected(raw_path)
             try:
-                if not stat.S_ISDIR(os.lstat(start).st_mode):
-                    continue
-                root_fd = os.open(start, _DIRECTORY_FLAGS)
+                raw_info = os.lstat(raw_path)
+            except (FileNotFoundError, NotADirectoryError):
+                raw_info = None
             except OSError as exc:
                 if is_io_oserror(exc):
                     raise
-                continue
-            stack: list[tuple[int, Path, int]] = [(root_fd, start, 0)]
+                raise ConflictOrDeniedError(
+                    "caller discovery symlink target could not be verified",
+                    code="unverifiable_discovery_path",
+                ) from None
+            if raw_info is not None and stat.S_ISLNK(raw_info.st_mode):
+                try:
+                    start = Path(realpath_preserving_io(raw_path, strict=True))
+                except (OSError, PathError, ValueError, RecursionError):
+                    raise ConflictOrDeniedError(
+                        "caller discovery symlink target could not be verified",
+                        code="unverifiable_discovery_path",
+                    ) from None
+            else:
+                start = Path(realpath_preserving_io(raw_path))
+            require_unprotected(start)
+            require_not_denied(raw_path)
+            require_not_denied(start)
+            starts.append(start)
+        if paths_overlap_projection_root(candidates, env):
+            return True
+        for start in starts:
             try:
-                while stack:
-                    fd, current, depth = stack.pop()
-                    try:
-                        with os.scandir(fd) as entries:
-                            for entry in entries:
-                                try:
-                                    if entry.is_symlink():
-                                        continue
-                                    if not entry.is_dir(follow_symlinks=False):
-                                        continue
-                                except OSError as exc:
-                                    if is_io_oserror(exc):
-                                        raise
-                                    continue
-                                child = current / entry.name
-                                if entry.name == "projected" and has_state_marker(current):
-                                    return True
-                                if _PROJECTION_PATH_RE.search(child.as_posix()):
-                                    return True
-                                if depth < max_depth:
-                                    try:
-                                        child_fd = os.open(entry.name, _DIRECTORY_FLAGS, dir_fd=fd)
-                                    except OSError as exc:
-                                        if is_io_oserror(exc):
-                                            raise
-                                        continue
-                                    stack.append((child_fd, child, depth + 1))
-                    finally:
-                        os.close(fd)
-            finally:
-                for fd, _, _ in stack:
-                    os.close(fd)
+                info = os.lstat(start)
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            if stat.S_ISDIR(info.st_mode) and walk(start, info, 0):
+                return True
     return False
 
 
@@ -938,11 +967,15 @@ def redact_secret_label(value: str) -> str:
 
 def is_protected_segment(name: str) -> bool:
     """Identify credential or session storage by its path segment."""
-    name = name.lower()
+    try:
+        decoded = name.encode("utf-8", "surrogateescape").decode("utf-8")
+    except UnicodeError:
+        decoded = name
+    folded = unicodedata.normalize("NFC", decoded).casefold()
     return (
-        name in _PROTECTED_SEGMENTS
-        or name.endswith((".keyring", ".keychain", ".keychain-db", ".keychain-backup"))
-        or ".keychain-" in name
+        folded in _PROTECTED_SEGMENTS
+        or folded.endswith((".keyring", ".keychain", ".keychain-db", ".keychain-backup"))
+        or ".keychain-" in folded
     )
 
 
@@ -1873,6 +1906,8 @@ def _check_write_size(data: bytes) -> None:
 @contextmanager
 def defer_termination_signals() -> Iterator[None]:
     """Defer SIGINT/SIGTERM across micro-second descriptor or cleanup critical sections."""
+    import signal
+
     if not hasattr(signal, "pthread_sigmask"):
         yield
         return

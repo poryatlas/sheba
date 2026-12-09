@@ -6,44 +6,22 @@ import errno
 import os
 import sys
 
-from sheba.types import (
-    HOST_ENTRY_MODES,
-    ID_RE,
-    VALID_TRUST_STATUSES,
-    VALID_UNMET_REASONS,
-    CapabilityState,
-    ConflictOrDeniedError,
-    EffectiveResolution,
-    ExitCode,
-    HostId,
-    ImportReport,
-    InvalidInputError,
-    McpResource,
-    McpTransport,
-    MissingBindingError,
-    ModelSetResult,
-    PathError,
-    ProjectionGenerationState,
-    ProjectionNamespaceKind,
-    ResourceFootprint,
-    ResourceKind,
-    RuleResource,
-    ShebaError,
-    SkillResource,
-    SourceLayer,
-    StateIOError,
-)
-
 TYPE_CHECKING = False
 if TYPE_CHECKING:
     from collections.abc import Callable
     from typing import NoReturn
 
     from sheba.types import (
+        EffectiveResolution,
         HostAdapterCapability,
+        HostId,
+        InvalidInputError,
         LoadedConfig,
+        ModelSetResult,
         ProvenanceField,
         ResourceDeclaration,
+        ResourceKind,
+        ShebaError,
     )
 
 _PROJECT_CONFIG = "sheba.toml"
@@ -66,6 +44,8 @@ _RESOURCE_EVIDENCE_KEYS = {"kind", "id", *_RESOURCE_OBSERVATIONS}
 
 
 def _invalid_arguments() -> InvalidInputError:
+    from sheba.types import InvalidInputError
+
     return InvalidInputError("invalid command line arguments", code="invalid_arguments")
 
 
@@ -74,6 +54,7 @@ def _parse_args(argv: list[str]):
 
     from sheba.completion import SHELLS
     from sheba.hosts.base import NATIVE_TARGET_IDS
+    from sheba.types import HostId
 
     class _ArgumentParser(argparse.ArgumentParser):
         def error(self, _message: str) -> NoReturn:
@@ -151,6 +132,8 @@ def _parse_args(argv: list[str]):
 
 
 def _cmd_launch(argv: list[str]) -> int:
+    from sheba.types import ExitCode, HostId
+
     # Consume only leading shim options. Transport the remaining native argv intact.
     host = None
     options = {}
@@ -194,6 +177,7 @@ def _cmd_launch(argv: list[str]) -> int:
 
 def _resolve_cwd(cwd: str | None) -> str:
     from sheba.safeio import is_io_oserror, resolve_existing_dir
+    from sheba.types import ExitCode, InvalidInputError, PathError
 
     if cwd is None:
         try:
@@ -238,6 +222,7 @@ def _valid_evidence_label(value: object) -> bool:
 
 def _valid_resource_evidence(value: object) -> bool:
     from sheba.safeio import contains_secret_component
+    from sheba.types import ID_RE, CapabilityState, ResourceKind
 
     return (
         isinstance(value, dict)
@@ -263,6 +248,15 @@ def _is_nonblocking_stream(stream: object) -> bool:
 def _read_evidence(source: str | None) -> dict | None:
     if source is None:
         return None
+    from sheba.types import (
+        VALID_TRUST_STATUSES,
+        VALID_UNMET_REASONS,
+        ExitCode,
+        HostId,
+        InvalidInputError,
+        PathError,
+    )
+
     if source != "-":
         raise InvalidInputError("unsupported evidence source", code="invalid_evidence")
     import json
@@ -423,6 +417,7 @@ def _runtime_readout(
         path_to_utf8_surrogateescape,
         redact_secret_path,
     )
+    from sheba.types import CapabilityState
 
     blocker = None
     if evidence is not None and (evidence["entry"], evidence["host"], evidence["cwd"]) != (
@@ -595,6 +590,14 @@ def _resource_report(
 
     from sheba.resources.collect import collect_rule, collect_skill, sum_footprints
     from sheba.safeio import redact_secret_path
+    from sheba.types import (
+        HostId,
+        McpResource,
+        MissingBindingError,
+        ResourceFootprint,
+        RuleResource,
+        SkillResource,
+    )
 
     catalog, effective, footprints = [], [], []
     active_keys = {
@@ -748,6 +751,7 @@ def _projected_generations(
         worktree_key,
     )
     from sheba.safeio import redact_host_version, resolve_state_dir
+    from sheba.types import ProjectionGenerationState, ProjectionNamespaceKind
 
     state_dir = resolve_state_dir(env)
     index = load_projection_index_readonly(state_dir)
@@ -808,6 +812,15 @@ def _check(args) -> dict:
         redact_shim_name,
     )
     from sheba.state import BaselineEvaluation, evaluate_baseline_readonly, load_ledger_readonly
+    from sheba.types import (
+        HOST_ENTRY_MODES,
+        ID_RE,
+        CapabilityState,
+        HostId,
+        InvalidInputError,
+        McpTransport,
+        ResourceKind,
+    )
 
     cwd = _resolve_cwd(args.cwd)
     if args.profile is not None and not ID_RE.fullmatch(args.profile):
@@ -1524,7 +1537,11 @@ def _check(args) -> dict:
         else:
             next_action = f"Run `{command}` to {description}."
 
-    if host is HostId.DSH and "dsh_standalone_binary_unverified" in blockers:
+    if host is HostId.DSH and {
+        "dsh_standalone_binary_unverified",
+        "incompatible_dsh_wrapper",
+        "missing_host_binary",
+    }.intersection(blockers):
         next_action = (
             "Install a pinned standalone dsh binary and set [hosts.dsh].binary in host.toml. "
             + next_action
@@ -1676,6 +1693,8 @@ def _init(cwd: str | None) -> dict[str, object]:
 
 
 def _import_native(args) -> int:
+    from sheba.types import ExitCode, HostId, ImportReport, InvalidInputError, ShebaError
+
     if not args.dry_run:
         raise InvalidInputError(
             "sheba import requires --dry-run because automatic write-back is unsupported in v0.2",
@@ -1739,6 +1758,14 @@ def _model_set(args) -> ModelSetResult:
     from sheba.git_identity import resolve_worktree_identity
     from sheba.policy import resolve_effective
     from sheba.tomledit import edit_project_model
+    from sheba.types import (
+        ID_RE,
+        ConflictOrDeniedError,
+        InvalidInputError,
+        ModelSetResult,
+        PathError,
+        SourceLayer,
+    )
 
     model, host = args.model, args.host
     if not ID_RE.fullmatch(model) or safeio.contains_native_label_credential(model):
@@ -1919,6 +1946,7 @@ def _emit_stdout(emit) -> None:
 
 def _native_target(args) -> int:
     from sheba.state import claim_target, recover_target, release_target, sync_target
+    from sheba.types import ID_RE, InvalidInputError
 
     cwd, env, host = _resolve_cwd(args.cwd), _environment(), args.host
     target = {"host": host, "target_id": args.target}
@@ -1979,6 +2007,7 @@ def _native_target(args) -> int:
 
 def _print_error(exc: ShebaError, as_json: bool) -> int:
     from sheba.state import NativeSyncError, NativeTargetError
+    from sheba.types import ExitCode, StateIOError
 
     message = exc.message
     if exc.code == "copied_linked_worktree":
@@ -2018,9 +2047,26 @@ def _print_error(exc: ShebaError, as_json: bool) -> int:
     return int(exc.exit_code)
 
 
+def _print_output_error(*, as_json: bool) -> int:
+    from sheba.types import StateIOError
+
+    return _print_error(
+        StateIOError("failed to write output stream", code="output_io_error"), as_json
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     """Parse and execute a Sheba command, returning its semantic exit code."""
     arguments = sys.argv[1:] if argv is None else argv
+    if arguments and arguments[0] == "completion":
+        from sheba.completion import try_completion
+
+        status = try_completion(arguments)
+        if status is not None:
+            return status
+
+    from sheba.types import ExitCode, ShebaError, StateIOError
+
     is_launch = bool(arguments and arguments[0] == "_launch")
     errors_as_json = not is_launch and "--json" in arguments
     try:
@@ -2028,10 +2074,9 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_launch(arguments[1:])
         args = _parse_args(arguments)
         if args.command == "completion":
-            from sheba.completion import completion_script
+            from sheba.completion import emit_completion
 
-            _write_text_checked(sys.stdout, completion_script(args.shell))
-            return int(ExitCode.SUCCESS)
+            return emit_completion(args.shell)
         if args.command == "import":
             return _import_native(args)
         if args.command in _NATIVE_COMMANDS:
@@ -2108,10 +2153,7 @@ def main(argv: list[str] | None = None) -> int:
                 _flush_stdout()
             except (OSError, ValueError):
                 _discard_broken_stream(sys.stdout)
-                return _print_error(
-                    StateIOError("failed to write output stream", code="output_io_error"),
-                    errors_as_json,
-                )
+                return _print_output_error(as_json=errors_as_json)
         return code
 
     return int(ExitCode.SUCCESS)

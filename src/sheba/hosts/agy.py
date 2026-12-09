@@ -749,7 +749,14 @@ class AgyAdapter(HostAdapter):
     ) -> MultiInstanceModelsCheck:
         return MultiInstanceModelsCheck(True, None, {})
 
-    def verify_write_window(self, cwd: str, target_relpath: str, env: dict[str, str]) -> bool:
+    def verify_write_window(
+        self,
+        cwd: str,
+        target_relpath: str,
+        env: dict[str, str],
+        *,
+        authorized_instance: HostInstance | None = None,
+    ) -> bool:
         # ACP/customization evidence cannot establish an exclusive native write window.
         return False
 

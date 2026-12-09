@@ -268,34 +268,38 @@ T048 [P] [US5] skills/ai-diff-review/{SKILL.md,LICENSE}
 
 ### Merge Gate
 
-**PASS.** The six offline suites ran with `uv run --frozen --offline pytest`. Isolated batches covered every collected configuration, shim, and secret-boundary case.
+**PASS.** Isolated batches of `uv run --frozen --offline pytest` covered all 5,122 collected cases across the six suites.
 
 | Suite | Passed | Failed | Blocked skips |
 | --- | ---: | ---: | ---: |
 | `test_config_visibility.py` | 1,876 | 0 | 0 |
-| `test_shims.py` | 1,819 | 0 | 0 |
-| `test_resources.py` | 163 | 0 | 0 |
+| `test_shims.py` | 1,837 | 0 | 0 |
+| `test_resources.py` | 183 | 0 | 0 |
 | `test_sync_recover.py` | 685 | 0 | 0 |
-| `test_secret_boundary.py` | 483 | 0 | 0 |
+| `test_secret_boundary.py` | 488 | 0 | 0 |
 | `test_host_evidence.py` | 34 | 0 | 19 |
-| **Total** | **5,060** | **0** | **19** |
+| **Total** | **5,103** | **0** | **19** |
 
 The 19 `L2` skips record `BLOCKED` / `unverified` for 11 AGY probes, seven `dsh` probes, and one optional Codex `0.172.0` regression with an unavailable pin.
 
 - **Dual-layer `L1`**. Python `sys.addaudithook` and `strace 5.18` passed across all 13 CLI commands, including both launch paths up to `execve`. Positive controls detected credential opens and directory and transcript opens in user and live projected sessions. Each layer also detected pathname-based `scandir` and `listdir`, a transient hard-link open of a retiring transcript by its saved inode, a record lock on a read-only descriptor, and an xattr mutation attempt. Both malformed-index cases returned `exit 6` before projection opens or unlinks. Narrowing, revocation, and sync used `O_RDONLY | O_DIRECTORY | O_NOFOLLOW` to enumerate the retiring disposable session directory for unlinking. User and surviving session directories and every transcript stayed closed. Installed-console read-only cases, including `export-bin --dry-run`, left filesystem snapshots unchanged and recorded zero write-capable file opens, locks, or mutations. Canary values stayed out of command output, shims, and the projection index.
-- **Offline wheel**. The copied installation cataloged all three inactive bundled skills from an unrelated directory, preserved single-link files and licenses, and left the isolated filesystem unchanged.
+- Both **Pi caller discovery** audit layers recorded zero opens of protected directories, including `O_DIRECTORY` opens, for `--skill` on fixture `HOME` and `CODEX_HOME`. Explicit protected paths and symlinks to protected targets returned `exit 4`. Nested foreign projections and symlinked directories or `SKILL.md` files into foreign projections returned `projected_root_reuse_denied`. Directory and depth limits returned `projection_scan_limit`.
+- The **Codex standalone version probe** runs in `/` with its home, XDG, and temporary paths bound beneath character device `/dev/null/sheba-probe` (failing directory/file creation with `ENOTDIR` even as UID 0, plus an explicit UID-0 guard before probing). Live probes reported the expected `codex-cli X.Y.Z` version with zero filesystem writes or creates, and invalid sidecar metadata stopped projected launches before any binary execution.
+- **Offline wheel**. The copied installation cataloged all three inactive bundled skills from an unrelated directory, preserved single-link files and licenses, and left the isolated filesystem unchanged. Five prefix and user-site cases also passed with the install and uv cache on the same filesystem.
 - **Scenario A**. Linked worktrees and overlapping selections stayed isolated. Scope withdrawal retired the mixed writable projection. A held native fixture got `ENOENT` on a late transcript open and `EACCES` on directory recreation. The state-separated fixture rejected writes after the swap and the final live commit. Crash replay, full revocation, and manual-edit sync cleanup passed.
 - **Scenario B**. Bounded skill collection, attribution and byte preservation, the shared-target fence, and read-only previews passed. The injected gates returned `5` for `unmet` and `4` for `unverified`, and host filtering allowed the launch. The pinned Pi run confirmed `exit 5` for both MCP transports.
 - **Scenario C**. Import refusal and sanitized partial dry-run output passed. Project model edits preserved comments, reported shadowing, rejected unauthorized models, and repeated as no-ops. Static completion passed for zsh, bash, and fish.
 - **Repository hygiene**. `ruff format --check`, `ruff check`, `git diff --check`, and locked `verify_repo.py` passed. A temporary Git tree validated working Markdown links and anchors, rejected the runtime paths, and accepted ordinary test and spec references.
 
-The installed launcher was benchmarked on local NVMe storage after the suite jobs finished. Each median uses 20 timed calls after five warm-ups in an isolated 50-file Git repository with three configuration layers. The resource-free launch handed off to an immediate-exit host fixture. All three latency diagnostics exceeded their targets.
+The `7799aee` and Phase 9 wheels were installed with `--link-mode copy` and benchmarked on local NVMe after the suites finished. Both used CPython 3.12.14 and the same isolated 50-file Git repository with three configuration layers. For each build and command, five warm-ups preceded 20 timed calls. Samples alternated between builds. The resource-free Pi launch handed off to `/bin/true`, so its elapsed time bounds the pre-`execve` overhead.
 
-| Command | Warm p50 | Target |
-| --- | ---: | --- |
-| `sheba _launch` | 469.69 ms | `< 50 ms` in the plan, `< 80 ms` requested |
-| `sheba check --json` | 508.00 ms | `< 150 ms` |
-| `sheba completion zsh` | 265.40 ms | `< 30 ms` |
+| Command | Before Phase 9 p50 | After Phase 9 p50 | Plan target |
+| --- | ---: | ---: | ---: |
+| `sheba _launch` | 366.42 ms | 349.85 ms | `< 50 ms` |
+| `sheba check --json` | 505.47 ms | 481.68 ms | `< 150 ms` |
+| `sheba completion zsh` | 276.28 ms | 40.85 ms | `< 30 ms` |
+
+All three medians improved and still exceed the targets in [plan.md](plan.md#technical-context). The bare `python -B -P -c 'pass'` median was 29.67 ms in the baseline environment and 25.86 ms in the Phase 9 environment.
 
 ### v0.2 Release Gate
 
@@ -361,3 +365,17 @@ Pi's pinned help, discovery, and provider tool inventory confirmed the missing M
 | AGY | `1.5.25` | `config/mcp_config.json` | `user_mcp_config` | Unadmitted. No verified write window for this target. |
 | AGY | `1.5.25` | `config/config.json` | `user_plugins` | Unadmitted. This target requires a verified write window for the configuration and plugin package tree. |
 | dsh | — | — | — | Unadmitted. A pinned standalone binary and registered native target are absent. |
+
+---
+
+## Phase 9: Convergence
+
+- [X] T054 CRITICAL: Prevent `safeio.path_contains_projection_root` in `src/sheba/safeio.py` (invoked from `src/sheba/hosts/pi.py`) from opening or enumerating protected directories (`sessions/`, `.gnupg/`, `keychains/`, `keyrings/`, or any `is_protected_segment` / `reject_protected_path` entry) by checking protected segments before `os.open` on both the starting path and every child directory, bounding total visited directories, and adding a dual-layer `L1` regression in `tests/test_secret_boundary.py` verifying `--skill $HOME` / `--skill ~/.codex` records zero opens (including zero `O_DIRECTORY` opens) on `sessions/` and keychains per Constitution III (contradicts)
+- [X] T055 Fix `require_project_write_destination` in `src/sheba/config.py` to read `[global].dir` (matching `_parse_machine`'s closed schema instead of invalid top-level `global_dir`) so `sheba model set --scope project` reliably blocks aliasing the active Global config file, and update the regression in `tests/test_config_visibility.py` to use schema-valid `[global]\ndir = ...` per FR-009 / contracts/config-schema.md (contradicts)
+- [X] T056 Pass `--link-mode copy` in `_install_wheel` (or on the remaining callers at `test_prefix_wheel_console_uses_bound_python` and `test_user_site_wheel_next_actions_work_without_sheba_on_path`) and pass `--offline` consistently on `uv venv` in `tests/test_secret_boundary.py` so offline wheel tests preserve single-link `st_nlink == 1` bundled skills on single-filesystem CI runners (`ubuntu-latest`) per FR-003 / plan: Merge Gate / quickstart.md (contradicts)
+- [X] T057 Reduce warm CLI startup latency toward `plan.md` Performance Goals (`_launch < 50 ms`, `check --json < 150 ms`, `completion < 30 ms`) by fast-pathing `sheba completion <shell>` in `scripts/sheba` / `src/sheba/cli.py` and removing `sheba.hosts.base` from `src/sheba/completion.py`, deferring `importlib.metadata` inside `_is_editable_sheba_checkout` in `src/sheba/resources/__init__.py`, deferring heavy module imports (`sheba.resources.projections`, `sheba.shim_state`, etc.) past standalone probe and zero-resource fast paths in `src/sheba/shims.py` and `src/sheba/cli.py`, and re-measuring warm installed-wheel p50 latencies per plan: Performance Goals (contradicts)
+- [X] T058 Reject dot-segments (any segment starting with `.`) in `_output_parts` in `src/sheba/resources/projections.py` so `v1/projections.json` decoding fails closed (`exit 6`) on dot-prefixed entries in `outputs[].relative_path` and `pending_narrow.affected_outputs`, with unit regressions in `tests/test_resources.py` per data-model.md / contracts/config-schema.md (partial)
+- [X] T059 Enforce required `exit 3` (`missing_env_var`) validation in `src/sheba/resources/projections.py` and `src/sheba/shims.py` when an active `streamable-http` MCP references an `auth_kind = "api-key"` `ProviderRoute` whose `env_var` is `None`, preventing credential-less HTTP MCP projection, with regression coverage in `tests/test_shims.py` per data-model.md / contracts/cli-contract.md (partial)
+- [X] T060 Update `DshAdapter.observe_readonly` in `src/sheba/hosts/dsh.py` to report `host_binary_status = "missing"` when `resolve_trusted_host_binary` raises `missing_host_binary` and preserve concrete blocker codes (`missing_host_binary`, `incompatible_dsh_wrapper`, etc.) instead of collapsing all failures into `("dsh_standalone_binary_unverified",)`, with tests in `tests/test_shims.py` per spec.md Edge Cases / FR-006 / T035 (partial)
+- [X] T061 Support standalone `codex@0.174.0` binary version inspection (falling back to `CodexAdapter`'s version probe when adjacent `package.json`/`codex-package.json` is absent) on projected launches in `src/sheba/shims.py` and `src/sheba/hosts/codex.py` without breaking read-only write-free invariants, with regression coverage in `tests/test_shims.py` per FR-006 / T033 (partial)
+- [X] T062 Align `HostAdapter` protocol conformance on `src/sheba/hosts/dsh.py` (implement `check_multi_instance_models` and accept `*, authorized_instance: HostInstance | None = None` on `verify_write_window`) and `src/sheba/hosts/agy.py` (accept `*, authorized_instance: HostInstance | None = None` on `verify_write_window`) matching `src/sheba/hosts/base.py` per T007 / T034 / T035 (partial)

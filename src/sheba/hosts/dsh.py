@@ -8,6 +8,7 @@ from sheba import safeio
 from sheba.hosts.base import (
     HostAdapter,
     LaunchProjection,
+    MultiInstanceModelsCheck,
     NativeObservation,
     NativeReadiness,
     ParsedHostArgs,
@@ -116,14 +117,13 @@ class DshAdapter(HostAdapter):
                         host_binary_version=_PINNED_VERSION,
                         blockers=("dsh_isolation_unverified",),
                     )
-        except (
-            HostUnavailableError,
-            ConflictOrDeniedError,
-            InvalidInputError,
-            OSError,
-            PathError,
-        ) as exc:
+        except (HostUnavailableError, ConflictOrDeniedError, InvalidInputError) as exc:
+            status = "missing" if exc.code == "missing_host_binary" else "unverified"
+            return NativeObservation(host_binary_status=status, blockers=(exc.code,))
+        except (OSError, PathError) as exc:
             safeio.reraise_if_io_error(exc)
+            if isinstance(exc, PathError):
+                return NativeObservation(blockers=(exc.code,))
         return NativeObservation(blockers=("dsh_standalone_binary_unverified",))
 
     def effective_native_readiness_readonly(
@@ -195,7 +195,24 @@ class DshAdapter(HostAdapter):
     def native_auth_fields(self, target_relpath: str, **kwargs):
         return ()
 
-    def verify_write_window(self, cwd: str, target_relpath: str, env: dict[str, str]) -> bool:
+    def check_multi_instance_models(
+        self,
+        cwd: str,
+        env: dict[str, str],
+        loaded_config: LoadedConfig | None,
+        *,
+        resolution: EffectiveResolution | None = None,
+    ) -> MultiInstanceModelsCheck:
+        return MultiInstanceModelsCheck(True, None, {})
+
+    def verify_write_window(
+        self,
+        cwd: str,
+        target_relpath: str,
+        env: dict[str, str],
+        *,
+        authorized_instance: HostInstance | None = None,
+    ) -> bool:
         return False
 
 

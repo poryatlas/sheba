@@ -14092,6 +14092,8 @@ def test_phase6_installed_model_set_only_writes_the_project_and_state_lock(
 def test_phase6_model_set_denies_project_destination_aliasing_trusted_config(
     hermetic_env, repo, public_catalog, monkeypatch, capsys, alias
 ) -> None:
+    from sheba.config import load_config
+
     henv = hermetic_env
     destination = repo / "sheba.toml"
     destination.write_bytes(b"schema_version = 1\n")
@@ -14114,8 +14116,14 @@ visibility = "public"
         trusted = henv.root / "trusted-global"
         if alias == "global-dir":
             trusted.mkdir()
-            machine = f'global_dir = "{trusted}"\n' + machine
-            (trusted / "config.toml").hardlink_to(destination)
+            machine = f'[global]\ndir = "{trusted}"\n' + machine
+            global_config = trusted / "config.toml"
+            global_config.write_bytes(destination.read_bytes())
+            henv.write_host_toml(machine)
+            config = load_config(repo, henv.env)
+            assert config is not None and config.global_path == str(global_config)
+            global_config.unlink()
+            global_config.hardlink_to(destination)
         else:
             if alias == "global-lexical":
                 trusted = destination
@@ -14124,7 +14132,7 @@ visibility = "public"
             else:
                 trusted.hardlink_to(destination)
             henv.env["SHEBA_GLOBAL_CONFIG"] = str(trusted)
-        henv.write_host_toml(machine)
+            henv.write_host_toml(machine)
 
     before = _snapshot(henv.root)
     code, captured = _phase6_model_set(henv, repo, monkeypatch, capsys)

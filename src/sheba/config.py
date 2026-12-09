@@ -1329,7 +1329,8 @@ def require_project_write_destination(destination: Path, env: dict[str, str]) ->
         global_dir = None
         if "SHEBA_GLOBAL_CONFIG" not in env and "SHEBA_GLOBAL_DIR" not in env:
             machine_data, _ = _read_machine_config(env)
-            global_dir = _optional_path(machine_data or {}, "global_dir")
+            global_settings = _table((machine_data or {}).get("global", {}), "global", {"dir"})
+            global_dir = _optional_path(global_settings, "dir")
         global_path, _ = _global_config_source(env, global_dir, machine_path)
         if aliases(global_path):
             raise conflict

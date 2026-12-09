@@ -1553,7 +1553,7 @@ def test_forced_export_restores_original_after_interrupt(
     original_info = target.stat()
     link_file = os.link
     replace_file = os.replace
-    file_identity = shims._file_identity
+    file_identity = shim_state._file_identity
     interrupt_message = "interrupted during forced shim replacement"
 
     def interrupt_with_backup(*, replaced: bool) -> None:
@@ -1599,7 +1599,7 @@ def test_forced_export_restores_original_after_interrupt(
         elif boundary == "replace":
             fault.setattr(safeio.os, "replace", interrupt_after_replace)
         else:
-            fault.setattr(shims, "_file_identity", interrupt_while_recording)
+            fault.setattr(shim_state, "_file_identity", interrupt_while_recording)
         shims.export_shims(henv.root, henv.env, force=True)
 
     restored_info = target.stat()
@@ -14654,6 +14654,61 @@ adapter.capability = lambda: replace(capability, version_mcp_transport_capabilit
     assert _projection_index(env) == pristine
 
 
+@pytest.mark.parametrize("interrupted", [False, True], ids=["pristine", "interrupted"])
+def test_projected_http_mcp_requires_endpoint_provider_env_var(isolated_cli, clone_a, interrupted):
+    from conftest import _fake_v02_host
+    from sheba.resources import projections
+    from sheba.types import ProjectionGenerationState
+    from test_resources import _generation_directory, _projection_index
+
+    env = isolated_cli
+    fake = _fake_v02_host(env.root / "tools", "codex", "0.174.0", env.root / "codex-capture.json")
+    capture_before = None
+    if interrupted:
+        env.write_global_config('[rules.fixture]\ntext = "Policy"\nenabled_by_default = true\n')
+        _assert_exit(_launch(env, "codex", cwd=clone_a), 0)
+        capture_before = fake.capture.read_bytes()
+        index = _projection_index(env)
+        (old,) = index.generations
+        generation_dir = _generation_directory(env, old)
+        assert generation_dir.is_dir()
+        with acquire_state_lock(env.sheba_state_dir):
+            projections.save_projection_index_locked(
+                env.sheba_state_dir,
+                replace(
+                    index, generations=(replace(old, state=ProjectionGenerationState.RETIRING),)
+                ),
+            )
+
+    env.write_global_config("""
+[providers.http_api]
+protocol = "openai-compatible"
+auth_kind = "api-key"
+base_url = "https://http.example.invalid/mcp"
+
+[mcps.http-server]
+transport = "streamable-http"
+endpoint_ref = "http_api"
+enabled_by_default = true
+""")
+
+    before = _snapshot(env.root)
+    with patch.object(projections, "publish_projection_locked") as publish:
+        error = _launch_error(env, "codex", clone_a, ())
+
+    assert (error.exit_code, error.code) == (3, "missing_env_var")
+    publish.assert_not_called()
+    if interrupted:
+        assert fake.capture.read_bytes() == capture_before
+        assert not generation_dir.exists()
+        assert _projection_index(env).generations == ()
+        assert not list((env.sheba_state_dir / "projected").rglob("gen_*"))
+    else:
+        assert not fake.capture.exists()
+        assert not env.sheba_state_dir.exists()
+        assert _snapshot(env.root) == before
+
+
 def test_phase5_export_all_hosts_and_profiles_without_native_installations(isolated_cli):
     env = isolated_cli
     env.write_global_config(
@@ -14762,7 +14817,7 @@ def test_phase5_export_rechecks_new_retired_name_with_lock(isolated_cli, monkeyp
     manifests = iter(
         (ShimManifest(), ShimManifest(directories={str(directory): {config.name: record}}))
     )
-    monkeypatch.setattr(shims, "load_shim_manifest_readonly", lambda _: next(manifests))
+    monkeypatch.setattr(shim_state, "load_shim_manifest_readonly", lambda _: next(manifests))
 
     before = _snapshot(directory)
     with pytest.raises(InvalidInputError) as caught:
@@ -14979,7 +15034,41 @@ def test_phase5_dsh_rejects_agentcfg_wrapper(isolated_cli):
         run_sheba_subprocess(["doctor", "--host", "dsh", "--json"], env.env, cwd=env.root)
     )
     assert report["readiness"]["host_binary"] == {"status": "unverified", "version": None}
+    assert "incompatible_dsh_wrapper" in report["blockers"]
+    assert "dsh_standalone_binary_unverified" not in report["blockers"]
     assert "standalone" in report["next_action"]
+
+
+@pytest.mark.parametrize(
+    ("status", "blocker"),
+    [("missing", "missing_host_binary"), ("unverified", "dsh_standalone_binary_unverified")],
+)
+def test_phase5_dsh_readiness_distinguishes_missing_and_unpinned(isolated_cli, status, blocker):
+    env = isolated_cli
+    if status == "unverified":
+        _fake_host(env, "dsh", "dsh 0.1.0")
+
+    report = _report(
+        run_sheba_subprocess(["check", "--host", "dsh", "--json"], env.env, cwd=env.root)
+    )
+
+    assert report["readiness"]["host_binary"] == {"status": status, "version": None}
+    assert blocker in report["blockers"]
+    assert not (env.root / "dsh-capture.json").exists()
+
+
+def test_dsh_observe_readonly_preserves_protected_binary_path_error(isolated_cli):
+    from sheba.hosts.dsh import DshAdapter
+
+    env = isolated_cli
+    binary = make_fake_host_binary(env.home / ".gnupg", "dsh")
+    env.write_host_toml(f"[hosts.dsh]\nbinary = {json.dumps(str(binary))}\n")
+    config = load_config(env.root, env.env)
+
+    observed = DshAdapter().observe_readonly(str(env.root), env.env, config)
+
+    assert observed.host_binary_status == "unverified"
+    assert observed.blockers == ("unsafe_path",)
 
 
 @pytest.mark.parametrize("prefix", ["sheba-skill-", "sheba-rule-"])
@@ -15066,8 +15155,40 @@ def test_phase5_resource_free_launch_rejects_caller_projection_paths(
     ):
         denied = _launch_error(env, host, repos.unrelated, args)
         assert denied.exit_code == 4 and denied.code == "projected_root_reuse_denied", args
+    for name, target in (("linked-directory", skill), ("SKILL.md", skill / "SKILL.md")):
+        discovery = repos.unrelated / f"discovery-{name}"
+        discovery.mkdir()
+        (discovery / name).symlink_to(target, target_is_directory=target == skill)
+        args = ("--skill", str(discovery))
+        denied = _launch_error(env, "pi", repos.unrelated, args)
+        assert (denied.exit_code, denied.code) == (4, "projected_root_reuse_denied")
+        _assert_exit(_launch(env, "pi", *args, cwd=repos.unrelated), 4)
     assert not fake_hosts["pi"].capture.exists()
     assert fake_hosts["codex"].capture.read_bytes() == original_capture
+
+
+@pytest.mark.parametrize(
+    ("target", "code"),
+    [("sessions", "protected_discovery_path"), ("absent", "unverifiable_discovery_path")],
+)
+def test_pi_caller_discovery_denies_unsafe_symlink(isolated_cli, clone_a, target, code):
+    env = isolated_cli
+    fake = _fake_host(env, "pi", "0.85.1")
+    canaries = create_canary_files(env)
+    discovery = clone_a / "discovery"
+    discovery.mkdir()
+    (discovery / "linked").symlink_to(env.codex_home / target, target_is_directory=True)
+    args = ("--skill", str(discovery))
+    denied = _launch_error(env, "pi", clone_a, args)
+    assert (denied.exit_code, denied.code) == (4, code)
+
+    result = run_cli_with_dual_audit(
+        ["_launch", "--host", "pi", "--", *args], env.env, cwd=clone_a, stop_at_binary=fake.binary
+    )
+    assert result.returncode == 4, result.stderr
+    _assert_no_canary_opens(result, canaries)
+    assert not result.strace_handoff
+    assert not fake.capture.exists()
 
 
 @pytest.mark.parametrize("source", ["flag", "environment", "agent-settings", "project-settings"])
@@ -15284,6 +15405,125 @@ def test_phase5_codex_versions_are_admitted_for_launch(isolated_cli, version):
     }
 
 
+@pytest.mark.parametrize("version", ["0.174.0", "0.172.0", "0.999.0"])
+def test_projected_launch_checks_standalone_codex_version(
+    isolated_cli, clone_a, tmp_path_factory, version
+):
+    env = isolated_cli
+    fake = _fake_host(env, "codex", f"codex-cli {version}")
+    expected_probe_env = {
+        "HOME": f"{os.devnull}/sheba-probe",
+        "CODEX_HOME": f"{os.devnull}/sheba-probe",
+        "XDG_CONFIG_HOME": f"{os.devnull}/sheba-probe",
+        "XDG_STATE_HOME": f"{os.devnull}/sheba-probe",
+        "XDG_DATA_HOME": f"{os.devnull}/sheba-probe",
+        "XDG_CACHE_HOME": f"{os.devnull}/sheba-probe",
+        "TMPDIR": f"{os.devnull}/sheba-probe",
+        "LC_ALL": "C",
+        "TERM": "dumb",
+        "PATH": "/usr/bin:/bin",
+    }
+    fake.binary.write_text(
+        f"#!{sys.executable} -B\n"
+        "import json, os, sys\n"
+        "if sys.argv[1:] == ['--version']:\n"
+        "    assert os.getcwd() == '/'\n"
+        f"    assert dict(os.environ) == {expected_probe_env!r}\n"
+        "    assert not os.path.lexists(os.environ['HOME'])\n"
+        f"    print({fake.version!r})\n"
+        "    raise SystemExit(0)\n"
+        f"with open({str(fake.capture)!r}, 'w', encoding='utf-8') as capture:\n"
+        "    json.dump({'argv': sys.argv, 'env': dict(os.environ)}, capture)\n"
+        f"sys.stdout.write({_NATIVE_STDOUT!r})\n",
+        encoding="utf-8",
+    )
+    env.write_global_config('[rules.fixture]\ntext = "Policy"\nenabled_by_default = true\n')
+    for name in ("package.json", "codex-package.json"):
+        assert not fake.binary.with_name(name).exists()
+    before = _snapshot(env.root)
+    report = _report(
+        run_sheba_subprocess(["check", "--host", "codex", "--json"], env.env, cwd=clone_a)
+    )
+    assert report["readiness"]["host_binary"]["version"] is None
+    assert _snapshot(env.root) == before
+
+    assert shims._probe_codex_version(str(fake.binary)) == version
+    with (
+        patch.object(shims, "_probe_codex_version", side_effect=AssertionError("probed as root")),
+        pytest.raises(ConflictOrDeniedError) as root_denied,
+    ):
+        launch_host("codex", None, [], env.env, clone_a, effective_uid_fn=lambda: 0)
+    assert root_denied.value.code == "root_execution_unsupported_for_writable_projection"
+    if version == "0.174.0":
+        launch = _launch(env, "codex", cwd=clone_a)
+        _assert_exit(launch, 0)
+        assert launch.stdout == _NATIVE_STDOUT and not launch.stderr
+        native = Path(_capture(fake)["env"]["CODEX_HOME"])
+        assert native.is_relative_to(env.sheba_state_dir / "projected")
+    else:
+        result = run_cli_with_dual_audit(
+            ["_launch", "--host", "codex", "--"],
+            env.env,
+            cwd=clone_a,
+            stop_at_binary=fake.binary,
+            log_dir=tmp_path_factory.mktemp("codex-probe-audit"),
+        )
+        assert result.returncode == 4, result.stderr
+        assert not result.strace_handoff
+        for event in (*result.audit_events, *result.strace_events):
+            assert not event.write_capable or event.resolved_path == os.devnull
+        assert not result.audit_mutations and not result.strace_mutations
+        assert _launch_error(env, "codex", clone_a, ()).code == "resource_projection_unverified"
+        assert not fake.capture.exists()
+        assert not env.sheba_state_dir.exists()
+        assert _snapshot(env.root) == before
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "malformed",
+        "wrong-package",
+        "wrong-entrypoint",
+        "symlink",
+        "dangling",
+        "hardlink",
+        "standalone",
+        "standalone-with-npm",
+    ],
+)
+def test_projected_launch_denies_invalid_codex_metadata_without_probing(isolated_cli, fault):
+    env = isolated_cli
+    fake = _fake_host(env, "codex", "codex-cli 0.174.0")
+    env.write_global_config('[rules.fixture]\ntext = "Policy"\nenabled_by_default = true\n')
+    metadata = fake.binary.with_name("package.json")
+    content = {
+        "name": "@openai/codex" if fault != "wrong-package" else "other-package",
+        "version": "0.174.0",
+        "bin": {"codex": "codex" if fault != "wrong-entrypoint" else "other-codex"},
+    }
+    if fault in ("symlink", "dangling", "hardlink"):
+        original = metadata.with_name("metadata.json")
+        if fault != "dangling":
+            original.write_text(json.dumps(content), encoding="utf-8")
+        if fault == "hardlink":
+            os.link(original, metadata)
+        else:
+            metadata.symlink_to(original)
+    elif fault in ("standalone", "standalone-with-npm"):
+        metadata.with_name("codex-package.json").write_text("{", encoding="utf-8")
+        if fault == "standalone-with-npm":
+            metadata.write_text(json.dumps(content), encoding="utf-8")
+    else:
+        metadata.write_text("{" if fault == "malformed" else json.dumps(content), encoding="utf-8")
+
+    denied = _launch_error(env, "codex", env.root, ())
+    assert (denied.exit_code, denied.code) == (4, "resource_projection_unverified")
+    _assert_exit(_launch(env, "codex"), 4)
+    assert not fake.capture.exists()
+    assert not env.sheba_state_dir.exists()
+
+
 @pytest.mark.parametrize("version", ["0.172.0", "0.174.0"])
 @pytest.mark.parametrize("entry_mode", ["standalone", "app-server"])
 def test_phase5_codex_versions_and_modes_gate_independently(
@@ -15305,7 +15545,10 @@ def test_phase5_codex_versions_and_modes_gate_independently(
             },
         ),
     )
-    monkeypatch.setattr(shims, "read_host_package_version", lambda *a, **kw: version)
+    fake.binary.with_name("package.json").write_text(
+        json.dumps({"name": "@openai/codex", "version": version, "bin": {"codex": "codex"}}),
+        encoding="utf-8",
+    )
     args = ["app-server"] if entry_mode == "app-server" else []
     if (version, entry_mode) == ("0.174.0", "app-server"):
         with (
@@ -15379,7 +15622,7 @@ def test_phase5_runtime_uses_mcp_transport_leaves(
     assert cap.resource_capabilities[ResourceKind.MCP] == summary
     monkeypatch.setattr(PiAdapter, "capability", lambda _: cap)
     monkeypatch.setattr(PiAdapter, "plan_resource_projection", lambda *args: ResourceRenderPlan())
-    monkeypatch.setattr(shims, "read_host_package_version", lambda *args, **kwargs: "0.85.1")
+    monkeypatch.setattr(shim_state, "read_host_package_version", lambda *args, **kwargs: "0.85.1")
 
     class Handoff(Exception):
         pass

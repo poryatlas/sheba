@@ -296,7 +296,7 @@ def _output_parts(path: object) -> tuple[str, ...]:
     if any(safeio.is_protected_segment(part) for part in parts):
         raise ProjectionIndexError("protected_output_path_segment")
     _require(
-        all(part not in ("", ".", "..") for part in parts)
+        all(part and not part.startswith(".") for part in parts)
         and (
             (parts[0] == "native" and len(parts) >= 2)
             or (parts[0] == "items" and len(parts) >= 3 and _matches(_ITEM_KEY, parts[1]))
@@ -1078,6 +1078,7 @@ def collect_projection_input(
     required_scopes: Iterable[str],
     *,
     item_key: str | None = None,
+    defer_missing_provider_env: bool = False,
 ) -> ResourceRenderInput:
     """Collect one Phase 2-authorized declaration for a renderer."""
     key = item_key if item_key is not None else f"it_{token_hex(8)}"
@@ -1099,6 +1100,14 @@ def collect_projection_input(
         outputs = (ResourceRenderOutput(f"{prefix}/RULE.md", data, (key,)),)
     elif isinstance(item, McpResource):
         mcp = _mcp_render_input(item, config)
+        if (
+            not defer_missing_provider_env
+            and mcp.get("auth_kind") == "api-key"
+            and mcp["credential_env_var"] is None
+        ):
+            raise MissingBindingError(
+                "MCP endpoint requires a provider environment variable", code="missing_env_var"
+            )
         digest = mcp_content_digest(mcp)
     else:
         raise InvalidInputError("invalid resource projection declaration")
@@ -1119,6 +1128,7 @@ def collect_projection_inputs(
     resolution: EffectiveResolution,
     *,
     item_keys: Mapping[tuple[ResourceKind, str], str] | None = None,
+    defer_missing_provider_env: bool = False,
 ) -> tuple[ResourceRenderInput, ...]:
     """Collect the active resource set of an allowed launch resolution."""
     if resolution.authorization_verdict != "allowed":
@@ -1131,6 +1141,7 @@ def collect_projection_inputs(
             config,
             resolution.required_private_scopes[item.kind, item.id],
             item_key=item_keys.get((item.kind, item.id)) if item_keys is not None else None,
+            defer_missing_provider_env=defer_missing_provider_env,
         )
         for item in (
             *resolution.skills_enabled,

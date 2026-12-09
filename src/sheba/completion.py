@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
-from sheba.hosts.base import NATIVE_TARGET_IDS
-from sheba.types import HostId
-
 SHELLS = ("zsh", "bash", "fish")
+_HOST_IDS = ("pi", "codex", "dsh", "agy")
+_TARGET_IDS = (
+    "project_models",
+    "project_settings",
+    "user_config",
+    "user_mcp_config",
+    "user_plugins",
+)
 _HELP = ("--help", "-h")
 _CWD_JSON = ("--cwd", "--json")
 _CHECK = ("--host", "--profile", "--model", "--entry", "--evidence", "-C", *_CWD_JSON)
@@ -26,8 +31,8 @@ _PUBLIC_OPTIONS = {
 }
 _MODEL_SET = ("--scope", "--host", *_CWD_JSON)
 _ENUMS = {
-    "--host": tuple(HostId),
-    "--target": NATIVE_TARGET_IDS,
+    "--host": _HOST_IDS,
+    "--target": _TARGET_IDS,
     "--scope": ("project",),
     "--evidence": ("-",),
 }
@@ -149,3 +154,25 @@ end""",
 def completion_script(shell: str) -> str:
     """Return a static completion script for an already validated shell."""
     return _fish() if shell == "fish" else _bash_or_zsh(shell)
+
+
+def emit_completion(shell: str) -> int:
+    """Write a completion script without loading command or host configuration."""
+    import sys
+
+    from sheba._stdio import write_text
+
+    try:
+        write_text(sys.stdout, completion_script(shell))
+    except (OSError, ValueError):
+        from sheba.cli import _print_output_error
+
+        return _print_output_error(as_json=False)
+    return 0
+
+
+def try_completion(argv: list[str]) -> int | None:
+    """Handle the two-argument form, leaving other syntax to the CLI parser."""
+    if len(argv) == 2 and argv[0] == "completion" and argv[1] in SHELLS:
+        return emit_completion(argv[1])
+    return None

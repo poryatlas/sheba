@@ -1157,12 +1157,18 @@ def fake_hosts(v02_env: HermeticEnv) -> dict[str, FakeHostBinary]:
     """Install four independent fake executables with write-free metadata probes."""
     # The legacy Codex pin works with the initial launcher used by projection tests.
     versions = {"pi": "0.85.1", "codex": "0.172.0", "dsh": "0.2.0", "agy": "1.5.25"}
-    return {
+    tools = v02_env.root / "tools"
+    hosts = {
         host: _fake_v02_host(
-            v02_env.root / "tools", host, version, v02_env.root / f"{host}-capture.json"
+            tools / "codex-release" / "bin" if host == "codex" else tools,
+            host,
+            version,
+            v02_env.root / f"{host}-capture.json",
         )
         for host, version in versions.items()
     }
+    (tools / "codex").symlink_to(hosts["codex"].binary)
+    return hosts
 
 
 @dataclass(frozen=True)

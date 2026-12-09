@@ -6,6 +6,7 @@ import builtins
 import errno
 import fcntl
 import hashlib
+import importlib.metadata
 import io
 import json
 import os
@@ -115,7 +116,7 @@ def test_bundled_catalog_uses_anchored_editable_checkout_only_when_package_asset
                 return None
             return json.dumps({"url": tmp_path.as_uri(), "dir_info": {"editable": True}})
 
-    monkeypatch.setattr(resources.importlib.metadata, "distribution", lambda _: _FakeEditableDist())
+    monkeypatch.setattr(importlib.metadata, "distribution", lambda _: _FakeEditableDist())
     catalog = resources.bundled_skills()
     assert set(catalog) == {source.name}
     assert catalog[source.name].asset_root == str(source.parent)
@@ -263,9 +264,7 @@ def test_editable_fallback_ignores_unrelated_vendored_project_skills(
                 return None
             return json.dumps({"url": "file://", "dir_info": {"editable": True}})
 
-    monkeypatch.setattr(
-        resources.importlib.metadata, "distribution", lambda _: _RelativeEditableDist()
-    )
+    monkeypatch.setattr(importlib.metadata, "distribution", lambda _: _RelativeEditableDist())
     assert resources.bundled_skills() == {}
 
 
@@ -1317,6 +1316,226 @@ def _projection_index(env: HermeticEnv):
     index = load_projection_index_readonly(env.sheba_state_dir)
     assert index is not None
     return index
+
+
+@pytest.mark.parametrize("field", ["outputs", "pending_narrow"])
+@pytest.mark.parametrize(
+    "path", ["native/.env", "native/.git/config", "items/it_1122334455667788/.hidden"]
+)
+def test_projection_index_rejects_dot_prefixed_output_segments(field: str, path: str) -> None:
+    from sheba.resources.projections import ProjectionIndexError, decode_projection_index
+
+    schema = (_CHECKOUT / "specs/002-v02-resources-hosts/contracts/config-schema.md").read_text(
+        encoding="utf-8"
+    )
+    raw = json.loads(schema.split("## 5.", 1)[1].split("```json\n", 1)[1].split("```", 1)[0])
+    [generation] = raw["generations"]
+    if field == "pending_narrow":
+        removed, retained = (item["item_key"] for item in generation["items"])
+        affected = [
+            output["relative_path"]
+            for output in generation["outputs"]
+            if removed in output["contributors"]
+        ]
+        generation.update(
+            state="narrowing",
+            host_writable_native=False,
+            pending_narrow={
+                "retained_item_keys": [retained],
+                "removed_item_keys": [removed],
+                "affected_outputs": affected,
+            },
+        )
+    decode_projection_index(json.dumps(raw).encode())
+    if field == "outputs":
+        generation["outputs"][0]["relative_path"] = path
+    else:
+        affected[0] = path
+
+    with pytest.raises(ProjectionIndexError) as caught:
+        decode_projection_index(json.dumps(raw).encode())
+    assert caught.value.exit_code == 6
+    assert caught.value.reason == "invalid_output_path"
+
+
+def test_projection_root_scan_stops_at_directory_budget(v02_env: HermeticEnv) -> None:
+    from sheba.safeio import path_contains_projection_root
+    from sheba.types import ConflictOrDeniedError
+
+    root = v02_env.root / "discovery"
+    for name in ("one", "two", "three"):
+        (root / name).mkdir(parents=True)
+
+    with (
+        patch("sheba.safeio.os.scandir", wraps=os.scandir) as scan_directory,
+        pytest.raises(ConflictOrDeniedError) as denied,
+    ):
+        path_contains_projection_root((root,), v02_env.env, max_dirs=3)
+    assert denied.value.code == "projection_scan_limit"
+    assert denied.value.exit_code == 4
+    assert scan_directory.call_count == 3
+
+
+def test_projection_root_scan_fails_closed_at_depth_limit(v02_env: HermeticEnv) -> None:
+    from sheba.safeio import path_contains_projection_root
+    from sheba.types import ConflictOrDeniedError
+
+    root = v02_env.root / "discovery"
+    foreign = root.joinpath(*(f"level-{n}" for n in range(9))) / "sheba"
+    (foreign / "projected").mkdir(parents=True)
+    (foreign / "state.lock").touch()
+
+    with pytest.raises(ConflictOrDeniedError) as denied:
+        path_contains_projection_root((root,), v02_env.env)
+    assert (denied.value.exit_code, denied.value.code) == (4, "projection_scan_limit")
+
+
+def test_projection_root_scan_follows_directory_links_and_handles_cycles(
+    v02_env: HermeticEnv,
+) -> None:
+    from sheba.safeio import path_contains_projection_root
+
+    root = v02_env.root / "discovery"
+    outside = v02_env.root / "outside"
+    root.mkdir()
+    outside.mkdir()
+    (root / "alias").symlink_to(outside, target_is_directory=True)
+    (outside / "back").symlink_to(root, target_is_directory=True)
+
+    assert not path_contains_projection_root((root,), v02_env.env, max_dirs=2)
+
+    foreign = outside / "state" / "sheba"
+    (foreign / "projected").mkdir(parents=True)
+    (foreign / "state.lock").touch()
+    assert path_contains_projection_root((root,), v02_env.env)
+
+
+@pytest.mark.parametrize("is_dir", [True, False], ids=["directory", "skill-file"])
+def test_projection_root_scan_checks_symlink_overlap_without_opening_the_target(
+    v02_env: HermeticEnv, is_dir: bool
+) -> None:
+    from sheba.safeio import path_contains_projection_root
+
+    root = v02_env.root / "discovery"
+    root.mkdir()
+    foreign = v02_env.root / "foreign" / "sheba"
+    target = foreign / "projected" / "skill"
+    target.mkdir(parents=True)
+    (foreign / "state.lock").touch()
+    (target / "SKILL.md").touch()
+    link = root / ("alias" if is_dir else "SKILL.md")
+    link.symlink_to(target if is_dir else target / "SKILL.md", target_is_directory=is_dir)
+
+    with patch("sheba.safeio.os.open", wraps=os.open) as opened:
+        assert path_contains_projection_root((root,), v02_env.env)
+    assert all(call.args[1] & os.O_DIRECTORY for call in opened.call_args_list)
+    assert all("foreign" not in Path(call.args[0]).parts for call in opened.call_args_list)
+
+
+@pytest.mark.parametrize("fault", [errno.EACCES, errno.EIO], ids=["permission", "io"])
+def test_projection_root_scan_denies_unverifiable_symlink_target(
+    v02_env: HermeticEnv, fault: int
+) -> None:
+    from sheba.safeio import path_contains_projection_root
+    from sheba.types import ConflictOrDeniedError
+
+    root = v02_env.root / "discovery"
+    target = v02_env.root / "target"
+    root.mkdir()
+    target.mkdir()
+    (root / "alias").symlink_to(target, target_is_directory=True)
+    stat = os.stat
+
+    def stat_with_fault(path, *args, **kwargs):
+        if path == target:
+            raise OSError(fault, "injected symlink target stat failure")
+        return stat(path, *args, **kwargs)
+
+    with (
+        patch("sheba.safeio.os.stat", side_effect=stat_with_fault),
+        patch("sheba.safeio.os.open", wraps=os.open) as opened,
+        pytest.raises(ConflictOrDeniedError) as denied,
+    ):
+        path_contains_projection_root((root,), v02_env.env)
+    assert (denied.value.exit_code, denied.value.code) == (4, "unverifiable_discovery_path")
+    assert all(target.name not in Path(call.args[0]).parts for call in opened.call_args_list)
+
+
+@pytest.mark.parametrize("target", ["lexical", "canonical"])
+def test_projection_root_scan_denies_explicit_protected_paths(
+    v02_env: HermeticEnv, target: str
+) -> None:
+    from sheba.safeio import path_contains_projection_root
+    from sheba.types import ConflictOrDeniedError
+
+    ordinary = v02_env.root / "discovery"
+    ordinary.mkdir()
+    protected = v02_env.root / ".gnupg"
+    protected.mkdir()
+    lexical = protected / "alias"
+    lexical.symlink_to(ordinary, target_is_directory=True)
+    canonical = ordinary / "alias"
+    canonical.symlink_to(protected, target_is_directory=True)
+
+    with (
+        patch("sheba.safeio.os.open", wraps=os.open) as open_directory,
+        pytest.raises(ConflictOrDeniedError) as denied,
+    ):
+        path_contains_projection_root((lexical if target == "lexical" else canonical,), v02_env.env)
+    assert (denied.value.exit_code, denied.value.code) == (4, "protected_discovery_path")
+    open_directory.assert_not_called()
+
+
+def test_projection_root_scan_rejects_dangling_cyclic_and_private_instance_symlinks(
+    v02_env: HermeticEnv,
+) -> None:
+    from sheba.safeio import path_contains_projection_root
+    from sheba.types import ConflictOrDeniedError
+
+    dangling = v02_env.root / "dangling-skill"
+    dangling.symlink_to(v02_env.root / "missing-target")
+    cyclic_a = v02_env.root / "cycle-a"
+    cyclic_b = v02_env.root / "cycle-b"
+    cyclic_a.symlink_to(cyclic_b)
+    cyclic_b.symlink_to(cyclic_a)
+    for bad in (dangling, cyclic_a):
+        with pytest.raises(ConflictOrDeniedError) as denied:
+            path_contains_projection_root((bad,), v02_env.env)
+        assert (denied.value.exit_code, denied.value.code) == (4, "unverifiable_discovery_path")
+
+    private_root = v02_env.root / "private-pi"
+    private_root.mkdir()
+    discovery = v02_env.root / "nested-discovery"
+    discovery.mkdir()
+    (discovery / "private-link").symlink_to(private_root, target_is_directory=True)
+    with (
+        patch("sheba.safeio.os.open", wraps=os.open) as opened,
+        pytest.raises(ConflictOrDeniedError) as denied,
+    ):
+        path_contains_projection_root((discovery,), v02_env.env, denied_roots=(private_root,))
+    assert (denied.value.exit_code, denied.value.code) == (4, "private_instance_denied")
+    assert all(private_root.name not in Path(call.args[0]).parts for call in opened.call_args_list)
+
+
+@pytest.mark.parametrize("name", ["ſessions", "SEſSIONS", "\udcc5\udcbfessions"])
+def test_projection_root_scan_casefolds_protected_segments(v02_env: HermeticEnv, name: str) -> None:
+    from sheba.safeio import is_protected_segment, path_contains_projection_root
+    from sheba.types import ConflictOrDeniedError
+
+    assert is_protected_segment(name)
+    if any("\udc80" <= ch <= "\udcff" for ch in name):
+        return
+    leaf = v02_env.root / "discovery" / name
+    leaf.mkdir(parents=True)
+
+    with patch("sheba.safeio.os.open", wraps=os.open) as opened:
+        assert not path_contains_projection_root((leaf.parent,), v02_env.env)
+        assert all(name not in Path(call.args[0]).parts for call in opened.call_args_list)
+        opened.reset_mock()
+        with pytest.raises(ConflictOrDeniedError) as denied:
+            path_contains_projection_root((leaf,), v02_env.env)
+        opened.assert_not_called()
+    assert (denied.value.exit_code, denied.value.code) == (4, "protected_discovery_path")
 
 
 def _generation_directory(env: HermeticEnv, generation) -> Path:
@@ -2495,6 +2714,15 @@ def test_phase6_completion_is_static_and_public(v02_env, monkeypatch, capsys, sh
     assert _phase6_cli(v02_env, monkeypatch, capsys, args, zero_open=True)[1].out == script
 
 
+def test_static_completion_matches_host_and_target_selectors() -> None:
+    from sheba import completion
+    from sheba.hosts import base
+    from sheba.types import HostId
+
+    assert completion._TARGET_IDS == base.NATIVE_TARGET_IDS
+    assert tuple(HostId) == completion._HOST_IDS
+
+
 def test_phase6_completion_rejects_unknown_shell_without_io(v02_env, monkeypatch, capsys) -> None:
     code, captured = _phase6_cli(
         v02_env, monkeypatch, capsys, ["completion", "unsupported"], zero_open=True
@@ -2515,7 +2743,14 @@ def test_phase6_installed_completion_avoids_user_files(
     assert result.returncode == 0 and not result.stderr
     assert "dry-run" in result.stdout and "scope" in result.stdout
     assert "internal-only-profile" not in result.stdout and "_launch" not in result.stdout
-    assert any(Path(event.path).name.startswith("cli.") for event in events)
+    package_imports = {
+        Path(event.path).name.partition(".")[0]
+        for event in events
+        if "sheba" in Path(event.path).parts[:-1]
+    }
+    assert "completion" in package_imports
+    assert package_imports.isdisjoint({"cli", "types", "safeio"})
+    assert not any(Path(event.path).name.startswith("argparse.") for event in events)
     assert not any(event.write_capable for event in events)
     assert not any(
         Path(event.resolved_path or event.path).is_relative_to(root)

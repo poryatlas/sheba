@@ -4,13 +4,17 @@ from __future__ import annotations
 
 from importlib import import_module
 
-from sheba.hosts.base import HostAdapter
 from sheba.types import HostId, HostUnavailableError, InvalidInputError
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from sheba.hosts.base import HostAdapter
 
 __all__ = [
     "clear_adapters",
     "ensure_builtin_adapters",
     "get_adapter",
+    "get_probe_adapter",
     "list_adapters",
     "register_adapter",
 ]
@@ -51,13 +55,23 @@ def ensure_builtin_adapters() -> None:
         _ensure_builtin_adapter(host)
 
 
-def get_adapter(host: HostId | str) -> HostAdapter:
-    """Look up an adapter by HostId or its string value."""
+def _host_id(host: HostId | str) -> HostId:
     try:
-        host_id = HostId(host)
+        return HostId(host)
     except ValueError:
         raise InvalidInputError("unknown adapter host ID", code="invalid_host_id") from None
 
+
+def get_probe_adapter(host: HostId | str) -> tuple[HostId, HostAdapter | None]:
+    """Use registered adapters for probes and load dsh for its wrapper check."""
+    host_id = _host_id(host)
+    adapter = get_adapter(host_id) if host_id is HostId.DSH else _ADAPTERS.get(host_id)
+    return host_id, adapter
+
+
+def get_adapter(host: HostId | str) -> HostAdapter:
+    """Look up an adapter by HostId or its string value."""
+    host_id = _host_id(host)
     _ensure_builtin_adapter(host_id)
     try:
         return _ADAPTERS[host_id]

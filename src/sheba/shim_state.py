@@ -324,11 +324,18 @@ def read_pi_package_version(binary_path: str, *, denied_roots: Sequence[str] = (
     return None
 
 
-def read_codex_package_version(binary_path: str, *, denied_roots: Sequence[str] = ()) -> str | None:
-    """Read npm or standalone Codex version metadata without executing the binary."""
+def inspect_codex_package_version(
+    binary_path: str,
+    *,
+    denied_roots: Sequence[str] = (),
+    strict: bool = True,
+) -> tuple[Literal["present", "absent", "invalid"], str | None]:
+    """Classify npm or standalone Codex version metadata without running the binary."""
     _reject_denied_host_paths((binary_path,), denied_roots, kind="package")
     executable = Path(binary_path)
+    saw_npm_metadata = False
     npm_stopped = False
+    versions: set[str] = set()
     for directory in executable.parents[:2]:
         entry = executable.relative_to(directory).as_posix()
         entrypoints = (entry, f"./{entry}")
@@ -347,8 +354,10 @@ def read_codex_package_version(binary_path: str, *, denied_roots: Sequence[str] 
                 pass
             except (PathError, ValueError, RecursionError) as exc:
                 reraise_if_io_error(exc)
+                saw_npm_metadata = True
                 npm_stopped = True
             else:
+                saw_npm_metadata = True
                 if not isinstance(package, dict):
                     npm_stopped = True
                 elif package.get("name") == "@openai/codex":
@@ -357,10 +366,15 @@ def read_codex_package_version(binary_path: str, *, denied_roots: Sequence[str] 
                     if isinstance(bin_value, dict):
                         bin_value = bin_value.get("codex")
                     if isinstance(version, str) and bin_value in entrypoints:
-                        return version
-                    npm_stopped = True
+                        if not strict:
+                            return "present", version
+                        versions.add(version)
+                    else:
+                        npm_stopped = True
                 elif "name" in package or "version" in package or "bin" in package:
                     npm_stopped = True
+            if npm_stopped and strict:
+                return "invalid", None
         _reject_denied_host_paths(
             (directory, directory / "codex-package.json"), denied_roots, kind="package"
         )
@@ -375,18 +389,28 @@ def read_codex_package_version(binary_path: str, *, denied_roots: Sequence[str] 
             continue
         except (PathError, ValueError, RecursionError) as exc:
             reraise_if_io_error(exc)
-            return None
+            return "invalid", None
         if (
-            isinstance(package, dict)
-            and isinstance(version := package.get("version"), str)
-            and type(package.get("layoutVersion")) is int
-            and package["layoutVersion"] == 1
-            and package.get("variant") == "codex"
-            and package.get("entrypoint") in entrypoints
+            not isinstance(package, dict)
+            or not isinstance(version := package.get("version"), str)
+            or type(package.get("layoutVersion")) is not int
+            or package["layoutVersion"] != 1
+            or package.get("variant") != "codex"
+            or package.get("entrypoint") not in entrypoints
         ):
-            return version
-        return None
-    return None
+            return "invalid", None
+        if not strict:
+            return "present", version
+        versions.add(version)
+    if len(versions) == 1:
+        return "present", versions.pop()
+    return ("invalid" if saw_npm_metadata or versions else "absent"), None
+
+
+def read_codex_package_version(binary_path: str, *, denied_roots: Sequence[str] = ()) -> str | None:
+    """Read version metadata, allowing a standalone manifest after invalid npm metadata."""
+    _, version = inspect_codex_package_version(binary_path, denied_roots=denied_roots, strict=False)
+    return version
 
 
 def _shim_loop() -> InvalidInputError:

@@ -2,12 +2,9 @@
 
 from __future__ import annotations
 
-import importlib.metadata
-import json
 import os
 import stat
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
 
 from sheba.types import HostId, PathError, ProvenanceField, SkillResource, SourceLayer, Visibility
 
@@ -15,6 +12,10 @@ BUNDLED_SKILL_IDS = ("multi-model-collab", "adversarial-review", "ai-diff-review
 
 
 def _is_editable_sheba_checkout(checkout: Path) -> bool:
+    import importlib.metadata
+    import json
+    from urllib.parse import unquote, urlsplit
+
     try:
         direct_url = importlib.metadata.distribution("sheba").read_text("direct_url.json")
     except (importlib.metadata.PackageNotFoundError, OSError):
@@ -74,6 +75,10 @@ def _bundled_root() -> Path:
 
 def bundled_skill(skill_id: str) -> SkillResource:
     """Return the reserved definition of a first-party skill."""
+    return _bundled_skill(skill_id, _bundled_root())
+
+
+def _bundled_skill(skill_id: str, root: Path) -> SkillResource:
     values = {
         "path": skill_id,
         "visibility": Visibility.PUBLIC,
@@ -83,7 +88,7 @@ def bundled_skill(skill_id: str) -> SkillResource:
     return SkillResource(
         id=skill_id,
         source_layer=SourceLayer.BUNDLED,
-        asset_root=str(_bundled_root()),
+        asset_root=str(root),
         path=skill_id,
         visibility=Visibility.PUBLIC,
         hosts=tuple(HostId),
@@ -96,15 +101,18 @@ def bundled_skill(skill_id: str) -> SkillResource:
 
 def bundled_skills() -> dict[str, SkillResource]:
     """Discover the installed catalog without searching the current directory."""
+    root = _bundled_root()
+    try:
+        if not stat.S_ISDIR(root.lstat().st_mode):
+            raise PathError("bundled skill catalog is not a safe directory")
+    except FileNotFoundError:
+        return {}
+
     catalog = {}
     for skill_id in BUNDLED_SKILL_IDS:
-        skill = bundled_skill(skill_id)
-        root = Path(skill.asset_root)
         try:
-            if not stat.S_ISDIR(root.lstat().st_mode):
-                raise PathError("bundled skill catalog is not a safe directory")
-            (root / skill.path).lstat()
+            (root / skill_id).lstat()
         except FileNotFoundError:
             continue
-        catalog[skill_id] = skill
+        catalog[skill_id] = _bundled_skill(skill_id, root)
     return catalog
