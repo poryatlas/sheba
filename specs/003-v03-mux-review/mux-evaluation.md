@@ -19,10 +19,9 @@ Test execution status (`PASS` / `FAIL` / `BLOCKED` / `NOT RUN`) is recorded stri
 
 > **Legacy `herdr 0.9.5` TUI Exclusion**: Although a legacy `herdr 0.9.5` TUI binary is present on this evaluation host, it is a separate interactive TUI product rather than the `herdr-core` (`hc`) headless multiplexer daemon. Legacy `herdr 0.9.5` TUI is explicitly excluded and never substituted as `herdr-core` (`hc`) evidence; `herdr-core` remains `BLOCKED` / `unverified`.
 
-**Sanitized Headless Linux Host Environment** (no `sudo`, no GUI/GPU session, disposable `HOME` and XDG directories with zero writes to real user state):
-- **OS / Kernel**: Linux `x86_64`, kernel `5.10.134-17.2.al8.x86_64` (headless SSH environment)
-- **Hardware**: 16 vCPUs, 113.9 GiB RAM
-- **Runtime & Editor**: Python `3.12.14` (stdlib-only Sheba runtime), `NVIM v0.11.2`
+The tests ran on headless Linux (`x86_64`) without elevated privileges, using disposable `HOME` and XDG directories. The runtime was Python `3.12.14` with Neovim `0.11.2`.
+
+Before sharing raw §7 output, remove the kernel build and hardware details from the `host` object.
 
 All three Neovim hook modes submitted live reviews through both backends. The tmux tests detached the attached control client while the editor and public wait were active, then verified submission. Rex display detachment was **BLOCKED** / `unverified` independently. The installed Rex `1.0.1` CLI exposes no terminal display attach command, and the native Rex display app is unavailable on this Linux host. [Rex installation and client availability](https://www.superlogical.com/rex/docs/installation)
 
