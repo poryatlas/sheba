@@ -9,6 +9,7 @@ import tomllib
 from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass, replace
+from itertools import pairwise
 from pathlib import Path, PureWindowsPath
 from unicodedata import bidirectional, category, combining, normalize
 from urllib.parse import unquote, urlsplit
@@ -19,6 +20,8 @@ from sheba.safeio import (
     decode_toml_path,
     directories_overlap,
     is_io_oserror,
+    is_protected_segment,
+    normalize_local_unix_socket_path,
     paths_overlap_projection_root,
     realpath_preserving_io,
     reject_path_interpolation,
@@ -28,14 +31,20 @@ from sheba.safeio import (
     sha256_bytes,
 )
 from sheba.types import (
+    BARE_EXEC_NAME_RE,
     CODEX_NATIVE_PROFILE_RE,
     ENV_VAR_RE,
     HEX32_RE,
     ID_RE,
+    MUX_SESSION_NAME_RE,
     PLUGIN_ID_RE,
     RESERVED_DEFAULT_SHIM_NAMES,
     RESERVED_ENV_VAR_PREFIXES,
     RESERVED_ENV_VARS,
+    REVIEW_CMD_RE,
+    REVIEW_MODULE_RE,
+    REX_TIMEOUT_RANGE,
+    TMUX_SOCKET_NAME_RE,
     VALID_AUTH_KINDS,
     VALID_CODEX_REASONING_EFFORTS,
     VALID_PI_MAX_TOKENS_FIELDS,
@@ -62,6 +71,8 @@ from sheba.types import (
     MissingBindingError,
     ModelBinding,
     ModelTemplate,
+    MuxBackendId,
+    MuxConfig,
     PathError,
     PiModelNativeCompat,
     PluginDeclaration,
@@ -71,8 +82,13 @@ from sheba.types import (
     ProvenanceField,
     ProviderRoute,
     ResourceKind,
+    ReviewHookMode,
+    ReviewPluginConfig,
+    ReviewTargetMode,
+    RexBackendConfig,
     SharedResourceSelection,
     SourceLayer,
+    TmuxBackendConfig,
     Visibility,
 )
 
@@ -239,6 +255,31 @@ _SELECTION_KEYS = {
     "plugins_disable",
 } | _RESOURCE_TOGGLES
 _CLONE_IDENTITY_KEYS = {"common_dir_realpath", "common_dir_dev", "common_dir_ino"}
+_REVIEW_INTERPRETERS = frozenset(
+    {
+        "sh",
+        "bash",
+        "zsh",
+        "dash",
+        "fish",
+        "ksh",
+        "csh",
+        "tcsh",
+        "ash",
+        "python",
+        "perl",
+        "ruby",
+        "node",
+        "lua",
+        "luajit",
+        "awk",
+        "gawk",
+        "sed",
+    }
+)
+_REVIEW_VERSIONED_PYTHON_RE = re.compile(r"python[0-9]+(?:\.[0-9]+)*")
+_REVIEW_CODE_FLAGS = frozenset({"-c", "--cmd", "-e", "--eval", "-l", "-S", "--source"})
+_REVIEW_REQUEST_ARG = "{request_path}"
 
 
 def _table(value: object, field: str, keys: set[str] | None = None) -> TomlTable:
@@ -1109,9 +1150,158 @@ def _parse_machine_host_settings(data: TomlTable) -> MachineConfig:
     )
 
 
+def _configured_executable(value: object, field: str) -> str:
+    path = _path(value, field, canonical=True)
+    if path == "/":
+        raise InvalidInputError(f"{field} must refer to an executable file")
+    if "$" in path or any(is_protected_segment(part) for part in Path(path).parts):
+        raise InvalidInputError(f"{field} must be a literal path outside protected storage")
+    return path
+
+
+def _optional_configured_executable(table: TomlTable, key: str, section: str) -> str | None:
+    return _configured_executable(table[key], f"{section}.{key}") if key in table else None
+
+
+def _mux_session(table: TomlTable, section: str) -> str | None:
+    if "session" not in table:
+        return None
+    session = _identifier(table["session"], f"{section}.session", MUX_SESSION_NAME_RE)
+    if not session.isprintable() or contains_secret_component(session):
+        raise InvalidInputError(f"{section}.session must be printable and free of credentials")
+    return session
+
+
+def _parse_rex_backend(value: object) -> RexBackendConfig:
+    section = "mux.rex"
+    table = _table(value, section, {"binary", "socket", "session", "timeout_seconds"})
+    timeout = table.get("timeout_seconds", 10)
+    if type(timeout) is not int or timeout not in REX_TIMEOUT_RANGE:
+        raise InvalidInputError("mux.rex.timeout_seconds must be an integer between 1 and 300")
+    return RexBackendConfig(
+        binary=_optional_configured_executable(table, "binary", section),
+        socket=normalize_local_unix_socket_path(
+            _path(table["socket"], "mux.rex.socket"), allow_unix_url=True
+        )
+        if "socket" in table
+        else None,
+        session=_mux_session(table, section),
+        timeout_seconds=timeout,
+    )
+
+
+def _parse_tmux_backend(value: object) -> TmuxBackendConfig:
+    section = "mux.tmux"
+    table = _table(value, section, {"binary", "socket", "socket_name", "session"})
+    if "socket" in table and "socket_name" in table:
+        raise InvalidInputError("mux.tmux.socket and mux.tmux.socket_name are mutually exclusive")
+    socket_name = None
+    if "socket_name" in table:
+        socket_name = _identifier(table["socket_name"], "mux.tmux.socket_name", TMUX_SOCKET_NAME_RE)
+        if socket_name in {".", ".."} or is_protected_segment(socket_name):
+            raise InvalidInputError("mux.tmux.socket_name must be a local socket name")
+    return TmuxBackendConfig(
+        binary=_optional_configured_executable(table, "binary", section),
+        socket=normalize_local_unix_socket_path(_path(table["socket"], "mux.tmux.socket"))
+        if "socket" in table
+        else None,
+        socket_name=socket_name,
+        session=_mux_session(table, section),
+    )
+
+
+def _parse_mux(value: object) -> MuxConfig:
+    table = _table(value, "mux", {"backend", "editor_binary", "rex", "tmux"})
+    return MuxConfig(
+        backend=_enum(table["backend"], MuxBackendId, "mux.backend")
+        if "backend" in table
+        else None,
+        editor_binary=_optional_configured_executable(table, "editor_binary", "mux"),
+        rex=_parse_rex_backend(table.get("rex", {})),
+        tmux=_parse_tmux_backend(table.get("tmux", {})),
+    )
+
+
+def _parse_review_argv_template(table: TomlTable) -> tuple[str, ...]:
+    field = "review_plugin.argv_template"
+    args = _list(table, "argv_template")
+    argv: list[str] = []
+    for arg in args:
+        if not isinstance(arg, str) or not arg or _CONTROL.search(arg):
+            raise InvalidInputError(f"{field} requires nonempty strings without control characters")
+        if contains_secret_component(arg):
+            raise InvalidInputError(f"{field} cannot contain credentials")
+        argv.append(arg)
+    if len(argv) < 2 or _REVIEW_REQUEST_ARG not in argv[1:]:
+        raise InvalidInputError(f"{field} requires an executable and a standalone request argument")
+
+    executable = argv[0]
+    if "{" in executable or "}" in executable or any(char.isspace() for char in executable):
+        raise InvalidInputError(f"{field} requires a literal executable in its first element")
+    if executable.startswith("/"):
+        argv[0] = _configured_executable(executable, field)
+    elif executable in {".", ".."} or not BARE_EXEC_NAME_RE.fullmatch(executable):
+        raise InvalidInputError(f"{field} requires an absolute path or a bare executable name")
+    basename = os.path.basename(executable)
+    if basename in _REVIEW_INTERPRETERS or _REVIEW_VERSIONED_PYTHON_RE.fullmatch(basename):
+        raise InvalidInputError(f"{field} requires a wrapper executable outside interpreter names")
+
+    for previous, arg in pairwise(argv):
+        if arg == _REVIEW_REQUEST_ARG:
+            if previous in _REVIEW_CODE_FLAGS or previous.startswith("+"):
+                raise InvalidInputError(f"{field} cannot place a data argument after a code flag")
+        elif "{" in arg or "}" in arg:
+            raise InvalidInputError(f"{field} contains an invalid placeholder")
+    return tuple(argv)
+
+
+def _parse_review_plugin(value: object) -> ReviewPluginConfig:
+    section = "review_plugin"
+    hook_fields = {
+        ReviewHookMode.LUA_MODULE: "module",
+        ReviewHookMode.EX_COMMAND: "command",
+        ReviewHookMode.ARGV_TEMPLATE: "argv_template",
+    }
+    table = _table(value, section, {"mode", "nvim_binary", "target_mode", *hook_fields.values()})
+    if any(isinstance(item, str) and contains_secret_component(item) for item in table.values()):
+        raise InvalidInputError("review_plugin fields cannot contain credentials")
+    mode = _enum(table.get("mode", ReviewHookMode.LUA_MODULE), ReviewHookMode, "review_plugin.mode")
+    if table.keys() & hook_fields.values() != {hook_fields[mode]}:
+        raise InvalidInputError("review_plugin requires exactly the hook field for its mode")
+
+    module = None
+    command = None
+    argv_template = ()
+    if mode is ReviewHookMode.LUA_MODULE:
+        module = _identifier(table["module"], "review_plugin.module", REVIEW_MODULE_RE)
+        if len(module) > 128 or module.startswith(".") or module.endswith(".") or ".." in module:
+            raise InvalidInputError("invalid review_plugin.module")
+    elif mode is ReviewHookMode.EX_COMMAND:
+        command = _identifier(table["command"], "review_plugin.command", REVIEW_CMD_RE)
+        if len(command) > 64:
+            raise InvalidInputError("invalid review_plugin.command")
+    else:
+        if "nvim_binary" in table:
+            raise InvalidInputError("review_plugin.nvim_binary is forbidden in argv_template mode")
+        argv_template = _parse_review_argv_template(table)
+
+    return ReviewPluginConfig(
+        mode=mode,
+        module=module,
+        command=command,
+        argv_template=argv_template,
+        nvim_binary=_optional_configured_executable(table, "nvim_binary", section),
+        target_mode=_enum(
+            table.get("target_mode", ReviewTargetMode.DIRECT),
+            ReviewTargetMode,
+            "review_plugin.target_mode",
+        ),
+    )
+
+
 def _parse_machine(data: TomlTable, *, validate_references: bool = True) -> MachineConfig:
     keys = {"global", "export", "hosts", "mcp_env", "clone_identities", "grants", "clone_overrides"}
-    _table(data, "host.toml", _CATALOG_KEYS | keys)
+    _table(data, "host.toml", _CATALOG_KEYS | keys | {"mux", "review_plugin"})
     global_settings = _table(data.get("global", {}), "global", {"dir"})
     host, model = _defaults(data)
     models, missing_provider = _parse_models(data, SourceLayer.MACHINE)
@@ -1141,6 +1331,10 @@ def _parse_machine(data: TomlTable, *, validate_references: bool = True) -> Mach
         },
         grants=_grants(data),
         clone_overrides=_clone_overrides(data),
+        mux=_parse_mux(data["mux"]) if "mux" in data else None,
+        review_plugin=_parse_review_plugin(data["review_plugin"])
+        if "review_plugin" in data
+        else None,
     )
     if validate_references and missing_provider:
         raise MissingBindingError("model requires a provider binding")

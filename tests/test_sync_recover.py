@@ -41,7 +41,7 @@ from conftest import (
     run_cli_with_dual_audit,
     run_sheba_subprocess,
 )
-from sheba import safeio, state
+from sheba import _safe_write, safeio, state
 from sheba.cli import main
 from sheba.config import load_config
 from sheba.git_identity import resolve_worktree_identity, write_clone_id
@@ -4466,7 +4466,7 @@ def test_sync_retains_intent_if_pi_lease_is_lost_at_publication(
     native_lock = work.target.with_name("settings.json.lock")
     persisted: list[bytes] = []
     publish = state.replace_staged_file
-    check_target = safeio._check_target_at
+    check_target = _safe_write._check_target_at
 
     def lose_lease_after_target_check(dir_fd: int, name: str, **kwargs: object) -> None:
         check_target(dir_fd, name, **kwargs)
@@ -4477,7 +4477,7 @@ def test_sync_retains_intent_if_pi_lease_is_lost_at_publication(
         persisted.append(work.ledger.read_bytes())
         with monkeypatch.context() as publishing:
             if not published:
-                publishing.setattr(safeio, "_check_target_at", lose_lease_after_target_check)
+                publishing.setattr(_safe_write, "_check_target_at", lose_lease_after_target_check)
             publish(*args, **kwargs)
         if published:
             native_lock.rmdir()
@@ -4539,7 +4539,7 @@ def test_sync_leaves_no_pending_write_if_pi_lease_expires_before_intent(
     temp_creates: list[str] = []
     cleanup_attempts: list[str] = []
     stage_temp = state.stage_temp_file
-    check_target = safeio._check_target_at
+    check_target = _safe_write._check_target_at
     open_file = os.open
     unlink_file = os.unlink
 
@@ -4599,7 +4599,7 @@ def test_sync_leaves_no_pending_write_if_pi_lease_expires_before_intent(
         if boundary == "native-staging":
             scoped.setattr(state, "stage_temp_file", expire_before_stage)
         else:
-            scoped.setattr(safeio, "_check_target_at", expire_before_ledger_replace)
+            scoped.setattr(_safe_write, "_check_target_at", expire_before_ledger_replace)
         if cleanup_eio:
             scoped.setattr(os, "unlink", fail_first_native_temp_unlink)
         denied = production_pi_cli("sync", "--yes", "--json")
@@ -4846,7 +4846,7 @@ def test_sync_reconciles_initial_intent_publication_failure(
 
     with monkeypatch.context() as scoped:
         if boundary == "ledger-fsync":
-            scoped.setattr(safeio, "_fsync_directory", fail_ledger_fsync)
+            scoped.setattr(_safe_write, "_fsync_directory", fail_ledger_fsync)
         else:
             scoped.setattr(os, "replace", fail_ledger_replace)
         if boundary == "after-ledger-replace":
@@ -4897,7 +4897,7 @@ def test_final_ledger_replace_requires_active_pi_lease(
     )
     now_ns = time.monotonic_ns()
     persisted: list[bytes] = []
-    check_target = safeio._check_target_at
+    check_target = _safe_write._check_target_at
 
     def expire_before_ledger_replace(dir_fd: int, name: str, **kwargs: object) -> None:
         nonlocal now_ns
@@ -4924,7 +4924,7 @@ def test_final_ledger_replace_requires_active_pi_lease(
         scoped.setattr(
             pi_host, "time", SimpleNamespace(monotonic_ns=lambda: now_ns, time_ns=time.time_ns)
         )
-        scoped.setattr(safeio, "_check_target_at", expire_before_ledger_replace)
+        scoped.setattr(_safe_write, "_check_target_at", expire_before_ledger_replace)
         args = ("sync", "--yes") if command == "sync" else ("recover",)
         denied = production_pi_cli(*args, "--json")
 
@@ -5197,7 +5197,7 @@ def _interrupt_create_after_link(
         unlink(name, dir_fd=dir_fd)
 
     with monkeypatch.context() as crash:
-        crash.setattr(safeio, "_load_rename_function", lambda _name: None)
+        crash.setattr(_safe_write, "_load_rename_function", lambda _name: None)
         crash.setattr(os, "unlink", interrupt_after_link)
         _assert_exit(cli("sync", "--yes"), 99)
 
@@ -5384,8 +5384,8 @@ def test_two_link_recovery_only_opens_single_link_files_for_reading(
 @pytest.mark.parametrize("exists", [False, True], ids=["new-target", "existing-target"])
 def test_darwin_no_overwrite_rename_uses_renameatx_np(exists: bool) -> None:
     with (
-        patch.object(safeio, "sys", SimpleNamespace(platform="darwin")),
-        patch.object(safeio, "_load_rename_function") as load,
+        patch.object(_safe_write, "sys", SimpleNamespace(platform="darwin")),
+        patch.object(_safe_write, "_load_rename_function") as load,
         patch("ctypes.get_errno", return_value=errno.EEXIST),
     ):
         rename = load.return_value

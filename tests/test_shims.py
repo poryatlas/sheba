@@ -42,7 +42,7 @@ from conftest import (
     run_cli_with_dual_audit,
     run_sheba_subprocess,
 )
-from sheba import cli, safeio, shim_state, shims
+from sheba import _safe_path, _safe_write, cli, safeio, shim_state, shims
 from sheba.cli import main
 from sheba.config import load_config
 from sheba.hosts._pi_catalog import PI_BUILTIN_MODEL_DATA_GENERATED_AT
@@ -1137,7 +1137,7 @@ def test_export_rolls_back_hardlink_publication_when_temp_unlink_fails(
 
     monkeypatch.chdir(henv.root)
     with monkeypatch.context() as fault, patch.dict(os.environ, henv.env, clear=True):
-        fault.setattr(safeio, "_rename_noreplace_at", lambda *args, **kwargs: False)
+        fault.setattr(_safe_write, "_rename_noreplace_at", lambda *args, **kwargs: False)
         fault.setattr(safeio.os, "unlink", fail_linked_temp_unlink)
         status = main(["export-bin", "--json"])
     captured = capsys.readouterr()
@@ -1330,7 +1330,7 @@ def test_forced_export_refuses_launcher_created_just_before_no_overwrite_rename(
     target = henv.sheba_bin_dir / "sheba-pi"
     contents = b"#!/bin/sh\n# independently published launcher\n"
     original = None
-    rename = safeio._rename_noreplace_at
+    rename = _safe_write._rename_noreplace_at
 
     def rename_with_concurrent_launcher(
         dir_fd: int, temp_name: str, name: str, **options: Any
@@ -1345,7 +1345,7 @@ def test_forced_export_refuses_launcher_created_just_before_no_overwrite_rename(
         return rename(dir_fd, temp_name, name, **options)
 
     with monkeypatch.context() as fault:
-        fault.setattr(safeio, "_rename_noreplace_at", rename_with_concurrent_launcher)
+        fault.setattr(_safe_write, "_rename_noreplace_at", rename_with_concurrent_launcher)
         with pytest.raises(PathError) as failed:
             shims.export_shims(henv.root, henv.env, force=True)
 
@@ -1988,6 +1988,7 @@ def test_export_reconciles_post_mutation_fsync_failure(
         fsync_directory(dir_fd)
 
     with monkeypatch.context() as fault:
+        fault.setattr(_safe_write, "_fsync_directory", fail_after_mutation)
         fault.setattr(safeio, "_fsync_directory", fail_after_mutation)
         with pytest.raises(ShebaError) as error:
             shims.export_shims(henv.root, henv.env, prune=prune)
@@ -2452,7 +2453,7 @@ def test_export_prune_preserves_deletion_before_unlink(
                 target.unlink()
                 raise OSError(errno.EIO, "injected prune stat failure")
 
-            with patch.object(safeio, "_stat_file_at", fail_prune_stat):
+            with patch.object(_safe_write, "_stat_file_at", fail_prune_stat):
                 return unlink_at(dir_fd, name, before_unlink=before_unlink, **options)
 
         assert before_unlink is not None
@@ -3856,7 +3857,7 @@ def test_launch_classifies_executable_access_error(
     with (
         patch.dict(os.environ, henv.env, clear=True),
         patch.object(cli, "_print_error", wraps=cli._print_error) as report_error,
-        patch.object(safeio, "_load_libc_access", return_value=access),
+        patch.object(_safe_path, "_load_libc_access", return_value=access),
         patch.object(os, "execve", side_effect=AssertionError("unexpected native handoff")),
     ):
         status = main(args)

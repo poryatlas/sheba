@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import binascii
 import errno
 import fcntl
 import hashlib
@@ -9,18 +10,61 @@ import json
 import os
 import re
 import stat
-import sys
+import tempfile
 import tomllib
-import unicodedata
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager, nullcontext, suppress
-from dataclasses import dataclass
-from functools import cache
+from contextlib import ExitStack, contextmanager, suppress
+from dataclasses import dataclass, field
 from pathlib import Path
+from secrets import token_hex
 
+from sheba._safe_path import (
+    _DIRECTORY_FLAGS,
+    _NOFOLLOW_FLAGS,
+    _PRIVATE_DIR_MODE,
+    _PRIVATE_FILE_MODE,
+    _canonical_local_path,
+    _check_filename,
+    _check_permissions,
+    _directory_fd,
+    _mkdir_at,
+    _open_verified_directory_at,
+    _parent_fd,
+    _redact_os_errors,
+    _relative_parts,
+)
+from sheba._safe_path import _open_child_directory as _open_child_directory
+from sheba._safe_path import check_executable_access as check_executable_access
+from sheba._safe_path import is_executable_file as is_executable_file
+from sheba._safe_path import is_io_oserror as is_io_oserror
+from sheba._safe_path import is_os_representable_path as is_os_representable_path
+from sheba._safe_path import is_protected_segment as is_protected_segment
+from sheba._safe_path import normalize_local_unix_socket_path as normalize_local_unix_socket_path
+from sheba._safe_path import open_directory_fd as open_directory_fd
+from sheba._safe_path import reject_protected_path as reject_protected_path
+from sheba._safe_path import scoped_private_umask as scoped_private_umask
+from sheba._safe_path import verify_local_unix_socket as verify_local_unix_socket
+from sheba._safe_write import (
+    _MAX_READ_BYTES,
+    _check_regular_file,
+    _check_target_at,
+    _check_write_size,
+    _fsync_directory,
+    _identity,
+    _matches_staged_links_at,
+    _publish_staged_at,
+    _rename_noreplace_at,
+    _staged_file,
+    _stat_file_at,
+    _unlink_regular_at,
+)
+from sheba._safe_write import atomic_write_bytes as atomic_write_bytes
+from sheba._safe_write import defer_termination_signals as defer_termination_signals
+from sheba._safe_write import unlink_matching_file as unlink_matching_file
 from sheba._stdio import discard_broken_stream as discard_broken_stream
 from sheba._stdio import write_text
 from sheba.types import (
+    AF_UNIX_PATH_MAX_SAFE,
     ConflictOrDeniedError,
     ExitCode,
     HostId,
@@ -33,16 +77,11 @@ from sheba.types import (
     StateIOError,
 )
 
-_PRIVATE_DIR_MODE = 0o700
-_PRIVATE_FILE_MODE = 0o600
-_MAX_READ_BYTES = 4 * 1024 * 1024
 MAX_DATA_FILE_BYTES = _MAX_READ_BYTES
 MAX_SKILL_PACKAGE_BYTES = 16 * 1024 * 1024
 MAX_SKILL_FILES = 256
 MAX_SKILL_ENTRIES = 512
 MAX_SKILL_DEPTH = 16
-_NOFOLLOW_FLAGS = os.O_NOFOLLOW | os.O_CLOEXEC
-_DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW_FLAGS
 _PROJECTION_NAMESPACE_PATTERN = r"(?:g-[0-9a-f]{16}/wt-[0-9a-f]{16}|w-[0-9a-f]{16}|public)"
 _PROJECTION_HOST_PATTERN = "|".join(host.value for host in HostId)
 _PROJECTION_GENERATION_PATTERN = (
@@ -54,18 +93,22 @@ _PROJECTION_PATH_RE = re.compile(
     rf"(?:^|/)projected/(?:{_PROJECTION_GENERATION_RE.pattern}|[gw]-[0-9a-f]{{16}})(?:/|$)"
 )
 _PROJECTION_ITEM_SUBTREE_RE = re.compile(r"items/(it_[0-9a-f]{16})")
-_RENAME_NOREPLACE = 1
-_RENAME_EXCL = 4
 _SECRET_TOKEN_PATTERN = (
     r"(?:sk[-_]|(?:pk|rk)[-_](?:live|test)[-_]|gh[opusr][-_]|github[-_]pat[-_]|"
-    r"glpat[-_]|npm[-_]|hf[-_]|pypi[-_]|xai[-_]|whsec[-_]|xox[bpar][-_]|AIza)[A-Za-z0-9_-]+"
+    r"glpat[-_]|gl(?:rt|dt|oas)-|npm[-_]|hf[-_]|pypi[-_]|xai[-_]|whsec[-_]|"
+    r"xox[bpar][-_]|AIza)[A-Za-z0-9_-]+"
     r"|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*"
-    r"|(?:Bearer|Basic)[ \t]+\S+"
+    r"|Bearer[ \t]+\S+"
+    r"""|(?:Proxy-)?Authorization["']?[ \t]*[:=][ \t]*["']?Basic[ \t]+\S+"""
     r"|(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Za-z0-9_])"
 )
 _SECRET_PATTERN = re.compile(
     r"://[^/\s:@?#]+:[^/\s@?#]+@" rf"|(?<![A-Za-z0-9_-])(?:{_SECRET_TOKEN_PATTERN})",
     re.IGNORECASE,
+)
+# Only consume the scheme, since the next word may itself introduce a credential.
+_BASIC_CREDENTIAL = re.compile(
+    r"(?<![a-z0-9])Basic[ \t]+(?=([a-z0-9+/]+))", re.IGNORECASE | re.ASCII
 )
 _RAW_HEX_SECRET = re.compile(r"[A-Fa-f0-9]{40,}")
 _SECRET_SUFFIX_PATTERN = re.compile(
@@ -124,19 +167,6 @@ _NATIVE_ROOT_ENV_VARS = {
     HostId.PI: "PI_CODING_AGENT_DIR",
     HostId.CODEX: "CODEX_HOME",
 }
-_PROTECTED_SEGMENTS = {
-    "auth.json",
-    "sessions",
-    "keyrings",
-    "keychain",
-    "keychains",
-    ".gnupg",
-    "gnupg",
-    "credentials",
-    "credentials.json",
-    ".netrc",
-    "login.keychain-db",
-}
 _TOML_COMMENT = re.compile(r"#[^\r\n]*")
 _TOML_COMMENT_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _TOML_DATE = r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
@@ -159,26 +189,6 @@ class _NativeTomlTemporal:
     """A TOML date or time outside the range of Python's datetime types."""
 
     literal: str
-
-
-_NON_IO_ERRNOS = frozenset(
-    {
-        errno.ENOENT,
-        errno.EACCES,
-        errno.EISDIR,
-        errno.ELOOP,
-        errno.EMLINK,
-        errno.ENAMETOOLONG,
-        errno.ENOTDIR,
-        errno.EPERM,
-    }
-)
-_ACCESS_NON_IO_ERRNOS = _NON_IO_ERRNOS | frozenset({errno.EROFS, errno.ETXTBSY})
-
-
-def is_io_oserror(exc: OSError, *, non_io_errnos: Collection[int] = _NON_IO_ERRNOS) -> bool:
-    """Return True when an OSError carries a filesystem/stream I/O errno."""
-    return exc.errno is not None and exc.errno not in non_io_errnos
 
 
 def reraise_if_io_error(exc: BaseException) -> None:
@@ -293,17 +303,6 @@ def write_text_checked(stream: object, text: str) -> None:
 _TOML_FSBYTES_PREFIX = "fsbytes:"
 
 
-def is_os_representable_path(path: object) -> bool:
-    """Return True when path is a NUL-free str representable by the OS filesystem encoding."""
-    if not isinstance(path, str) or "\0" in path:
-        return False
-    try:
-        os.fsencode(path)
-    except UnicodeEncodeError:
-        return False
-    return True
-
-
 def is_canonical_utf8_posix_path(path: object) -> bool:
     """Return True when path is a NUL-free canonical UTF-8+surrogateescape POSIX path."""
     if not isinstance(path, str) or "\0" in path:
@@ -369,58 +368,6 @@ def decode_toml_path(value: str, field: str, *, canonical: bool = False) -> str:
     if canonical and (Path(decoded).anchor != "/" or os.path.normpath(decoded) != decoded):
         raise InvalidInputError(f"{field} must be a canonical absolute path")
     return decoded
-
-
-@cache
-def _load_libc_access() -> Callable[[bytes, int], int] | None:
-    try:
-        from ctypes import CDLL, c_char_p, c_int
-
-        func = CDLL(None, use_errno=True).access
-    except (ImportError, AttributeError, OSError):
-        return None
-    func.argtypes = [c_char_p, c_int]
-    func.restype = c_int
-    return func
-
-
-def check_executable_access(path: str | Path) -> bool:
-    """Check X_OK access while raising ExitCode.IO_OR_CORRUPT_STATE on kernel I/O errors."""
-    try:
-        raw = os.fsencode(path)
-    except (TypeError, ValueError):
-        return False
-    if b"\0" in raw:
-        return False
-    access_fn = _load_libc_access()
-    if access_fn is None:
-        return os.access(path, os.X_OK)
-    from ctypes import get_errno, set_errno
-
-    set_errno(0)
-    if access_fn(raw, os.X_OK) == 0:
-        return True
-    err = get_errno()
-    if err and err not in _ACCESS_NON_IO_ERRNOS:
-        raise PathError(
-            "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
-        ) from None
-    return False
-
-
-def is_executable_file(path: str | Path) -> bool:
-    """Return True when path is an executable regular file, propagating I/O errors as exit 6."""
-    try:
-        info = os.stat(path)
-    except OSError as exc:
-        if is_io_oserror(exc):
-            raise PathError(
-                "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
-            ) from None
-        return False
-    except ValueError:
-        return False
-    return stat.S_ISREG(info.st_mode) and check_executable_access(path)
 
 
 def path_exists_preserving_io(path: str | Path, *, follow_symlinks: bool = True) -> bool:
@@ -858,6 +805,36 @@ def find_executable_in_path(name: str, path_value: str | None) -> str | None:
     return find_executable_in_dirs(name, path_value.split(os.pathsep))
 
 
+def resolve_executable_in_caller_path(
+    name: str, path_value: str | None, caller_cwd: str | Path, *, screen_protected: bool = False
+) -> str | None:
+    """Resolve bare names in caller PATH; leave relative `/` operands for `fchdir`."""
+    if not name or "\0" in name:
+        return None
+    if os.sep in name or "/" in name:
+        if os.path.isabs(name):
+            if not is_executable_file(name):
+                return None
+            if screen_protected:
+                reject_protected_path("/", name)
+                reject_protected_path(realpath_preserving_io(name))
+            return name
+        # Relative paths containing `/` must resolve inside the `fchdir`-pinned target directory.
+        return name
+    if path_value is None:
+        return None
+    # Split the caller PATH before joining so a caller cwd can contain a colon.
+    for entry in path_value.split(os.pathsep):
+        raw = os.path.join(caller_cwd, entry, name)
+        candidate = os.path.abspath(raw)
+        if is_executable_file(candidate):
+            if screen_protected:
+                reject_protected_path("/", raw)
+                reject_protected_path(realpath_preserving_io(candidate))
+            return candidate
+    return None
+
+
 def resolve_configured_binary(
     configured: str | None, default_name: str, path_value: str | None
 ) -> str | None:
@@ -869,9 +846,55 @@ def resolve_configured_binary(
     return None
 
 
+def _has_basic_user_pass(payload: str) -> bool:
+    # Decode the entire payload once. A dangling sextet supplies no complete byte.
+    complete = payload[:-1] if len(payload) % 4 == 1 else payload
+    padded = complete + "=" * (-len(complete) % 4)
+    decoded = binascii.a2b_base64(padded, strict_mode=True)
+    text = decoded.decode("utf-8", errors="surrogateescape")
+    if complete == payload and text.isprintable():
+        return ":" in text
+    if "/" not in payload:
+        return False
+
+    # In a path, a slash can delimit the credential or be part of its Base64.
+    # Only consider boundaries within the printable UTF-8 prefix.
+    printable_end = 0
+    for char in text:
+        if not char.isprintable():
+            break
+        printable_end += len(char.encode("utf-8"))
+    separator = decoded.find(b":", 0, printable_end)
+    if separator == -1:
+        return False
+    for index, char in enumerate(payload):
+        byte_end = index * 6 // 8
+        if byte_end > printable_end:
+            break
+        if (
+            char == "/"
+            and index % 4 != 1
+            and byte_end > separator
+            and (byte_end == len(decoded) or decoded[byte_end] & 0xC0 != 0x80)
+        ):
+            return True
+    return False
+
+
+def _basic_credentials(value: str) -> Iterator[re.Match[str]]:
+    """Recognize encoded user:password pairs outside explicit authorization headers."""
+    for match in _BASIC_CREDENTIAL.finditer(value):
+        if _has_basic_user_pass(match[1]):
+            yield match
+
+
 def contains_secret_pattern(value: str) -> bool:
     """Identify credential-shaped labels without treating env var names as credentials."""
-    return bool(_SECRET_PATTERN.search(value) or _RAW_HEX_SECRET.fullmatch(value))
+    return bool(
+        _SECRET_PATTERN.search(value)
+        or _RAW_HEX_SECRET.fullmatch(value)
+        or any(_basic_credentials(value))
+    )
 
 
 def _contains_secret_segment(value: str) -> bool:
@@ -940,9 +963,19 @@ def native_root_env_var(host: HostId) -> str | None:
 
 def redact_secret_path(path: str) -> str:
     """Redact credential-shaped components while preserving path separators."""
-    return _PATH_COMPONENT.sub(
-        lambda match: "<redacted>" if contains_secret_component(match[0]) else match[0], path
-    )
+    # A Basic payload can itself contain '/', so scan it before splitting.
+    credentials = _basic_credentials(path)
+    credential = next(credentials, None)
+
+    def redact(component: re.Match[str]) -> str:
+        nonlocal credential
+        while credential and credential.end(1) <= component.start():
+            credential = next(credentials, None)
+        if credential and credential.start() < component.end():
+            return "<redacted>"
+        return redact_secret_component(component[0])
+
+    return _PATH_COMPONENT.sub(redact, path)
 
 
 def has_secret_path_component(path: str | Path) -> bool:
@@ -965,289 +998,11 @@ def redact_secret_label(value: str) -> str:
     return "<redacted>" if contains_secret_pattern(value) else value
 
 
-def is_protected_segment(name: str) -> bool:
-    """Identify credential or session storage by its path segment."""
-    try:
-        decoded = name.encode("utf-8", "surrogateescape").decode("utf-8")
-    except UnicodeError:
-        decoded = name
-    folded = unicodedata.normalize("NFC", decoded).casefold()
-    return (
-        folded in _PROTECTED_SEGMENTS
-        or folded.endswith((".keyring", ".keychain", ".keychain-db", ".keychain-backup"))
-        or ".keychain-" in folded
-    )
-
-
-def reject_protected_path(root: str | Path, *relparts: str) -> None:
-    """Reject protected components before opening any part of the path."""
-    abs_root = os.path.abspath(os.fspath(root))
-    if any(is_protected_segment(part) for part in Path(abs_root).parts) or any(
-        is_protected_segment(part) for relpath in relparts for part in relpath.split("/")
-    ):
-        raise PathError(
-            "protected credential or session storage cannot be accessed",
-            exit_code=ExitCode.CONFLICT_OR_DENIED,
-        )
-
-
-@contextmanager
-def _redact_os_errors() -> Iterator[None]:
-    try:
-        yield
-    except FileNotFoundError:
-        raise FileNotFoundError(errno.ENOENT, "file or directory does not exist") from None
-    except UnicodeEncodeError:
-        raise PathError("path cannot be encoded for the filesystem") from None
-    except OSError as exc:
-        if exc.errno in {
-            errno.EACCES,
-            errno.EEXIST,
-            errno.EISDIR,
-            errno.ELOOP,
-            errno.EMLINK,
-            errno.ENAMETOOLONG,
-            errno.ENOTDIR,
-            errno.EPERM,
-        }:
-            raise PathError("file or directory is unsafe or inaccessible") from None
-        raise PathError(
-            "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
-        ) from None
-
-
-def _relative_parts(relpath: str) -> tuple[str, ...]:
-    parts = tuple(relpath.split("/"))
-    if "\0" in relpath or any(part in ("", ".", "..") for part in parts):
-        raise PathError("expected a relative path without empty or dot segments")
-    return parts
-
-
-def _check_filename(name: str) -> None:
-    if len(_relative_parts(name)) != 1:
-        raise PathError("expected a single filename")
-    if is_protected_segment(name):
-        raise PathError(
-            "protected credential or session storage cannot be accessed",
-            exit_code=ExitCode.CONFLICT_OR_DENIED,
-        )
-
-
-def _check_permissions(
-    info: os.stat_result, *, require_owner: bool, required_mode: int | None
-) -> None:
-    if require_owner and info.st_uid != os.geteuid():
-        raise InvalidInputError("owner does not match the effective user")
-    if required_mode is not None and stat.S_IMODE(info.st_mode) != required_mode:
-        raise InvalidInputError(f"permissions must be {required_mode:04o}")
-
-
-def _directory_stat_at(dir_fd: int, name: str) -> os.stat_result:
-    info = os.lstat(name, dir_fd=dir_fd)
-    if not stat.S_ISDIR(info.st_mode):
-        raise PathError("expected a directory without symlinks")
-    return info
-
-
-def _mkdir_at(dir_fd: int, name: str) -> None:
-    try:
-        os.mkdir(name, _PRIVATE_DIR_MODE, dir_fd=dir_fd)
-    except FileExistsError:
-        return
-    try:
-        info = _directory_stat_at(dir_fd, name)
-        _check_permissions(info, require_owner=True, required_mode=None)
-        if stat.S_IMODE(info.st_mode) != _PRIVATE_DIR_MODE:
-            # Set the exact private mode on the new directory, including under a setgid parent
-            # or restrictive umask (e.g. 0777 stripping owner read bits before open).
-            try:
-                child_fd = os.open(name, _DIRECTORY_FLAGS, dir_fd=dir_fd)
-            except PermissionError:
-                opath_flag = getattr(os, "O_PATH", 0)
-                if opath_flag:
-                    path_fd = os.open(
-                        name, opath_flag | os.O_DIRECTORY | _NOFOLLOW_FLAGS, dir_fd=dir_fd
-                    )
-                    try:
-                        path_info = os.fstat(path_fd)
-                        _check_permissions(path_info, require_owner=True, required_mode=None)
-                        if not os.path.samestat(info, path_info):
-                            raise PathError("directory changed during creation")
-                        os.chmod(f"/proc/self/fd/{path_fd}", _PRIVATE_DIR_MODE)
-                    finally:
-                        os.close(path_fd)
-                else:
-                    os.chmod(name, _PRIVATE_DIR_MODE, dir_fd=dir_fd)
-                child_fd = os.open(name, _DIRECTORY_FLAGS, dir_fd=dir_fd)
-            try:
-                child_info = os.fstat(child_fd)
-                _check_permissions(child_info, require_owner=True, required_mode=None)
-                if not os.path.samestat(info, child_info):
-                    raise PathError("directory changed during creation")
-                if stat.S_IMODE(child_info.st_mode) != _PRIVATE_DIR_MODE:
-                    os.fchmod(child_fd, _PRIVATE_DIR_MODE)
-            finally:
-                os.close(child_fd)
-    except BaseException:
-        with suppress(OSError):
-            os.rmdir(name, dir_fd=dir_fd)
-        raise
-
-
-def _open_child_directory(
-    dir_fd: int,
-    name: str,
-    *,
-    create: bool,
-    required_mode: int | None,
-    empty_bootstrap_is_missing: bool = False,
-) -> int:
-    try:
-        info = _directory_stat_at(dir_fd, name)
-    except FileNotFoundError:
-        if not create:
-            raise
-        _mkdir_at(dir_fd, name)
-        info = _directory_stat_at(dir_fd, name)
-    repair = False
-    if required_mode is not None:
-        # Inspect metadata first so an unreadable private directory still reports its mode/owner.
-        if (
-            required_mode == _PRIVATE_DIR_MODE
-            and (create or empty_bootstrap_is_missing)
-            and _is_empty_setgid_bootstrap_dir(dir_fd, name, info)
-        ):
-            if not create:
-                raise FileNotFoundError(errno.ENOENT, "state directory bootstrap is empty")
-            repair = True
-        else:
-            _check_permissions(info, require_owner=True, required_mode=required_mode)
-    fd = _open_verified_directory_at(dir_fd, name, info)
-    try:
-        if repair and stat.S_IMODE(os.fstat(fd).st_mode) != _PRIVATE_DIR_MODE:
-            _check_permissions(
-                os.fstat(fd), require_owner=True, required_mode=_PRIVATE_DIR_MODE | stat.S_ISGID
-            )
-            # Verify emptiness on the same descriptor that receives the mode change.
-            with os.scandir(fd) as entries:
-                if next(entries, None) is not None:
-                    raise InvalidInputError("setgid directory bootstrap is not empty")
-            os.fchmod(fd, _PRIVATE_DIR_MODE)
-        if required_mode is not None:
-            _check_permissions(os.fstat(fd), require_owner=True, required_mode=required_mode)
-    except BaseException:
-        os.close(fd)
-        raise
-    return fd
-
-
-def _open_verified_directory_at(dir_fd: int, name: str, expected: os.stat_result) -> int:
-    fd = os.open(name, _DIRECTORY_FLAGS, dir_fd=dir_fd)
-    try:
-        if not os.path.samestat(expected, os.fstat(fd)):
-            raise PathError("directory changed during open")
-    except BaseException:
-        os.close(fd)
-        raise
-    return fd
-
-
-def _is_empty_setgid_bootstrap_dir(parent_fd: int, name: str, info: os.stat_result) -> bool:
-    if (
-        not stat.S_ISDIR(info.st_mode)
-        or info.st_uid != os.geteuid()
-        or stat.S_IMODE(info.st_mode) != (_PRIVATE_DIR_MODE | stat.S_ISGID)
-        or not os.fstat(parent_fd).st_mode & stat.S_ISGID
-    ):
-        return False
-    fd = os.open(name, _DIRECTORY_FLAGS, dir_fd=parent_fd)
-    try:
-        current = os.fstat(fd)
-        if (
-            not os.path.samestat(info, current)
-            or current.st_uid != info.st_uid
-            or current.st_mode != info.st_mode
-        ):
-            return False
-        with os.scandir(fd) as entries:
-            return next(entries, None) is None
-    finally:
-        os.close(fd)
-
-
-@contextmanager
-def _directory_fd(
-    root: str | Path,
-    relative_dirs: tuple[str, ...] = (),
-    *,
-    required_mode: int | None = None,
-    create_root: bool = False,
-    create_parents: bool = False,
-    empty_bootstrap_is_missing: bool = False,
-) -> Iterator[int]:
-    reject_protected_path(root, *relative_dirs)
-    raw_root = os.fspath(root)
-    path = Path(raw_root)
-    if not raw_root or "\0" in raw_root or ".." in path.parts or path.anchor == "//":
-        raise PathError("invalid authorized directory path")
-    root_parts = path.parts[1:] if path.anchor else path.parts
-    dir_fd = os.open(path.anchor or ".", _DIRECTORY_FLAGS)
-    try:
-        if required_mode is not None and not root_parts:
-            _check_permissions(os.fstat(dir_fd), require_owner=True, required_mode=required_mode)
-        for index, part in enumerate(root_parts + relative_dirs, start=1):
-            mode = required_mode if index == len(root_parts) else None
-            create = create_root if index <= len(root_parts) else create_parents
-            child_fd = _open_child_directory(
-                dir_fd,
-                part,
-                create=create,
-                required_mode=mode,
-                empty_bootstrap_is_missing=empty_bootstrap_is_missing,
-            )
-            dir_fd, previous_fd = child_fd, dir_fd
-            os.close(previous_fd)
-        yield dir_fd
-    finally:
-        os.close(dir_fd)
-
-
-@contextmanager
-def _parent_fd(
-    root: str | Path,
-    relpath: str,
-    *,
-    require_root_mode: int | None = None,
-    create_parents: bool = False,
-    empty_bootstrap_is_missing: bool = False,
-) -> Iterator[tuple[int, str]]:
-    reject_protected_path(root, relpath)
-    parts = _relative_parts(relpath)
-    with _directory_fd(
-        root,
-        parts[:-1],
-        required_mode=require_root_mode,
-        create_parents=create_parents,
-        empty_bootstrap_is_missing=empty_bootstrap_is_missing,
-    ) as dir_fd:
-        yield dir_fd, parts[-1]
-
-
 def check_private_dir(path: str | Path) -> Path:
     """Verify a private directory without creating or modifying it."""
     reject_protected_path(path)
     with _redact_os_errors(), _directory_fd(path, required_mode=_PRIVATE_DIR_MODE):
         return Path(path)
-
-
-@contextmanager
-def scoped_private_umask() -> Iterator[None]:
-    """Use owner-only creation in the single-threaded CLI and restore the caller's mask."""
-    orig_umask = os.umask(0o077)
-    try:
-        yield
-    finally:
-        os.umask(orig_umask)
 
 
 def ensure_private_dir(path: str | Path, *, mode: int = _PRIVATE_DIR_MODE) -> Path:
@@ -1261,6 +1016,199 @@ def ensure_private_dir(path: str | Path, *, mode: int = _PRIVATE_DIR_MODE) -> Pa
         _directory_fd(path, required_mode=mode, create_root=True),
     ):
         return Path(path)
+
+
+def _runtime_path(path: str | Path) -> Path:
+    canonical = _canonical_local_path(path)
+    reject_secret_persisted_paths(canonical)
+    if is_inside_any_git_worktree(canonical):
+        raise InvalidInputError("runtime paths must be outside Git worktrees")
+    return Path(canonical)
+
+
+def _open_private_runtime_child(parent_fd: int, name: str) -> int:
+    _mkdir_at(parent_fd, name)
+    fd = os.open(name, _DIRECTORY_FLAGS, dir_fd=parent_fd)
+    try:
+        _check_permissions(os.fstat(fd), require_owner=True, required_mode=_PRIVATE_DIR_MODE)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+@contextmanager
+def open_runtime_subdir(env: Mapping[str, str], subdir: str) -> Iterator[tuple[Path, int]]:
+    """Create or verify a private runtime directory and retain its checked descriptor."""
+    if len(_relative_parts(subdir)) != 1:
+        raise PathError("expected a single runtime directory name")
+    runtime_root = env.get("XDG_RUNTIME_DIR")
+    if runtime_root:
+        base = runtime_root
+        parts = ("sheba", subdir)
+    else:
+        base = env.get("XDG_STATE_HOME") or os.path.join(resolve_home_dir(env), ".local", "state")
+        parts = ("sheba", "run", subdir)
+    path = _runtime_path(os.path.join(base, *parts))
+    base = _canonical_local_path(base)
+
+    try:
+        with _redact_os_errors(), scoped_private_umask(), ExitStack() as stack:
+            fd = stack.enter_context(
+                _directory_fd(
+                    base,
+                    required_mode=_PRIVATE_DIR_MODE if runtime_root else None,
+                    create_root=not runtime_root,
+                )
+            )
+            for name in parts:
+                fd = _open_private_runtime_child(fd, name)
+                stack.callback(os.close, fd)
+            leaf_fd = os.dup(fd)
+    except FileNotFoundError:
+        raise InvalidInputError("runtime directory is missing or changed") from None
+    try:
+        yield path, leaf_fd
+    finally:
+        os.close(leaf_fd)
+
+
+def resolve_runtime_subdir(env: Mapping[str, str], subdir: str) -> Path:
+    """Create or verify a private runtime directory outside Git."""
+    with open_runtime_subdir(env, subdir) as (path, _):
+        return path
+
+
+def open_runtime_dir_fd(path: str | Path) -> int:
+    """Open a verified 0700 runtime directory. The caller owns the returned descriptor."""
+    path = _runtime_path(path)
+    with _redact_os_errors(), _directory_fd(path, required_mode=_PRIVATE_DIR_MODE) as fd:
+        return os.dup(fd)
+
+
+def resolve_named_tmux_socket_path(name: str, env: Mapping[str, str], caller_cwd: str) -> str:
+    """Resolve a named (`-L`) or default tmux socket path relative to `caller_cwd`."""
+    tmp_root = env.get("TMUX_TMPDIR") or os.path.realpath("/tmp")
+    if ".." in tmp_root.split("/"):
+        raise InvalidInputError("expected a canonical local tmux temporary directory")
+    return os.path.normpath(os.path.join(caller_cwd, tmp_root, f"tmux-{os.geteuid()}", name))
+
+
+def allocate_short_unix_socket_path(exec_dir: str | Path) -> tuple[Path, Path | None]:
+    """Choose a socket pathname and return any disposable directory for caller cleanup."""
+    os.close(open_runtime_dir_fd(exec_dir))
+    primary = Path(exec_dir) / f"e{token_hex(6)}.sock"
+    if len(os.fsencode(primary)) <= AF_UNIX_PATH_MAX_SAFE:
+        with suppress(InvalidInputError):
+            normalize_local_unix_socket_path(primary)
+            return primary, None
+
+    for temp_root in dict.fromkeys((tempfile.gettempdir(), "/tmp")):
+        try:
+            with _redact_os_errors():
+                _runtime_path(temp_root)
+                # The platform's temp root may have a known alias, such as /tmp on macOS.
+                base = _runtime_path(realpath_preserving_io(temp_root, strict=True))
+                normalize_local_unix_socket_path(base / "s.sock")
+                with scoped_private_umask():
+                    disposable = Path(tempfile.mkdtemp(prefix="shb-", dir=base))
+                keep = False
+                try:
+                    os.close(open_runtime_dir_fd(disposable))
+                    candidate = disposable / "s.sock"
+                    keep = len(os.fsencode(candidate)) <= AF_UNIX_PATH_MAX_SAFE
+                    if keep:
+                        return candidate, disposable
+                finally:
+                    if not keep:
+                        disposable.rmdir()
+        except FileNotFoundError:
+            continue
+        except (InvalidInputError, PathError) as exc:
+            if exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
+                raise
+    raise InvalidInputError("no safe pathname within the Unix socket size limit")
+
+
+@dataclass(frozen=True)
+class PinnedDirectory(os.PathLike[str]):
+    """Authorized directory paired with the `(st_dev, st_ino)` captured at authorization."""
+
+    path: str
+    dev: int
+    ino: int
+    fd: int | None = field(default=None, repr=False, compare=False)
+
+    def __fspath__(self) -> str:
+        return self.path
+
+
+@contextmanager
+def open_pinned_directory(path: str | Path) -> Iterator[tuple[PinnedDirectory, int]]:
+    """Open a verified directory with `O_DIRECTORY | O_NOFOLLOW` and yield `(pinned, fd)`."""
+    raw = os.fspath(path)
+    reject_protected_path(raw)
+    if not raw or ".." in raw.split("/") or not is_os_representable_path(raw):
+        raise PathError("invalid authorized directory path")
+    with _redact_os_errors():
+        canonical = os.path.abspath(raw)
+        with _directory_fd(canonical) as fd:
+            info = os.fstat(fd)
+            yield PinnedDirectory(canonical, info.st_dev, info.st_ino, fd=fd), fd
+
+
+def pin_authorized_directory(path: str | Path | PinnedDirectory) -> tuple[str, int, int]:
+    """Return the absolute path and inode identity of a verified directory.
+
+    When passed an already-authorized `PinnedDirectory`, its originally pinned `(dev, ino)`
+    is preserved verbatim instead of re-statting so a directory swap between authorization and
+    launch cannot silently adopt a replacement inode.
+    """
+    if isinstance(path, PinnedDirectory):
+        reject_protected_path(path.path)
+        if not path.path or ".." in path.path.split("/") or not is_os_representable_path(path.path):
+            raise PathError("invalid authorized directory path")
+        return path.path, path.dev, path.ino
+    with open_pinned_directory(path) as (pinned, _fd):
+        return pinned.path, pinned.dev, pinned.ino
+
+
+def resolve_authorized_regular_file(root: str | Path, path: str | Path) -> Path:
+    """Resolve a single-link regular file strictly within an authorized root."""
+    raw = os.fspath(path)
+    reject_protected_path(root, raw)
+    if (
+        not raw
+        or raw in {".", ".."}
+        or raw.endswith(("/", "/.", "/.."))
+        or not is_os_representable_path(raw)
+    ):
+        raise PathError("invalid authorized file path")
+    root = Path(root)
+    candidate = root / raw
+    normalized = Path(os.path.abspath(candidate))
+    absolute_root = Path(os.path.abspath(root))
+    if not normalized.is_relative_to(absolute_root):
+        raise PathError(
+            "file escapes the authorized directory", exit_code=ExitCode.CONFLICT_OR_DENIED
+        )
+    if ".." in candidate.parts or normalized == absolute_root:
+        raise PathError("invalid authorized file path")
+
+    try:
+        info = safe_stat(root, normalized.relative_to(absolute_root).as_posix())
+    except PathError as exc:
+        if exc.exit_code == ExitCode.INVALID_INPUT_OR_SECURITY:
+            resolved = realpath_preserving_io(candidate)
+            reject_protected_path(resolved)
+            if not Path(resolved).is_relative_to(absolute_root):
+                raise PathError(
+                    "file escapes the authorized directory", exit_code=ExitCode.CONFLICT_OR_DENIED
+                ) from None
+        raise
+    if info is None:
+        raise FileNotFoundError(errno.ENOENT, "file or directory does not exist")
+    return normalized
 
 
 def _check_publish_dir_mode(mode: int, require_exact_mode: int | None) -> None:
@@ -1376,20 +1324,6 @@ def ensure_publish_dir(path: str | Path) -> Path:
         return Path(path)
 
 
-def _check_regular_file(info: os.stat_result) -> None:
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-        raise PathError("expected a regular file with exactly one link")
-
-
-def _stat_file_at(dir_fd: int, name: str) -> os.stat_result | None:
-    try:
-        info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-    except FileNotFoundError:
-        return None
-    _check_regular_file(info)
-    return info
-
-
 @contextmanager
 def _regular_file_fd(
     dir_fd: int,
@@ -1456,7 +1390,11 @@ def safe_read_bytes(
     with (
         _redact_os_errors(),
         _parent_fd(
-            root, relpath, require_root_mode=require_root_mode, empty_bootstrap_is_missing=True
+            root,
+            relpath,
+            require_root_mode=require_root_mode,
+            empty_bootstrap_is_missing=True,
+            readable_leaf=False,
         ) as (
             dir_fd,
             name,
@@ -1504,6 +1442,29 @@ def _read_file_contents(fd: int, info: os.stat_result, max_bytes: int) -> bytes:
     if len(data) == max_bytes and os.fstat(fd).st_size > max_bytes:
         raise PathError("file exceeds the read size limit", code="file_too_large")
     return bytes(data)
+
+
+def copy_verified_file_into_private_dir(source_fd: int, private_fd: int, name: str) -> None:
+    """Copy a verified regular file into an unpublished private directory in chunks."""
+    _check_filename(name)
+    with (
+        _redact_os_errors(),
+        _regular_file_fd(source_fd, name, os.O_RDONLY) as (fd, info),
+        _regular_file_fd(private_fd, name, os.O_WRONLY | os.O_CREAT | os.O_EXCL) as (target, _),
+        os.fdopen(target, "wb", closefd=False) as output,
+    ):
+        os.fchmod(target, _PRIVATE_FILE_MODE)
+        remaining = info.st_size
+        while remaining:
+            chunk = os.read(fd, min(64 * 1024, remaining))
+            if not chunk:
+                break
+            output.write(chunk)
+            remaining -= len(chunk)
+        after = os.fstat(fd)
+        _check_regular_file(after)
+        if remaining or (after.st_size, after.st_mtime_ns) != (info.st_size, info.st_mtime_ns):
+            raise PathError("file changed during copy", exit_code=ExitCode.CONFLICT_OR_DENIED)
 
 
 def safe_read_skill_tree(
@@ -1761,7 +1722,7 @@ def safe_stat(root: str | Path, relpath: str) -> os.stat_result | None:
     """Inspect a verified leaf without opening it for reading."""
     reject_protected_path(root, relpath)
     try:
-        with _redact_os_errors(), _parent_fd(root, relpath) as (dir_fd, name):
+        with _redact_os_errors(), _parent_fd(root, relpath, readable_leaf=False) as (dir_fd, name):
             return _stat_file_at(dir_fd, name)
     except FileNotFoundError:
         return None
@@ -1772,39 +1733,6 @@ def safe_stat_at(dir_fd: int, name: str) -> os.stat_result | None:
     _check_filename(name)
     with _redact_os_errors():
         return _stat_file_at(dir_fd, name)
-
-
-def _identity(info: os.stat_result) -> tuple[int, int]:
-    return info.st_dev, info.st_ino
-
-
-def _is_staged_link(info: os.stat_result, expected_identity: tuple[int, int]) -> bool:
-    return (
-        _identity(info) == expected_identity
-        and stat.S_ISREG(info.st_mode)
-        and info.st_nlink == 2
-        and info.st_uid == os.geteuid()
-    )
-
-
-def _is_staged_link_at(dir_fd: int, name: str, expected_identity: tuple[int, int]) -> bool:
-    try:
-        info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-    except FileNotFoundError:
-        return False
-    return _is_staged_link(info, expected_identity)
-
-
-def _matches_staged_links_at(
-    dir_fd: int, target_name: str, temp_name: str, expected_identity: tuple[int, int]
-) -> bool:
-    _check_filename(target_name)
-    _check_filename(temp_name)
-    return (
-        target_name != temp_name
-        and _is_staged_link_at(dir_fd, target_name, expected_identity)
-        and _is_staged_link_at(dir_fd, temp_name, expected_identity)
-    )
 
 
 def inspect_interrupted_staged_link(
@@ -1828,159 +1756,6 @@ def inspect_interrupted_staged_link(
             )
     except FileNotFoundError:
         return False
-
-
-def _unlink_regular_at(
-    dir_fd: int,
-    name: str,
-    expected: tuple[int, int] | None,
-    *,
-    before_unlink: Callable[[], None] | None = None,
-    backup_name: str | None = None,
-    on_backup_created: Callable[[tuple[int, int]], None] | None = None,
-    on_unlink_attempted: Callable[[], None] | None = None,
-) -> bool:
-    info = _stat_file_at(dir_fd, name)
-    if info is None or (expected is not None and _identity(info) != expected):
-        return False
-    if before_unlink is not None:
-        before_unlink()
-    backed_up_identity: tuple[int, int] | None = None
-    try:
-        if backup_name is not None:
-            _check_filename(backup_name)
-            backed_up_identity = _identity(info)
-            if on_backup_created is not None:
-                on_backup_created(backed_up_identity)
-            os.link(
-                name,
-                backup_name,
-                src_dir_fd=dir_fd,
-                dst_dir_fd=dir_fd,
-                follow_symlinks=False,
-            )
-        if on_unlink_attempted is not None:
-            on_unlink_attempted()
-        try:
-            os.unlink(name, dir_fd=dir_fd)
-        except FileNotFoundError:
-            if backed_up_identity is not None and backup_name is not None:
-                with suppress(OSError, PathError):
-                    unlink_matching_file(
-                        dir_fd,
-                        backup_name,
-                        expected_dev=backed_up_identity[0],
-                        expected_ino=backed_up_identity[1],
-                    )
-            return False
-    except BaseException:
-        if backed_up_identity is not None and backup_name is not None:
-            for attempt in range(2):
-                try:
-                    if _matches_staged_links_at(dir_fd, name, backup_name, backed_up_identity):
-                        os.unlink(backup_name, dir_fd=dir_fd)
-                    break
-                except (OSError, PathError):
-                    if attempt == 0:
-                        continue
-        raise
-    return True
-
-
-def _write_all(fd: int, data: bytes, *, error_message: str) -> None:
-    remaining = memoryview(data)
-    while remaining:
-        written = os.write(fd, remaining)
-        if not written:
-            raise PathError(error_message, exit_code=ExitCode.IO_OR_CORRUPT_STATE)
-        remaining = remaining[written:]
-
-
-def _check_write_size(data: bytes) -> None:
-    if len(data) > _MAX_READ_BYTES:
-        raise PathError(
-            "file exceeds maximum supported size", exit_code=ExitCode.CONFLICT_OR_DENIED
-        )
-
-
-@contextmanager
-def defer_termination_signals() -> Iterator[None]:
-    """Defer SIGINT/SIGTERM across micro-second descriptor or cleanup critical sections."""
-    import signal
-
-    if not hasattr(signal, "pthread_sigmask"):
-        yield
-        return
-    previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
-    try:
-        yield
-    finally:
-        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
-
-
-@contextmanager
-def _staged_file(
-    dir_fd: int,
-    name: str,
-    data: bytes,
-    mode: int,
-    *,
-    linked_target: str | None = None,
-    before_create: Callable[[], None] | None = None,
-) -> Iterator[os.stat_result]:
-    _check_write_size(data)
-    if before_create is not None:
-        before_create()
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW_FLAGS
-    fd: int | None = None
-    created = False
-    initial_info = None
-    try:
-        try:
-            with defer_termination_signals():
-                fd = os.open(name, flags, mode, dir_fd=dir_fd)
-                created = True
-                initial_info = os.fstat(fd)
-            _check_regular_file(initial_info)
-            os.fchmod(fd, mode)
-            _write_all(fd, data, error_message="temporary file write failed")
-            os.fsync(fd)
-            info = os.fstat(fd)
-            _check_regular_file(info)
-        finally:
-            if fd is not None:
-                if initial_info is None:
-                    with suppress(OSError):
-                        initial_info = os.fstat(fd)
-                os.close(fd)
-        yield info
-    except BaseException:
-        if created or fd is not None:
-            for attempt in range(2):
-                try:
-                    if initial_info is None:
-                        os.unlink(name, dir_fd=dir_fd)
-                    else:
-                        expected = _identity(initial_info)
-                        if linked_target is not None and _matches_staged_links_at(
-                            dir_fd, linked_target, name, expected
-                        ):
-                            os.unlink(name, dir_fd=dir_fd)
-                        else:
-                            _unlink_regular_at(dir_fd, name, expected)
-                    break
-                except (OSError, PathError):
-                    if attempt == 0:
-                        continue
-        raise
-
-
-def _fsync_directory(dir_fd: int, *, strict: bool = False) -> None:
-    try:
-        os.fsync(dir_fd)
-    except OSError as exc:
-        if strict or exc.errno not in (errno.EINVAL, errno.EBADF):
-            raise
 
 
 def exclusive_create_bytes(
@@ -2023,181 +1798,6 @@ def exclusive_create_bytes(
             if existing is not None:
                 return None
             raise
-
-
-def _check_target_at(
-    dir_fd: int,
-    name: str,
-    *,
-    allow_existing: bool = True,
-    expected_identity: tuple[int, int] | None = None,
-) -> None:
-    existing = _stat_file_at(dir_fd, name)
-    if not allow_existing and existing is not None:
-        raise PathError("unexpected file exists at target", exit_code=ExitCode.CONFLICT_OR_DENIED)
-    if expected_identity is not None and (
-        existing is None or _identity(existing) != expected_identity
-    ):
-        raise PathError(
-            "target file changed during publication", exit_code=ExitCode.CONFLICT_OR_DENIED
-        )
-
-
-@cache
-def _load_rename_function(symbol: str) -> Callable[[int, bytes, int, bytes, int], int] | None:
-    try:
-        from ctypes import CDLL, c_char_p, c_int, c_uint
-
-        rename = getattr(CDLL(None, use_errno=True), symbol)
-    except (ImportError, AttributeError, OSError):
-        return None
-    rename.argtypes = [c_int, c_char_p, c_int, c_char_p, c_uint]
-    rename.restype = c_int
-    return rename
-
-
-def _load_renameat2() -> Callable[[int, bytes, int, bytes, int], int] | None:
-    return _load_rename_function("renameat2") if sys.platform == "linux" else None
-
-
-def _rename_noreplace_at(
-    dir_fd: int,
-    temp_name: str,
-    target_name: str,
-    *,
-    before_replace: Callable[[], None] | None = None,
-) -> bool:
-    if sys.platform == "darwin":
-        rename = _load_rename_function("renameatx_np")
-        flag = _RENAME_EXCL
-    else:
-        rename = _load_renameat2()
-        flag = _RENAME_NOREPLACE
-    if rename is None:
-        return False
-    src = os.fsencode(temp_name)
-    dst = os.fsencode(target_name)
-    if before_replace is not None:
-        before_replace()
-    if rename(dir_fd, src, dir_fd, dst, flag) == 0:
-        return True
-
-    from ctypes import get_errno
-
-    err = get_errno()
-    if err in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
-        return False
-    raise OSError(err, os.strerror(err))
-
-
-def _publish_staged_at(
-    dir_fd: int,
-    temp_name: str,
-    target_name: str,
-    expected_staged: tuple[int, int],
-    *,
-    allow_existing: bool = True,
-    expected_identity: tuple[int, int] | None = None,
-    target_conflict_message: str | None = None,
-    before_replace: Callable[[], None] | None = None,
-    backup_name: str | None = None,
-    on_backup_created: Callable[[tuple[int, int]], None] | None = None,
-    on_committed: Callable[[], None] | None = None,
-) -> None:
-    info = _stat_file_at(dir_fd, temp_name)
-    if info is None or _identity(info) != expected_staged:
-        raise PathError("staged file changed", exit_code=ExitCode.CONFLICT_OR_DENIED)
-    committed = False
-    if allow_existing:
-        try:
-            _check_target_at(dir_fd, target_name, expected_identity=expected_identity)
-        except PathError as exc:
-            if exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE or target_conflict_message is None:
-                raise
-            raise PathError(
-                target_conflict_message, exit_code=ExitCode.CONFLICT_OR_DENIED
-            ) from None
-        if before_replace is not None:
-            before_replace()
-        backed_up_identity: tuple[int, int] | None = None
-        no_overwrite = False
-        try:
-            if backup_name is not None:
-                _check_filename(backup_name)
-                original = _stat_file_at(dir_fd, target_name)
-                if original is not None:
-                    backed_up_identity = _identity(original)
-                    if on_backup_created is not None:
-                        on_backup_created(backed_up_identity)
-                    os.link(
-                        target_name,
-                        backup_name,
-                        src_dir_fd=dir_fd,
-                        dst_dir_fd=dir_fd,
-                        follow_symlinks=False,
-                    )
-                else:
-                    no_overwrite = True
-            if no_overwrite:
-                try:
-                    if not _rename_noreplace_at(dir_fd, temp_name, target_name):
-                        os.link(
-                            temp_name,
-                            target_name,
-                            src_dir_fd=dir_fd,
-                            dst_dir_fd=dir_fd,
-                            follow_symlinks=False,
-                        )
-                        committed = True
-                        if on_committed is not None:
-                            on_committed()
-                        os.unlink(temp_name, dir_fd=dir_fd)
-                except FileExistsError:
-                    raise PathError(
-                        target_conflict_message or "unexpected file exists at target",
-                        exit_code=ExitCode.CONFLICT_OR_DENIED,
-                    ) from None
-            else:
-                os.replace(temp_name, target_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-        except BaseException:
-            if backed_up_identity is not None and backup_name is not None:
-                for attempt in range(2):
-                    try:
-                        if _matches_staged_links_at(
-                            dir_fd, target_name, backup_name, backed_up_identity
-                        ):
-                            os.unlink(backup_name, dir_fd=dir_fd)
-                        break
-                    except (OSError, PathError):
-                        if attempt == 0:
-                            continue
-            raise
-    else:
-        try:
-            if not _rename_noreplace_at(
-                dir_fd, temp_name, target_name, before_replace=before_replace
-            ):
-                if before_replace is not None:
-                    before_replace()
-                os.link(
-                    temp_name,
-                    target_name,
-                    src_dir_fd=dir_fd,
-                    dst_dir_fd=dir_fd,
-                    follow_symlinks=False,
-                )
-                committed = True
-                if on_committed is not None:
-                    on_committed()
-                os.unlink(temp_name, dir_fd=dir_fd)
-        except FileExistsError:
-            raise PathError(
-                target_conflict_message or "unexpected file exists at target",
-                exit_code=ExitCode.CONFLICT_OR_DENIED,
-            ) from None
-    if not committed and on_committed is not None:
-        on_committed()
-    _fsync_directory(dir_fd)
 
 
 def atomic_write_at(
@@ -2316,48 +1916,6 @@ def restore_unlinked_backup_at(
                 "unexpected file exists at target", exit_code=ExitCode.CONFLICT_OR_DENIED
             ) from None
         _fsync_directory(dir_fd)
-
-
-def atomic_write_bytes(
-    root: str | Path,
-    relpath: str,
-    data: bytes,
-    *,
-    mode: int = _PRIVATE_FILE_MODE,
-    temp_prefix: str = ".sheba-tmp-",
-    temp_name: str | None = None,
-    create_parents: bool = False,
-    before_replace: Callable[[], None] | None = None,
-    on_staged: Callable[[os.stat_result], None] | None = None,
-    on_committed: Callable[[os.stat_result], None] | None = None,
-) -> os.stat_result:
-    """Replace a file with synchronized content staged in the same directory."""
-    if temp_name is None:
-        from secrets import token_hex
-
-        temp_name = f"{temp_prefix}{token_hex(8)}"
-    reject_protected_path(root, relpath, temp_name)
-    _check_filename(temp_name)
-    if temp_name == relpath.rsplit("/", 1)[-1]:
-        raise PathError("temporary name must differ from the target name")
-    with _redact_os_errors(), ExitStack() as stack:
-        with scoped_private_umask() if create_parents else nullcontext():
-            dir_fd, name = stack.enter_context(
-                _parent_fd(root, relpath, create_parents=create_parents)
-            )
-            _stat_file_at(dir_fd, name)
-            info = stack.enter_context(_staged_file(dir_fd, temp_name, data, mode))
-        if on_staged is not None:
-            on_staged(info)
-        _publish_staged_at(
-            dir_fd,
-            temp_name,
-            name,
-            _identity(info),
-            before_replace=before_replace,
-            on_committed=(None if on_committed is None else lambda: on_committed(info)),
-        )
-        return info
 
 
 def stage_temp_file(
@@ -2512,31 +2070,9 @@ def unlink_at(
         return True
 
 
-def unlink_matching_file(
-    parent_dir: str | Path | int,
-    name: str,
-    *,
-    expected_dev: int,
-    expected_ino: int,
-    linked_target: str | None = None,
-) -> bool:
-    """Unlink a recorded inode, or remove its staged link beside a verified target."""
-    _check_filename(name)
-    expected = (expected_dev, expected_ino)
-    directory = (
-        nullcontext(parent_dir) if isinstance(parent_dir, int) else _directory_fd(parent_dir)
-    )
-    try:
-        with _redact_os_errors(), directory as dir_fd:
-            if linked_target is None:
-                return _unlink_regular_at(dir_fd, name, expected)
-            if not _matches_staged_links_at(dir_fd, linked_target, name, expected):
-                return False
-            os.unlink(name, dir_fd=dir_fd)
-            _fsync_directory(dir_fd)
-            return True
-    except FileNotFoundError:
-        return False
+def unlink_at_if_same_inode(dir_fd: int, name: str, expected_stat: os.stat_result) -> bool:
+    """Remove a verified record only if it still names the inode the caller read."""
+    return unlink_at(dir_fd, name, expected_identity=_identity(expected_stat))
 
 
 @contextmanager

@@ -1,8 +1,8 @@
-"""Generate shell completion from public command syntax alone."""
+"""Emit shell completion from public command syntax alone."""
 
-from __future__ import annotations
-
-SHELLS = ("zsh", "bash", "fish")
+# ruff: noqa: E501
+# Refresh this data with python scripts/render-completion.py.
+# BEGIN GENERATED COMPLETIONS
 _HOST_IDS = ("pi", "codex", "dsh", "agy")
 _TARGET_IDS = (
     "project_models",
@@ -11,103 +11,78 @@ _TARGET_IDS = (
     "user_mcp_config",
     "user_plugins",
 )
-_HELP = ("--help", "-h")
-_CWD_JSON = ("--cwd", "--json")
-_CHECK = ("--host", "--profile", "--model", "--entry", "--evidence", "-C", *_CWD_JSON)
-_NATIVE = ("--host", "--target", "-C", *_CWD_JSON)
-_PUBLIC_OPTIONS = {
-    "check": _CHECK,
-    "doctor": _CHECK,
-    "init": _CWD_JSON,
-    "grant": ("--revoke", "--scope", "-C", *_CWD_JSON),
-    "export-bin": ("--bin-dir", "--dry-run", "--prune", "--force", "--json"),
-    "claim": (*_NATIVE, "--accept-current"),
-    "release": _NATIVE,
-    "sync": (*_NATIVE, "--yes", "--profile", "--prune-retired-tombstones"),
-    "recover": _NATIVE,
-    "import": ("--host", "--dry-run", "--json"),
-    "model": (),
-    "completion": (),
-}
-_MODEL_SET = ("--scope", "--host", *_CWD_JSON)
-_ENUMS = {
-    "--host": _HOST_IDS,
-    "--target": _TARGET_IDS,
-    "--scope": ("project",),
-    "--evidence": ("-",),
-}
-_TAKES_VALUE = {"--bin-dir", "--cwd", "-C", "--profile", "--model", "--entry", *_ENUMS}
-
-
-def _bash_or_zsh(shell: str) -> str:
-    commands = " ".join((*_PUBLIC_OPTIONS, *_HELP))
-    help_options = " ".join(_HELP)
-    shells = " ".join(SHELLS)
-    command_options = [
-        f"      {command}) candidates='{' '.join((*options, *_HELP))}' ;;"
-        for command, options in _PUBLIC_OPTIONS.items()
-        if command not in {"model", "completion"}
-    ]
-    enum_options = [
-        f"      {flag}) candidates='{' '.join(values)}' ;;"
-        for flag, values in _ENUMS.items()
-        if flag != "--scope"
-    ]
-    enum_options.append(
-        "      --scope)\n"
-        "        candidates=''\n"
-        '        if [[ "$command" == model && "$subcommand" == set ]]; then\n'
-        "          candidates='project'\n"
-        "        fi\n"
-        "        ;;"
-    )
-    enum_options.append("      --bin-dir|--cwd|-C|--profile|--model|--entry) candidates='' ;;")
-    options = "\n".join(command_options)
-    enums = "\n".join(enum_options)
-    body = f"""  if (( index == 1 )); then
-    candidates='{commands}'
-  else
-    case "$command" in
-{options}
-      completion) candidates='{shells} {help_options}' ;;
-      model)
-        if (( index == 2 )); then
-          candidates='set {help_options}'
-        elif [[ "$subcommand" == set ]]; then
-          candidates='{" ".join((*_MODEL_SET, *_HELP))}'
-        fi
-        ;;
-    esac
-    case "$previous" in
-{enums}
-    esac
-  fi
-"""
-    if shell == "bash":
-        return (
-            """_sheba_complete() {
-  local index=$COMP_CWORD command="${COMP_WORDS[1]-}" subcommand="${COMP_WORDS[2]-}"
-  local previous="${COMP_WORDS[COMP_CWORD - 1]}" candidates=''
-"""
-            + body
-            + """  COMPREPLY=()
-  if [[ -n "$candidates" ]]; then
-    COMPREPLY=( $(compgen -W "$candidates" -- "${COMP_WORDS[COMP_CWORD]-}") ) || return 0
-  fi
-  return 0
-}
-complete -F _sheba_complete sheba
-"""
-        )
-    return (
-        """#compdef sheba
+_SCRIPTS = {
+    "zsh": r"""#compdef sheba
 
 _sheba_complete() {
   local index=$((CURRENT - 1)) command="${words[2]}" subcommand="${words[3]}"
   local previous="${words[CURRENT - 1]}" candidates=''
-"""
-        + body
-        + """  if [[ -n "$candidates" ]]; then
+  local i=2
+  while (( i < CURRENT )); do
+    if [[ "${words[i]}" == "--" ]]; then
+      return 0
+    fi
+    (( i += 1 ))
+  done
+  if (( index == 1 )); then
+    candidates='check doctor init grant export-bin claim release sync recover import model mux review completion --help -h'
+  else
+    case "$command" in
+      check) candidates='--host --profile --model --entry --evidence -C --cwd --json --help -h' ;;
+      doctor) candidates='--host --profile --model --entry --evidence -C --cwd --json --help -h' ;;
+      init) candidates='--cwd --json --help -h' ;;
+      grant) candidates='--revoke --scope -C --cwd --json --help -h' ;;
+      export-bin) candidates='--bin-dir --dry-run --prune --force --json --help -h' ;;
+      claim) candidates='--host --target -C --cwd --json --accept-current --help -h' ;;
+      release) candidates='--host --target -C --cwd --json --help -h' ;;
+      sync) candidates='--host --target -C --cwd --json --yes --profile --prune-retired-tombstones --help -h' ;;
+      recover) candidates='--host --target -C --cwd --json --help -h' ;;
+      import) candidates='--host --dry-run --json --help -h' ;;
+      review) candidates='--base --head --path --focus --annotations --target --backend --cwd -C --wait --json --help -h' ;;
+      completion) candidates='zsh bash fish --help -h' ;;
+      model)
+        if (( index == 2 )); then
+          candidates='set --help -h'
+        elif [[ "$subcommand" == set ]]; then
+          candidates='--scope --host --cwd --json --help -h'
+        fi
+        ;;
+      mux)
+        if (( index == 2 )); then
+          candidates='status open run --help -h'
+        else
+          case "$subcommand" in
+            status) candidates='--backend --cwd -C --json --help -h' ;;
+            open) candidates='--backend --cwd -C --json --split --window --size --title --no-focus --help -h' ;;
+            run) candidates='--backend --cwd -C --json --split --window --size --title --no-focus --wait --help -h' ;;
+          esac
+        fi
+        ;;
+    esac
+    if [[ " $candidates " == *" $previous "* ]]; then
+      case "$previous" in
+        --host) candidates='pi codex dsh agy' ;;
+        --evidence) candidates='-' ;;
+        --backend) candidates='rex tmux zellij' ;;
+        --split) candidates='right left above below' ;;
+        --scope)
+          candidates=''
+          if [[ "$command" == model && "$subcommand" == set ]]; then
+            candidates='project'
+          fi
+          ;;
+        --target)
+          if [[ "$command" == review ]]; then
+            candidates='pane window direct'
+          else
+            candidates='project_models project_settings user_config user_mcp_config user_plugins'
+          fi
+          ;;
+        --bin-dir|--cwd|-C|--profile|--model|--entry|--size|--title|--base|--head|--path|--focus|--annotations) candidates='' ;;
+      esac
+    fi
+  fi
+  if [[ -n "$candidates" ]]; then
     compadd -- ${=candidates}
   fi
 }
@@ -116,58 +91,282 @@ if [[ "$funcstack[1]" == _sheba ]]; then
 else
   compdef _sheba_complete sheba
 fi
-"""
-    )
-
-
-def _fish() -> str:
-    lines = [
-        """function __sheba_context
+""",
+    "bash": r"""_sheba_complete() {
+  local index=$COMP_CWORD command="${COMP_WORDS[1]-}" subcommand="${COMP_WORDS[2]-}"
+  local previous="${COMP_WORDS[COMP_CWORD - 1]}" candidates=''
+  local i=1
+  while (( i < index )); do
+    if [[ "${COMP_WORDS[i]-}" == "--" ]]; then
+      COMPREPLY=()
+      return 0
+    fi
+    (( i += 1 ))
+  done
+  if (( index == 1 )); then
+    candidates='check doctor init grant export-bin claim release sync recover import model mux review completion --help -h'
+  else
+    case "$command" in
+      check) candidates='--host --profile --model --entry --evidence -C --cwd --json --help -h' ;;
+      doctor) candidates='--host --profile --model --entry --evidence -C --cwd --json --help -h' ;;
+      init) candidates='--cwd --json --help -h' ;;
+      grant) candidates='--revoke --scope -C --cwd --json --help -h' ;;
+      export-bin) candidates='--bin-dir --dry-run --prune --force --json --help -h' ;;
+      claim) candidates='--host --target -C --cwd --json --accept-current --help -h' ;;
+      release) candidates='--host --target -C --cwd --json --help -h' ;;
+      sync) candidates='--host --target -C --cwd --json --yes --profile --prune-retired-tombstones --help -h' ;;
+      recover) candidates='--host --target -C --cwd --json --help -h' ;;
+      import) candidates='--host --dry-run --json --help -h' ;;
+      review) candidates='--base --head --path --focus --annotations --target --backend --cwd -C --wait --json --help -h' ;;
+      completion) candidates='zsh bash fish --help -h' ;;
+      model)
+        if (( index == 2 )); then
+          candidates='set --help -h'
+        elif [[ "$subcommand" == set ]]; then
+          candidates='--scope --host --cwd --json --help -h'
+        fi
+        ;;
+      mux)
+        if (( index == 2 )); then
+          candidates='status open run --help -h'
+        else
+          case "$subcommand" in
+            status) candidates='--backend --cwd -C --json --help -h' ;;
+            open) candidates='--backend --cwd -C --json --split --window --size --title --no-focus --help -h' ;;
+            run) candidates='--backend --cwd -C --json --split --window --size --title --no-focus --wait --help -h' ;;
+          esac
+        fi
+        ;;
+    esac
+    if [[ " $candidates " == *" $previous "* ]]; then
+      case "$previous" in
+        --host) candidates='pi codex dsh agy' ;;
+        --evidence) candidates='-' ;;
+        --backend) candidates='rex tmux zellij' ;;
+        --split) candidates='right left above below' ;;
+        --scope)
+          candidates=''
+          if [[ "$command" == model && "$subcommand" == set ]]; then
+            candidates='project'
+          fi
+          ;;
+        --target)
+          if [[ "$command" == review ]]; then
+            candidates='pane window direct'
+          else
+            candidates='project_models project_settings user_config user_mcp_config user_plugins'
+          fi
+          ;;
+        --bin-dir|--cwd|-C|--profile|--model|--entry|--size|--title|--base|--head|--path|--focus|--annotations) candidates='' ;;
+      esac
+    fi
+  fi
+  COMPREPLY=()
+  if [[ -n "$candidates" ]]; then
+    COMPREPLY=( $(compgen -W "$candidates" -- "${COMP_WORDS[COMP_CWORD]-}") ) || return 0
+  fi
+  return 0
+}
+complete -F _sheba_complete sheba
+""",
+    "fish": r"""function __sheba_context
     set -l tokens (commandline -opc)
-    if test (count $tokens) -eq 1
-        test "$argv[1]" = root
-    else if test "$tokens[2]" = model; and test (count $tokens) -ge 3; and test "$tokens[3]" = set
-        test "$argv[1]" = model-set
-    else
-        test "$tokens[2]" = "$argv[1]"
+    if contains -- -- $tokens
+        return 1
     end
-end""",
-        "complete -c sheba -f",
-        f"complete -c sheba -n '__sheba_context root' -a '{' '.join(_PUBLIC_OPTIONS)}'",
-        "complete -c sheba -n '__sheba_context model' -a set",
-        f"complete -c sheba -n '__sheba_context completion' -a '{' '.join(SHELLS)}'",
-    ]
-    for command, options in (("root", ()), *_PUBLIC_OPTIONS.items(), ("model-set", _MODEL_SET)):
-        for flag in (*options, *_HELP):
-            option = f"-l {flag[2:]}" if flag.startswith("--") else f"-s {flag[1:]}"
-            if flag in _TAKES_VALUE or (command == "grant" and flag == "--scope"):
-                option += " -r"
-            values = _ENUMS.get(flag)
-            if command == "grant" and flag == "--scope":
-                values = None
-            if values:
-                option += f" -a '{' '.join(values)}'"
-            lines.append(f"complete -c sheba -n '__sheba_context {command}' {option}")
-    return "\n".join(lines) + "\n"
+    if test (count $argv) -eq 1; and test "$argv[1]" = root
+        test (count $tokens) -eq 1
+    else if test (count $tokens) -eq 1
+        return 1
+    else if test (count $argv) -eq 2
+        test (count $tokens) -ge 3
+        and test "$tokens[2]" = "$argv[1]"
+        and test "$tokens[3]" = "$argv[2]"
+    else if test "$argv[1]" = model; or test "$argv[1]" = mux
+        test (count $tokens) -eq 2; and test "$tokens[2]" = "$argv[1]"
+    else
+        test (count $argv) -eq 1; and test "$tokens[2]" = "$argv[1]"
+    end
+end
+complete -c sheba -f
+complete -c sheba -n '__sheba_context root' -a 'check doctor init grant export-bin claim release sync recover import model mux review completion'
+complete -c sheba -n '__sheba_context model' -a set
+complete -c sheba -n '__sheba_context mux' -a 'status open run'
+complete -c sheba -n '__sheba_context completion' -a 'zsh bash fish'
+complete -c sheba -n '__sheba_context root' -l help
+complete -c sheba -n '__sheba_context root' -s h
+complete -c sheba -n '__sheba_context check' -l host -r -f -a 'pi codex dsh agy'
+complete -c sheba -n '__sheba_context check' -l profile -r -f
+complete -c sheba -n '__sheba_context check' -l model -r -f
+complete -c sheba -n '__sheba_context check' -l entry -r -f
+complete -c sheba -n '__sheba_context check' -l evidence -r -f -a '-'
+complete -c sheba -n '__sheba_context check' -s C -r -f
+complete -c sheba -n '__sheba_context check' -l cwd -r -f
+complete -c sheba -n '__sheba_context check' -l json
+complete -c sheba -n '__sheba_context check' -l help
+complete -c sheba -n '__sheba_context check' -s h
+complete -c sheba -n '__sheba_context doctor' -l host -r -f -a 'pi codex dsh agy'
+complete -c sheba -n '__sheba_context doctor' -l profile -r -f
+complete -c sheba -n '__sheba_context doctor' -l model -r -f
+complete -c sheba -n '__sheba_context doctor' -l entry -r -f
+complete -c sheba -n '__sheba_context doctor' -l evidence -r -f -a '-'
+complete -c sheba -n '__sheba_context doctor' -s C -r -f
+complete -c sheba -n '__sheba_context doctor' -l cwd -r -f
+complete -c sheba -n '__sheba_context doctor' -l json
+complete -c sheba -n '__sheba_context doctor' -l help
+complete -c sheba -n '__sheba_context doctor' -s h
+complete -c sheba -n '__sheba_context init' -l cwd -r -f
+complete -c sheba -n '__sheba_context init' -l json
+complete -c sheba -n '__sheba_context init' -l help
+complete -c sheba -n '__sheba_context init' -s h
+complete -c sheba -n '__sheba_context grant' -l revoke
+complete -c sheba -n '__sheba_context grant' -l scope -r -f
+complete -c sheba -n '__sheba_context grant' -s C -r -f
+complete -c sheba -n '__sheba_context grant' -l cwd -r -f
+complete -c sheba -n '__sheba_context grant' -l json
+complete -c sheba -n '__sheba_context grant' -l help
+complete -c sheba -n '__sheba_context grant' -s h
+complete -c sheba -n '__sheba_context export-bin' -l bin-dir -r -f
+complete -c sheba -n '__sheba_context export-bin' -l dry-run
+complete -c sheba -n '__sheba_context export-bin' -l prune
+complete -c sheba -n '__sheba_context export-bin' -l force
+complete -c sheba -n '__sheba_context export-bin' -l json
+complete -c sheba -n '__sheba_context export-bin' -l help
+complete -c sheba -n '__sheba_context export-bin' -s h
+complete -c sheba -n '__sheba_context claim' -l host -r -f -a 'pi codex dsh agy'
+complete -c sheba -n '__sheba_context claim' -l target -r -f -a 'project_models project_settings user_config user_mcp_config user_plugins'
+complete -c sheba -n '__sheba_context claim' -s C -r -f
+complete -c sheba -n '__sheba_context claim' -l cwd -r -f
+complete -c sheba -n '__sheba_context claim' -l json
+complete -c sheba -n '__sheba_context claim' -l accept-current
+complete -c sheba -n '__sheba_context claim' -l help
+complete -c sheba -n '__sheba_context claim' -s h
+complete -c sheba -n '__sheba_context release' -l host -r -f -a 'pi codex dsh agy'
+complete -c sheba -n '__sheba_context release' -l target -r -f -a 'project_models project_settings user_config user_mcp_config user_plugins'
+complete -c sheba -n '__sheba_context release' -s C -r -f
+complete -c sheba -n '__sheba_context release' -l cwd -r -f
+complete -c sheba -n '__sheba_context release' -l json
+complete -c sheba -n '__sheba_context release' -l help
+complete -c sheba -n '__sheba_context release' -s h
+complete -c sheba -n '__sheba_context sync' -l host -r -f -a 'pi codex dsh agy'
+complete -c sheba -n '__sheba_context sync' -l target -r -f -a 'project_models project_settings user_config user_mcp_config user_plugins'
+complete -c sheba -n '__sheba_context sync' -s C -r -f
+complete -c sheba -n '__sheba_context sync' -l cwd -r -f
+complete -c sheba -n '__sheba_context sync' -l json
+complete -c sheba -n '__sheba_context sync' -l yes
+complete -c sheba -n '__sheba_context sync' -l profile -r -f
+complete -c sheba -n '__sheba_context sync' -l prune-retired-tombstones
+complete -c sheba -n '__sheba_context sync' -l help
+complete -c sheba -n '__sheba_context sync' -s h
+complete -c sheba -n '__sheba_context recover' -l host -r -f -a 'pi codex dsh agy'
+complete -c sheba -n '__sheba_context recover' -l target -r -f -a 'project_models project_settings user_config user_mcp_config user_plugins'
+complete -c sheba -n '__sheba_context recover' -s C -r -f
+complete -c sheba -n '__sheba_context recover' -l cwd -r -f
+complete -c sheba -n '__sheba_context recover' -l json
+complete -c sheba -n '__sheba_context recover' -l help
+complete -c sheba -n '__sheba_context recover' -s h
+complete -c sheba -n '__sheba_context import' -l host -r -f -a 'pi codex dsh agy'
+complete -c sheba -n '__sheba_context import' -l dry-run
+complete -c sheba -n '__sheba_context import' -l json
+complete -c sheba -n '__sheba_context import' -l help
+complete -c sheba -n '__sheba_context import' -s h
+complete -c sheba -n '__sheba_context model' -l help
+complete -c sheba -n '__sheba_context model' -s h
+complete -c sheba -n '__sheba_context mux' -l help
+complete -c sheba -n '__sheba_context mux' -s h
+complete -c sheba -n '__sheba_context review' -l base -r -f
+complete -c sheba -n '__sheba_context review' -l head -r -f
+complete -c sheba -n '__sheba_context review' -l path -r -f
+complete -c sheba -n '__sheba_context review' -l focus -r -f
+complete -c sheba -n '__sheba_context review' -l annotations -r -f
+complete -c sheba -n '__sheba_context review' -l target -r -f -a 'pane window direct'
+complete -c sheba -n '__sheba_context review' -l backend -r -f -a 'rex tmux zellij'
+complete -c sheba -n '__sheba_context review' -l cwd -r -f
+complete -c sheba -n '__sheba_context review' -s C -r -f
+complete -c sheba -n '__sheba_context review' -l wait
+complete -c sheba -n '__sheba_context review' -l json
+complete -c sheba -n '__sheba_context review' -l help
+complete -c sheba -n '__sheba_context review' -s h
+complete -c sheba -n '__sheba_context completion' -l help
+complete -c sheba -n '__sheba_context completion' -s h
+complete -c sheba -n '__sheba_context model set' -l scope -r -f -a 'project'
+complete -c sheba -n '__sheba_context model set' -l host -r -f -a 'pi codex dsh agy'
+complete -c sheba -n '__sheba_context model set' -l cwd -r -f
+complete -c sheba -n '__sheba_context model set' -l json
+complete -c sheba -n '__sheba_context model set' -l help
+complete -c sheba -n '__sheba_context model set' -s h
+complete -c sheba -n '__sheba_context mux status' -l backend -r -f -a 'rex tmux zellij'
+complete -c sheba -n '__sheba_context mux status' -l cwd -r -f
+complete -c sheba -n '__sheba_context mux status' -s C -r -f
+complete -c sheba -n '__sheba_context mux status' -l json
+complete -c sheba -n '__sheba_context mux status' -l help
+complete -c sheba -n '__sheba_context mux status' -s h
+complete -c sheba -n '__sheba_context mux open' -l backend -r -f -a 'rex tmux zellij'
+complete -c sheba -n '__sheba_context mux open' -l cwd -r -f
+complete -c sheba -n '__sheba_context mux open' -s C -r -f
+complete -c sheba -n '__sheba_context mux open' -l json
+complete -c sheba -n '__sheba_context mux open' -l split -r -f -a 'right left above below'
+complete -c sheba -n '__sheba_context mux open' -l window
+complete -c sheba -n '__sheba_context mux open' -l size -r -f
+complete -c sheba -n '__sheba_context mux open' -l title -r -f
+complete -c sheba -n '__sheba_context mux open' -l no-focus
+complete -c sheba -n '__sheba_context mux open' -l help
+complete -c sheba -n '__sheba_context mux open' -s h
+complete -c sheba -n '__sheba_context mux run' -l backend -r -f -a 'rex tmux zellij'
+complete -c sheba -n '__sheba_context mux run' -l cwd -r -f
+complete -c sheba -n '__sheba_context mux run' -s C -r -f
+complete -c sheba -n '__sheba_context mux run' -l json
+complete -c sheba -n '__sheba_context mux run' -l split -r -f -a 'right left above below'
+complete -c sheba -n '__sheba_context mux run' -l window
+complete -c sheba -n '__sheba_context mux run' -l size -r -f
+complete -c sheba -n '__sheba_context mux run' -l title -r -f
+complete -c sheba -n '__sheba_context mux run' -l no-focus
+complete -c sheba -n '__sheba_context mux run' -l wait
+complete -c sheba -n '__sheba_context mux run' -l help
+complete -c sheba -n '__sheba_context mux run' -s h
+""",
+}
+# END GENERATED COMPLETIONS
+
+SHELLS = tuple(_SCRIPTS)
 
 
 def completion_script(shell: str) -> str:
     """Return a static completion script for an already validated shell."""
-    return _fish() if shell == "fish" else _bash_or_zsh(shell)
+    return _SCRIPTS.get(shell, _SCRIPTS["zsh"])
 
 
 def emit_completion(shell: str) -> int:
     """Write a completion script without loading command or host configuration."""
     import sys
 
-    from sheba._stdio import write_text
-
+    text = completion_script(shell)
+    stream = sys.stdout
     try:
-        write_text(sys.stdout, completion_script(shell))
-    except (OSError, ValueError):
-        from sheba.cli import _print_output_error
+        buf = getattr(stream, "buffer", None)
+        encoding = getattr(stream, "encoding", None)
+        if buf is not None and encoding in (None, "utf-8", "UTF-8", "ascii", "ASCII"):
+            stream.flush()
+            view = memoryview(text.encode("utf-8"))
+            while view:
+                written = buf.write(view)
+                if written is None or written <= 0:
+                    raise OSError("output stream write made no progress")
+                view = view[written:]
+            buf.flush()
+        else:
+            from sheba._stdio import write_text
 
-        return _print_output_error(as_json=False)
+            write_text(stream, text)
+    except (OSError, ValueError):
+        from contextlib import suppress
+
+        from sheba._stdio import discard_broken_stream, write_text
+
+        discard_broken_stream(stream)
+        with suppress(OSError, ValueError):
+            write_text(sys.stderr, "sheba: failed to write output stream\n")
+        return 6  # I/O error
     return 0
 
 

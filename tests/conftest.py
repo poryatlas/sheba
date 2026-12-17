@@ -4,25 +4,36 @@ from __future__ import annotations
 
 import ast
 import errno
+import fcntl
 import inspect
 import json
 import os
+import platform
+import pty
 import re
+import selectors
 import shutil
+import signal
 import stat
+import struct
 import subprocess
 import sys
+import tempfile
+import termios
 import time
-from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
-from contextlib import contextmanager, suppress
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from textwrap import dedent
 from threading import Event, Thread
-from typing import TYPE_CHECKING, Any, Never
+from typing import TYPE_CHECKING, Any, Literal, Never
 from uuid import uuid4
 
 import pytest
+
+from sheba.types import CapabilityState, ExecutionStatus
 
 if TYPE_CHECKING:
     from sheba.hosts.codex import CodexAdapter
@@ -892,6 +903,8 @@ def audited_sheba_entrypoint(tmp_path: Path):
     def invoke(
         args: list[str], env: dict[str, str], *, cwd: Path
     ) -> tuple[subprocess.CompletedProcess[str], list[OpenEvent]]:
+        if args[:1] == ["completion"]:
+            env = env | {"SHEBA_COMPLETION_PYTHON": "1"}
         # The parent opens the transport. The launcher controls its own bytecode policy.
         with (audit_dir / "opens.jsonl").open("w+", encoding="utf-8") as stream:
             cmd, child_env = _installed_audit_command(audit_dir, stream.fileno(), args, env)
@@ -1919,3 +1932,1382 @@ def loopback_http_recorder() -> Iterator[HttpRequestRecorder]:
 
     with _serve_loopback(Handler) as url:
         yield HttpRequestRecorder(url, requests)
+
+
+# v0.3 mux and review fixtures
+MARKER_CALLER_ARGV = "SHEBA_FIXTURE_CALLER_ARGV_6171"
+MARKER_CALLER_ENV = "SHEBA_FIXTURE_CALLER_ENV_6242"
+MARKER_SERVER_ENV = "SHEBA_FIXTURE_SERVER_ENV_6383"
+
+type MuxTool = Literal["rex", "tmux", "nvim", "strace"]
+_MUX_VERSION_FLAGS = {
+    "rex": ("version", "--json"),
+    "tmux": ("-V",),
+    "nvim": ("--version",),
+    "strace": ("--version",),
+}
+_SERVER_AUDIT_CAPABILITY = "mux_server_process[os_strace_f]"
+_PROD_EXEC_AUDIT_CAPABILITY = "exec_parent_production_entry[os_strace]"
+
+
+@pytest.fixture
+def v03_env(hermetic_env: HermeticEnv) -> HermeticEnv:
+    """Give the native tools disposable config, runtime, cache, and home paths."""
+    env = {
+        key: hermetic_env.env[key]
+        for key in ("HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "LC_ALL")
+    }
+    for key in (
+        "XDG_CACHE_HOME",
+        "XDG_RUNTIME_DIR",
+        "XDG_CONFIG_DIRS",
+        "XDG_DATA_DIRS",
+        "TMPDIR",
+    ):
+        directory = hermetic_env.root / key.lower()
+        directory.mkdir(mode=0o700)
+        env[key] = str(directory.resolve())
+    env.update(
+        PATH=os.environ.get("PATH", os.defpath),
+        SHELL="/bin/sh",
+        TERM="xterm-256color",
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_CONFIG_NOSYSTEM="1",
+    )
+    return replace(hermetic_env, env=env)
+
+
+def probe_mux_tool_version(
+    name: MuxTool, binary: Path, env: Mapping[str, str]
+) -> str | dict[str, object]:
+    output = subprocess.check_output(
+        [binary, *_MUX_VERSION_FLAGS[name]], env=env, text=True, timeout=_FIXTURE_TIMEOUT
+    )
+    if name == "rex":
+        version = json.loads(output)
+        assert isinstance(version, dict), "rex version --json did not return an object"
+        return version
+    return output.splitlines()[0]
+
+
+@dataclass
+class MuxEvidence:
+    request: pytest.FixtureRequest
+    env: Mapping[str, str]
+    observed_versions: dict[str, str | dict[str, object]] = field(default_factory=dict)
+    _strace_probe_result: tuple[bool, str | None] | None = field(
+        default=None, init=False, repr=False
+    )
+
+    def record(
+        self,
+        capability: str,
+        execution_status: ExecutionStatus,
+        capability_state: CapabilityState,
+        reason: str,
+        *,
+        pids: Mapping[str, int] | None = None,
+        tids: Collection[int] = (),
+    ) -> None:
+        line = json.dumps(
+            {
+                "capability": capability,
+                "execution_status": execution_status,
+                "capability_state": capability_state,
+                "observed_versions": self.observed_versions,
+                "reason": reason,
+                "pids": dict(pids or {}),
+                "tids": sorted(set(tids)),
+            }
+        )
+        self.request.node.user_properties.append(("mux_evidence", line))
+        plugins = self.request.config.pluginmanager
+        capture = plugins.get_plugin("capturemanager")
+        reporter = plugins.get_plugin("terminalreporter")
+        with capture.global_and_fixture_disabled() if capture is not None else nullcontext():
+            if reporter is not None:
+                reporter.write_line("")
+                reporter.write_line(line)
+                reporter.flush()
+            else:
+                print(line, file=sys.__stdout__, flush=True)
+
+    def blocked(self, capability: str, reason: str) -> Never:
+        self.record(capability, ExecutionStatus.BLOCKED, CapabilityState.UNVERIFIED, reason)
+        pytest.skip(f"BLOCKED/unverified: {reason}")
+
+    def require_binary(self, tool: MuxTool, *, capability: str | None = None) -> Path:
+        executable = shutil.which(tool, path=self.env["PATH"])
+        if executable is None:
+            self.blocked(capability or tool, f"{tool} was not found on PATH")
+        binary = Path(executable).absolute()
+        if tool not in self.observed_versions:
+            self.observed_versions[tool] = probe_mux_tool_version(tool, binary, self.env)
+        return binary
+
+    def require_strace(self, *, capability: str = "strace") -> Path:
+        """Require both an installed `strace` binary and working kernel ptrace attachment."""
+        tracer = self.require_binary("strace", capability=capability)
+        if self._strace_probe_result is None:
+            with tempfile.TemporaryDirectory(prefix="sheba-strace-probe-") as probe_dir:
+                probe_log = Path(probe_dir) / "probe.strace"
+                try:
+                    proc = subprocess.run(
+                        [
+                            str(tracer),
+                            "-e",
+                            "trace=exit_group",
+                            "-o",
+                            str(probe_log),
+                            "--",
+                            "/bin/true",
+                        ],
+                        env=self.env,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                        timeout=5,
+                    )
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    self._strace_probe_result = (False, f"strace probe failed: {exc}")
+                else:
+                    usable = (
+                        proc.returncode == 0 and probe_log.exists() and probe_log.stat().st_size > 0
+                    )
+                    err_msg = proc.stderr.strip()
+                    reason = (
+                        None
+                        if usable
+                        else f"strace ptrace unavailable (rc={proc.returncode}): {err_msg}"
+                    )
+                    self._strace_probe_result = (usable, reason)
+        usable, reason = self._strace_probe_result
+        if not usable:
+            self.blocked(capability, reason or "strace ptrace unavailable")
+        return tracer
+
+
+@pytest.fixture
+def mux_evidence(request: pytest.FixtureRequest, v03_env: HermeticEnv) -> MuxEvidence:
+    return MuxEvidence(request, v03_env.env)
+
+
+@pytest.fixture
+def nvim_binary(mux_evidence: MuxEvidence) -> Path:
+    return mux_evidence.require_binary("nvim")
+
+
+@pytest.fixture
+def strace_binary(mux_evidence: MuxEvidence) -> Path:
+    return mux_evidence.require_strace()
+
+
+@pytest.fixture
+def darwin_posix_spawn_and_local_peercred(mux_evidence: MuxEvidence) -> None:
+    if sys.platform != "darwin":
+        mux_evidence.blocked(
+            "darwin_posix_spawn_and_local_peercred", f"requires Darwin, observed {sys.platform}"
+        )
+    mux_evidence.observed_versions["darwin"] = os.uname().release
+
+
+@pytest.fixture
+def live_block_sync(cross_process_pause: CrossProcessPause) -> CrossProcessPause:
+    """Keep a test target live while its block metadata is inspected."""
+    return cross_process_pause
+
+
+@pytest.fixture
+def special_runtime_dir(tmp_path: Path) -> Iterator[Path]:
+    with tempfile.TemporaryDirectory(prefix="review 'single' \"double\" | ", dir=tmp_path) as path:
+        yield Path(path).resolve()
+
+
+def _fixture_rpc(
+    command: Sequence[str | Path], env: Mapping[str, str], *, timeout: float = _FIXTURE_TIMEOUT
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        command, env=env, capture_output=True, text=True, check=False, timeout=timeout
+    )
+
+
+def _stop_fixture_process(process: subprocess.Popen[bytes]) -> None:
+    if process.poll() is not None:
+        return
+    with suppress(ProcessLookupError):
+        os.killpg(process.pid, signal.SIGTERM)
+    try:
+        process.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        with suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+        process.wait(timeout=_FIXTURE_TIMEOUT)
+
+
+@contextmanager
+def _start_fixture_process(
+    command: Sequence[str | Path], env: Mapping[str, str], output: Path
+) -> Iterator[subprocess.Popen[bytes]]:
+    with output.open("wb") as stream:
+        process = subprocess.Popen(
+            command,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=stream,
+            stderr=stream,
+            start_new_session=True,
+        )
+    try:
+        yield process
+    finally:
+        _stop_fixture_process(process)
+
+
+def _wait_for_mux_server(
+    socket_path: Path,
+    start: subprocess.Popen[bytes],
+    status_command: Sequence[str | Path],
+    env: Mapping[str, str],
+    startup_log: Path,
+) -> str:
+    deadline = time.monotonic() + _FIXTURE_TIMEOUT
+    # The untraced tmux startup client can exit successfully before this poll.
+    while time.monotonic() < deadline and start.poll() in (None, 0):
+        if socket_path.is_socket():
+            with suppress(subprocess.TimeoutExpired):
+                status = _fixture_rpc(status_command, env, timeout=1)
+                if status.returncode == 0 and status.stdout.strip():
+                    return status.stdout
+        time.sleep(0.05)
+    raise AssertionError(f"mux server at {socket_path} did not start:\n{startup_log.read_text()}")
+
+
+@dataclass(frozen=True)
+class FixtureMuxServer:
+    socket_path: Path
+    session_name: str
+    server_pid: int
+    run_dir: Path
+    command: tuple[str | Path, ...]
+    env: dict[str, str]
+    state_dir: Path | None = None
+    trace_log: Path | None = None
+
+    def run(self, *args: str | Path) -> subprocess.CompletedProcess[str]:
+        return _fixture_rpc((*self.command, *args), self.env)
+
+    def file_audit(self) -> ServerFileAudit:
+        assert self.trace_log is not None, "server must be started with trace=True"
+        return read_server_file_audit(self.trace_log, self.server_pid)
+
+
+def _trace_server_command(
+    command: list[str | Path], log: Path, evidence: MuxEvidence
+) -> list[str | Path]:
+    tracer = evidence.require_strace(capability=_SERVER_AUDIT_CAPABILITY)
+    # Include clone results to distinguish server threads from forked pane processes.
+    return [
+        tracer,
+        "-f",
+        "-y",
+        "-s",
+        "4096",
+        "-e",
+        "trace=file,?clone,?clone3,?ptrace",
+        "-o",
+        log,
+        "--",
+        *command,
+    ]
+
+
+@contextmanager
+def _start_rex_server(
+    binary: Path,
+    evidence: MuxEvidence,
+    env_overrides: Mapping[str, str] | None,
+    session_name: str,
+    trace: bool,
+    trigger_canary_open: Path | None,
+) -> Iterator[FixtureMuxServer]:
+    with tempfile.TemporaryDirectory(prefix="sheba-rx-", dir="/tmp") as directory:
+        root = Path(directory).resolve()
+        state_dir, run_dir = root / "state", root / "run"
+        state_dir.mkdir(mode=0o700)
+        run_dir.mkdir(mode=0o700)
+        socket_path = run_dir / "rex.sock"
+        endpoint = f"unix://{socket_path}"
+        client_env = dict(evidence.env) | {"XDG_RUNTIME_DIR": str(run_dir)}
+        client = (binary, "--autostart=false", "-S", endpoint)
+        launch: list[str | Path] = [
+            binary,
+            "server",
+            "run",
+            "--listen",
+            endpoint,
+            "--socket-mode",
+            "0600",
+            "--restore=false",
+            "--state-dir",
+            state_dir,
+        ]
+        if trigger_canary_open is not None:
+            # The canary is an isolated fixture containing a valid Lua config.
+            launch.extend(("--config", trigger_canary_open))
+        trace_log = root / "files.strace" if trace else None
+        if trace_log is not None:
+            launch = _trace_server_command(launch, trace_log, evidence)
+        startup_log = root / "rex.log"
+        with _start_fixture_process(
+            launch, client_env | (env_overrides or {}), startup_log
+        ) as proc:
+            status = json.loads(
+                _wait_for_mux_server(
+                    socket_path,
+                    proc,
+                    (*client, "server", "status", "--json"),
+                    client_env,
+                    startup_log,
+                )
+            )
+            evidence.observed_versions["rex_server"] = {
+                key: status[key] for key in ("rex_version", "api_revision")
+            }
+            server = FixtureMuxServer(
+                socket_path,
+                session_name,
+                status["pid"],
+                run_dir,
+                client,
+                client_env,
+                state_dir=state_dir,
+                trace_log=trace_log,
+            )
+            created = server.run("new", session_name, "--shell=none", "--", "/bin/sleep", "300")
+            assert created.returncode == 0, created.stderr
+            yield server
+
+
+@pytest.fixture
+def rex_server_factory(mux_evidence: MuxEvidence) -> Iterator[Callable[..., FixtureMuxServer]]:
+    binary = mux_evidence.require_binary("rex")
+    with ExitStack() as servers:
+
+        def start(
+            *,
+            env_overrides: Mapping[str, str] | None = None,
+            session_name: str = "work",
+            trace: bool = False,
+            trigger_canary_open: Path | None = None,
+        ) -> FixtureMuxServer:
+            return servers.enter_context(
+                _start_rex_server(
+                    binary, mux_evidence, env_overrides, session_name, trace, trigger_canary_open
+                )
+            )
+
+        yield start
+
+
+@pytest.fixture
+def rex_server(rex_server_factory: Callable[..., FixtureMuxServer]) -> FixtureMuxServer:
+    return rex_server_factory()
+
+
+_FIXTURE_TMUX_SOCKET_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+
+@contextmanager
+def _start_tmux_server(
+    binary: Path,
+    evidence: MuxEvidence,
+    env_overrides: Mapping[str, str] | None,
+    session_name: str,
+    socket_name: str | None,
+    use_default_socket: bool,
+    trace: bool,
+    trigger_canary_open: Path | None,
+) -> Iterator[FixtureMuxServer]:
+    assert socket_name is None or not use_default_socket
+    if socket_name is not None and (
+        socket_name in {".", ".."} or not _FIXTURE_TMUX_SOCKET_NAME_RE.fullmatch(socket_name)
+    ):
+        raise ValueError(
+            f"tmux fixture socket_name must be a single safe component: {socket_name!r}"
+        )
+    with tempfile.TemporaryDirectory(prefix="sheba-tx-", dir="/tmp") as directory:
+        run_dir = Path(directory).resolve()
+        client_env = dict(evidence.env) | {"TMUX_TMPDIR": str(run_dir)}
+        if socket_name is not None or use_default_socket:
+            socket_path = run_dir / f"tmux-{os.geteuid()}" / (socket_name or "default")
+            selector = ("-L", socket_name) if socket_name is not None else ()
+        else:
+            socket_path = run_dir / "tmux.sock"
+            selector = ("-S", str(socket_path))
+        assert socket_path.resolve().is_relative_to(run_dir)
+        client = (binary, *selector)
+        launch: list[str | Path] = [
+            binary,
+            "-f",
+            trigger_canary_open or os.devnull,
+            *selector,
+            "new-session",
+            "-d",
+            "-s",
+            session_name,
+            "--",
+            "/bin/sleep",
+            "300",
+        ]
+        trace_log = run_dir / "files.strace" if trace else None
+        if trace_log is not None:
+            launch = _trace_server_command(launch, trace_log, evidence)
+        startup_log = run_dir / "tmux.log"
+        server_env = client_env | (env_overrides or {}) | {"TMUX_TMPDIR": str(run_dir)}
+        server_env.pop("TMUX", None)
+        server_env.pop("TMUX_PANE", None)
+        started_pid: int | None = None
+        with _start_fixture_process(launch, server_env, startup_log) as proc:
+            try:
+                status = _wait_for_mux_server(
+                    socket_path,
+                    proc,
+                    (*client, "display-message", "-p", "#{pid} #{version}"),
+                    client_env,
+                    startup_log,
+                )
+                pid_text, version = status.strip().split(maxsplit=1)
+                started_pid = int(pid_text)
+                evidence.observed_versions["tmux_server"] = version
+                server = FixtureMuxServer(
+                    socket_path,
+                    session_name,
+                    started_pid,
+                    run_dir,
+                    client,
+                    client_env,
+                    trace_log=trace_log,
+                )
+                result = server.run("set-option", "-gw", "remain-on-exit", "off")
+                assert result.returncode == 0, result.stderr
+                yield server
+            finally:
+                if started_pid is not None and socket_path.is_socket():
+                    with suppress(OSError, subprocess.TimeoutExpired, ValueError):
+                        live = _fixture_rpc(
+                            (binary, "-S", socket_path, "display-message", "-p", "#{pid}"),
+                            client_env,
+                            timeout=2,
+                        )
+                        if live.returncode == 0 and int(live.stdout.strip()) == started_pid:
+                            _fixture_rpc(
+                                (binary, "-S", socket_path, "kill-server"), client_env, timeout=2
+                            )
+
+
+@pytest.fixture
+def tmux_server_factory(mux_evidence: MuxEvidence) -> Iterator[Callable[..., FixtureMuxServer]]:
+    binary = mux_evidence.require_binary("tmux")
+    with ExitStack() as servers:
+
+        def start(
+            *,
+            env_overrides: Mapping[str, str] | None = None,
+            session_name: str = "work",
+            socket_name: str | None = None,
+            use_default_socket: bool = False,
+            trace: bool = False,
+            trigger_canary_open: Path | None = None,
+        ) -> FixtureMuxServer:
+            return servers.enter_context(
+                _start_tmux_server(
+                    binary,
+                    mux_evidence,
+                    env_overrides,
+                    session_name,
+                    socket_name,
+                    use_default_socket,
+                    trace,
+                    trigger_canary_open,
+                )
+            )
+
+        yield start
+
+
+@pytest.fixture
+def tmux_server(tmux_server_factory: Callable[..., FixtureMuxServer]) -> FixtureMuxServer:
+    return tmux_server_factory()
+
+
+_STRACE_CLONE_RE = re.compile(r"^(?P<op>clone3?)\((?P<args>.*)\)\s*=\s*(?P<ret>\d+)\s*$")
+_STRACE_CLONE_START_RE = re.compile(r"^(?P<op>clone3?)\((?P<args>.*)<unfinished \.\.\.>$")
+_STRACE_CLONE_RESUME_RE = re.compile(r"^<\.\.\.\s+(?P<op>clone3?)\s+resumed>.*=\s*(?P<ret>\d+)\s*$")
+_STRACE_GETPID_RE = re.compile(
+    r"^(?:getpid\(\)|gettid\(\)|set_tid_address\([^)]*\))\s*=\s*(?P<pid>\d+)\s*$"
+)
+
+
+@dataclass(frozen=True)
+class ServerFileAudit:
+    """Observed process/thread IDs and file opens from a traced mux server."""
+
+    server_pid: int
+    server_tids: frozenset[int]
+    all_pids: frozenset[int]
+    server_opens: tuple[OpenEvent, ...]
+    all_opens: tuple[OpenEvent, ...]
+
+
+def read_server_file_audit(
+    trace_log: Path, server_pid: int, *, cwd: Path | None = None
+) -> ServerFileAudit:
+    """Parse `strace -f` output for a disposable mux server and all its worker threads."""
+    lines = trace_log.read_text(encoding="utf-8", errors="replace").splitlines()
+
+    # Pass 1: collect all CLONE_THREAD edges regardless of trace interleaving order.
+    thread_edges: dict[int, set[int]] = {}
+    pending_thread_clone: dict[int, bool] = {}
+    all_pids: set[int] = set()
+    for line in lines:
+        traced = _STRACE_LINE_RE.match(line)
+        if traced is None:
+            continue
+        pid, call = int(traced["pid"]), traced["call"]
+        all_pids.add(pid)
+        if clone := _STRACE_CLONE_RE.match(call):
+            if "CLONE_THREAD" in clone["args"]:
+                thread_edges.setdefault(pid, set()).add(int(clone["ret"]))
+        elif clone_start := _STRACE_CLONE_START_RE.match(call):
+            pending_thread_clone[pid] = "CLONE_THREAD" in clone_start["args"]
+        elif (clone_resume := _STRACE_CLONE_RESUME_RE.match(call)) and pending_thread_clone.pop(
+            pid, False
+        ):
+            thread_edges.setdefault(pid, set()).add(int(clone_resume["ret"]))
+
+    # BFS reachability from server_pid over CLONE_THREAD edges.
+    server_tids: set[int] = {server_pid}
+    queue = [server_pid]
+    while queue:
+        current = queue.pop()
+        for child_tid in thread_edges.get(current, ()):
+            if child_tid not in server_tids:
+                server_tids.add(child_tid)
+                queue.append(child_tid)
+
+    # Pass 2: parse file opens and filter by the full server_tids set.
+    base_cwd = Path.cwd() if cwd is None else cwd.resolve()
+    process_cwds: dict[int, Path] = {}
+    all_opens: list[OpenEvent] = []
+    for line in lines:
+        traced = _STRACE_LINE_RE.match(line)
+        if traced is None:
+            continue
+        pid, call = int(traced["pid"]), traced["call"]
+        process_cwd = process_cwds.get(pid, base_cwd)
+        if chdir := _STRACE_CHDIR_RE.match(call):
+            process_cwds[pid] = (process_cwd / _decode_strace_path(chdir["path"])).resolve()
+        elif opened := _STRACE_OPEN_RE.match(call):
+            raw_path = _decode_strace_path(opened["path"])
+            resolved = _resolve_strace_target(
+                opened["path"], opened["dirfd"], opened["directory"], process_cwd
+            )
+            identity = None
+            if resolved is not None:
+                with suppress(OSError):
+                    info = os.stat(resolved)
+                    identity = (info.st_dev, info.st_ino)
+            all_opens.append(
+                OpenEvent(pid, opened["event"], raw_path, resolved, identity, opened["flags"])
+            )
+
+    server_opens = tuple(event for event in all_opens if event.pid in server_tids)
+    return ServerFileAudit(
+        server_pid=server_pid,
+        server_tids=frozenset(server_tids),
+        all_pids=frozenset(all_pids),
+        server_opens=server_opens,
+        all_opens=tuple(all_opens),
+    )
+
+
+@dataclass(frozen=True)
+class ProdExecStraceAudit:
+    """Observed PID and file opens from non-`-f` `strace` on the production `_exec` launcher."""
+
+    prod_exec_pid: int
+    opens: tuple[OpenEvent, ...]
+    successful_opens: tuple[OpenEvent, ...] = ()
+
+
+def wrap_production_exec_launcher_with_strace(
+    strace_bin: Path, trace_log: Path
+) -> Callable[[Sequence[str]], list[str]]:
+    """Wrap the unmodified production `_exec` launcher in non-`-f` strace."""
+
+    def wrap(base_argv: Sequence[str]) -> list[str]:
+        return [
+            str(strace_bin),
+            "-y",
+            "-s",
+            "4096",
+            "-e",
+            "trace=file,openat,openat2,execve,getpid,gettid,set_tid_address",
+            "-o",
+            str(trace_log),
+            "--",
+            *base_argv,
+        ]
+
+    return wrap
+
+
+def read_prod_exec_strace(
+    trace_log: Path, *, expected_pid: int | None = None, cwd: Path | None = None
+) -> ProdExecStraceAudit:
+    """Parse non-`-f` `strace` output from an unmodified production `_exec` invocation.
+
+    Requires an authoritative PID from `expected_pid` (e.g., `SO_PEERCRED` peer PID captured
+    from the authenticated `_exec` handshake) or observed in the trace; fails closed if missing
+    or conflicting rather than silently attributing opens to PID 0.
+    """
+    base_cwd = Path.cwd() if cwd is None else cwd.resolve()
+    process_cwd = base_cwd
+    traced_pid: int | None = None
+    opens: list[OpenEvent] = []
+    successful_opens: list[OpenEvent] = []
+
+    for line in trace_log.read_text(encoding="utf-8", errors="replace").splitlines():
+        traced = _STRACE_LINE_RE.match(line)
+        call = traced["call"] if traced is not None else line.strip()
+        line_pid = int(traced["pid"]) if traced is not None else None
+        if line_pid is not None and traced_pid is None:
+            traced_pid = line_pid
+        if got_pid := _STRACE_GETPID_RE.match(call):
+            traced_pid = int(got_pid["pid"])
+        elif chdir := _STRACE_CHDIR_RE.match(call):
+            process_cwd = (process_cwd / _decode_strace_path(chdir["path"])).resolve()
+        elif opened := _STRACE_OPEN_RE.match(call):
+            raw_path = _decode_strace_path(opened["path"])
+            resolved = _resolve_strace_target(
+                opened["path"], opened["dirfd"], opened["directory"], process_cwd
+            )
+            fd_match = _STRACE_OPEN_FD_RE.search(call)
+            if fd_match is not None:
+                fd_path = _decode_strace_path(fd_match["file"])
+                if os.path.isabs(fd_path):
+                    resolved = str(Path(fd_path).resolve())
+            identity = None
+            if resolved is not None:
+                with suppress(OSError):
+                    info = os.stat(resolved)
+                    identity = (info.st_dev, info.st_ino)
+            event = OpenEvent(
+                0,
+                opened["event"],
+                raw_path,
+                resolved,
+                identity,
+                opened["flags"],
+            )
+            opens.append(event)
+            if fd_match is not None:
+                successful_opens.append(event)
+    if traced_pid is None or traced_pid <= 0:
+        raise AssertionError(
+            "unable to independently determine traced_pid from production strace log"
+        )
+    if expected_pid is not None and expected_pid != traced_pid:
+        raise AssertionError(
+            f"prod_exec_pid mismatch: expected {expected_pid}, traced {traced_pid}"
+        )
+    attributed = tuple(replace(event, pid=traced_pid) for event in opens)
+    attributed_success = tuple(replace(event, pid=traced_pid) for event in successful_opens)
+    return ProdExecStraceAudit(
+        prod_exec_pid=traced_pid, opens=attributed, successful_opens=attributed_success
+    )
+
+
+@dataclass(frozen=True)
+class BootstrapExecAudit:
+    """Observed parent/forked-child PIDs and Python audit opens from `-B -I -c` `_exec` runs."""
+
+    parent_pid: int | None
+    forked_child_pids: tuple[int, ...]
+    opens: tuple[OpenEvent, ...]
+
+
+_EXEC_AUDIT_BOOTSTRAP = dedent(
+    """\
+    import json, os, sys
+    from contextvars import ContextVar
+
+    log_path = sys.argv[1]
+    parent_canary = sys.argv[2] or None
+    parent_canary_dir_fd = sys.argv[3] == "1"
+    child_canary = sys.argv[4] or None
+    child_canary_dir_fd = sys.argv[5] == "1"
+    pkg_parent = sys.argv[6] or None
+    exec_args = sys.argv[7:]
+    parent_pid = os.getpid()
+
+    open_dir_fd = ContextVar("open_dir_fd", default=None)
+    original_open = os.open
+
+    def _open(path, flags, mode=0o777, *, dir_fd=None):
+        token = open_dir_fd.set(dir_fd)
+        try:
+            return original_open(path, flags, mode, dir_fd=dir_fd)
+        finally:
+            open_dir_fd.reset(token)
+
+    def _resolve_path(path, dir_fd):
+        if dir_fd is not None and not os.path.isabs(path):
+            path = os.path.join(os.readlink(f"/proc/self/fd/{dir_fd}"), path)
+        return os.path.realpath(path)
+
+    def _append(record):
+        data = (json.dumps(record) + "\\n").encode("utf-8")
+        fd = original_open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.write(fd, data)
+        finally:
+            os.close(fd)
+
+    def _trigger_canary(canary_path, use_dir_fd):
+        dir_fd = None
+        try:
+            if use_dir_fd:
+                directory, leaf = os.path.split(canary_path)
+                dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+                fd = os.open(leaf, os.O_RDONLY, dir_fd=dir_fd)
+            else:
+                fd = os.open(canary_path, os.O_RDONLY)
+            try:
+                os.read(fd, 1)
+            finally:
+                os.close(fd)
+        finally:
+            if dir_fd is not None:
+                os.close(dir_fd)
+
+    def _hook(event, args):
+        if event not in ("open", "os.scandir", "os.listdir"):
+            return
+        raw_path = args[0] if args else None
+        if not isinstance(raw_path, (str, bytes, os.PathLike)):
+            return
+        if event == "open":
+            _, mode, flags = args
+            dir_fd = open_dir_fd.get()
+        else:
+            mode, flags, dir_fd = None, os.O_RDONLY | os.O_DIRECTORY, None
+        path_str = os.fsdecode(raw_path)
+        if path_str == log_path:
+            return
+        resolved = identity = None
+        try:
+            resolved = _resolve_path(path_str, dir_fd)
+        except (OSError, ValueError):
+            pass
+        try:
+            info = os.stat(resolved) if resolved is not None else os.stat(path_str, dir_fd=dir_fd)
+            identity = [info.st_dev, info.st_ino]
+        except (OSError, ValueError):
+            pass
+        _append({
+            "pid": os.getpid(),
+            "role": "parent" if os.getpid() == parent_pid else "forked_child",
+            "event": event,
+            "path": path_str,
+            "resolved_path": resolved,
+            "identity": identity,
+            "mode": mode,
+            "flags": flags,
+        })
+
+    os.open = _open
+    sys.addaudithook(_hook)
+    _append({"pid": parent_pid, "role": "parent", "event": "sheba.audit.pid_marker", "path": ""})
+
+    _orig_fork = os.fork
+    def _instrumented_fork():
+        pid = _orig_fork()
+        if pid == 0:
+            _append({
+                "pid": os.getpid(),
+                "role": "forked_child",
+                "event": "sheba.audit.pid_marker",
+                "path": "",
+            })
+            if child_canary is not None:
+                try:
+                    _trigger_canary(child_canary, child_canary_dir_fd)
+                except OSError:
+                    pass
+        return pid
+
+    os.fork = _instrumented_fork
+    if pkg_parent:
+        sys.path.insert(0, pkg_parent)
+    if parent_canary is not None:
+        _trigger_canary(parent_canary, parent_canary_dir_fd)
+    from sheba.mux.exec_helper import exec_entrypoint
+    raise SystemExit(exec_entrypoint(exec_args))
+    """
+)
+
+
+def build_bootstrap_audit_launcher(
+    audit_log: Path,
+    *,
+    parent_canary: Path | None = None,
+    parent_canary_dir_fd: bool = False,
+    child_canary: Path | None = None,
+    child_canary_dir_fd: bool = False,
+    pkg_parent: Path | None = None,
+) -> Callable[[Sequence[str]], list[str]]:
+    """Return an isolated `-B -I -c` launcher wrapper installing an inherited `sys.addaudithook`."""
+
+    def wrap(base_argv: Sequence[str]) -> list[str]:
+        if not base_argv:
+            raise ValueError("base_argv must not be empty")
+        abs_py = str(base_argv[0])
+        try:
+            endpoint_idx = list(base_argv).index("--endpoint")
+        except ValueError as exc:
+            raise ValueError("base_argv must include --endpoint") from exc
+        exec_args = [str(item) for item in base_argv[endpoint_idx:]]
+        return [
+            abs_py,
+            "-B",
+            "-I",
+            "-c",
+            _EXEC_AUDIT_BOOTSTRAP,
+            str(audit_log),
+            str(parent_canary) if parent_canary is not None else "",
+            "1" if parent_canary_dir_fd else "0",
+            str(child_canary) if child_canary is not None else "",
+            "1" if child_canary_dir_fd else "0",
+            str(pkg_parent) if pkg_parent is not None else "",
+            *exec_args,
+        ]
+
+    return wrap
+
+
+def read_bootstrap_audit(audit_log: Path) -> BootstrapExecAudit:
+    """Parse JSONL audit output produced by `build_bootstrap_audit_launcher`."""
+    parent_pid: int | None = None
+    forked_child_pids: list[int] = []
+    opens: list[OpenEvent] = []
+    if not audit_log.exists():
+        return BootstrapExecAudit(parent_pid=None, forked_child_pids=(), opens=())
+    for line in audit_log.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        record = json.loads(line)
+        pid = int(record["pid"])
+        role = record.get("role")
+        event = str(record["event"])
+        if role == "parent":
+            parent_pid = pid
+        elif role == "forked_child" and pid not in forked_child_pids:
+            forked_child_pids.append(pid)
+        if event == "sheba.audit.pid_marker":
+            continue
+        raw_path = str(record["path"])
+        resolved = record.get("resolved_path")
+        raw_identity = record.get("identity")
+        identity = tuple(raw_identity) if raw_identity is not None else None
+        if resolved is None and raw_path.startswith("/"):
+            resolved = str(Path(raw_path).resolve())
+        if identity is None and resolved is not None:
+            with suppress(OSError):
+                info = os.stat(resolved)
+                identity = (info.st_dev, info.st_ino)
+        opens.append(
+            OpenEvent(
+                pid,
+                event,
+                raw_path,
+                resolved,
+                identity,
+                record.get("flags"),
+                record.get("mode"),
+            )
+        )
+    return BootstrapExecAudit(
+        parent_pid=parent_pid,
+        forked_child_pids=tuple(forked_child_pids),
+        opens=tuple(opens),
+    )
+
+
+def write_bad_after_rename_elf64(path: Path) -> Path:
+    """Write a 120-byte Linux ELF64 executable that fails PT_LOAD mapping after `begin_new_exec`."""
+    machine = platform.machine().lower()
+    e_machine = 183 if machine in ("aarch64", "arm64") else 62
+    ehdr = struct.pack(
+        "<16sHHIQQQIHHHHHH",
+        b"\x7fELF\x02\x01\x01" + b"\x00" * 9,
+        2,
+        e_machine,
+        1,
+        0x400000,
+        64,
+        0,
+        0,
+        64,
+        56,
+        1,
+        0,
+        0,
+        0,
+    )
+    phdr = struct.pack(
+        "<IIQQQQQQ",
+        1,
+        5,
+        0,
+        0xFFFFFFFFFFFF0000,
+        0xFFFFFFFFFFFF0000,
+        120,
+        120,
+        0x1000,
+    )
+    payload = ehdr + phdr
+    assert len(payload) == 120
+    path.write_bytes(payload)
+    os.chmod(path, 0o700)
+    return path
+
+
+_TEST_REVIEW_LUA = dedent(
+    """\
+    local M = {}
+
+    local function read_all(path)
+      local f, err = io.open(path, "rb")
+      if not f then
+        error("unable to open " .. tostring(path) .. ": " .. tostring(err))
+      end
+      local data = f:read("*a")
+      f:close()
+      return data
+    end
+
+    local function write_atomic(path, content, mode)
+      local tmp = path .. ".tmp." .. tostring(vim.fn.getpid())
+      local fd = assert(vim.uv.fs_open(tmp, "w", mode))
+      assert(vim.uv.fs_write(fd, content, 0))
+      assert(vim.uv.fs_fsync(fd))
+      assert(vim.uv.fs_close(fd))
+      assert(vim.uv.fs_chmod(tmp, mode))
+      assert(vim.uv.fs_rename(tmp, path))
+    end
+
+    function M.open(request_path)
+      local cfg_path = vim.fn.stdpath("config") .. "/sheba_test_behavior.json"
+      local behavior = vim.json.decode(read_all(cfg_path))
+      local log_path = behavior.invocation_log
+      if log_path then
+        local review_env = {}
+        for k, v in pairs(vim.fn.environ()) do
+          if k:sub(1, 13) == "SHEBA_REVIEW_" then
+            review_env[k] = v
+          end
+        end
+        local log_fd = assert(vim.uv.fs_open(log_path, "a", tonumber("600", 8)))
+        local entry = vim.json.encode({
+          request_path = request_path,
+          hook_mode = behavior.hook_mode or "lua_module",
+          pid = vim.fn.getpid(),
+          review_env = review_env,
+        }) .. "\\n"
+        assert(vim.uv.fs_write(log_fd, entry, -1))
+        assert(vim.uv.fs_close(log_fd))
+      end
+
+      local req = vim.json.decode(read_all(request_path))
+      local action = behavior.action or "submitted"
+      local result_path = req.result_path
+
+      if action == "submitted" then
+        local payload = behavior.result_payload or {
+          schema_version = 1,
+          session_id = req.session_id,
+          status = "submitted",
+          reason = vim.NIL,
+          summary = behavior.summary or "Looks good.",
+          comments = behavior.comments or {},
+        }
+        write_atomic(result_path, vim.json.encode(payload), tonumber("600", 8))
+        vim.cmd("qa!")
+      elseif action == "closed_without_result" then
+        vim.cmd("qa!")
+      elseif action == "nonzero" then
+        if behavior.write_valid_before_nonzero then
+          local payload = {
+            schema_version = 1,
+            session_id = req.session_id,
+            status = "submitted",
+            reason = vim.NIL,
+            summary = "Ignored because editor failed.",
+            comments = {},
+          }
+          write_atomic(result_path, vim.json.encode(payload), tonumber("600", 8))
+        end
+        vim.cmd("cquit " .. tostring(behavior.exit_code or 1))
+      elseif action == "mode_0644" then
+        local payload = {
+          schema_version = 1,
+          session_id = req.session_id,
+          status = "submitted",
+          reason = vim.NIL,
+          summary = "Loose mode.",
+          comments = {},
+        }
+        write_atomic(result_path, vim.json.encode(payload), tonumber("644", 8))
+        vim.cmd("qa!")
+      elseif action == "corrupt_json" then
+        write_atomic(result_path, "{corrupt json", tonumber("600", 8))
+        vim.cmd("qa!")
+      elseif action == "wrong_session" then
+        local payload = {
+          schema_version = 1,
+          session_id = "rev_ffffffffffffffffffffffff",
+          status = "submitted",
+          reason = vim.NIL,
+          summary = "Wrong session.",
+          comments = {},
+        }
+        write_atomic(result_path, vim.json.encode(payload), tonumber("600", 8))
+        vim.cmd("qa!")
+      elseif action == "escaping_comment" then
+        local payload = {
+          schema_version = 1,
+          session_id = req.session_id,
+          status = "submitted",
+          reason = vim.NIL,
+          summary = "Bad path.",
+          comments = {
+            {
+              path = "../outside.txt",
+              start_line = 1,
+              end_line = 1,
+              side = "new",
+              body = "Escape attempt.",
+              action = "comment",
+            },
+          },
+        }
+        write_atomic(result_path, vim.json.encode(payload), tonumber("600", 8))
+        vim.cmd("qa!")
+      elseif action == "symlink" then
+        local target = behavior.symlink_target or (result_path .. ".target")
+        if not vim.uv.fs_stat(target) then
+          write_atomic(target, "{}", tonumber("600", 8))
+        end
+        assert(vim.uv.fs_symlink(target, result_path))
+        vim.cmd("qa!")
+      elseif action == "dangling_symlink" then
+        assert(vim.uv.fs_symlink(result_path .. ".missing_target", result_path))
+        vim.cmd("qa!")
+      elseif action == "hardlink" then
+        local sibling = result_path .. ".hardlink_src"
+        local payload = {
+          schema_version = 1,
+          session_id = req.session_id,
+          status = "submitted",
+          reason = vim.NIL,
+          summary = "Hardlinked.",
+          comments = {},
+        }
+        write_atomic(sibling, vim.json.encode(payload), tonumber("600", 8))
+        assert(vim.uv.fs_link(sibling, result_path))
+        vim.cmd("qa!")
+      elseif action == "fifo" then
+        vim.fn.system({ "mkfifo", "-m", "600", result_path })
+        vim.cmd("qa!")
+      elseif action == "wait_sentinel" then
+        local ready = behavior.ready_file
+        local release = behavior.release_file
+        if ready then
+          write_atomic(ready, "ready", tonumber("600", 8))
+        end
+        while release and not vim.uv.fs_stat(release) do
+          vim.uv.sleep(50)
+        end
+        local payload = {
+          schema_version = 1,
+          session_id = req.session_id,
+          status = "submitted",
+          reason = vim.NIL,
+          summary = "Completed after release.",
+          comments = {},
+        }
+        write_atomic(result_path, vim.json.encode(payload), tonumber("600", 8))
+        vim.cmd("qa!")
+      else
+        error("unknown test action: " .. tostring(action))
+      end
+    end
+
+    return M
+    """
+)
+
+_TEST_REVIEW_VIM = dedent(
+    """\
+    command! -nargs=1 ShebaTestReview lua require("sheba_test_review").open(<q-args>)
+    """
+)
+
+_TEST_REVIEW_WRAPPER = dedent(
+    """\
+    #!{python_exe}
+    import os, subprocess, sys
+
+    args = sys.argv[1:]
+    headless = False
+    if args and args[0] == "--headless":
+        headless = True
+        args = args[1:]
+    if len(args) != 2 or args[0] != "--request":
+        sys.stderr.write("usage: sheba-test-review-wrapper [--headless] --request <path>\\n")
+        raise SystemExit(2)
+    request_path = args[1]
+    nvim_bin = {nvim_bin!r}
+    env = dict(os.environ)
+    env["SHEBA_REVIEW_REQUEST"] = request_path
+    env["SHEBA_REVIEW_MODULE"] = "sheba_test_review"
+    cmd = [nvim_bin]
+    if headless or not (sys.stdin.isatty() and sys.stdout.isatty()):
+        cmd.append("--headless")
+    cmd.extend([
+        "-c",
+        "lua require(vim.env.SHEBA_REVIEW_MODULE).open(vim.env.SHEBA_REVIEW_REQUEST)",
+        "--",
+    ])
+    raise SystemExit(subprocess.call(cmd, env=env))
+    """
+)
+
+
+@dataclass(frozen=True)
+class ReviewPluginFixtures:
+    """Hermetic Neovim review plugin fixtures covering lua_module, ex_command, and argv_template."""
+
+    nvim_config_dir: Path
+    behavior_file: Path
+    invocation_log: Path
+    wrapper_binary: Path
+    lua_module: str = "sheba_test_review"
+    ex_command: str = "ShebaTestReview"
+
+    def configure(
+        self,
+        action: str = "submitted",
+        *,
+        hook_mode: str = "lua_module",
+        summary: str | None = None,
+        comments: list[dict[str, object]] | None = None,
+        result_payload: dict[str, object] | None = None,
+        exit_code: int = 1,
+        write_valid_before_nonzero: bool = False,
+        ready_file: Path | None = None,
+        release_file: Path | None = None,
+    ) -> None:
+        config: dict[str, object] = {
+            "action": action,
+            "hook_mode": hook_mode,
+            "invocation_log": str(self.invocation_log),
+            "exit_code": exit_code,
+            "write_valid_before_nonzero": write_valid_before_nonzero,
+        }
+        if summary is not None:
+            config["summary"] = summary
+        if comments is not None:
+            config["comments"] = comments
+        if result_payload is not None:
+            config["result_payload"] = result_payload
+        if ready_file is not None:
+            config["ready_file"] = str(ready_file)
+        if release_file is not None:
+            config["release_file"] = str(release_file)
+        self.behavior_file.write_text(json.dumps(config), encoding="utf-8")
+        os.chmod(self.behavior_file, 0o600)
+
+    def read_invocations(self) -> list[dict[str, object]]:
+        if not self.invocation_log.exists():
+            return []
+        return [
+            json.loads(line)
+            for line in self.invocation_log.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+
+
+@pytest.fixture
+def review_plugin_fixtures(v03_env: HermeticEnv, nvim_binary: Path) -> ReviewPluginFixtures:
+    """Install hermetic Neovim Lua/Ex/wrapper review plugin fixtures in `v03_env`."""
+    xdg_config = Path(v03_env.env["XDG_CONFIG_HOME"])
+    nvim_dir = xdg_config / "nvim"
+    lua_dir = nvim_dir / "lua"
+    plugin_dir = nvim_dir / "plugin"
+    bin_dir = v03_env.root / "review-bin"
+    for directory in (nvim_dir, lua_dir, plugin_dir, bin_dir):
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    (lua_dir / "sheba_test_review.lua").write_text(_TEST_REVIEW_LUA, encoding="utf-8")
+    (plugin_dir / "sheba_test_review.vim").write_text(_TEST_REVIEW_VIM, encoding="utf-8")
+    wrapper = bin_dir / "sheba-test-review-wrapper"
+    wrapper.write_text(
+        _TEST_REVIEW_WRAPPER.format(
+            python_exe=os.path.abspath(sys.executable),
+            nvim_bin=str(nvim_binary),
+        ),
+        encoding="utf-8",
+    )
+    os.chmod(wrapper, 0o700)
+    fixtures = ReviewPluginFixtures(
+        nvim_config_dir=nvim_dir,
+        behavior_file=nvim_dir / "sheba_test_behavior.json",
+        invocation_log=v03_env.root / "review-invocations.jsonl",
+        wrapper_binary=wrapper,
+    )
+    fixtures.configure("submitted")
+    return fixtures
+
+
+@dataclass(frozen=True)
+class PtyCommandResult:
+    """Captured streams from running a command with a live controlling terminal (`/dev/tty`)."""
+
+    returncode: int
+    stdout: bytes
+    stderr: bytes
+    pty_output: bytes
+
+
+def run_in_controlling_pty(
+    argv: Sequence[str | Path],
+    *,
+    env: Mapping[str, str],
+    cwd: Path,
+    stdin_bytes: bytes | None = None,
+    redirect_stdout: bool = True,
+    timeout: float = _FIXTURE_TIMEOUT,
+) -> PtyCommandResult:
+    """Run a subprocess in a new session with a live `/dev/tty` controlling PTY."""
+    master_fd, slave_fd = pty.openpty()
+    stdin_r, stdin_w = os.pipe() if stdin_bytes is not None else (-1, -1)
+    stdout_r, stdout_w = os.pipe() if redirect_stdout else (-1, -1)
+    stderr_r, stderr_w = os.pipe()
+    proc: subprocess.Popen[bytes] | None = None
+
+    def _setup_controlling_tty() -> None:
+        os.setsid()
+        fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
+
+    try:
+        proc = subprocess.Popen(
+            [str(part) for part in argv],
+            cwd=cwd,
+            env=dict(env),
+            stdin=stdin_r if stdin_bytes is not None else slave_fd,
+            stdout=stdout_w if redirect_stdout else slave_fd,
+            stderr=stderr_w,
+            preexec_fn=_setup_controlling_tty,
+            close_fds=True,
+        )
+        os.close(stderr_w)
+        stderr_w = -1
+        if stdout_w >= 0:
+            os.close(stdout_w)
+            stdout_w = -1
+        if stdin_r >= 0:
+            os.close(stdin_r)
+            stdin_r = -1
+
+        selector = selectors.DefaultSelector()
+        buffers: dict[int, bytearray] = {master_fd: bytearray(), stderr_r: bytearray()}
+        selector.register(master_fd, selectors.EVENT_READ, "pty")
+        selector.register(stderr_r, selectors.EVENT_READ, "stderr")
+        if stdout_r >= 0:
+            buffers[stdout_r] = bytearray()
+            selector.register(stdout_r, selectors.EVENT_READ, "stdout")
+
+        stdin_view = memoryview(stdin_bytes) if stdin_bytes is not None else memoryview(b"")
+        stdin_offset = 0
+        if stdin_w >= 0:
+            if len(stdin_view) == 0:
+                os.close(stdin_w)
+                stdin_w = -1
+            else:
+                os.set_blocking(stdin_w, False)
+                selector.register(stdin_w, selectors.EVENT_WRITE, "stdin")
+
+        deadline = time.monotonic() + timeout
+        try:
+            while selector.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    _stop_fixture_process(proc)
+                    raise subprocess.TimeoutExpired(list(argv), timeout)
+                ready = selector.select(timeout=min(0.05, remaining))
+                for key, mask in ready:
+                    fd = key.fd
+                    if key.data == "stdin" and (mask & selectors.EVENT_WRITE):
+                        try:
+                            written = os.write(fd, stdin_view[stdin_offset : stdin_offset + 16384])
+                        except BlockingIOError:
+                            continue
+                        except BrokenPipeError:
+                            selector.unregister(fd)
+                            os.close(fd)
+                            stdin_w = -1
+                            continue
+                        stdin_offset += written
+                        if stdin_offset >= len(stdin_view):
+                            selector.unregister(fd)
+                            os.close(fd)
+                            stdin_w = -1
+                        continue
+                    try:
+                        chunk = os.read(fd, 4096)
+                    except OSError as exc:
+                        if exc.errno == errno.EIO:
+                            chunk = b""
+                        else:
+                            raise
+                    if not chunk:
+                        selector.unregister(fd)
+                        continue
+                    buffers[fd].extend(chunk)
+                # Keep slave_fd open until the child exits and master_fd is drained so Linux
+                # does not emit EIO before buffered /dev/tty output is read.
+                if proc.poll() is not None and not ready:
+                    if stdin_w >= 0 and stdin_w in selector.get_map():
+                        selector.unregister(stdin_w)
+                        os.close(stdin_w)
+                        stdin_w = -1
+                    if master_fd in selector.get_map():
+                        selector.unregister(master_fd)
+        finally:
+            selector.close()
+
+        returncode = proc.wait(timeout=max(0.5, deadline - time.monotonic()))
+        return PtyCommandResult(
+            returncode=returncode,
+            stdout=bytes(buffers[stdout_r]) if stdout_r >= 0 else bytes(buffers[master_fd]),
+            stderr=bytes(buffers[stderr_r]),
+            pty_output=bytes(buffers[master_fd]),
+        )
+    finally:
+        for fd in (master_fd, slave_fd, stdin_r, stdin_w, stdout_r, stdout_w, stderr_r, stderr_w):
+            if fd >= 0:
+                with suppress(OSError):
+                    os.close(fd)
+        if proc is not None and proc.poll() is None:
+            _stop_fixture_process(proc)

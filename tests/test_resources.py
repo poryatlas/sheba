@@ -2180,7 +2180,7 @@ def test_phase4_f4_retirement_fsyncs_profile_dir_before_dropping_index_record(
 ) -> None:
     import errno
 
-    from sheba import safeio
+    from sheba import _safe_write, safeio
     from sheba.resources import projections
     from sheba.types import ProjectionGenerationState, StateIOError
 
@@ -2213,6 +2213,7 @@ def test_phase4_f4_retirement_fsyncs_profile_dir_before_dropping_index_record(
             return
         real_fsync(fd, strict=strict)
 
+    monkeypatch.setattr(_safe_write, "_fsync_directory", fail_profile_fsync)
     monkeypatch.setattr(safeio, "_fsync_directory", fail_profile_fsync)
     with safeio.acquire_state_lock(env.sheba_state_dir), pytest.raises(StateIOError):
         projections.reconcile_projections_locked(env.sheba_state_dir, lambda: {})

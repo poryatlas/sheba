@@ -1,5 +1,341 @@
 #!/bin/sh
 
+completion_python=
+# Use exact comparisons even when the caller exports Bash's nocasematch option.
+if [ "$#" -eq 2 ] && [ "$1" = completion ] &&
+    { [ "$2" = zsh ] || [ "$2" = bash ] || [ "$2" = fish ]; }; then
+    if [ "${SHEBA_COMPLETION_PYTHON:-}" != 1 ] && [ -z "${PYTHONIOENCODING:-}" ]; then
+        # Refresh the literals with python scripts/render-completion.py.
+        case $2 in
+# BEGIN GENERATED COMPLETIONS
+                zsh) completion='#compdef sheba
+
+_sheba_complete() {
+  local index=$((CURRENT - 1)) command="${words[2]}" subcommand="${words[3]}"
+  local previous="${words[CURRENT - 1]}" candidates='"'"''"'"'
+  local i=2
+  while (( i < CURRENT )); do
+    if [[ "${words[i]}" == "--" ]]; then
+      return 0
+    fi
+    (( i += 1 ))
+  done
+  if (( index == 1 )); then
+    candidates='"'"'check doctor init grant export-bin claim release sync recover import model mux review completion --help -h'"'"'
+  else
+    case "$command" in
+      check) candidates='"'"'--host --profile --model --entry --evidence -C --cwd --json --help -h'"'"' ;;
+      doctor) candidates='"'"'--host --profile --model --entry --evidence -C --cwd --json --help -h'"'"' ;;
+      init) candidates='"'"'--cwd --json --help -h'"'"' ;;
+      grant) candidates='"'"'--revoke --scope -C --cwd --json --help -h'"'"' ;;
+      export-bin) candidates='"'"'--bin-dir --dry-run --prune --force --json --help -h'"'"' ;;
+      claim) candidates='"'"'--host --target -C --cwd --json --accept-current --help -h'"'"' ;;
+      release) candidates='"'"'--host --target -C --cwd --json --help -h'"'"' ;;
+      sync) candidates='"'"'--host --target -C --cwd --json --yes --profile --prune-retired-tombstones --help -h'"'"' ;;
+      recover) candidates='"'"'--host --target -C --cwd --json --help -h'"'"' ;;
+      import) candidates='"'"'--host --dry-run --json --help -h'"'"' ;;
+      review) candidates='"'"'--base --head --path --focus --annotations --target --backend --cwd -C --wait --json --help -h'"'"' ;;
+      completion) candidates='"'"'zsh bash fish --help -h'"'"' ;;
+      model)
+        if (( index == 2 )); then
+          candidates='"'"'set --help -h'"'"'
+        elif [[ "$subcommand" == set ]]; then
+          candidates='"'"'--scope --host --cwd --json --help -h'"'"'
+        fi
+        ;;
+      mux)
+        if (( index == 2 )); then
+          candidates='"'"'status open run --help -h'"'"'
+        else
+          case "$subcommand" in
+            status) candidates='"'"'--backend --cwd -C --json --help -h'"'"' ;;
+            open) candidates='"'"'--backend --cwd -C --json --split --window --size --title --no-focus --help -h'"'"' ;;
+            run) candidates='"'"'--backend --cwd -C --json --split --window --size --title --no-focus --wait --help -h'"'"' ;;
+          esac
+        fi
+        ;;
+    esac
+    if [[ " $candidates " == *" $previous "* ]]; then
+      case "$previous" in
+        --host) candidates='"'"'pi codex dsh agy'"'"' ;;
+        --evidence) candidates='"'"'-'"'"' ;;
+        --backend) candidates='"'"'rex tmux zellij'"'"' ;;
+        --split) candidates='"'"'right left above below'"'"' ;;
+        --scope)
+          candidates='"'"''"'"'
+          if [[ "$command" == model && "$subcommand" == set ]]; then
+            candidates='"'"'project'"'"'
+          fi
+          ;;
+        --target)
+          if [[ "$command" == review ]]; then
+            candidates='"'"'pane window direct'"'"'
+          else
+            candidates='"'"'project_models project_settings user_config user_mcp_config user_plugins'"'"'
+          fi
+          ;;
+        --bin-dir|--cwd|-C|--profile|--model|--entry|--size|--title|--base|--head|--path|--focus|--annotations) candidates='"'"''"'"' ;;
+      esac
+    fi
+  fi
+  if [[ -n "$candidates" ]]; then
+    compadd -- ${=candidates}
+  fi
+}
+if [[ "$funcstack[1]" == _sheba ]]; then
+  _sheba_complete "$@"
+else
+  compdef _sheba_complete sheba
+fi
+' ;;
+                bash) completion='_sheba_complete() {
+  local index=$COMP_CWORD command="${COMP_WORDS[1]-}" subcommand="${COMP_WORDS[2]-}"
+  local previous="${COMP_WORDS[COMP_CWORD - 1]}" candidates='"'"''"'"'
+  local i=1
+  while (( i < index )); do
+    if [[ "${COMP_WORDS[i]-}" == "--" ]]; then
+      COMPREPLY=()
+      return 0
+    fi
+    (( i += 1 ))
+  done
+  if (( index == 1 )); then
+    candidates='"'"'check doctor init grant export-bin claim release sync recover import model mux review completion --help -h'"'"'
+  else
+    case "$command" in
+      check) candidates='"'"'--host --profile --model --entry --evidence -C --cwd --json --help -h'"'"' ;;
+      doctor) candidates='"'"'--host --profile --model --entry --evidence -C --cwd --json --help -h'"'"' ;;
+      init) candidates='"'"'--cwd --json --help -h'"'"' ;;
+      grant) candidates='"'"'--revoke --scope -C --cwd --json --help -h'"'"' ;;
+      export-bin) candidates='"'"'--bin-dir --dry-run --prune --force --json --help -h'"'"' ;;
+      claim) candidates='"'"'--host --target -C --cwd --json --accept-current --help -h'"'"' ;;
+      release) candidates='"'"'--host --target -C --cwd --json --help -h'"'"' ;;
+      sync) candidates='"'"'--host --target -C --cwd --json --yes --profile --prune-retired-tombstones --help -h'"'"' ;;
+      recover) candidates='"'"'--host --target -C --cwd --json --help -h'"'"' ;;
+      import) candidates='"'"'--host --dry-run --json --help -h'"'"' ;;
+      review) candidates='"'"'--base --head --path --focus --annotations --target --backend --cwd -C --wait --json --help -h'"'"' ;;
+      completion) candidates='"'"'zsh bash fish --help -h'"'"' ;;
+      model)
+        if (( index == 2 )); then
+          candidates='"'"'set --help -h'"'"'
+        elif [[ "$subcommand" == set ]]; then
+          candidates='"'"'--scope --host --cwd --json --help -h'"'"'
+        fi
+        ;;
+      mux)
+        if (( index == 2 )); then
+          candidates='"'"'status open run --help -h'"'"'
+        else
+          case "$subcommand" in
+            status) candidates='"'"'--backend --cwd -C --json --help -h'"'"' ;;
+            open) candidates='"'"'--backend --cwd -C --json --split --window --size --title --no-focus --help -h'"'"' ;;
+            run) candidates='"'"'--backend --cwd -C --json --split --window --size --title --no-focus --wait --help -h'"'"' ;;
+          esac
+        fi
+        ;;
+    esac
+    if [[ " $candidates " == *" $previous "* ]]; then
+      case "$previous" in
+        --host) candidates='"'"'pi codex dsh agy'"'"' ;;
+        --evidence) candidates='"'"'-'"'"' ;;
+        --backend) candidates='"'"'rex tmux zellij'"'"' ;;
+        --split) candidates='"'"'right left above below'"'"' ;;
+        --scope)
+          candidates='"'"''"'"'
+          if [[ "$command" == model && "$subcommand" == set ]]; then
+            candidates='"'"'project'"'"'
+          fi
+          ;;
+        --target)
+          if [[ "$command" == review ]]; then
+            candidates='"'"'pane window direct'"'"'
+          else
+            candidates='"'"'project_models project_settings user_config user_mcp_config user_plugins'"'"'
+          fi
+          ;;
+        --bin-dir|--cwd|-C|--profile|--model|--entry|--size|--title|--base|--head|--path|--focus|--annotations) candidates='"'"''"'"' ;;
+      esac
+    fi
+  fi
+  COMPREPLY=()
+  if [[ -n "$candidates" ]]; then
+    COMPREPLY=( $(compgen -W "$candidates" -- "${COMP_WORDS[COMP_CWORD]-}") ) || return 0
+  fi
+  return 0
+}
+complete -F _sheba_complete sheba
+' ;;
+                fish) completion='function __sheba_context
+    set -l tokens (commandline -opc)
+    if contains -- -- $tokens
+        return 1
+    end
+    if test (count $argv) -eq 1; and test "$argv[1]" = root
+        test (count $tokens) -eq 1
+    else if test (count $tokens) -eq 1
+        return 1
+    else if test (count $argv) -eq 2
+        test (count $tokens) -ge 3
+        and test "$tokens[2]" = "$argv[1]"
+        and test "$tokens[3]" = "$argv[2]"
+    else if test "$argv[1]" = model; or test "$argv[1]" = mux
+        test (count $tokens) -eq 2; and test "$tokens[2]" = "$argv[1]"
+    else
+        test (count $argv) -eq 1; and test "$tokens[2]" = "$argv[1]"
+    end
+end
+complete -c sheba -f
+complete -c sheba -n '"'"'__sheba_context root'"'"' -a '"'"'check doctor init grant export-bin claim release sync recover import model mux review completion'"'"'
+complete -c sheba -n '"'"'__sheba_context model'"'"' -a set
+complete -c sheba -n '"'"'__sheba_context mux'"'"' -a '"'"'status open run'"'"'
+complete -c sheba -n '"'"'__sheba_context completion'"'"' -a '"'"'zsh bash fish'"'"'
+complete -c sheba -n '"'"'__sheba_context root'"'"' -l help
+complete -c sheba -n '"'"'__sheba_context root'"'"' -s h
+complete -c sheba -n '"'"'__sheba_context check'"'"' -l host -r -f -a '"'"'pi codex dsh agy'"'"'
+complete -c sheba -n '"'"'__sheba_context check'"'"' -l profile -r -f
+complete -c sheba -n '"'"'__sheba_context check'"'"' -l model -r -f
+complete -c sheba -n '"'"'__sheba_context check'"'"' -l entry -r -f
+complete -c sheba -n '"'"'__sheba_context check'"'"' -l evidence -r -f -a '"'"'-'"'"'
+complete -c sheba -n '"'"'__sheba_context check'"'"' -s C -r -f
+complete -c sheba -n '"'"'__sheba_context check'"'"' -l cwd -r -f
+complete -c sheba -n '"'"'__sheba_context check'"'"' -l json
+complete -c sheba -n '"'"'__sheba_context check'"'"' -l help
+complete -c sheba -n '"'"'__sheba_context check'"'"' -s h
+complete -c sheba -n '"'"'__sheba_context doctor'"'"' -l host -r -f -a '"'"'pi codex dsh agy'"'"'
+complete -c sheba -n '"'"'__sheba_context doctor'"'"' -l profile -r -f
+complete -c sheba -n '"'"'__sheba_context doctor'"'"' -l model -r -f
+complete -c sheba -n '"'"'__sheba_context doctor'"'"' -l entry -r -f
+complete -c sheba -n '"'"'__sheba_context doctor'"'"' -l evidence -r -f -a '"'"'-'"'"'
+complete -c sheba -n '"'"'__sheba_context doctor'"'"' -s C -r -f
+complete -c sheba -n '"'"'__sheba_context doctor'"'"' -l cwd -r -f
+complete -c sheba -n '"'"'__sheba_context doctor'"'"' -l json
+complete -c sheba -n '"'"'__sheba_context doctor'"'"' -l help
+complete -c sheba -n '"'"'__sheba_context doctor'"'"' -s h
+complete -c sheba -n '"'"'__sheba_context init'"'"' -l cwd -r -f
+complete -c sheba -n '"'"'__sheba_context init'"'"' -l json
+complete -c sheba -n '"'"'__sheba_context init'"'"' -l help
+complete -c sheba -n '"'"'__sheba_context init'"'"' -s h
+complete -c sheba -n '"'"'__sheba_context grant'"'"' -l revoke
+complete -c sheba -n '"'"'__sheba_context grant'"'"' -l scope -r -f
+complete -c sheba -n '"'"'__sheba_context grant'"'"' -s C -r -f
+complete -c sheba -n '"'"'__sheba_context grant'"'"' -l cwd -r -f
+complete -c sheba -n '"'"'__sheba_context grant'"'"' -l json
+complete -c sheba -n '"'"'__sheba_context grant'"'"' -l help
+complete -c sheba -n '"'"'__sheba_context grant'"'"' -s h
+complete -c sheba -n '"'"'__sheba_context export-bin'"'"' -l bin-dir -r -f
+complete -c sheba -n '"'"'__sheba_context export-bin'"'"' -l dry-run
+complete -c sheba -n '"'"'__sheba_context export-bin'"'"' -l prune
+complete -c sheba -n '"'"'__sheba_context export-bin'"'"' -l force
+complete -c sheba -n '"'"'__sheba_context export-bin'"'"' -l json
+complete -c sheba -n '"'"'__sheba_context export-bin'"'"' -l help
+complete -c sheba -n '"'"'__sheba_context export-bin'"'"' -s h
+complete -c sheba -n '"'"'__sheba_context claim'"'"' -l host -r -f -a '"'"'pi codex dsh agy'"'"'
+complete -c sheba -n '"'"'__sheba_context claim'"'"' -l target -r -f -a '"'"'project_models project_settings user_config user_mcp_config user_plugins'"'"'
+complete -c sheba -n '"'"'__sheba_context claim'"'"' -s C -r -f
+complete -c sheba -n '"'"'__sheba_context claim'"'"' -l cwd -r -f
+complete -c sheba -n '"'"'__sheba_context claim'"'"' -l json
+complete -c sheba -n '"'"'__sheba_context claim'"'"' -l accept-current
+complete -c sheba -n '"'"'__sheba_context claim'"'"' -l help
+complete -c sheba -n '"'"'__sheba_context claim'"'"' -s h
+complete -c sheba -n '"'"'__sheba_context release'"'"' -l host -r -f -a '"'"'pi codex dsh agy'"'"'
+complete -c sheba -n '"'"'__sheba_context release'"'"' -l target -r -f -a '"'"'project_models project_settings user_config user_mcp_config user_plugins'"'"'
+complete -c sheba -n '"'"'__sheba_context release'"'"' -s C -r -f
+complete -c sheba -n '"'"'__sheba_context release'"'"' -l cwd -r -f
+complete -c sheba -n '"'"'__sheba_context release'"'"' -l json
+complete -c sheba -n '"'"'__sheba_context release'"'"' -l help
+complete -c sheba -n '"'"'__sheba_context release'"'"' -s h
+complete -c sheba -n '"'"'__sheba_context sync'"'"' -l host -r -f -a '"'"'pi codex dsh agy'"'"'
+complete -c sheba -n '"'"'__sheba_context sync'"'"' -l target -r -f -a '"'"'project_models project_settings user_config user_mcp_config user_plugins'"'"'
+complete -c sheba -n '"'"'__sheba_context sync'"'"' -s C -r -f
+complete -c sheba -n '"'"'__sheba_context sync'"'"' -l cwd -r -f
+complete -c sheba -n '"'"'__sheba_context sync'"'"' -l json
+complete -c sheba -n '"'"'__sheba_context sync'"'"' -l yes
+complete -c sheba -n '"'"'__sheba_context sync'"'"' -l profile -r -f
+complete -c sheba -n '"'"'__sheba_context sync'"'"' -l prune-retired-tombstones
+complete -c sheba -n '"'"'__sheba_context sync'"'"' -l help
+complete -c sheba -n '"'"'__sheba_context sync'"'"' -s h
+complete -c sheba -n '"'"'__sheba_context recover'"'"' -l host -r -f -a '"'"'pi codex dsh agy'"'"'
+complete -c sheba -n '"'"'__sheba_context recover'"'"' -l target -r -f -a '"'"'project_models project_settings user_config user_mcp_config user_plugins'"'"'
+complete -c sheba -n '"'"'__sheba_context recover'"'"' -s C -r -f
+complete -c sheba -n '"'"'__sheba_context recover'"'"' -l cwd -r -f
+complete -c sheba -n '"'"'__sheba_context recover'"'"' -l json
+complete -c sheba -n '"'"'__sheba_context recover'"'"' -l help
+complete -c sheba -n '"'"'__sheba_context recover'"'"' -s h
+complete -c sheba -n '"'"'__sheba_context import'"'"' -l host -r -f -a '"'"'pi codex dsh agy'"'"'
+complete -c sheba -n '"'"'__sheba_context import'"'"' -l dry-run
+complete -c sheba -n '"'"'__sheba_context import'"'"' -l json
+complete -c sheba -n '"'"'__sheba_context import'"'"' -l help
+complete -c sheba -n '"'"'__sheba_context import'"'"' -s h
+complete -c sheba -n '"'"'__sheba_context model'"'"' -l help
+complete -c sheba -n '"'"'__sheba_context model'"'"' -s h
+complete -c sheba -n '"'"'__sheba_context mux'"'"' -l help
+complete -c sheba -n '"'"'__sheba_context mux'"'"' -s h
+complete -c sheba -n '"'"'__sheba_context review'"'"' -l base -r -f
+complete -c sheba -n '"'"'__sheba_context review'"'"' -l head -r -f
+complete -c sheba -n '"'"'__sheba_context review'"'"' -l path -r -f
+complete -c sheba -n '"'"'__sheba_context review'"'"' -l focus -r -f
+complete -c sheba -n '"'"'__sheba_context review'"'"' -l annotations -r -f
+complete -c sheba -n '"'"'__sheba_context review'"'"' -l target -r -f -a '"'"'pane window direct'"'"'
+complete -c sheba -n '"'"'__sheba_context review'"'"' -l backend -r -f -a '"'"'rex tmux zellij'"'"'
+complete -c sheba -n '"'"'__sheba_context review'"'"' -l cwd -r -f
+complete -c sheba -n '"'"'__sheba_context review'"'"' -s C -r -f
+complete -c sheba -n '"'"'__sheba_context review'"'"' -l wait
+complete -c sheba -n '"'"'__sheba_context review'"'"' -l json
+complete -c sheba -n '"'"'__sheba_context review'"'"' -l help
+complete -c sheba -n '"'"'__sheba_context review'"'"' -s h
+complete -c sheba -n '"'"'__sheba_context completion'"'"' -l help
+complete -c sheba -n '"'"'__sheba_context completion'"'"' -s h
+complete -c sheba -n '"'"'__sheba_context model set'"'"' -l scope -r -f -a '"'"'project'"'"'
+complete -c sheba -n '"'"'__sheba_context model set'"'"' -l host -r -f -a '"'"'pi codex dsh agy'"'"'
+complete -c sheba -n '"'"'__sheba_context model set'"'"' -l cwd -r -f
+complete -c sheba -n '"'"'__sheba_context model set'"'"' -l json
+complete -c sheba -n '"'"'__sheba_context model set'"'"' -l help
+complete -c sheba -n '"'"'__sheba_context model set'"'"' -s h
+complete -c sheba -n '"'"'__sheba_context mux status'"'"' -l backend -r -f -a '"'"'rex tmux zellij'"'"'
+complete -c sheba -n '"'"'__sheba_context mux status'"'"' -l cwd -r -f
+complete -c sheba -n '"'"'__sheba_context mux status'"'"' -s C -r -f
+complete -c sheba -n '"'"'__sheba_context mux status'"'"' -l json
+complete -c sheba -n '"'"'__sheba_context mux status'"'"' -l help
+complete -c sheba -n '"'"'__sheba_context mux status'"'"' -s h
+complete -c sheba -n '"'"'__sheba_context mux open'"'"' -l backend -r -f -a '"'"'rex tmux zellij'"'"'
+complete -c sheba -n '"'"'__sheba_context mux open'"'"' -l cwd -r -f
+complete -c sheba -n '"'"'__sheba_context mux open'"'"' -s C -r -f
+complete -c sheba -n '"'"'__sheba_context mux open'"'"' -l json
+complete -c sheba -n '"'"'__sheba_context mux open'"'"' -l split -r -f -a '"'"'right left above below'"'"'
+complete -c sheba -n '"'"'__sheba_context mux open'"'"' -l window
+complete -c sheba -n '"'"'__sheba_context mux open'"'"' -l size -r -f
+complete -c sheba -n '"'"'__sheba_context mux open'"'"' -l title -r -f
+complete -c sheba -n '"'"'__sheba_context mux open'"'"' -l no-focus
+complete -c sheba -n '"'"'__sheba_context mux open'"'"' -l help
+complete -c sheba -n '"'"'__sheba_context mux open'"'"' -s h
+complete -c sheba -n '"'"'__sheba_context mux run'"'"' -l backend -r -f -a '"'"'rex tmux zellij'"'"'
+complete -c sheba -n '"'"'__sheba_context mux run'"'"' -l cwd -r -f
+complete -c sheba -n '"'"'__sheba_context mux run'"'"' -s C -r -f
+complete -c sheba -n '"'"'__sheba_context mux run'"'"' -l json
+complete -c sheba -n '"'"'__sheba_context mux run'"'"' -l split -r -f -a '"'"'right left above below'"'"'
+complete -c sheba -n '"'"'__sheba_context mux run'"'"' -l window
+complete -c sheba -n '"'"'__sheba_context mux run'"'"' -l size -r -f
+complete -c sheba -n '"'"'__sheba_context mux run'"'"' -l title -r -f
+complete -c sheba -n '"'"'__sheba_context mux run'"'"' -l no-focus
+complete -c sheba -n '"'"'__sheba_context mux run'"'"' -l wait
+complete -c sheba -n '"'"'__sheba_context mux run'"'"' -l help
+complete -c sheba -n '"'"'__sheba_context mux run'"'"' -s h
+' ;;
+# END GENERATED COMPLETIONS
+        esac
+        # Allow printf to report both broken pipes and file-size limits as write errors.
+        trap '' PIPE XFSZ
+        if command -p printf '%s' "$completion" 2>&-; then
+            exit 0
+        fi
+        command -p printf '%s\n' 'sheba: failed to write output stream' >&2 2>&- || :
+        exit 6
+    fi
+    completion_python=1
+    # Preserve LC_CTYPE for the interpreter's native startup hooks.
+    export PYTHONCOERCECLOCALE=0
+fi
+
 script=$0
 case $script in
     */*) ;;
@@ -23,10 +359,14 @@ bindir=$(CDPATH= cd -P "${directory:-/}" && pwd -P) || exit 1
 logical_dir=$(CDPATH= cd -L "${directory:-/}" 2>/dev/null && pwd -L) || logical_dir=$bindir
 python=
 if [ -f "$bindir/.sheba-python" ] && [ -r "$bindir/.sheba-python" ]; then
-    IFS= read -r first < "$bindir/.sheba-python" || first=
+    {
+        IFS= read -r first || first=
+        if [ "$first" = '#!/bin/sh' ]; then
+            IFS= read -r second || second=
+        fi
+    } < "$bindir/.sheba-python" || first=
     case $first in
         '#!/bin/sh')
-            { IFS= read -r _; IFS= read -r second; } < "$bindir/.sheba-python" || second=
             case $second in
                 "'''exec' '"*"' \"\$0\" \"\$@\"")
                     candidate=${second#"'''exec' '"}
@@ -89,47 +429,99 @@ else
     sheba_lc_ctype_value=
 fi
 
-exec "$python" -B -P -c 'import os, sys
-script = sys.argv[1]
-logical_dir = sys.argv[2]
-if sys.argv[3] == "unset":
-    os.environ.pop("LC_CTYPE", None)
+bootstrap='import os, sys
+completion_python = "sheba_script" in sys._xoptions
+if completion_python:
+    script = sys._xoptions.pop("sheba_script")
+    logical_dir = sys._xoptions.pop("sheba_logical_dir")
 else:
-    os.environ["LC_CTYPE"] = sys.argv[4]
+    script = sys.argv[1]
+    logical_dir = sys.argv[2]
+    if sys.argv[3] == "unset":
+        os.environ.pop("LC_CTYPE", None)
+    else:
+        os.environ["LC_CTYPE"] = sys.argv[4]
+    del sys.argv[1:5]
+
+def editable_source(site_dir):
+    # Hatchling records the editable source directory in this installation-owned .pth.
+    try:
+        with open(os.path.join(site_dir, "_editable_impl_sheba.pth"), encoding="utf-8-sig") as pth:
+            for line in pth:
+                entry = line.rstrip()
+                if not entry or entry.startswith(("#", "import ", "import\t")):
+                    continue
+                source = os.path.abspath(os.path.join(site_dir, entry))
+                if os.path.isfile(os.path.join(source, "sheba", "completion.py")):
+                    return source
+    except (OSError, UnicodeError):
+        pass
+    return None
+
+def initialize_extra_site(site_dir):
+    import site
+
+    initialized = site.getsitepackages()
+    if site.ENABLE_USER_SITE and site.USER_SITE:
+        initialized.append(site.USER_SITE)
+    if os.path.realpath(site_dir) in map(os.path.realpath, initialized):
+        return
+    # The interpreter already initialized its own sites. A separate install may have hooks too.
+    site.addsitedir(site_dir)
+    if "sitecustomize" not in sys.modules:
+        site.execsitecustomize()
+    if site.ENABLE_USER_SITE and "usercustomize" not in sys.modules:
+        site.execusercustomize()
+
+def prefer_install(prefixes):
+    py = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    for prefix in prefixes:
+        for lib in ("lib", "lib64"):
+            for py_dir in (py, "python3", ""):
+                for pkgdir in ("site-packages", "dist-packages"):
+                    site_dir = os.path.join(prefix, lib, py_dir, pkgdir)
+                    package = os.path.join(site_dir, "sheba")
+                    if completion_python:
+                        # Editable installs can also have a sheba directory for bundled skills.
+                        package_parent = (
+                            site_dir if os.path.isfile(os.path.join(package, "completion.py"))
+                            else editable_source(site_dir)
+                        )
+                    elif os.path.isdir(package):
+                        package_parent = site_dir
+                    else:
+                        continue
+                    if package_parent is None:
+                        continue
+                    if completion_python:
+                        initialize_extra_site(site_dir)
+                    real_parent = os.path.realpath(package_parent)
+                    sys.path[:] = [
+                        package_parent, *(p for p in sys.path if os.path.realpath(p) != real_parent)
+                    ]
+                    return prefix
+    return None
+
 prefixes = []
 for base in (logical_dir, os.path.dirname(script)):
     parent = os.path.dirname(base)
     if parent and parent not in prefixes:
         prefixes.append(parent)
-py = f"python{sys.version_info.major}.{sys.version_info.minor}"
-found = False
-for prefix in prefixes:
-    for lib in ("lib", "lib64"):
-        for py_dir in (py, "python3", ""):
-            for pkgdir in ("site-packages", "dist-packages"):
-                site = (
-                    os.path.join(prefix, lib, py_dir, pkgdir)
-                    if py_dir
-                    else os.path.join(prefix, lib, pkgdir)
-                )
-                if os.path.isdir(os.path.join(site, "sheba")):
-                    real_site = os.path.realpath(site)
-                    sys.path[:] = [site, *(p for p in sys.path if os.path.realpath(p) != real_site)]
-                    if prefix == os.path.dirname(logical_dir):
-                        script = os.path.join(logical_dir or "/", "sheba")
-                    found = True
-                    break
-            if found:
-                break
-        if found:
-            break
-    if found:
-        break
-sys.argv = [script, *sys.argv[5:]]
+if prefer_install(prefixes) == os.path.dirname(logical_dir):
+    script = os.path.join(logical_dir or "/", "sheba")
+sys.argv[0] = script
 if sys.argv[1:2] == ["completion"]:
     from sheba.completion import try_completion
     status = try_completion(sys.argv[1:])
     if status is not None:
         raise SystemExit(status)
 from sheba.cli import main
-raise SystemExit(main())' "${bindir%/}/sheba" "${logical_dir%/}" "$sheba_lc_ctype_state" "$sheba_lc_ctype_value" "$@"
+raise SystemExit(main())'
+
+if [ "$completion_python" = 1 ]; then
+    # Native site hooks run before -c. Keep launcher metadata out of their CLI arguments.
+    exec "$python" -B -P -X "sheba_script=${bindir%/}/sheba" \
+        -X "sheba_logical_dir=${logical_dir%/}" -c "$bootstrap" "$@"
+fi
+exec "$python" -B -P -c "$bootstrap" "${bindir%/}/sheba" "${logical_dir%/}" \
+    "$sheba_lc_ctype_state" "$sheba_lc_ctype_value" "$@"

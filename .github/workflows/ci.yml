@@ -53,6 +53,70 @@ jobs:
           neovim: true
           version: stable
 
+      - name: Set up tmux and strace for live mux and audit checks
+        if: hashFiles('tests/test_mux_review.py') != ''
+        run: |
+          missing_packages=()
+          if ! command -v tmux >/dev/null 2>&1; then
+            missing_packages+=(tmux)
+          fi
+          if ! command -v strace >/dev/null 2>&1; then
+            missing_packages+=(strace)
+          fi
+          if [ "${#missing_packages[@]}" -gt 0 ]; then
+            sudo apt-get update &&
+              sudo apt-get install -y --no-install-recommends "${missing_packages[@]}" || exit $?
+          fi
+          tmux -V
+          nvim_version=$(nvim --version)
+          printf '%s\n' "${nvim_version%%$'\n'*}"
+          strace_version=$(strace -V)
+          printf '%s\n' "${strace_version%%$'\n'*}"
+          probe_dir=$(mktemp -d)
+          trap 'rm -rf "$probe_dir"' EXIT
+          probe_file="$probe_dir/probe.txt"
+          probe_log="$probe_dir/strace-probe.log"
+          : > "$probe_file"
+          cat_bin=$(type -P cat)
+          strace -f -y -s 4096 -e trace=file,exit_group -o "$probe_log" -- \
+            sh -c '"$1" "$2"; status=$?; [ "$status" -eq 0 ]' _ "$cat_bin" "$probe_file" >/dev/null
+          if ! PROBE_FILE="$probe_file" awk '
+            BEGIN { target = "\"" ENVIRON["PROBE_FILE"] "\"" }
+            {
+              pid = ""
+              rest = $0
+              if (rest ~ /^[ \t]*[0-9]+[ \t]+/) {
+                sub(/^[ \t]*/, "", rest)
+                pid = rest
+                sub(/[ \t].*$/, "", pid)
+                sub(/^[0-9]+[ \t]+/, "", rest)
+              } else if (rest ~ /^[ \t]*\[pid[ \t]+[0-9]+\][ \t]+/) {
+                sub(/^[ \t]*\[pid[ \t]+/, "", rest)
+                pid = rest
+                sub(/\].*$/, "", pid)
+                sub(/^[0-9]+\][ \t]+/, "", rest)
+              }
+              if (pid == "") next
+              if (first_pid == "") first_pid = pid
+              if (rest ~ /^(openat2?|open)\(/ && index(rest, target) > 0 && rest ~ /\)[ \t]*=[ \t]*[0-9]+/) {
+                open_pids[pid] = 1
+              }
+              if (rest ~ /^exit_group\(0\)[ \t]*=[ \t]*\?/) {
+                exit_pids[pid] = 1
+              }
+            }
+            END {
+              ok = 0
+              for (pid in open_pids) {
+                if (pid in exit_pids && pid != first_pid) ok = 1
+              }
+              exit !ok
+            }
+          ' "$probe_log"; then
+            echo "strace probe failed to capture expected forked child open/exit_group records" >&2
+            exit 1
+          fi
+
       - name: Python lint, format check & tests
         if: hashFiles('pyproject.toml') != ''
         run: |

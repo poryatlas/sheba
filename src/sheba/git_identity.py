@@ -4,14 +4,20 @@ from __future__ import annotations
 
 import errno
 import os
+import re
 import stat
+from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 
 from sheba.safeio import (
+    MAX_DATA_FILE_BYTES,
     atomic_write_bytes,
+    open_pinned_directory,
     reject_protected_path,
+    resolve_existing_dir,
     safe_read_bytes,
-    safe_read_text,
+    safe_read_bytes_at,
     safe_stat,
 )
 from sheba.types import (
@@ -39,6 +45,18 @@ _NON_IO_ERRNOS = frozenset(
         errno.EPERM,
     }
 )
+
+
+class WorktreeStateKind(StrEnum):
+    NOT_IN_GIT = "not_in_git"
+    BROKEN_GIT_MARKER = "broken_git_marker"
+    VALID_WORKTREE = "valid_worktree"
+
+
+@dataclass(frozen=True)
+class WorktreeState:
+    kind: WorktreeStateKind
+    identity: WorktreeIdentity | None = None
 
 
 def _lstat(path: Path) -> os.stat_result | None:
@@ -187,6 +205,291 @@ def resolve_worktree_details(cwd: str | Path) -> tuple[WorktreeIdentity, str] | 
     return None
 
 
+_GIT_OID_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+_GIT_REF_FORBIDDEN_CHARS = frozenset(" ~^:?*[\\")
+
+
+def _is_valid_git_symref_target(ref_name: str) -> bool:
+    """Enforce `git-check-ref-format(1)` and `HEAD` `refs/...` rules on a symref target."""
+    if not ref_name.startswith("refs/") or ref_name.endswith(("/", ".")):
+        return False
+    if ".." in ref_name or "@{" in ref_name or ref_name == "@":
+        return False
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch in _GIT_REF_FORBIDDEN_CHARS for ch in ref_name):
+        return False
+    parts = ref_name.split("/")
+    if len(parts) < 2 or any(not part for part in parts):
+        return False
+    return not any(part.startswith(".") or part.endswith(".lock") for part in parts)
+
+
+def _is_valid_git_head_bytes(raw: bytes) -> bool:
+    """Validate raw `HEAD` bytes as either a valid `refs/...` symref or a 40/64-hex commit OID."""
+    try:
+        text = raw.decode("utf-8", "strict")
+    except UnicodeDecodeError:
+        return False
+    if text.endswith("\r\n"):
+        text = text[:-2]
+    elif text.endswith("\n"):
+        text = text[:-1]
+    if not text or "\n" in text or "\r" in text or "\0" in text:
+        return False
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text):
+        return False
+    if text.startswith("ref: "):
+        return _is_valid_git_symref_target(text[5:])
+    return bool(_GIT_OID_RE.fullmatch(text))
+
+
+def _has_valid_git_head(git_dir: str | Path) -> bool:
+    """Validate that `HEAD` holds either a valid `refs/...` symref or a 40/64-hex commit OID."""
+    try:
+        raw, _ = safe_read_bytes(git_dir, "HEAD")
+    except FileNotFoundError:
+        return False
+    except PathError as exc:
+        if exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
+            raise
+        return False
+    return _is_valid_git_head_bytes(raw)
+
+
+def _has_valid_git_head_at(git_fd: int) -> bool:
+    try:
+        raw, _ = safe_read_bytes_at(git_fd, "HEAD", max_bytes=MAX_DATA_FILE_BYTES)
+    except FileNotFoundError:
+        return False
+    except PathError as exc:
+        if exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
+            raise
+        return False
+    return _is_valid_git_head_bytes(raw)
+
+
+def _lstat_at(dir_fd: int, name: str) -> os.stat_result | None:
+    try:
+        return os.lstat(name, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.errno not in _NON_IO_ERRNOS:
+            raise PathError(
+                "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+            ) from None
+        raise PathError("Git directory metadata is inaccessible") from None
+
+
+def _is_dir_at(dir_fd: int, name: str) -> bool:
+    info = _lstat_at(dir_fd, name)
+    return info is not None and stat.S_ISDIR(info.st_mode)
+
+
+def inspect_worktree_state_at_fd(dir_fd: int, pinned_path: str) -> WorktreeState:
+    """Inspect worktree state strictly by walking `..` from an open pinned `dir_fd`.
+
+    Eliminates pathname re-resolution and ABA directory-swap races between authorization and
+    execution because `.git` discovery and inode verification stay bound to `dir_fd`.
+    """
+    reject_protected_path(pinned_path)
+    cur_fd = os.dup(dir_fd)
+    cur_path = Path(pinned_path)
+    visited_inodes: set[tuple[int, int]] = set()
+    try:
+        while True:
+            cur_st = os.fstat(cur_fd)
+            visited_inodes.add((cur_st.st_dev, cur_st.st_ino))
+            dot_git_path = cur_path / ".git"
+            reject_protected_path(dot_git_path)
+            try:
+                marker = _lstat_at(cur_fd, ".git")
+            except PathError as exc:
+                if exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
+                    raise
+                return WorktreeState(WorktreeStateKind.BROKEN_GIT_MARKER)
+            if marker is not None:
+                if stat.S_ISDIR(marker.st_mode):
+                    git_fd = -1
+                    try:
+                        git_fd = os.open(
+                            ".git",
+                            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                            dir_fd=cur_fd,
+                        )
+                        git_st = os.fstat(git_fd)
+                        has_head = _has_valid_git_head_at(git_fd)
+                        has_commondir = _lstat_at(git_fd, "commondir") is not None
+                        has_objects = _is_dir_at(git_fd, "objects")
+                        has_refs = _is_dir_at(git_fd, "refs")
+                    except PathError as exc:
+                        if exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
+                            raise
+                        return WorktreeState(WorktreeStateKind.BROKEN_GIT_MARKER)
+                    except OSError as exc:
+                        if exc.errno not in _NON_IO_ERRNOS:
+                            raise PathError(
+                                "filesystem operation failed",
+                                exit_code=ExitCode.IO_OR_CORRUPT_STATE,
+                            ) from None
+                        return WorktreeState(WorktreeStateKind.BROKEN_GIT_MARKER)
+                    finally:
+                        if git_fd >= 0:
+                            os.close(git_fd)
+                    if (
+                        has_commondir
+                        or not has_head
+                        or not has_objects
+                        or not has_refs
+                        or (git_st.st_dev, git_st.st_ino) in visited_inodes
+                    ):
+                        return WorktreeState(WorktreeStateKind.BROKEN_GIT_MARKER)
+                    identity = WorktreeIdentity(
+                        worktree_root=str(cur_path),
+                        is_linked_worktree=False,
+                        common_dir_realpath=str(dot_git_path),
+                        common_dir_dev=git_st.st_dev,
+                        common_dir_ino=git_st.st_ino,
+                        reverse_gitdir_valid=True,
+                        git_dir=str(dot_git_path),
+                    )
+                    return WorktreeState(WorktreeStateKind.VALID_WORKTREE, identity)
+
+                if stat.S_ISREG(marker.st_mode):
+                    try:
+                        raw, _ = safe_read_bytes_at(cur_fd, ".git", max_bytes=MAX_DATA_FILE_BYTES)
+                    except (FileNotFoundError, InvalidInputError):
+                        return WorktreeState(WorktreeStateKind.BROKEN_GIT_MARKER)
+                    except PathError as exc:
+                        if exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
+                            raise
+                        return WorktreeState(WorktreeStateKind.BROKEN_GIT_MARKER)
+                    contents = os.fsdecode(raw)
+                    if not contents.startswith("gitdir: "):
+                        return WorktreeState(WorktreeStateKind.BROKEN_GIT_MARKER)
+                    try:
+                        git_dir = _resolve_pointer(cur_path, contents[len("gitdir: ") :])
+                        if git_dir is None:
+                            return WorktreeState(WorktreeStateKind.BROKEN_GIT_MARKER)
+                        with open_pinned_directory(git_dir) as (pinned_git, git_fd):
+                            if not _has_valid_git_head_at(git_fd):
+                                return WorktreeState(WorktreeStateKind.BROKEN_GIT_MARKER)
+                            try:
+                                raw_cd, _ = safe_read_bytes_at(
+                                    git_fd, "commondir", max_bytes=MAX_DATA_FILE_BYTES
+                                )
+                            except FileNotFoundError:
+                                common_dir = git_dir
+                            else:
+                                common_dir_opt = _resolve_pointer(git_dir, os.fsdecode(raw_cd))
+                                if common_dir_opt is None:
+                                    return WorktreeState(WorktreeStateKind.BROKEN_GIT_MARKER)
+                                common_dir = common_dir_opt
+                            if common_dir == git_dir:
+                                # Main worktrees require a real .git directory, not a gitfile.
+                                return WorktreeState(WorktreeStateKind.BROKEN_GIT_MARKER)
+                            with open_pinned_directory(common_dir) as (pinned_common, common_fd):
+                                if (
+                                    not _is_dir_at(common_fd, "objects")
+                                    or not _is_dir_at(common_fd, "refs")
+                                    or (pinned_common.dev, pinned_common.ino) in visited_inodes
+                                ):
+                                    return WorktreeState(WorktreeStateKind.BROKEN_GIT_MARKER)
+                                if (
+                                    Path(pinned_git.path).parent
+                                    != Path(pinned_common.path) / "worktrees"
+                                ):
+                                    return WorktreeState(WorktreeStateKind.BROKEN_GIT_MARKER)
+                                try:
+                                    raw_rev, _ = safe_read_bytes_at(
+                                        git_fd, "gitdir", max_bytes=MAX_DATA_FILE_BYTES
+                                    )
+                                except FileNotFoundError:
+                                    return WorktreeState(WorktreeStateKind.BROKEN_GIT_MARKER)
+                                rev_target = _resolve_pointer(git_dir, os.fsdecode(raw_rev))
+                                rev_st = _lstat(rev_target) if rev_target is not None else None
+                                if (
+                                    rev_target != dot_git_path
+                                    or rev_st is None
+                                    or (rev_st.st_dev, rev_st.st_ino)
+                                    != (marker.st_dev, marker.st_ino)
+                                ):
+                                    return WorktreeState(WorktreeStateKind.BROKEN_GIT_MARKER)
+                                identity = WorktreeIdentity(
+                                    worktree_root=str(cur_path),
+                                    is_linked_worktree=True,
+                                    common_dir_realpath=pinned_common.path,
+                                    common_dir_dev=pinned_common.dev,
+                                    common_dir_ino=pinned_common.ino,
+                                    reverse_gitdir_valid=True,
+                                    git_dir=pinned_git.path,
+                                )
+                                return WorktreeState(WorktreeStateKind.VALID_WORKTREE, identity)
+                    except (InvalidInputError, FileNotFoundError):
+                        return WorktreeState(WorktreeStateKind.BROKEN_GIT_MARKER)
+                    except PathError as exc:
+                        if exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
+                            raise
+                        return WorktreeState(WorktreeStateKind.BROKEN_GIT_MARKER)
+
+                return WorktreeState(WorktreeStateKind.BROKEN_GIT_MARKER)
+
+            flags = os.O_DIRECTORY | os.O_CLOEXEC
+            try:
+                parent_fd = os.open("..", flags | os.O_RDONLY, dir_fd=cur_fd)
+            except PermissionError as exc:
+                search_flag = getattr(os, "O_PATH", 0) or getattr(os, "O_SEARCH", 0)
+                if exc.errno != errno.EACCES or not search_flag:
+                    raise
+                parent_fd = os.open("..", flags | search_flag, dir_fd=cur_fd)
+            cur_fd, child_fd = parent_fd, cur_fd
+            os.close(child_fd)
+            if os.path.samestat(os.fstat(cur_fd), cur_st):
+                return WorktreeState(WorktreeStateKind.NOT_IN_GIT)
+            cur_path = cur_path.parent
+    except OSError as exc:
+        if exc.errno not in _NON_IO_ERRNOS:
+            raise PathError(
+                "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+            ) from None
+        raise PathError("Git ancestor directory is inaccessible") from None
+    finally:
+        os.close(cur_fd)
+
+
+def inspect_worktree_state(cwd: str | Path) -> WorktreeState:
+    """Distinguish ordinary directories from verified worktrees and unusable Git markers."""
+    reject_protected_path(cwd)
+    canonical = Path(resolve_existing_dir(cwd))
+    reject_protected_path(canonical)
+    for root in (canonical, *canonical.parents):
+        try:
+            marker = _lstat(root / ".git")
+            if marker is None:
+                continue
+            if not (stat.S_ISDIR(marker.st_mode) or stat.S_ISREG(marker.st_mode)):
+                break
+            details = resolve_worktree_details(canonical)
+        except FileNotFoundError:
+            break
+        except PathError as exc:
+            if exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
+                raise
+            break
+        if details is not None:
+            identity, git_dir = details
+            if (
+                identity.worktree_root == str(root)
+                and identity.reverse_gitdir_valid
+                and _has_valid_git_head(git_dir)
+            ):
+                return WorktreeState(WorktreeStateKind.VALID_WORKTREE, identity)
+        # A malformed nearer marker shadows any enclosing repository.
+        break
+    else:
+        return WorktreeState(WorktreeStateKind.NOT_IN_GIT)
+    return WorktreeState(WorktreeStateKind.BROKEN_GIT_MARKER)
+
+
 def resolve_worktree_identity(cwd: str | Path) -> WorktreeIdentity | None:
     """Return the identity of the containing Git worktree, if any."""
     details = resolve_worktree_details(cwd)
@@ -194,13 +497,32 @@ def resolve_worktree_identity(cwd: str | Path) -> WorktreeIdentity | None:
 
 
 def read_clone_id(identity: WorktreeIdentity) -> str | None:
-    """Read and validate the clone ID without creating it."""
+    """Read and validate the clone ID from the exact verified `common_dir` inode."""
     try:
-        contents, _ = safe_read_text(
-            identity.common_dir_realpath, CLONE_ID_FILENAME, require_owner=True, required_mode=0o600
-        )
+        with open_pinned_directory(identity.common_dir_realpath) as (pinned_common, common_fd):
+            if (pinned_common.dev, pinned_common.ino) != (
+                identity.common_dir_dev,
+                identity.common_dir_ino,
+            ):
+                raise ConflictOrDeniedError(
+                    "Git common directory changed during authorization",
+                    code="copied_clone_identity_mismatch",
+                )
+            raw, _ = safe_read_bytes_at(
+                common_fd,
+                CLONE_ID_FILENAME,
+                require_owner=True,
+                required_mode=0o600,
+                max_bytes=MAX_DATA_FILE_BYTES,
+            )
     except FileNotFoundError:
         return None
+    try:
+        contents = raw.decode("utf-8", "strict")
+    except UnicodeDecodeError:
+        raise ConflictOrDeniedError(
+            "invalid sheba-clone-id format", code="invalid_clone_id"
+        ) from None
     clone_id = contents.strip()
     if not HEX32_RE.fullmatch(clone_id):
         raise ConflictOrDeniedError("invalid sheba-clone-id format", code="invalid_clone_id")

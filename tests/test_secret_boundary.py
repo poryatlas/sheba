@@ -5,38 +5,60 @@ from __future__ import annotations
 import encodings
 import json
 import os
+import re
 import shlex
 import shutil
 import stat
 import subprocess
 import sys
+import time
 import tomllib
-from collections.abc import Callable, Collection, Iterator
+from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from textwrap import dedent
+from typing import Any
 from unittest.mock import patch
 
 import pytest
 
 from conftest import (
     CANARY_AUTH_TOKEN,
+    CANARY_KEYCHAIN_TOKEN,
     CANARY_SESSION_TOKEN,
+    MARKER_CALLER_ARGV,
+    MARKER_CALLER_ENV,
+    MARKER_SERVER_ENV,
     CanaryFiles,
+    CrossProcessPause,
     DualAuditResult,
+    FixtureMuxServer,
     HermeticEnv,
+    MuxEvidence,
+    OpenEvent,
     SkillTreeFactory,
     _assert_no_canary_opens,
     _parse_strace_opens_until_execve,
+    add_linked_worktree,
+    build_bootstrap_audit_launcher,
     codex_fixture_subprocess_setup,
     create_canary_files,
     create_pi_fixture_extension,
     init_git_repo,
     make_fake_host_binary,
+    read_bootstrap_audit,
+    read_prod_exec_strace,
+    read_server_file_audit,
     run_cli_with_dual_audit,
+    wrap_production_exec_launcher_with_strace,
 )
+from sheba import config as sheba_config
+from sheba import mux as sheba_mux
+from sheba import safeio as sheba_safeio
 from sheba.hosts._pi_catalog import PI_BUILTIN_MODEL_DATA_GENERATED_AT
+from sheba.mux import _exec_parent as sheba_exec_parent
+from sheba.mux import exec_helper as sheba_exec_helper
 from sheba.resources.projections import ProjectionIndexError, decode_projection_index
 from sheba.safeio import (
     normalize_json_sha256,
@@ -47,12 +69,16 @@ from sheba.safeio import (
 from sheba.state import compute_target_key
 from sheba.tomledit import commit_host_toml_edits
 from sheba.types import (
+    CapabilityState,
+    ExecutionStatus,
     FieldBaseline,
     InvalidInputError,
     JsonValueType,
     LedgerTarget,
+    MuxBackendId,
     PathError,
     PendingIntent,
+    VisibleRunStatus,
 )
 
 _CONFIG_V1 = "schema_version = 1\n"
@@ -233,9 +259,12 @@ def audit_cli(
         subprocess_setup: str = "",
         installed_console: bool = False,
     ) -> DualAuditResult:
+        env = henv.env
+        if installed_console and args[:1] == ("completion",):
+            env = env | {"SHEBA_COMPLETION_PYTHON": "1"}
         result = run_cli_with_dual_audit(
             list(args),
-            henv.env,
+            env,
             cwd=cwd,
             stdin_text=stdin_text,
             stop_at_binary=stop_at_binary,
@@ -5869,3 +5898,1484 @@ def test_v02_retiring_session_transient_hardlink_positive_control(
             layer=layer,
         )
     assert repr(str(alias)) in str(detected.value)
+
+
+# ---------------------------------------------------------------------------
+# T026: v0.3 MuxAdapter & ReviewBridge dual-layer zero-secret-open audits
+# ---------------------------------------------------------------------------
+
+
+def _assert_no_protected_opens_in_events(
+    events: Sequence[OpenEvent],
+    canaries: CanaryFiles,
+    *,
+    forbidden_paths: tuple[Path, ...] = (),
+    forbidden_dirs: tuple[Path, ...] = (),
+    forbidden_identities: Collection[tuple[int, int]] = (),
+    layer: str,
+) -> None:
+    protected_dirs = tuple(
+        path.resolve()
+        for path in (
+            canaries.pi_session.parent,
+            canaries.codex_session.parent,
+            canaries.keychain.parent,
+            *forbidden_dirs,
+        )
+    )
+    protected_paths = {path.resolve() for path in (*canaries.all_paths, *forbidden_paths)}
+    identities = set(forbidden_identities)
+    for path in (*protected_paths, *protected_dirs):
+        with suppress(FileNotFoundError):
+            info = path.stat()
+            identities.add((info.st_dev, info.st_ino))
+
+    for event in events:
+        path = Path(event.resolved_path) if event.resolved_path is not None else None
+        protected_path = path is not None and (
+            path in protected_paths or any(path.is_relative_to(root) for root in protected_dirs)
+        )
+        assert not (protected_path or event.identity in identities), (
+            f"{layer} opened a protected path via {event.event} (pid={event.pid}): {event.path!r}"
+        )
+
+
+def _v03_audit_env(v03_env: HermeticEnv) -> tuple[dict[str, str], CanaryFiles]:
+    canaries = create_canary_files(v03_env)
+    env = dict(v03_env.env) | {
+        "PI_CODING_AGENT_DIR": str(v03_env.pi_agent_dir),
+        "CODEX_HOME": str(v03_env.codex_home),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONNOUSERSITE": "1",
+    }
+    return env, canaries
+
+
+def _write_v03_exec_script(path: Path, body: str) -> Path:
+    path.write_text(f"#!{sys.executable}\n{dedent(body)}", encoding="utf-8")
+    path.chmod(0o700)
+    return path
+
+
+def _setup_v03_audit_repo(env: dict[str, str], root: Path) -> Path:
+    repo = init_git_repo(root / "audit-repo", env=env)
+    (repo / "src").mkdir(exist_ok=True)
+    (repo / "src" / "app.py").write_text("print('v1')\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "src/app.py"], env=env, check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@invalid",
+            "commit",
+            "-q",
+            "-m",
+            "base commit",
+        ],
+        env=env,
+        check=True,
+    )
+    subprocess.run(["git", "-C", str(repo), "branch", "-f", "main", "HEAD"], env=env, check=True)
+    (repo / "src" / "app.py").write_text("print('v2')\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "src/app.py"], env=env, check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@invalid",
+            "commit",
+            "-q",
+            "-m",
+            "head commit",
+        ],
+        env=env,
+        check=True,
+    )
+    return repo
+
+
+def _v03_mux_host_toml(
+    backend: str,
+    server: FixtureMuxServer,
+    *,
+    editor_bin: Path | None = None,
+    review_editor_bin: Path | None = None,
+    other_grant_path: Path | None = None,
+) -> str:
+    lines = [_CONFIG_V1]
+    if other_grant_path is not None:
+        lines.append(
+            "[providers.secret_caller]\n"
+            'protocol = "openai-compatible"\n'
+            'auth_kind = "api-key"\n'
+            'visibility = "granted-projects"\n'
+            'env_var = "CALLER_SECRET_ENV_VAR"\n'
+            "[providers.secret_server]\n"
+            'protocol = "openai-compatible"\n'
+            'auth_kind = "api-key"\n'
+            'visibility = "granted-projects"\n'
+            'env_var = "SERVER_SECRET_MARKER"\n'
+        )
+    lines.append(f'[mux]\nbackend = "{backend}"\n')
+    if editor_bin is not None:
+        lines.append(f"editor_binary = {json.dumps(str(editor_bin))}\n")
+    if backend == "rex":
+        lines.append(
+            f"[mux.rex]\n"
+            f"socket = {json.dumps(str(server.socket_path))}\n"
+            f"session = {json.dumps(server.session_name)}\n"
+        )
+    else:
+        lines.append(
+            f"[mux.tmux]\n"
+            f"socket = {json.dumps(str(server.socket_path))}\n"
+            f"session = {json.dumps(server.session_name)}\n"
+        )
+    if review_editor_bin is not None:
+        lines.append(
+            '[review_plugin]\nmode = "argv_template"\n'
+            f'argv_template = [{json.dumps(str(review_editor_bin))}, "{{request_path}}"]\n'
+        )
+    return "".join(lines)
+
+
+def _wait_for_pid_exit(pid: int, *, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            return
+        time.sleep(0.02)
+
+
+def _assert_and_record_cli_run(
+    mux_evidence: MuxEvidence,
+    result: DualAuditResult,
+    *,
+    label: str,
+    canaries: CanaryFiles,
+    forbidden_paths: tuple[Path, ...] = (),
+    forbidden_dirs: tuple[Path, ...] = (),
+    forbidden_echo: Sequence[str] = (
+        CANARY_AUTH_TOKEN,
+        CANARY_SESSION_TOKEN,
+        CANARY_KEYCHAIN_TOKEN,
+    ),
+    readonly: bool = False,
+) -> int:
+    assert result.audit_events, f"{label}: Python audit hook recorded zero events"
+    cli_pid = result.audit_events[0].pid
+    assert cli_pid > 0
+    assert any(event.pid == cli_pid for event in result.audit_events)
+    if result.strace_available:
+        assert any(event.pid == cli_pid for event in result.strace_events), (
+            f"{label}: strace recorded no events for cli_pid={cli_pid}"
+        )
+    _assert_no_canary_opens(
+        result, canaries, forbidden_paths=forbidden_paths, forbidden_dirs=forbidden_dirs
+    )
+    if forbidden_echo:
+        _assert_no_echo(result, *forbidden_echo)
+    if readonly:
+        _assert_no_write_opens(result, allow_console_devices=True)
+        assert not result.audit_locks and not result.strace_locks
+        assert not result.audit_mutations and not result.strace_mutations
+
+    mux_evidence.record(
+        f"cli_process_tree[python_audit].{label}",
+        ExecutionStatus.PASS,
+        CapabilityState.PASSED,
+        f"CLI {label} zero-secret-open verified on cli_pid",
+        pids={"cli_pid": cli_pid},
+    )
+    if result.strace_available:
+        mux_evidence.record(
+            f"cli_process_tree[os_strace_f].{label}",
+            ExecutionStatus.PASS,
+            CapabilityState.PASSED,
+            f"CLI {label} strace -f zero-secret-open verified on cli_pid",
+            pids={"cli_pid": cli_pid},
+        )
+    else:
+        mux_evidence.record(
+            f"cli_process_tree[os_strace_f].{label}",
+            ExecutionStatus.BLOCKED,
+            CapabilityState.UNVERIFIED,
+            result.strace_blocked_reason or "strace unavailable",
+            pids={"cli_pid": cli_pid},
+        )
+    return cli_pid
+
+
+def _assert_cli_positive_control(
+    result: DualAuditResult, *, canaries: CanaryFiles, label: str
+) -> None:
+    assert result.audit_events, f"{label}: positive control recorded zero Python audit events"
+    ctrl_pid = result.audit_events[0].pid
+    assert ctrl_pid > 0
+    cli_audit_events = tuple(event for event in result.audit_events if event.pid == ctrl_pid)
+    assert cli_audit_events, (
+        f"{label}: positive control recorded no Python audit events for ctrl_pid={ctrl_pid}"
+    )
+    with pytest.raises(AssertionError, match="opened a protected path"):
+        _assert_no_protected_opens_in_events(
+            cli_audit_events, canaries, layer=f"{label} Python audit hook (pid={ctrl_pid})"
+        )
+    if result.strace_available:
+        cli_strace_events = tuple(event for event in result.strace_events if event.pid == ctrl_pid)
+        assert cli_strace_events, (
+            f"{label}: positive control recorded no strace events for ctrl_pid={ctrl_pid}"
+        )
+        with pytest.raises(AssertionError, match="opened a protected path"):
+            _assert_no_protected_opens_in_events(
+                cli_strace_events, canaries, layer=f"{label} strace (pid={ctrl_pid})"
+            )
+
+
+def _build_missing_promised_object_repo(env: dict[str, str], root: Path) -> tuple[Path, Path, str]:
+    """Create a partial clone missing `main`'s commit object with a local upload-pack canary."""
+    upstream = root / "upstream"
+    upstream.mkdir(parents=True)
+    subprocess.run(["git", "-C", str(upstream), "init", "-q"], env=env, check=True)
+    subprocess.run(
+        ["git", "-C", str(upstream), "config", "user.email", "test@invalid"], env=env, check=True
+    )
+    subprocess.run(["git", "-C", str(upstream), "config", "user.name", "Test"], env=env, check=True)
+    subprocess.run(
+        ["git", "-C", str(upstream), "config", "uploadpack.allowFilter", "true"],
+        env=env,
+        check=True,
+    )
+    (upstream / "app.py").write_text("v1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(upstream), "add", "app.py"], env=env, check=True)
+    subprocess.run(["git", "-C", str(upstream), "commit", "-q", "-m", "c1"], env=env, check=True)
+    c1_sha = subprocess.check_output(
+        ["git", "-C", str(upstream), "rev-parse", "HEAD"], env=env, text=True
+    ).strip()
+    subprocess.run(
+        ["git", "-C", str(upstream), "branch", "-f", "main", "HEAD"], env=env, check=True
+    )
+    (upstream / "app.py").write_text("v2\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(upstream), "add", "app.py"], env=env, check=True)
+    subprocess.run(["git", "-C", str(upstream), "commit", "-q", "-m", "c2"], env=env, check=True)
+
+    canary_hit = root / "uploadpack-canary.hit"
+    upload_pack_canary = root / "git-upload-pack-canary"
+    upload_pack_canary.write_text(
+        f'#!/bin/sh\necho hit > "{canary_hit}"\nexec git-upload-pack "$@"\n', encoding="utf-8"
+    )
+    upload_pack_canary.chmod(0o700)
+
+    clone = root / "partial-clone"
+    subprocess.run(
+        ["git", "clone", "-q", "--no-local", "--filter=blob:none", str(upstream), str(clone)],
+        env=env,
+        check=True,
+    )
+    subprocess.run(["git", "-C", str(clone), "branch", "-f", "main", c1_sha], env=env, check=True)
+    subprocess.run(
+        ["git", "-C", str(clone), "config", "remote.origin.uploadpack", str(upload_pack_canary)],
+        env=env,
+        check=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(clone), "config", "protocol.file.allow", "always"], env=env, check=True
+    )
+    # Move packs out before unpacking so c1 becomes a loose object we can remove while keeping
+    # the promisor marker intact (making c1 a genuine missing promised object).
+    for idx, pack in enumerate(sorted((clone / ".git" / "objects" / "pack").glob("*.pack"))):
+        moved_pack = root / f"saved-{idx}.pack"
+        pack.rename(moved_pack)
+        pack.with_suffix(".idx").unlink(missing_ok=True)
+        pack.with_suffix(".rev").unlink(missing_ok=True)
+        with moved_pack.open("rb") as stream:
+            subprocess.run(
+                ["git", "-C", str(clone), "unpack-objects", "-q"], stdin=stream, env=env, check=True
+            )
+    missing_obj = clone / ".git" / "objects" / c1_sha[:2] / c1_sha[2:]
+    assert missing_obj.exists(), "expected loose commit object before removal"
+    missing_obj.unlink()
+    return clone, canary_hit, c1_sha
+
+
+@pytest.mark.parametrize("backend", ["rex", "tmux"])
+def test_t026_cli_process_tree_mux_commands_dual_audit(
+    request: pytest.FixtureRequest,
+    v03_env: HermeticEnv,
+    mux_evidence: MuxEvidence,
+    tmp_path: Path,
+    backend: str,
+) -> None:
+    env, canaries = _v03_audit_env(v03_env)
+    factory: Callable[..., FixtureMuxServer] = request.getfixturevalue(
+        "rex_server_factory" if backend == "rex" else "tmux_server_factory"
+    )
+    server = factory()
+    repo = _setup_v03_audit_repo(env, tmp_path)
+    other_project = tmp_path / "other-project"
+    other_project.mkdir()
+    editor = _write_v03_exec_script(tmp_path / "safe-mux-editor", "raise SystemExit(0)\n")
+    v03_env.write_host_toml(
+        _v03_mux_host_toml(backend, server, editor_bin=editor, other_grant_path=other_project)
+    )
+    run_env = env | {"CALLER_SECRET_ENV_VAR": CANARY_AUTH_TOKEN}
+    log_dir = tmp_path / f"cli-audit-{backend}"
+
+    # 1. Read-only `sheba mux status`: zero opens on canaries, zero writes/locks/mutations.
+    status_res = run_cli_with_dual_audit(
+        ["mux", "status", "--cwd", str(repo), "--json"],
+        run_env,
+        cwd=repo,
+        log_dir=log_dir / "status",
+    )
+    assert status_res.returncode == 0, status_res.stderr or status_res.stdout
+    _assert_and_record_cli_run(
+        mux_evidence,
+        status_res,
+        label=f"mux_status.{backend}",
+        canaries=canaries,
+        readonly=True,
+    )
+
+    # 2. `sheba mux open`: per-invocation PID & layer accounting.
+    open_res = run_cli_with_dual_audit(
+        ["mux", "open", "--cwd", str(repo), "--json", "src/app.py"],
+        run_env,
+        cwd=repo,
+        log_dir=log_dir / "open",
+    )
+    assert open_res.returncode == 0, open_res.stderr or open_res.stdout
+    _assert_and_record_cli_run(
+        mux_evidence, open_res, label=f"mux_open.{backend}", canaries=canaries
+    )
+
+    # 3. `sheba mux run --wait`: per-invocation PID & layer accounting.
+    run_res = run_cli_with_dual_audit(
+        ["mux", "run", "--cwd", str(repo), "--wait", "--json", "--", "/bin/true"],
+        run_env,
+        cwd=repo,
+        log_dir=log_dir / "run",
+    )
+    assert run_res.returncode == 0, run_res.stderr or run_res.stdout
+    _assert_and_record_cli_run(mux_evidence, run_res, label=f"mux_run.{backend}", canaries=canaries)
+
+    # 4. Matched positive control on `cli_process_tree` (both Python audit & strace -f).
+    ctrl_res = run_cli_with_dual_audit(
+        ["mux", "status", "--cwd", str(repo), "--json"],
+        run_env,
+        cwd=repo,
+        trigger_canary_open=canaries.pi_auth,
+        trigger_dir_fd=True,
+        log_dir=log_dir / "positive-control",
+    )
+    assert ctrl_res.returncode == 0, ctrl_res.stderr
+    _assert_cli_positive_control(
+        ctrl_res, canaries=canaries, label=f"mux_positive_control.{backend}"
+    )
+
+
+@pytest.mark.parametrize("target_mode", ["direct", "mux_tmux", "mux_rex"])
+def test_t026_cli_process_tree_review_and_git_canary_isolation(
+    request: pytest.FixtureRequest,
+    v03_env: HermeticEnv,
+    mux_evidence: MuxEvidence,
+    tmp_path: Path,
+    target_mode: str,
+) -> None:
+    env, canaries = _v03_audit_env(v03_env)
+    repo = _setup_v03_audit_repo(env, tmp_path)
+    other_project = tmp_path / "other-granted-project"
+    other_project.mkdir()
+    synthetic_secret = "-".join(("sk", "synthetic", "canary", "9911"))
+    producer_check_log = tmp_path / f"producer-check-{target_mode}.jsonl"
+    review_editor = _write_v03_exec_script(
+        tmp_path / "audit-review-editor",
+        f"""
+        import json, os, sys
+        from pathlib import Path
+
+        raw_bytes = Path(sys.argv[1]).read_bytes()
+        req = json.loads(raw_bytes)
+        env_blob = json.dumps(dict(os.environ))
+        checked = {{
+            "session_id": req["session_id"],
+            "request_has_auth_canary": {CANARY_AUTH_TOKEN.encode("utf-8")!r} in raw_bytes,
+            "request_has_session_canary": {CANARY_SESSION_TOKEN.encode("utf-8")!r} in raw_bytes,
+            "request_has_keychain_canary": {CANARY_KEYCHAIN_TOKEN.encode("utf-8")!r} in raw_bytes,
+            "env_has_caller_secret": "CALLER_SECRET_ENV_VAR" in os.environ
+            or {CANARY_AUTH_TOKEN!r} in env_blob,
+            "env_has_session_canary": {CANARY_SESSION_TOKEN!r} in env_blob,
+            "env_has_keychain_canary": {CANARY_KEYCHAIN_TOKEN!r} in env_blob,
+        }}
+        with Path({str(producer_check_log)!r}).open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(checked) + "\\n")
+
+        res_path = Path(req["result_path"])
+        mode = os.environ.get("TEST_AUDIT_REVIEW_MODE", "submitted")
+        summary = {synthetic_secret!r} if mode == "secret_result" else "Audit OK."
+        payload = {{
+            "schema_version": 1,
+            "session_id": req["session_id"],
+            "status": "submitted",
+            "reason": None,
+            "summary": summary,
+            "comments": [],
+        }}
+        res_path.write_text(json.dumps(payload), encoding="utf-8")
+        res_path.chmod(0o600)
+        """,
+    )
+    extra_review_args: list[str] = []
+    if target_mode == "direct":
+        v03_env.write_host_toml(
+            _CONFIG_V1
+            + "[providers.secret_caller]\n"
+            + 'protocol = "openai-compatible"\n'
+            + 'auth_kind = "api-key"\n'
+            + 'visibility = "granted-projects"\n'
+            + 'env_var = "CALLER_SECRET_ENV_VAR"\n'
+            + '[review_plugin]\nmode = "argv_template"\n'
+            + f'argv_template = [{json.dumps(str(review_editor))}, "{{request_path}}"]\n'
+        )
+    else:
+        backend = "tmux" if target_mode == "mux_tmux" else "rex"
+        factory: Callable[..., FixtureMuxServer] = request.getfixturevalue(
+            "tmux_server_factory" if backend == "tmux" else "rex_server_factory"
+        )
+        server = factory()
+        v03_env.write_host_toml(
+            _v03_mux_host_toml(
+                backend,
+                server,
+                review_editor_bin=review_editor,
+                other_grant_path=other_project,
+            )
+        )
+        extra_review_args = ["--target", "pane", "--wait"]
+
+    # Plant synthetic auth.json canaries in ambient Git config locations AND caller env.
+    home_gitconfig = Path(env["HOME"]) / ".gitconfig"
+    home_gitconfig.write_text(f"[include]\n\tpath = {canaries.pi_auth}\n", encoding="utf-8")
+    xdg_git_cfg = Path(env["XDG_CONFIG_HOME"]) / "git" / "config"
+    xdg_git_cfg.parent.mkdir(parents=True, exist_ok=True)
+    xdg_git_cfg.write_text(f"[include]\n\tpath = {canaries.codex_auth}\n", encoding="utf-8")
+    hostile_env = env | {
+        "GIT_CONFIG_GLOBAL": str(canaries.pi_auth),
+        "CALLER_SECRET_ENV_VAR": CANARY_AUTH_TOKEN,
+    }
+    log_dir = tmp_path / f"review-cli-audit-{target_mode}"
+
+    # 1. Happy-path `main..HEAD` and `main...HEAD` must never open ambient Git config canaries
+    #    and must never write seeded caller canaries into ReviewRequest v1 or child editor env.
+    for selector, slug in (("main..HEAD", "twodot"), ("main...HEAD", "threedot")):
+        res = run_cli_with_dual_audit(
+            ["review", "--cwd", str(repo), *extra_review_args, "--json", selector],
+            hostile_env,
+            cwd=repo,
+            log_dir=log_dir / slug,
+        )
+        assert res.returncode == 0, res.stderr or res.stdout
+        assert json.loads(res.stdout)["status"] == "submitted"
+        _assert_and_record_cli_run(
+            mux_evidence,
+            res,
+            label=f"review_{slug}.{target_mode}",
+            canaries=canaries,
+            forbidden_paths=(home_gitconfig, xdg_git_cfg),
+        )
+
+    producer_records = [
+        json.loads(line) for line in producer_check_log.read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(producer_records) == 2
+    for rec in producer_records:
+        assert rec["request_has_auth_canary"] is False
+        assert rec["request_has_session_canary"] is False
+        assert rec["request_has_keychain_canary"] is False
+        assert rec["env_has_caller_secret"] is False
+        assert rec["env_has_session_canary"] is False
+        assert rec["env_has_keychain_canary"] is False
+
+    # 2. Consumer boundary: secret-bearing plugin result rejected exit 6, redacted, preserved.
+    secret_res = run_cli_with_dual_audit(
+        ["review", "--cwd", str(repo), *extra_review_args, "--json", "main..HEAD"],
+        hostile_env | {"TEST_AUDIT_REVIEW_MODE": "secret_result"},
+        cwd=repo,
+        log_dir=log_dir / "consumer-secret",
+    )
+    assert secret_res.returncode == 6, (secret_res.stdout, secret_res.stderr)
+    assert secret_res.stdout == ""
+    assert json.loads(secret_res.stderr)["error"]["code"] == "invalid_review_result"
+    _assert_and_record_cli_run(
+        mux_evidence,
+        secret_res,
+        label=f"review_consumer_secret.{target_mode}",
+        canaries=canaries,
+        forbidden_paths=(home_gitconfig, xdg_git_cfg),
+        forbidden_echo=(
+            synthetic_secret,
+            CANARY_AUTH_TOKEN,
+            CANARY_SESSION_TOKEN,
+            CANARY_KEYCHAIN_TOKEN,
+        ),
+    )
+    reviews_dir = sheba_safeio.resolve_runtime_subdir(hostile_env, "reviews")
+    preserved = list(reviews_dir.glob("rev_*.result.json"))
+    assert len(preserved) == 1
+    preserved[0].unlink()
+
+    if target_mode == "direct":
+        # 3. Hostile repo-local `.git/config` [include] targeting auth.json -> exit 4, zero opens.
+        inc_repo = _setup_v03_audit_repo(env, tmp_path / "inc")
+        with (inc_repo / ".git" / "config").open("a", encoding="utf-8") as stream:
+            stream.write(f"[include]\n\tpath = {canaries.pi_auth}\n")
+        inc_res = run_cli_with_dual_audit(
+            ["review", "--cwd", str(inc_repo), "--json", "main...HEAD"],
+            hostile_env,
+            cwd=inc_repo,
+            log_dir=log_dir / "repo-include",
+        )
+        assert inc_res.returncode == 4, (inc_res.stdout, inc_res.stderr)
+        assert json.loads(inc_res.stderr)["error"]["code"] == "unsafe_git_config_include"
+        _assert_and_record_cli_run(
+            mux_evidence,
+            inc_res,
+            label="review_repo_include.direct",
+            canaries=canaries,
+            forbidden_paths=(home_gitconfig, xdg_git_cfg),
+        )
+
+        # 4. Two-hop transitive `objects/info/alternates` targeting auth.json -> exit 4, zero opens.
+        alt_repo = _setup_v03_audit_repo(env, tmp_path / "alt")
+        alt_hop1 = tmp_path / "alt-hop1"
+        (alt_hop1 / "info").mkdir(parents=True)
+        (alt_repo / ".git" / "objects" / "info" / "alternates").write_text(
+            f"{alt_hop1}\n", encoding="utf-8"
+        )
+        (alt_hop1 / "info" / "alternates").write_text(f"{canaries.pi_auth}\n", encoding="utf-8")
+        alt_res = run_cli_with_dual_audit(
+            ["review", "--cwd", str(alt_repo), "--json", "main...HEAD"],
+            hostile_env,
+            cwd=alt_repo,
+            log_dir=log_dir / "two-hop-alternates",
+        )
+        assert alt_res.returncode == 4, (alt_res.stdout, alt_res.stderr)
+        assert json.loads(alt_res.stderr)["error"]["code"] == "unsafe_git_alternates"
+        _assert_and_record_cli_run(
+            mux_evidence,
+            alt_res,
+            label="review_two_hop_alternates.direct",
+            canaries=canaries,
+            forbidden_paths=(home_gitconfig, xdg_git_cfg),
+        )
+
+        # 5. Genuine missing promised object with a disposable local upload-pack transport canary.
+        prom_repo, canary_hit, missing_c1 = _build_missing_promised_object_repo(
+            env, tmp_path / "prom"
+        )
+        real_git = shutil.which("git", path=env["PATH"])
+        assert real_git is not None
+        git_supports_no_lazy = (
+            subprocess.run(
+                [real_git, "--no-lazy-fetch", "--version"],
+                cwd="/",
+                env=env,
+                capture_output=True,
+                check=False,
+            ).returncode
+            == 0
+        )
+        prom_res = run_cli_with_dual_audit(
+            ["review", "--cwd", str(prom_repo), "--json", "main...HEAD"],
+            hostile_env,
+            cwd=prom_repo,
+            log_dir=log_dir / "partial-clone-missing-object",
+        )
+        if git_supports_no_lazy:
+            # Capable Git suppresses lazy fetch so the missing commit fails as invalid_git_ref (2).
+            assert prom_res.returncode == 2, (prom_res.stdout, prom_res.stderr)
+            assert json.loads(prom_res.stderr)["error"]["code"] == "invalid_git_ref"
+        else:
+            assert prom_res.returncode == 5, (prom_res.stdout, prom_res.stderr)
+            assert (
+                json.loads(prom_res.stderr)["error"]["code"]
+                == "git_lazy_fetch_suppression_unavailable"
+            )
+        assert not canary_hit.exists(), "partial-clone review invoked promisor transport"
+        _assert_and_record_cli_run(
+            mux_evidence,
+            prom_res,
+            label="review_partial_clone_missing_obj.direct",
+            canaries=canaries,
+            forbidden_paths=(home_gitconfig, xdg_git_cfg),
+        )
+
+        # Simulated older Git lacking `--no-lazy-fetch` must fail closed at preflight (exit 5).
+        old_git_dir = tmp_path / "old-git-bin"
+        old_git_dir.mkdir(mode=0o700)
+        _write_v03_exec_script(
+            old_git_dir / "git",
+            f"""
+            import os, sys
+            if sys.argv[1:] == ["--no-lazy-fetch", "--version"]:
+                raise SystemExit(129)
+            os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])
+            """,
+        )
+        old_git_env = hostile_env | {"PATH": f"{old_git_dir}{os.pathsep}{hostile_env['PATH']}"}
+        old_prom_res = run_cli_with_dual_audit(
+            ["review", "--cwd", str(prom_repo), "--json", "main...HEAD"],
+            old_git_env,
+            cwd=prom_repo,
+            log_dir=log_dir / "partial-clone-old-git",
+        )
+        assert old_prom_res.returncode == 5, (old_prom_res.stdout, old_prom_res.stderr)
+        assert (
+            json.loads(old_prom_res.stderr)["error"]["code"]
+            == "git_lazy_fetch_suppression_unavailable"
+        )
+        assert not canary_hit.exists(), "old-git partial-clone preflight invoked promisor transport"
+        _assert_and_record_cli_run(
+            mux_evidence,
+            old_prom_res,
+            label="review_partial_clone_old_git.direct",
+            canaries=canaries,
+            forbidden_paths=(home_gitconfig, xdg_git_cfg),
+        )
+
+        # Positive control: unguarded `git rev-parse` hits the transport canary.
+        unguarded = subprocess.run(
+            [real_git, "-C", str(prom_repo), "rev-parse", "--verify", "main^{commit}"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert unguarded.returncode == 0, unguarded.stderr
+        assert unguarded.stdout.strip() == missing_c1
+        assert canary_hit.exists(), "positive control failed to invoke promisor upload-pack canary"
+
+    # 6. Matched positive control on `sheba review`.
+    ctrl_res = run_cli_with_dual_audit(
+        ["review", "--cwd", str(repo), *extra_review_args, "--json", "main..HEAD"],
+        hostile_env,
+        cwd=repo,
+        trigger_canary_open=canaries.pi_auth,
+        trigger_dir_fd=True,
+        log_dir=log_dir / "positive-control",
+    )
+    assert ctrl_res.returncode == 0, ctrl_res.stderr
+    _assert_cli_positive_control(
+        ctrl_res, canaries=canaries, label=f"review_positive_control.{target_mode}"
+    )
+
+
+def _list_live_mux_ids(backend: str, server: FixtureMuxServer) -> set[str]:
+    if backend == "rex":
+        res = server.run("block", "ls", "-s", server.session_name, "--json")
+        assert res.returncode == 0, res.stderr
+        payload = json.loads(res.stdout)
+        assert isinstance(payload, dict) and isinstance(payload.get("blocks"), list), payload
+        ids: set[str] = set()
+        for item in payload["blocks"]:
+            assert isinstance(item, dict), item
+            block_id = item.get("block_id")
+            assert isinstance(block_id, str) and block_id, item
+            ids.add(block_id)
+        return ids
+    res = server.run("list-panes", "-s", "-t", server.session_name, "-F", "#{pane_id}")
+    assert res.returncode == 0, res.stderr
+    ids = {line.strip() for line in res.stdout.splitlines() if line.strip()}
+    assert all(pane_id.startswith("%") for pane_id in ids), ids
+    return ids
+
+
+@pytest.mark.parametrize("backend", ["rex", "tmux"])
+def test_t026_mux_server_process_strace_f_audit(
+    request: pytest.FixtureRequest,
+    v03_env: HermeticEnv,
+    strace_binary: Path,
+    mux_evidence: MuxEvidence,
+    tmp_path: Path,
+    backend: str,
+) -> None:
+    _ = strace_binary
+    env, canaries = _v03_audit_env(v03_env)
+    factory: Callable[..., FixtureMuxServer] = request.getfixturevalue(
+        "rex_server_factory" if backend == "rex" else "tmux_server_factory"
+    )
+    server = factory(trace=True, env_overrides={"SERVER_SECRET_MARKER": MARKER_SERVER_ENV})
+    assert server.trace_log is not None
+    repo = _setup_v03_audit_repo(env, tmp_path)
+    v03_env.write_host_toml(_v03_mux_host_toml(backend, server))
+
+    initial_ids = _list_live_mux_ids(backend, server)
+    assert initial_ids, f"expected initial live {backend} block/pane before run"
+
+    # Exercise status and run creation/handshake/cleanup on the strace -f traced server.
+    status_proc = subprocess.run(
+        [sys.executable, "-m", "sheba", "mux", "status", "--cwd", str(repo), "--json"],
+        env=env,
+        cwd=repo,
+        text=True,
+        capture_output=True,
+        timeout=15,
+        check=False,
+    )
+    assert status_proc.returncode == 0, status_proc.stderr or status_proc.stdout
+
+    # Under strace -f on the server, child `_exec` inherits TracerPid != 0, exercising
+    # `_exec`'s PTRACE_TRACEME EPERM -> indeterminate (`exec_proof_unavailable`, exit 6) path.
+    run_proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "sheba",
+            "mux",
+            "run",
+            "--cwd",
+            str(repo),
+            "--wait",
+            "--json",
+            "--",
+            "/bin/true",
+        ],
+        env=env,
+        cwd=repo,
+        text=True,
+        capture_output=True,
+        timeout=20,
+        check=False,
+    )
+    assert run_proc.returncode == 6, (run_proc.stdout, run_proc.stderr)
+    assert json.loads(run_proc.stderr)["error"]["code"] in {
+        "indeterminate",
+        "exec_proof_unavailable",
+    }
+
+    # Confirm the Sheba-created pane or --keep-open block was cleaned up on failure.
+    assert _list_live_mux_ids(backend, server) == initial_ids
+
+    audit = read_server_file_audit(server.trace_log, server.server_pid)
+    assert audit.server_pid == server.server_pid
+    assert server.server_pid in audit.server_tids
+    if backend == "rex":
+        assert len(audit.server_tids) >= 2, (
+            f"expected multi-threaded rex worker TIDs, got {audit.server_tids}"
+        )
+    assert len(audit.all_pids) > len(audit.server_tids)
+    assert audit.server_opens
+
+    # Explicitly verify PTRACE_TRACEME returned -1 EPERM on the forked `_exec` child in the trace.
+    trace_text = server.trace_log.read_text(encoding="utf-8", errors="replace")
+    eperm_matches = re.findall(
+        r"^\s*(\d+)\s+ptrace\(PTRACE_TRACEME\b[^\n]*=\s*-1\s+EPERM\b", trace_text, re.MULTILINE
+    )
+    eperm_pids = {int(pid) for pid in eperm_matches} - set(audit.server_tids)
+    assert eperm_pids, (
+        f"expected traced forked _exec child to observe PTRACE_TRACEME = -1 EPERM on {backend}"
+    )
+
+    _assert_no_protected_opens_in_events(
+        audit.server_opens, canaries, layer=f"{backend} server strace -f"
+    )
+    _assert_no_protected_opens_in_events(
+        audit.all_opens, canaries, layer=f"{backend} server tree strace -f"
+    )
+
+    # Server-side positive control: an empty file named `auth.json` is valid config for both
+    # `rex --config` and `tmux -f` and must be detected on `server_tids`.
+    server_canary = tmp_path / "server-ctrl" / "auth.json"
+    server_canary.parent.mkdir(mode=0o700)
+    server_canary.write_text("", encoding="utf-8")
+    server_canary.chmod(0o600)
+    ctrl_server = factory(trace=True, trigger_canary_open=server_canary)
+    assert ctrl_server.trace_log is not None
+    ctrl_audit = read_server_file_audit(ctrl_server.trace_log, ctrl_server.server_pid)
+    with pytest.raises(AssertionError, match="opened a protected path"):
+        _assert_no_protected_opens_in_events(
+            ctrl_audit.server_opens,
+            canaries,
+            forbidden_paths=(server_canary,),
+            layer=f"{backend} server positive control",
+        )
+
+    mux_evidence.record(
+        f"mux_server_process[os_strace_f].{backend}",
+        ExecutionStatus.PASS,
+        CapabilityState.PASSED,
+        (
+            f"Traced {backend} server ({len(audit.server_tids)} TIDs) + child "
+            "PTRACE_TRACEME EPERM + cleanup + control"
+        ),
+        pids={"server_pid": audit.server_pid, "eperm_child_pid": min(eperm_pids)},
+        tids=audit.server_tids,
+    )
+
+
+@pytest.mark.parametrize("backend", ["rex", "tmux"])
+def test_t026_exec_parent_production_entry_strace_audit(
+    request: pytest.FixtureRequest,
+    v03_env: HermeticEnv,
+    strace_binary: Path,
+    mux_evidence: MuxEvidence,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    backend: str,
+) -> None:
+    env, canaries = _v03_audit_env(v03_env)
+    factory: Callable[..., FixtureMuxServer] = request.getfixturevalue(
+        "rex_server_factory" if backend == "rex" else "tmux_server_factory"
+    )
+    server = factory()
+    repo = _setup_v03_audit_repo(env, tmp_path)
+    v03_env.write_host_toml(_v03_mux_host_toml(backend, server))
+    loaded = sheba_config.load_config(repo, env, worktree_root=str(repo))
+    assert loaded is not None and loaded.machine_config is not None
+
+    trace_log = tmp_path / f"prod-exec-{backend}.strace"
+    base_wrapper = wrap_production_exec_launcher_with_strace(strace_binary, trace_log)
+    captured_base_argv: list[str] = []
+
+    def recording_wrapper(base_argv: Sequence[str]) -> list[str]:
+        captured_base_argv[:] = [str(item) for item in base_argv]
+        return base_wrapper(base_argv)
+
+    captured_peer_pids: list[int] = []
+    real_handshake = sheba_exec_helper.ExecSession.handshake
+
+    def spy_handshake(
+        self: sheba_exec_helper.ExecSession, *args: Any, **kwargs: Any
+    ) -> tuple[sheba_exec_helper.ExecStartupReply | None, int | None]:
+        reply, peer_pid = real_handshake(self, *args, **kwargs)
+        if peer_pid is not None:
+            captured_peer_pids.append(peer_pid)
+        return reply, peer_pid
+
+    monkeypatch.setattr(sheba_exec_helper.ExecSession, "handshake", spy_handshake)
+    adapter, _ = sheba_mux.create_mux_adapter(
+        MuxBackendId(backend),
+        loaded.machine_config,
+        env,
+        caller_cwd=str(repo),
+        launcher_wrapper=recording_wrapper,
+    )
+    with sheba_safeio.open_pinned_directory(repo) as (pinned_repo, _):
+        _, outcome = adapter.run_visible(["/bin/true"], pinned_repo, wait=True, env=env)
+    assert outcome is not None
+    assert outcome.status is VisibleRunStatus.EXITED and outcome.exit_code == 0
+    sheba_pkg_root = Path(sheba_config.__file__).resolve().parent
+    assert captured_base_argv[:7] == [
+        os.path.abspath(sys.executable),
+        "-B",
+        "-I",
+        "-S",
+        "-c",
+        sheba_exec_parent._EXEC_BOOTSTRAP,
+        str(sheba_pkg_root.parent),
+    ]
+    assert len(captured_base_argv) == 11
+    assert captured_base_argv[7] == "--endpoint"
+    assert captured_base_argv[9] == "--id"
+    assert len(captured_peer_pids) == 1
+    prod_exec_pid = captured_peer_pids[0]
+    _wait_for_pid_exit(prod_exec_pid)
+
+    # read_prod_exec_strace independently extracts traced_pid from kernel syscalls and fails
+    # closed if absent or unequal to SO_PEERCRED `prod_exec_pid`.
+    prod_audit = read_prod_exec_strace(trace_log, expected_pid=prod_exec_pid)
+    assert prod_audit.prod_exec_pid == prod_exec_pid
+    assert prod_audit.opens
+    assert prod_audit.successful_opens
+    successful_rel_paths = {
+        opened.relative_to(sheba_pkg_root)
+        for event in prod_audit.successful_opens
+        if event.resolved_path is not None
+        and os.path.isabs(event.resolved_path)
+        and (opened := Path(event.resolved_path).resolve()).is_relative_to(sheba_pkg_root)
+    }
+
+    def opened_module(rel_mod: str) -> bool:
+        rel_py = Path(f"{rel_mod}.py")
+        rel_pycache = rel_py.parent / "__pycache__"
+        stem = rel_py.stem
+        return any(
+            rel_opened == rel_py
+            or (
+                rel_opened.parent == rel_pycache
+                and rel_opened.name.startswith(f"{stem}.cpython-")
+                and rel_opened.suffix == ".pyc"
+            )
+            for rel_opened in successful_rel_paths
+        )
+
+    for rel_mod in ("__init__", "mux/exec_helper"):
+        assert opened_module(rel_mod), f"expected successful open of Sheba module {rel_mod!r}"
+    for rel_mod in (
+        "cli",
+        "safeio",
+        "types",
+        "mux/base",
+        "mux/_exec_parent",
+        "mux/_rex_control",
+        "mux/_tmux_adapter",
+        "mux/rex",
+        "mux/tmux",
+    ):
+        assert not opened_module(rel_mod), f"_exec opened parent-side module {rel_mod!r}"
+    _assert_no_protected_opens_in_events(
+        prod_audit.opens, canaries, layer=f"prod _exec strace ({backend})"
+    )
+
+    # Matched OS-level positive control verifying non-`-f` strace catches a dir_fd open on pid.
+    ctrl_log = tmp_path / f"prod-exec-ctrl-{backend}.strace"
+    ctrl_cmd = wrap_production_exec_launcher_with_strace(strace_binary, ctrl_log)(
+        [
+            sys.executable,
+            "-B",
+            "-I",
+            "-c",
+            (
+                "import os; "
+                f"dfd = os.open({str(canaries.pi_auth.parent)!r}, os.O_RDONLY | os.O_DIRECTORY); "
+                f"fd = os.open({canaries.pi_auth.name!r}, os.O_RDONLY, dir_fd=dfd); "
+                "os.close(fd); os.close(dfd); "
+                "print(os.getpid())"
+            ),
+        ]
+    )
+    ctrl_proc = subprocess.run(ctrl_cmd, env=env, text=True, capture_output=True, check=True)
+    ctrl_pid = int(ctrl_proc.stdout.strip())
+    ctrl_audit = read_prod_exec_strace(ctrl_log, expected_pid=ctrl_pid)
+    assert ctrl_audit.prod_exec_pid == ctrl_pid
+    with pytest.raises(AssertionError, match="opened a protected path"):
+        _assert_no_protected_opens_in_events(
+            ctrl_audit.opens, canaries, layer=f"prod _exec positive control ({backend})"
+        )
+
+    mux_evidence.record(
+        f"exec_parent_production_entry[os_strace].{backend}",
+        ExecutionStatus.PASS,
+        CapabilityState.PASSED,
+        f"Production _exec traced on {backend} without -f, with independent PID and control",
+        pids={"prod_exec_pid": prod_audit.prod_exec_pid},
+    )
+
+
+@pytest.mark.parametrize("backend", ["rex", "tmux"])
+def test_t026_exec_helper_bootstrap_python_audit(
+    request: pytest.FixtureRequest,
+    v03_env: HermeticEnv,
+    mux_evidence: MuxEvidence,
+    tmp_path: Path,
+    backend: str,
+) -> None:
+    env, canaries = _v03_audit_env(v03_env)
+    factory: Callable[..., FixtureMuxServer] = request.getfixturevalue(
+        "rex_server_factory" if backend == "rex" else "tmux_server_factory"
+    )
+    server = factory()
+    repo = _setup_v03_audit_repo(env, tmp_path)
+    v03_env.write_host_toml(_v03_mux_host_toml(backend, server))
+    loaded = sheba_config.load_config(repo, env, worktree_root=str(repo))
+    assert loaded is not None and loaded.machine_config is not None
+
+    # 1. Clean production-path run (Linux PTRACE_EVENT_EXEC+DETACH; Darwin posix_spawn).
+    audit_log = tmp_path / f"bootstrap-{backend}.jsonl"
+    adapter, _ = sheba_mux.create_mux_adapter(
+        MuxBackendId(backend),
+        loaded.machine_config,
+        env,
+        caller_cwd=str(repo),
+        launcher_wrapper=build_bootstrap_audit_launcher(audit_log),
+    )
+    with sheba_safeio.open_pinned_directory(repo) as (pinned_repo, _):
+        _, outcome = adapter.run_visible(["/bin/true"], pinned_repo, wait=True, env=env)
+    assert outcome is not None
+    assert outcome.status is VisibleRunStatus.EXITED and outcome.exit_code == 0
+
+    boot_audit = read_bootstrap_audit(audit_log)
+    assert boot_audit.parent_pid is not None and boot_audit.parent_pid > 0
+    _wait_for_pid_exit(boot_audit.parent_pid)
+    boot_audit = read_bootstrap_audit(audit_log)
+    parent_opens = tuple(e for e in boot_audit.opens if e.pid == boot_audit.parent_pid)
+    assert parent_opens
+    _assert_no_protected_opens_in_events(
+        parent_opens, canaries, layer=f"exec bootstrap parent ({backend})"
+    )
+
+    # 2. Matched Python-layer positive control in parent `_exec` (with dir_fd=True).
+    parent_ctrl_log = tmp_path / f"bootstrap-ctrl-parent-{backend}.jsonl"
+    parent_ctrl_adapter, _ = sheba_mux.create_mux_adapter(
+        MuxBackendId(backend),
+        loaded.machine_config,
+        env,
+        caller_cwd=str(repo),
+        launcher_wrapper=build_bootstrap_audit_launcher(
+            parent_ctrl_log, parent_canary=canaries.pi_auth, parent_canary_dir_fd=True
+        ),
+    )
+    with sheba_safeio.open_pinned_directory(repo) as (pinned_repo, _):
+        _, ctrl_out = parent_ctrl_adapter.run_visible(
+            ["/bin/true"], pinned_repo, wait=True, env=env
+        )
+    assert ctrl_out is not None and ctrl_out.status is VisibleRunStatus.EXITED
+    parent_ctrl = read_bootstrap_audit(parent_ctrl_log)
+    assert parent_ctrl.parent_pid is not None
+    parent_ctrl_opens = tuple(e for e in parent_ctrl.opens if e.pid == parent_ctrl.parent_pid)
+    with pytest.raises(AssertionError, match="opened a protected path"):
+        _assert_no_protected_opens_in_events(
+            parent_ctrl_opens, canaries, layer=f"exec bootstrap parent control ({backend})"
+        )
+
+    mux_evidence.record(
+        f"exec_helper_bootstrap[python_audit_parent].{backend}",
+        ExecutionStatus.PASS,
+        CapabilityState.PASSED,
+        f"Bootstrap Python audit on _exec parent ({backend}) + dir_fd positive control",
+        pids={"audit_exec_pid": boot_audit.parent_pid},
+    )
+
+    # 3. Linux-only forked pre-execve child interval (Darwin uses os.posix_spawn, no os.fork).
+    if not sys.platform.startswith("linux"):
+        mux_evidence.record(
+            f"exec_helper_bootstrap[python_audit_forked_child].{backend}",
+            ExecutionStatus.BLOCKED,
+            CapabilityState.UNVERIFIED,
+            (
+                f"platform {sys.platform} uses non-fork spawn path; "
+                "Linux forked-child interval unavailable"
+            ),
+            pids={"audit_exec_pid": boot_audit.parent_pid},
+        )
+        return
+
+    assert len(boot_audit.forked_child_pids) == 1
+    forked_child_pid = boot_audit.forked_child_pids[0]
+    assert forked_child_pid > 0 and forked_child_pid != boot_audit.parent_pid
+    child_opens = tuple(e for e in boot_audit.opens if e.pid == forked_child_pid)
+    assert child_opens == (), f"pure-syscall post-fork child opened files: {child_opens}"
+    _assert_no_protected_opens_in_events(
+        child_opens, canaries, layer=f"exec bootstrap forked child ({backend})"
+    )
+
+    child_ctrl_log = tmp_path / f"bootstrap-ctrl-child-{backend}.jsonl"
+    child_ctrl_adapter, _ = sheba_mux.create_mux_adapter(
+        MuxBackendId(backend),
+        loaded.machine_config,
+        env,
+        caller_cwd=str(repo),
+        launcher_wrapper=build_bootstrap_audit_launcher(
+            child_ctrl_log, child_canary=canaries.codex_auth, child_canary_dir_fd=True
+        ),
+    )
+    with sheba_safeio.open_pinned_directory(repo) as (pinned_repo, _):
+        _, child_out = child_ctrl_adapter.run_visible(
+            ["/bin/true"], pinned_repo, wait=True, env=env
+        )
+    assert child_out is not None and child_out.status is VisibleRunStatus.EXITED
+    child_ctrl = read_bootstrap_audit(child_ctrl_log)
+    assert len(child_ctrl.forked_child_pids) == 1
+    child_ctrl_opens = tuple(
+        e for e in child_ctrl.opens if e.pid == child_ctrl.forked_child_pids[0]
+    )
+    with pytest.raises(AssertionError, match="opened a protected path"):
+        _assert_no_protected_opens_in_events(
+            child_ctrl_opens, canaries, layer=f"exec bootstrap child control ({backend})"
+        )
+
+    mux_evidence.record(
+        f"exec_helper_bootstrap[python_audit_forked_child].{backend}",
+        ExecutionStatus.PASS,
+        CapabilityState.PASSED,
+        f"Inherited Python audit on forked pre-execve child ({backend}) + dir_fd positive control",
+        pids={
+            "audit_exec_pid": boot_audit.parent_pid,
+            "audit_forked_child_pid": forked_child_pid,
+        },
+    )
+
+
+def test_t026_exec_forked_child_pre_execve_os_strace_boundary(mux_evidence: MuxEvidence) -> None:
+    """Preserve unprivileged Linux post-fork OS trace as explicitly BLOCKED/unverified."""
+    mux_evidence.blocked(
+        "exec_forked_child_pre_execve[os_strace_linux_ptrace_handoff]",
+        "unprivileged Linux permits one ptrace tracer per process; _exec holds PTRACE_TRACEME "
+        "on the forked child for completed-execve proof (supplemented by inherited Python audit "
+        "hook, static pure-syscall inspection, and server strace -f EPERM coverage)",
+    )
+
+
+def test_t026_rex_live_block_three_marker_metadata_and_env_isolation(
+    v03_env: HermeticEnv,
+    rex_server_factory: Callable[..., FixtureMuxServer],
+    live_block_sync: CrossProcessPause,
+    mux_evidence: MuxEvidence,
+    tmp_path: Path,
+) -> None:
+    env, _canaries = _v03_audit_env(v03_env)
+    server = rex_server_factory(env_overrides={"SERVER_SECRET_MARKER": MARKER_SERVER_ENV})
+    repo = _setup_v03_audit_repo(env, tmp_path)
+    other_project = tmp_path / "other-granted-project"
+    other_project.mkdir()
+    v03_env.write_host_toml(_v03_mux_host_toml("rex", server, other_grant_path=other_project))
+
+    env_out = tmp_path / "target-env.json"
+    probe = _write_v03_exec_script(
+        tmp_path / "live-block-probe",
+        """
+        import json, os, sys, time
+        from pathlib import Path
+
+        marker_arg, reached_file, release_file, out_file = sys.argv[1:5]
+        Path(out_file).write_text(
+            json.dumps({"argv": sys.argv[1:], "env": dict(os.environ)}), encoding="utf-8"
+        )
+        Path(reached_file).write_text(os.environ.get("REX_BLOCK", ""), encoding="utf-8")
+        deadline = time.monotonic() + 15.0
+        while not Path(release_file).exists():
+            if time.monotonic() > deadline:
+                raise SystemExit(1)
+            time.sleep(0.02)
+        """,
+    )
+    run_env = env | {"CALLER_SECRET_ENV_VAR": MARKER_CALLER_ENV}
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "sheba",
+            "mux",
+            "run",
+            "--cwd",
+            str(repo),
+            "--wait",
+            "--json",
+            "--",
+            str(probe),
+            MARKER_CALLER_ARGV,
+            str(live_block_sync.reached_file),
+            str(live_block_sync.release_file),
+            str(env_out),
+        ],
+        env=run_env,
+        cwd=repo,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        live_block_sync.wait_until_reached()
+        live_block_id = live_block_sync.reached_file.read_text(encoding="utf-8").strip()
+        assert live_block_id, "target probe did not observe REX_BLOCK while live"
+
+        ls_live = server.run("block", "ls", "-s", server.session_name, "--json")
+        assert ls_live.returncode == 0, ls_live.stderr
+        assert live_block_id in ls_live.stdout
+
+        inspect_live = server.run(
+            "block", "inspect", "-s", server.session_name, live_block_id, "--json"
+        )
+        assert inspect_live.returncode == 0, inspect_live.stderr
+        assert live_block_id in inspect_live.stdout
+
+        for marker in (MARKER_CALLER_ARGV, MARKER_CALLER_ENV, MARKER_SERVER_ENV):
+            assert marker not in ls_live.stdout, f"live block ls leaked {marker}"
+            assert marker not in inspect_live.stdout, f"live block inspect leaked {marker}"
+    finally:
+        live_block_sync.release()
+
+    stdout, stderr = proc.communicate(timeout=15)
+    assert proc.returncode == 0, (stdout, stderr)
+    for marker in (MARKER_CALLER_ARGV, MARKER_CALLER_ENV, MARKER_SERVER_ENV):
+        assert marker not in stdout and marker not in stderr
+
+    observed = json.loads(env_out.read_bytes())
+    assert observed["argv"][0] == MARKER_CALLER_ARGV
+    assert "CALLER_SECRET_ENV_VAR" not in observed["env"]
+    assert "SERVER_SECRET_MARKER" not in observed["env"]
+    serialized_env = json.dumps(observed["env"])
+    assert MARKER_CALLER_ARGV not in serialized_env
+    assert MARKER_CALLER_ENV not in serialized_env
+    assert MARKER_SERVER_ENV not in serialized_env
+
+    # Confirm the Sheba-created block was cleaned up after completion.
+    ls_after = server.run("block", "ls", "-s", server.session_name, "--json")
+    assert ls_after.returncode == 0, ls_after.stderr
+    assert live_block_id not in ls_after.stdout
+
+    mux_evidence.record(
+        "rex_live_block_three_marker_audit",
+        ExecutionStatus.PASS,
+        CapabilityState.PASSED,
+        "Live Rex block verified present with zero leakage of all 3 markers and clean removal",
+        pids={"server_pid": server.server_pid},
+    )
+
+
+@pytest.mark.parametrize("shell", ["zsh", "bash", "fish"])
+def test_t031_completion_v03_dual_layer_zero_open_zero_write_audit(
+    v03_env: HermeticEnv,
+    mux_evidence: MuxEvidence,
+    tmp_path: Path,
+    shell: str,
+) -> None:
+    env, canaries = _v03_audit_env(v03_env)
+    global_cfg_path = v03_env.write_global_config(
+        _CONFIG_V1 + '[profiles.global-secret-profile]\nhost = "pi"\n'
+    )
+    host_toml_path = v03_env.write_host_toml(
+        _CONFIG_V1
+        + '[profiles.internal-only-profile]\nhost = "pi"\n'
+        + '[mux]\nbackend = "tmux"\n'
+        + '[mux.tmux]\nsession = "secret-mux-session"\n'
+    )
+    # Populate both project sheba.toml and an existing state directory (ledger/shims/lock)
+    # to prove neither Python nor the shell launcher opens project config or existing state.
+    repo = _setup_v03_audit_repo(env, tmp_path / f"repo-{shell}")
+    project_toml_path = repo / "sheba.toml"
+    project_toml_path.write_text(
+        _CONFIG_V1 + '[defaults]\nprofile = "project-secret-profile"\n',
+        encoding="utf-8",
+    )
+    state_v1 = v03_env.sheba_state_dir / "v1"
+    v03_env.sheba_state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    state_v1.mkdir(mode=0o700, parents=True, exist_ok=True)
+    ledger_path = state_v1 / "ledger.json"
+    ledger_path.write_text('{"schema_version": 1, "entries": {}}\n', encoding="utf-8")
+    ledger_path.chmod(0o600)
+    shims_path = state_v1 / "shims.json"
+    shims_path.write_text('{"schema_version": 1, "shims": {}}\n', encoding="utf-8")
+    shims_path.chmod(0o600)
+    state_lock_path = v03_env.sheba_state_dir / "state.lock"
+    state_lock_path.write_text("", encoding="utf-8")
+    state_lock_path.chmod(0o600)
+    state_before = {
+        path: (
+            path.lstat().st_mode,
+            path.lstat().st_mtime_ns,
+            path.lstat().st_dev,
+            path.lstat().st_ino,
+            path.read_bytes() if path.is_file() else None,
+        )
+        for path in (
+            v03_env.sheba_state_dir,
+            state_v1,
+            ledger_path,
+            shims_path,
+            state_lock_path,
+        )
+    }
+
+    log_dir = tmp_path / f"completion-audit-{shell}"
+    args = ["completion", shell]
+    result = run_cli_with_dual_audit(
+        args,
+        env | {"SHEBA_COMPLETION_PYTHON": "1"},
+        cwd=repo,
+        log_dir=log_dir / "python",
+        installed_console=True,
+    )
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert result.stderr == ""
+    script = result.stdout
+
+    # Public v0.3 commands and options must be present; private names strictly excluded.
+    for token in ("mux", "review", "status", "open", "run", "backend", "split", "target"):
+        assert token in script, f"{shell} completion missing expected v0.3 token {token!r}"
+    for forbidden in (
+        "_exec",
+        "_launch",
+        "internal-only-profile",
+        "global-secret-profile",
+        "project-secret-profile",
+        "secret-mux-session",
+        CANARY_AUTH_TOKEN,
+        CANARY_SESSION_TOKEN,
+        CANARY_KEYCHAIN_TOKEN,
+    ):
+        assert forbidden not in script, f"{shell} completion leaked forbidden token {forbidden!r}"
+
+    forbidden_paths = (
+        host_toml_path,
+        global_cfg_path,
+        project_toml_path,
+        ledger_path,
+        shims_path,
+        state_lock_path,
+    )
+    forbidden_dirs = (v03_env.sheba_state_dir,)
+    _assert_and_record_cli_run(
+        mux_evidence,
+        result,
+        label=f"completion.{shell}",
+        canaries=canaries,
+        forbidden_paths=forbidden_paths,
+        forbidden_dirs=forbidden_dirs,
+        readonly=True,
+    )
+
+    static_log_dir = log_dir / "static"
+    static = run_cli_with_dual_audit(
+        args, env, cwd=repo, log_dir=static_log_dir, installed_console=True
+    )
+    assert static.returncode == 0 and not static.stderr, static.stderr
+    assert static.stdout == script
+    assert not static.audit_events
+    _assert_no_canary_opens(
+        static, canaries, forbidden_paths=forbidden_paths, forbidden_dirs=forbidden_dirs
+    )
+    _assert_no_readable_opens_under(static, v03_env.root)
+    _assert_no_write_opens(static, allow_console_devices=True)
+    assert not static.strace_locks and not static.strace_mutations
+    capability = f"cli_process_tree[os_strace_f].completion.{shell}.static"
+    if static.strace_available:
+        trace = (static_log_dir / ".sheba-test-strace.log").read_text()
+        (cli_pid,) = re.findall(r"(?m)^(\d+)\s+execve(?:at)?\(", trace)
+        assert any(event.pid == int(cli_pid) for event in static.strace_events)
+        mux_evidence.record(
+            capability,
+            ExecutionStatus.PASS,
+            CapabilityState.PASSED,
+            "Installed completion had one exec and zero protected opens or disk mutations",
+            pids={"cli_pid": int(cli_pid)},
+        )
+    else:
+        mux_evidence.record(
+            capability,
+            ExecutionStatus.BLOCKED,
+            CapabilityState.UNVERIFIED,
+            static.strace_blocked_reason or "strace unavailable",
+        )
+
+    state_after = {
+        path: (
+            path.lstat().st_mode,
+            path.lstat().st_mtime_ns,
+            path.lstat().st_dev,
+            path.lstat().st_ino,
+            path.read_bytes() if path.is_file() else None,
+        )
+        for path in (
+            v03_env.sheba_state_dir,
+            *v03_env.sheba_state_dir.rglob("*"),
+        )
+    }
+    assert state_after == state_before, "completion mutated existing Sheba state directory"
+
+    # Matched positive control verifying both audit layers detect an injected open on ctrl_pid.
+    ctrl = run_cli_with_dual_audit(
+        args,
+        env,
+        cwd=repo,
+        trigger_canary_open=canaries.pi_auth,
+        trigger_dir_fd=True,
+        log_dir=log_dir / "positive-control",
+    )
+    assert ctrl.returncode == 0, ctrl.stderr
+    _assert_cli_positive_control(
+        ctrl, canaries=canaries, label=f"completion_positive_control.{shell}"
+    )
+
+
+@pytest.mark.parametrize("program", ["rex", "git", "editor"])
+def test_t105_protected_program_never_dispatches(
+    program: str,
+    v03_env: HermeticEnv,
+    tmp_path: Path,
+    mux_evidence: MuxEvidence,
+    request: pytest.FixtureRequest,
+) -> None:
+    env, canaries = _v03_audit_env(v03_env)
+    repo = _setup_v03_audit_repo(env, tmp_path)
+    tools_dir = tmp_path / "bin"
+    tools_dir.mkdir()
+    protected_dir = tmp_path / "sessions"
+    protected_dir.mkdir()
+    target = _write_v03_exec_script(
+        protected_dir / program,
+        f"from pathlib import Path\nPath({str(canaries.pi_auth)!r}).read_bytes()\n",
+    )
+    (tools_dir / program).symlink_to(target)
+    safe_editor = _write_v03_exec_script(tools_dir / "safe-editor", "raise SystemExit(0)\n")
+    env["PATH"] = str(tools_dir) + os.pathsep + env["PATH"]
+    if program == "rex":
+        server: FixtureMuxServer = request.getfixturevalue("rex_server")
+        v03_env.write_host_toml(_v03_mux_host_toml("rex", server))
+        argv = ["mux", "status", "--json"]
+    else:
+        editor = tools_dir / "editor" if program == "editor" else safe_editor
+        v03_env.write_host_toml(
+            _CONFIG_V1
+            + '[review_plugin]\nmode = "argv_template"\n'
+            + f'argv_template = [{json.dumps(str(editor))}, "{{request_path}}"]\n'
+        )
+        argv = ["review", "--json"]
+    result = run_cli_with_dual_audit(argv, env, cwd=repo, log_dir=tmp_path / "audit")
+    _assert_and_record_cli_run(
+        mux_evidence,
+        result,
+        label=f"t105.{program}",
+        canaries=canaries,
+        forbidden_paths=(target,),
+        forbidden_dirs=(protected_dir,),
+        forbidden_echo=(str(target),),
+    )
+    assert result.returncode == 4, result.stderr
+    assert not result.stdout
+    assert json.loads(result.stderr)["error"]["code"] == "unsafe_path"
+
+
+@pytest.mark.parametrize("linked", [False, True], ids=["main", "linked"])
+@pytest.mark.parametrize("ref_name", ["ORIG_HEAD", "MERGE_AUTOSTASH"])
+@pytest.mark.parametrize("kind", ["symlink", "hardlink"])
+def test_t106_selected_worktree_ref_never_reads_canary(
+    linked: bool,
+    ref_name: str,
+    kind: str,
+    v03_env: HermeticEnv,
+    tmp_path: Path,
+    mux_evidence: MuxEvidence,
+) -> None:
+    env, canaries = _v03_audit_env(v03_env)
+    repo = _setup_v03_audit_repo(env, tmp_path)
+    admin = repo / ".git"
+    if linked:
+        repo = add_linked_worktree(repo, tmp_path / "linked", env=env)
+        admin = admin / "worktrees" / "linked"
+    ref = admin / ref_name
+    ref.unlink(missing_ok=True)
+    if kind == "symlink":
+        ref.symlink_to(canaries.pi_auth)
+    else:
+        os.link(canaries.pi_auth, ref)
+    editor = _write_v03_exec_script(tmp_path / "safe-editor", "raise SystemExit(0)\n")
+    v03_env.write_host_toml(
+        _CONFIG_V1
+        + '[review_plugin]\nmode = "argv_template"\n'
+        + f'argv_template = [{json.dumps(str(editor))}, "{{request_path}}"]\n'
+    )
+    result = run_cli_with_dual_audit(
+        ["review", "--json", f"{ref_name}...HEAD"], env, cwd=repo, log_dir=tmp_path / "audit"
+    )
+    _assert_and_record_cli_run(
+        mux_evidence,
+        result,
+        label=f"t106.{ref_name}.{linked}.{kind}",
+        canaries=canaries,
+        forbidden_paths=(ref,),
+    )
+    assert result.returncode == 2, result.stderr
+    assert not result.stdout
+    assert json.loads(result.stderr)["error"]["code"] == "unsafe_path"
