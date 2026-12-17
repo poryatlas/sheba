@@ -8,9 +8,10 @@ import sys
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
-    from collections.abc import Callable
-    from typing import NoReturn
+    from collections.abc import Callable, Mapping
+    from typing import Literal, NoReturn
 
+    from sheba.mux.base import MuxCleanupFailure
     from sheba.types import (
         EffectiveResolution,
         HostAdapterCapability,
@@ -54,7 +55,13 @@ def _parse_args(argv: list[str]):
 
     from sheba.completion import SHELLS
     from sheba.hosts.base import NATIVE_TARGET_IDS
-    from sheba.types import HostId
+    from sheba.types import (
+        SPLIT_SIZE_RANGE,
+        HostId,
+        MuxBackendId,
+        MuxSplitDirection,
+        ReviewTargetMode,
+    )
 
     class _ArgumentParser(argparse.ArgumentParser):
         def error(self, _message: str) -> NoReturn:
@@ -123,6 +130,45 @@ def _parse_args(argv: list[str]):
     model_set.add_argument("--host", choices=list(HostId), type=HostId)
     model_set.add_argument("--cwd", metavar="DIR")
     model_set.add_argument("--json", action="store_true")
+    mux = commands.add_parser("mux", help="use a terminal multiplexer", allow_abbrev=False)
+    mux_commands = mux.add_subparsers(dest="mux_command", required=True)
+    mux_status = mux_commands.add_parser("status", help="inspect the server", allow_abbrev=False)
+    mux_open = mux_commands.add_parser("open", help="open a file in Neovim", allow_abbrev=False)
+    mux_run = mux_commands.add_parser(
+        "run",
+        help="run a visible command",
+        usage="%(prog)s [options] -- CMD [ARG ...]",
+        allow_abbrev=False,
+    )
+    for command in (mux_status, mux_open, mux_run):
+        command.add_argument("--backend", choices=list(MuxBackendId))
+        command.add_argument("--cwd", "-C", metavar="DIR")
+        command.add_argument("--json", action="store_true")
+    for command in (mux_open, mux_run):
+        mode = command.add_mutually_exclusive_group()
+        mode.add_argument("--split", choices=list(MuxSplitDirection), type=MuxSplitDirection)
+        mode.add_argument("--window", action="store_true")
+        command.add_argument(
+            "--size", type=int, choices=SPLIT_SIZE_RANGE, default=50, metavar="10..90"
+        )
+        command.add_argument("--title", metavar="TEXT")
+        command.add_argument("--no-focus", action="store_true")
+    mux_open.add_argument("file", metavar="FILE[:LINE[:COL]]")
+    mux_run.add_argument("--wait", action="store_true")
+
+    review = commands.add_parser("review", help="review a Git diff in Neovim", allow_abbrev=False)
+    review.add_argument("range_or_path", nargs="?", metavar="RANGE_OR_PATH")
+    review.add_argument("--base", metavar="REF")
+    review.add_argument("--head", metavar="REF")
+    review.add_argument("--path", action="append", nargs="+", metavar="RELPATH")
+    review.add_argument("--focus", metavar="PATH[:LINE[:COL]]")
+    review.add_argument("--annotations", metavar="FILE|-")
+    review.add_argument("--target", choices=list(ReviewTargetMode), type=ReviewTargetMode)
+    review.add_argument("--backend", choices=list(MuxBackendId))
+    review.add_argument("--cwd", "-C", metavar="DIR")
+    review.add_argument("--wait", action="store_true")
+    review.add_argument("--json", action="store_true")
+
     completion = commands.add_parser(
         "completion", help="generate a static shell completion script", allow_abbrev=False
     )
@@ -191,6 +237,19 @@ def _resolve_cwd(cwd: str | None) -> str:
                 "cwd must be an existing directory", code="invalid_cwd"
             ) from None
     return resolve_existing_dir(cwd)
+
+
+def _resolve_mux_review_cwd(cwd: str | None) -> str:
+    from sheba.safeio import reject_protected_path
+    from sheba.types import InvalidInputError
+
+    if cwd is not None:
+        parts = cwd.split("/")
+        # Check the raw components too, before abspath can remove them.
+        reject_protected_path(cwd, *parts)
+        if ".." in parts:
+            raise InvalidInputError("cwd cannot contain a parent component", code="invalid_cwd")
+    return _resolve_cwd(cwd)
 
 
 def _environment() -> dict[str, str]:
@@ -783,6 +842,40 @@ def _projected_generations(
     ]
 
 
+def _verify_configured_mux_sockets_readonly(
+    loaded_config: LoadedConfig | None, env: Mapping[str, str]
+) -> None:
+    if loaded_config is None or loaded_config.machine_config is None:
+        return
+    mux_cfg = loaded_config.machine_config.mux
+    if mux_cfg is None:
+        return
+    from sheba.safeio import resolve_named_tmux_socket_path, verify_local_unix_socket
+    from sheba.types import ExitCode, HostUnavailableError, InvalidInputError, PathError
+
+    def _check_one(path: str, policy: Literal["rex", "tmux_named", "tmux_explicit"]) -> None:
+        try:
+            verify_local_unix_socket(path, policy=policy)
+        except HostUnavailableError:
+            # A stopped mux server is valid during `sheba check`/`sheba doctor`.
+            return
+        except PathError as exc:
+            if exc.exit_code == ExitCode.INVALID_INPUT_OR_SECURITY:
+                raise InvalidInputError(
+                    "unsafe configured mux socket path", code="unsafe_mux_socket"
+                ) from None
+            raise
+
+    if mux_cfg.rex is not None and mux_cfg.rex.socket is not None:
+        _check_one(mux_cfg.rex.socket, "rex")
+    if mux_cfg.tmux is not None:
+        if mux_cfg.tmux.socket is not None:
+            _check_one(mux_cfg.tmux.socket, "tmux_explicit")
+        elif mux_cfg.tmux.socket_name is not None:
+            named_path = resolve_named_tmux_socket_path(mux_cfg.tmux.socket_name, env, os.getcwd())
+            _check_one(named_path, "tmux_named")
+
+
 def _check(args) -> dict:
     import re
     from inspect import Parameter, signature
@@ -831,6 +924,7 @@ def _check(args) -> dict:
     worktree = resolve_worktree_details(cwd)
     worktree_root = worktree[0].worktree_root if worktree is not None else None
     loaded_config = load_config(cwd, env, worktree_root=worktree_root)
+    _verify_configured_mux_sockets_readonly(loaded_config, env)
     resolution = resolve_effective(
         loaded_config,
         effective_cwd=cwd,
@@ -2005,18 +2099,228 @@ def _native_target(args) -> int:
     return int(result.exit_code)
 
 
+def _print_mux_result(report: dict[str, object], summary: str | None, *, as_json: bool) -> None:
+    if as_json:
+        import json
+
+        summary = json.dumps(report)
+    if summary is not None:
+        _write_text_checked(sys.stdout, summary + "\n")
+
+
+def _print_mux_cleanup_warning(failure: MuxCleanupFailure, *, as_json: bool) -> None:
+    if as_json:
+        import json
+
+        message = json.dumps({"warning": {"code": failure.value, "message": failure.message}})
+    else:
+        message = f"sheba: {failure.message}"
+    _write_text_checked(sys.stderr, message + "\n")
+
+
+def _cmd_mux(args, cmd_argv: list[str]) -> int:
+    from sheba.config import load_config
+    from sheba.git_identity import inspect_worktree_state_at_fd
+    from sheba.mux import create_mux_adapter
+    from sheba.mux.base import parse_open_target_spec, validate_mux_title
+    from sheba.policy import authorize_cwd_for_mux_or_review, compute_unauthorized_env_names_for_cwd
+    from sheba.safeio import (
+        open_pinned_directory,
+        redact_secret_path,
+        reject_protected_path,
+    )
+    from sheba.types import (
+        ExitCode,
+        MuxSplitDirection,
+        MuxTargetMode,
+        ShebaError,
+        VisibleRunStatus,
+    )
+
+    if args.mux_command != "status":
+        validate_mux_title(args.title)
+    cwd = _resolve_mux_review_cwd(args.cwd)
+    reject_protected_path(cwd)
+    env = _environment()
+
+    # Hold one open O_DIRECTORY|O_NOFOLLOW fd across worktree inspection, authorization,
+    # scrub computation, AND `_exec` startup handoff so neither an ABA swap nor inode reuse
+    # after directory removal can pair the original grant with a replacement directory.
+    with open_pinned_directory(cwd) as (pinned_cwd, cwd_fd):
+        worktree_state = inspect_worktree_state_at_fd(cwd_fd, pinned_cwd.path)
+        loaded_config = load_config(
+            pinned_cwd.path,
+            env,
+            worktree_root=(
+                worktree_state.identity.worktree_root
+                if worktree_state.identity is not None
+                else None
+            ),
+        )
+        worktree = authorize_cwd_for_mux_or_review(
+            pinned_cwd.path, loaded_config, require_git=False, worktree_state=worktree_state
+        )
+        machine = loaded_config.machine_config if loaded_config is not None else None
+
+        target = None
+        if args.mux_command == "open":
+            authorized_root = worktree.worktree_root if worktree is not None else pinned_cwd.path
+            target = parse_open_target_spec(args.file, authorized_root)
+
+        scrub_env_names = tuple(
+            sorted(
+                compute_unauthorized_env_names_for_cwd(
+                    pinned_cwd.path, loaded_config, worktree_state=worktree_state
+                )
+            )
+        )
+
+        adapter, source = create_mux_adapter(args.backend, machine, env)
+        if args.mux_command == "status":
+            status = adapter.status()
+            report = status.to_public_dict()
+            summary = (
+                f"{report['backend']} server {report['server_instance']!r} "
+                f"({len(status.sessions)} sessions, {len(status.panes)} panes)"
+            )
+            _print_mux_result(report, summary, as_json=args.json)
+            return int(ExitCode.SUCCESS)
+
+        target_mode = MuxTargetMode.WINDOW if args.window else MuxTargetMode.PANE
+        target_options = {
+            "target_mode": target_mode,
+            "split": args.split or MuxSplitDirection.RIGHT,
+            "size": args.size,
+            "title": args.title,
+            "focus": not args.no_focus,
+            "env": env,
+            "scrub_env_names": scrub_env_names,
+        }
+        report = {
+            "schema_version": 1,
+            "backend": adapter.backend.value,
+            "selection_source": source.value,
+            "target_mode": target_mode.value,
+        }
+        if target is not None:
+            target_path, line, col = target
+            pane = adapter.open_editor(
+                target_path,
+                line=line,
+                col=col,
+                cwd=pinned_cwd,
+                **target_options,
+            )
+            file = redact_secret_path(os.fspath(target_path))
+            report.update(file=file, line=line, col=col, pane_id=pane.to_dict(redact=True))
+            summary = f"Opened {file!r} in a {adapter.backend} {target_mode}."
+            _print_mux_result(report, summary, as_json=args.json)
+            return int(ExitCode.SUCCESS)
+
+        pane, outcome = adapter.run_visible(cmd_argv, pinned_cwd, wait=args.wait, **target_options)
+    report.update(
+        waited=args.wait,
+        pane_id=pane.to_dict(redact=True) if pane is not None else None,
+        outcome=outcome.to_public_dict() if outcome is not None else None,
+    )
+    if outcome is not None and outcome.cli_exit_code != ExitCode.SUCCESS:
+        _print_mux_result(report, None, as_json=args.json)
+        message = {
+            VisibleRunStatus.SPAWN_FAILED: "could not start the command in the mux",
+            VisibleRunStatus.CLOSED_EXTERNALLY: "mux pane closed before command completion",
+            VisibleRunStatus.SERVER_DISCONNECTED: "mux server disconnected before completion",
+            VisibleRunStatus.INDETERMINATE: "could not verify mux command completion",
+        }[outcome.status]
+        raise ShebaError(
+            message,
+            code=outcome.error_code or outcome.status.value,
+            exit_code=outcome.cli_exit_code,
+            hint=outcome.cleanup_failure.message if outcome.cleanup_failure is not None else None,
+        )
+
+    if outcome is None:
+        summary = f"Started command in a {adapter.backend} {target_mode}."
+    elif outcome.status is VisibleRunStatus.EXITED:
+        summary = f"Command exited with status {outcome.exit_code}."
+    else:
+        summary = f"Command terminated by signal {outcome.signal}."
+    _print_mux_result(report, summary, as_json=args.json)
+    if outcome is not None and outcome.cleanup_failure is not None:
+        _print_mux_cleanup_warning(outcome.cleanup_failure, as_json=args.json)
+    return int(ExitCode.SUCCESS)
+
+
+def _cmd_review(args) -> int:
+    from sheba.review.bridge import DetachedReview, run_review
+    from sheba.review.protocol import serialize_review_result
+    from sheba.safeio import redact_secret_path
+    from sheba.types import ExitCode
+
+    paths: list[str] = []
+    grouped_range_ends: list[int] = []
+    for group in args.path or ():
+        paths.extend(group)
+        if len(group) > 1 and ".." in group[-1]:
+            grouped_range_ends.append(len(paths) - 1)
+    result = run_review(
+        _resolve_mux_review_cwd(args.cwd),
+        _environment(),
+        range_or_path=args.range_or_path,
+        base_ref=args.base,
+        head_ref=args.head,
+        paths=paths,
+        grouped_range_ends=grouped_range_ends,
+        focus=args.focus,
+        annotations=args.annotations,
+        cli_target=args.target,
+        cli_backend=args.backend,
+        wait=args.wait,
+        as_json=args.json,
+        report_cleanup_failure=lambda failure: _print_mux_cleanup_warning(
+            failure, as_json=args.json
+        ),
+    )
+    if isinstance(result, DetachedReview):
+        request_path = redact_secret_path(result.request_path)
+        result_path = redact_secret_path(result.result_path)
+        report = {
+            "schema_version": 1,
+            "session_id": result.session_id,
+            "target_mode": result.target_mode.value,
+            "request_path": request_path,
+            "result_path": result_path,
+            "pane_id": result.pane_id.to_dict(redact=True),
+        }
+        summary = (
+            f"Started review {result.session_id} "
+            f"in a {result.pane_id.backend} {result.target_mode}.\n"
+            f"Request file {request_path!r}\nResult file {result_path!r}"
+        )
+        _print_mux_result(report, summary, as_json=args.json)
+    elif args.json:
+        _write_bytes_checked(sys.stdout, serialize_review_result(result))
+    else:
+        status = (
+            "closed without a result" if result.reason == "closed_without_result" else result.status
+        )
+        _write_text_checked(sys.stdout, f"Review {result.session_id} {status}.\n")
+    return int(ExitCode.SUCCESS)
+
+
 def _print_error(exc: ShebaError, as_json: bool) -> int:
+    from sheba.safeio import redact_secret_label, redact_secret_path
     from sheba.state import NativeSyncError, NativeTargetError
     from sheba.types import ExitCode, StateIOError
 
-    message = exc.message
+    message = redact_secret_path(redact_secret_label(exc.message))
     if exc.code == "copied_linked_worktree":
         message = (
             "copied or unregistered linked worktree. "
             "Register a valid Git worktree with `git worktree add` before retrying."
         )
     elif exc.hint is not None:
-        message = f"{message}. {exc.hint}"
+        hint = redact_secret_path(redact_secret_label(exc.hint))
+        message = f"{message}. {hint}"
     if as_json:
         import json
 
@@ -2058,6 +2362,10 @@ def _print_output_error(*, as_json: bool) -> int:
 def main(argv: list[str] | None = None) -> int:
     """Parse and execute a Sheba command, returning its semantic exit code."""
     arguments = sys.argv[1:] if argv is None else argv
+    if arguments and arguments[0] == "_exec":
+        from sheba.mux.exec_helper import exec_entrypoint
+
+        return exec_entrypoint(arguments[1:])
     if arguments and arguments[0] == "completion":
         from sheba.completion import try_completion
 
@@ -2068,11 +2376,20 @@ def main(argv: list[str] | None = None) -> int:
     from sheba.types import ExitCode, ShebaError, StateIOError
 
     is_launch = bool(arguments and arguments[0] == "_launch")
-    errors_as_json = not is_launch and "--json" in arguments
+    sheba_prefix = arguments[: arguments.index("--")] if "--" in arguments else arguments
+    errors_as_json = not is_launch and "--json" in sheba_prefix
     try:
         if is_launch:
             return _cmd_launch(arguments[1:])
-        args = _parse_args(arguments)
+        is_mux_run = arguments[:2] == ["mux", "run"]
+        args = _parse_args(sheba_prefix if is_mux_run else arguments)
+        if args.command == "mux":
+            cmd_argv = arguments[len(sheba_prefix) + 1 :] if is_mux_run else []
+            if is_mux_run and not cmd_argv:
+                raise _invalid_arguments()
+            return _cmd_mux(args, cmd_argv)
+        if args.command == "review":
+            return _cmd_review(args)
         if args.command == "completion":
             from sheba.completion import emit_completion
 

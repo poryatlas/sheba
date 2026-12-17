@@ -345,7 +345,7 @@ def _inject_file_eio(operation: str, target: Path) -> Iterator[None]:
     elif operation == "access":
         from ctypes import set_errno
 
-        from sheba import safeio
+        from sheba import _safe_path
 
         target_bytes = os.fsencode(target)
 
@@ -357,7 +357,7 @@ def _inject_file_eio(operation: str, target: Path) -> Iterator[None]:
                 return -1
             return 0 if os.access(path, mode) else -1
 
-        patch_io = patch.object(safeio, "_load_libc_access", return_value=access_with_fault)
+        patch_io = patch.object(_safe_path, "_load_libc_access", return_value=access_with_fault)
     elif operation == "realpath":
         realpath = os.path.realpath
 

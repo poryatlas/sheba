@@ -23,6 +23,8 @@
 ---
 
 > **当前状态。** Pi `0.85.1` 与 Codex `0.172.0` 已通过 `v0.1` 启动发布门禁。`v0.2` 命令和四种宿主适配器已实现，发布门禁仍为 **BLOCKED**，等待 AGY 原生运行时选择证据及固定版本的独立 `dsh` 二进制。
+>
+> `v0.3` 已实现并在 Linux 上验证，涵盖 `MuxAdapter`（`rex` CLI 与服务端 `1.0.1`，`api_revision: 31`，以及 `tmux` `3.5a`）、宿主本地 Neovim `0.11.2` 的 `ReviewBridge v1`、更新后的 `ai-diff-review` 技能及静态 `completion`。预留的 `zellij` 插槽返回 `exit 5`。`zellij` 与 `herdr-core` 实机评估、Darwin `posix_spawn` / `LOCAL_PEERCRED`、Linux 非特权环境下 fork 子进程的 `os_strace` 仍为 **BLOCKED** / `unverified`。
 
 ## Sheba 解决什么问题？
 
@@ -34,7 +36,7 @@ Sheba 提供一套离线优先、不修改上游宿主二进制、不向 Git 泄
 - **多宿主配置、默认模型与插件管理（`v0.1`–`v0.2`）**：`v0.1` 率先支持 **Pi** 与 **Codex**，`v0.2` 扩展至 **dsh** 与 **agy**；优先通过启动期投影生效，共享原生文件写入按 `host@version × target` 独立验收开放并带三向漂移保护。
 - **导出 T3 Code 可直接调用的启动器（`v0.1`–`v0.2`）**：通过 `sheba export-bin` 同时导出默认宿主入口（`v0.1`：`sheba-pi`、`sheba-codex`；`v0.2`：`sheba-dsh`、`sheba-agy`）与命名 profile 入口（如 `pi-corp`、`codex-fast`），输出可直接填入 T3 Code 的绝对路径，并以 `execve` 透明拉起原生宿主。
 - **统一 `skill` / `mcp` / `rule` 与内置协作技能（`v0.2`）**：单一规范注册表、可撤销的私有授权隔离投影、平铺 preset、诚实字节占用报告，以及内置多模型协作（`multi-model-collab`）、对抗评审与 AI diff review 技能。
-- **可插拔终端复用器桥接与 AI Diff Review 接口（`v0.3`）**：先围绕“AI 可操作、高性能、低资源开销与远程接续”完成多路复用器选型评估，首批并行落地 `rex`（跨设备/内置 Tailscale 首选）与 `tmux`（开源/纯 SSH 基线）双一等后端（显式选择、不静默回退）并预留 `zellij`/`wezterm` 接口；通过零注入 `ReviewBridge v1` 契约对接自研 Neovim AI diff review 插件。
+- **可插拔终端复用器桥接与 AI Diff Review 接口（`v0.3`）**：先围绕“AI 可操作、高性能、低资源开销与远程接续”完成多路复用器选型评估，首批并行落地 `rex`（跨设备/内置 Tailscale 首选）与 `tmux`（开源/纯 SSH 基线）双一等后端（显式选择、不静默回退）并预留 `zellij` 接口插槽；通过零注入 `ReviewBridge v1` 契约对接自研 Neovim AI diff review 插件。
 - **Neovim 交互式管理前端（`v0.4`）**：基于 `sheba --json` 构建轻量 `sheba.nvim`（`0.10+`）管理界面，不重复实现配置核心逻辑，不做独立全屏 TUI。
 - **零秘密打开与诚实证据边界**。Git 仓库与导出启动器零明文密钥，凭据、会话记录文件与用户自有会话目录始终保持关闭。Sheba 仅在清理退役投影时枚举该投影的临时会话目录。执行状态与能力状态分别记录。
 
@@ -100,6 +102,8 @@ sheba sync --host pi --target project_settings --profile pi-corp --json
 sheba sync --prune-retired-tombstones --json
 ```
 
+从 v0.3 起，安装后的 `sheba completion` 默认直接输出预生成的 Bash、Fish 或 Zsh 补全脚本，编码为 UTF-8。如果环境依赖 Python 启动或退出钩子，可运行 `SHEBA_COMPLETION_PYTHON=1 sheba completion zsh`，使用安装时选定的 Python 解释器。`PYTHONIOENCODING` 非空时也会自动使用 Python。
+
 `import --dry-run` 输出脱敏 TOML 建议。`model set --scope project` 保存模型声明并报告下次启动的生效模型。`sync --target` 选择原生目标，`--profile` 指定清理已被替代投影的 profile。运行跨宿主和 profile 压缩退役记录的 `sync --prune-retired-tombstones` 前，请先重启旧宿主进程。
 
 使用 `uv` 安装 wheel 时指定 `--link-mode copy`，使内置技能文件通过单硬链接检查。[离线安装与验证](specs/002-v02-resources-hosts/quickstart.md#2-offline-l0--l1-core-suites--wheel-packaging-check)。
@@ -118,13 +122,37 @@ uv pip install --offline --no-build --link-mode copy dist/sheba-*.whl
 
 共享原生文件写入按宿主版本和具体目标独立准入。Pi `0.85.1` 的 `.pi/settings.json` 已准入。Pi `.pi/models.json`、Codex `0.174.0` 的 `config.toml`、AGY `1.5.25` 的 `user_mcp_config` 和 `user_plugins` 以及 `dsh` 均未准入。[Phase 8 门禁证据](specs/002-v02-resources-hosts/tasks.md#final-gate-evidence-summary)。
 
+## v0.3 多路复用器桥接与 AI Diff Review
+
+```sh
+sheba mux status --json
+sheba mux open src/sheba/cli.py:42 --json
+sheba mux run --wait --json -- pytest -q
+sheba review main..HEAD --annotations notes/findings.json --wait --json
+```
+
+只在本机 `0600` 的 `host.toml` 中设置 `[mux]` 与 `[review_plugin]`（写入 `sheba.toml` 或 `global/config.toml` 会返回 `exit 2`），并显式选择后端（不可用时返回 `exit 5`，不静默回退）。
+`ReviewBridge v1` 通过 `lua_module`、`ex_command` 或将 `{request_path}` 当作数据的受信 `argv_template` 包装程序，无注入地对接宿主本地 Neovim，并在 `0700` 运行时目录内交换原子写入的 `0600` `ReviewRequest v1` 与 `ReviewResult v1` 文件（`--wait` 在正常关闭且未产生结果时返回 `closed_without_result`，退出码为 `0`，编辑器失败或结果无效时返回 `exit 6`）。
+双层零秘密打开审计通过 Python 审计钩子和操作系统跟踪覆盖 CLI 与复用器启动的 `_exec` 辅助进程。
+
+| Linux 能力检查 | 执行状态 | 能力状态 |
+| --- | --- | --- |
+| 隔离的 `rex` 与 `tmux` 窗格生命周期 | `PASS` | `passed` |
+| Neovim 审查往返与正常取消 | `PASS` | `passed` |
+| 预留的 `zellij` 插槽在 `L0`/`L1` 验证中拒绝选择 | `PASS` | `passed` |
+| `zellij` 与 `herdr-core` 实机探测 | `BLOCKED` | `unverified` |
+
+两种后端均通过了隔离 Linux 环境下的窗格创建、等待与清理测试。第 25 阶段普通 wheel 安装的最终三轮测量中，两种后端的预热窗格中位耗时均达标。Rex 为 `159.60–169.70 ms`（目标 `< 250 ms`），tmux 为 `59.93–94.47 ms`（目标 `< 100 ms`）。tmux 的 p95 为 `127.04–172.16 ms`。
+
+同一份 wheel 单独预编译安装后，两种后端的三轮测量也均达标。[基准结果与此前未达标记录](specs/003-v03-mux-review/mux-evaluation.md#phase-25-paired-wheel-runs) · [v0.3 快速上手](specs/003-v03-mux-review/quickstart.md)。
+
 ## 交付计划速览
 
 - **`v0.1`**：三层配置 + 防复制授权 + 最终态门禁、`check`/`doctor`/`init`、Pi & Codex 启动器导出（`sheba export-bin`），以及按 `host@version × target` 独立开放的安全原生写。
 - **`v0.2`**：统一 `skill` / `mcp` / `rule` 可撤销投影、`dsh` & `agy` 适配器和启动器、只读 `import --dry-run`、`model set`、静态 `completion` 及内置多模型协作等工作流技能。
-- **`v0.3`**：多路复用器选型评估、可插拔 `MuxAdapter`（`rex` 与 `tmux` 双一等后端，预留 `zellij`/`wezterm` 接口）与面向自研 Neovim AI diff review 插件的 `ReviewBridge v1` 契约。
+- **`v0.3`**：多路复用器选型评估、可插拔 `MuxAdapter`（`rex` 与 `tmux` 双一等后端，预留 `zellij` 插槽）与面向自研 Neovim AI diff review 插件的 `ReviewBridge v1` 契约。
 - **`v0.4`**：基于 `sheba --json` 消费同一能力与错误模型的 `sheba.nvim`（`0.10+`）交互式管理前端。
-- **`Future`（可能支持，暂未确定）**：候选方向包括 `sheba check --ci`、固定 commit SHA 的 `sheba skill add <repo>@<sha>`、`zellij`/`wezterm`、worktree-mux 绑定、命名代理、`prompt`/`hook`/`subagent`、实验性 OSC 7501、显式 `sheba run` 与 OS 加固（均尚未排期承诺）。
+- **`Future`（可能支持，暂未确定）**：候选方向包括 `sheba check --ci`、固定 commit SHA 的 `sheba skill add <repo>@<sha>`、`zellij` / `herdr-core`、worktree-mux 绑定、命名代理、`prompt`/`hook`/`subagent`、实验性 OSC 7501、显式 `sheba run` 与 OS 加固（均尚未排期承诺）。
 
 完整英文权威文档请查阅 [docs/DESIGN.md](docs/DESIGN.md)、[ROADMAP.md](ROADMAP.md) 与 [CONTRIBUTING.md](CONTRIBUTING.md)。
 

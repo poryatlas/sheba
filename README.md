@@ -23,6 +23,8 @@
 ---
 
 > **Status.** The `v0.1` Launch Release Gate passed for Pi `0.85.1` and Codex `0.172.0`. The `v0.2` commands and four host adapters are implemented. The `v0.2` Release Gate is **BLOCKED** pending AGY runtime selection and pinned standalone `dsh` evidence.
+>
+> `v0.3` is implemented and verified on Linux for `MuxAdapter` with `rex` CLI and server `1.0.1` (`api_revision: 31`) and `tmux` `3.5a`, `ReviewBridge v1` with host-local Neovim `0.11.2`, the updated `ai-diff-review` skill, and static `completion`. The reserved `zellij` slot exits `5`. Live `zellij` and `herdr-core` evaluation, Darwin `posix_spawn` / `LOCAL_PEERCRED`, and Linux unprivileged forked-child `os_strace` remain **BLOCKED** / `unverified`.
 
 ## What Sheba Solves
 
@@ -34,7 +36,7 @@ Sheba provides one clean, offline-first control plane without patching upstream 
 - **Multi-Host Config, Default Models & Plugins (`v0.1`–`v0.2`)**: Manage **Pi** & **Codex** first (`v0.1`), then **dsh** & **agy** (`v0.2`), preferring launch-time projection and unlocking shared native-file writes only per verified `host@version x target` with 3-way drift protection.
 - **T3 Code Exported Launchers (`v0.1`–`v0.2`)**: Export lightweight executable shims (`sheba export-bin`) for both default hosts (`sheba-pi`, `sheba-codex` in `v0.1`; `sheba-dsh`, `sheba-agy` in `v0.2`) and named profile entries (`pi-corp`, `codex-fast`) so T3 Code launches unmodified native hosts via clean `execve`.
 - **Unified `skill` / `mcp` / `rule` & Bundled Workflow Skills (`v0.2`)**: Maintain one canonical registry with revocable grant-scoped private projection, flat presets, honest byte-footprint reporting, and reusable workflow skills (`multi-model-collab`, `adversarial-review`, `ai-diff-review`).
-- **Pluggable Multiplexer Bridge & AI Diff Review Contract (`v0.3`)**: Open panes/windows on demand (`rex` & `tmux` first-class behind `MuxAdapter`, explicit backend selection with no silent fallback, plus interfaces for `zellij`/`wezterm`), view files/diffs in host-local Neovim, run visible commands, and integrate with a dedicated Neovim AI diff review plugin via injection-free `ReviewBridge v1`.
+- **Pluggable Multiplexer Bridge & AI Diff Review Contract (`v0.3`)**: Open panes/windows on demand (`rex` & `tmux` first-class behind `MuxAdapter`, explicit backend selection with no silent fallback, plus a reserved `zellij` slot), view files/diffs in host-local Neovim, run visible commands, and integrate with a dedicated Neovim AI diff review plugin via injection-free `ReviewBridge v1`.
 - **Neovim Management Frontend (`v0.4`)**: Interactive `sheba.nvim` (`0.10+`) UI built over `sheba --json` — zero duplicated config logic, no standalone fullscreen TUI.
 - **Zero-Secret-Open & Honest Evidence**. Sheba keeps plaintext keys out of Git and shims and keeps credentials, transcripts, and user-owned session directories closed. It enumerates a disposable session directory only when retiring its projection. Execution statuses and capability states are reported separately.
 
@@ -108,6 +110,8 @@ sheba sync --host pi --target project_settings --profile pi-corp --json
 sheba sync --prune-retired-tombstones --json
 ```
 
+In v0.3 the installed `sheba completion` command prints pre-generated UTF-8 scripts for Bash, Fish, and Zsh. If you rely on Python startup or exit hooks, use `SHEBA_COMPLETION_PYTHON=1 sheba completion zsh` to run the installation’s Python interpreter. A nonempty `PYTHONIOENCODING` also selects Python.
+
 `import --dry-run` proposes sanitized TOML. `model set --scope project` saves a declared model and reports the effective model for the next launch. `sync --target` selects a native target, and `--profile` selects the profile for superseded projection cleanup. Restart old host processes before `sync --prune-retired-tombstones`, which compacts retirement records across hosts and profiles.
 
 Use `--link-mode copy` when installing a wheel with `uv` so the bundled skills pass the single-link file check. [Offline installation and validation](specs/002-v02-resources-hosts/quickstart.md#2-offline-l0--l1-core-suites--wheel-packaging-check).
@@ -128,15 +132,39 @@ uv pip install --offline --no-build --link-mode copy dist/sheba-*.whl
 
 Shared native writes are admitted per host version and target. Pi `0.85.1` `.pi/settings.json` is admitted. Pi `.pi/models.json`, Codex `0.174.0` `config.toml`, AGY `1.5.25` `user_mcp_config` and `user_plugins`, and `dsh` are unadmitted. [Phase 8 gate evidence](specs/002-v02-resources-hosts/tasks.md#final-gate-evidence-summary).
 
+## v0.3 Multiplexer Bridge and AI Diff Review
+
+```sh
+sheba mux status --json
+sheba mux open src/sheba/cli.py:42 --json
+sheba mux run --wait --json -- pytest -q
+sheba review main..HEAD --annotations notes/findings.json --wait --json
+```
+
+Set `[mux]` and `[review_plugin]` only in machine-local `0600` `host.toml` (`exit 2` in `sheba.toml` or `global/config.toml`) and select the backend explicitly (`exit 5` if unavailable, zero silent fallback).
+`ReviewBridge v1` hands off to host-local Neovim without injection via `lua_module`, `ex_command`, or a trusted `argv_template` wrapper that takes `{request_path}` as data, exchanging atomic `0600` `ReviewRequest v1` and `ReviewResult v1` files in `0700` runtime directories (`--wait` returns `closed_without_result` with `exit 0` on a clean close without a result, or `exit 6` on editor failure or an invalid result).
+The dual-layer zero-secret-open audit uses Python audit hooks and OS tracing across the CLI and mux-launched `_exec` helpers.
+
+| Linux capability check | Execution status | Capability state |
+| --- | --- | --- |
+| Isolated `rex` and `tmux` pane lifecycles | `PASS` | `passed` |
+| Neovim review round-trips and clean cancellation | `PASS` | `passed` |
+| Reserved `zellij` slot rejects selection at `L0`/`L1` | `PASS` | `passed` |
+| Live `zellij` and `herdr-core` probes | `BLOCKED` | `unverified` |
+
+The isolated Linux lifecycle tests verified pane creation, wait, and cleanup on both backends. Both backends met their warm pane median goals in all three final Phase 25 runs on an ordinary wheel installation. Rex took `159.60–169.70 ms` (goal `< 250 ms`) and tmux took `59.93–94.47 ms` (goal `< 100 ms`). The tmux p95 ranged from `127.04 to 172.16 ms`.
+
+Both backends also met their goals in all three runs on a separately precompiled installation of the same wheel. [Benchmark results and earlier misses](specs/003-v03-mux-review/mux-evaluation.md#phase-25-paired-wheel-runs) · [v0.3 Quickstart](specs/003-v03-mux-review/quickstart.md).
+
 ## Delivery Plan
 
 | Release | Focus |
 | --- | --- |
 | **[`v0.1`](ROADMAP.md#v01--3-layer-config-core-pi--codex-launch--t3-code-shims)** | 3-layer config + copy-safe grants, `check`/`doctor`/`init`, Pi & Codex launch shims (`sheba export-bin`), and capability-gated native sync. |
 | **[`v0.2`](ROADMAP.md#v02--unified-skill--mcp--rule-dsh--agy--bundled-workflow-skills)** | Unified `skill`/`mcp`/`rule` + revocable private projection, `dsh` & `agy` adapters + shims, `import --dry-run`, `model set`, static `completion`, and bundled workflow skills. |
-| **[`v0.3`](ROADMAP.md#v03--pluggable-multiplexer-bridge--neovim-ai-diff-review-interface)** | Multiplexer evaluation benchmark, pluggable `MuxAdapter` (`rex` & `tmux` first-class; `zellij`/`wezterm` interfaces), and `ReviewBridge v1` for custom Neovim AI diff review plugins. |
+| **[`v0.3`](ROADMAP.md#v03--pluggable-multiplexer-bridge--neovim-ai-diff-review-interface)** | Multiplexer evaluation benchmark, pluggable `MuxAdapter` (`rex` & `tmux` first-class; `zellij` slot), and `ReviewBridge v1` for custom Neovim AI diff review plugins. |
 | **[`v0.4`](ROADMAP.md#v04--shebanvim-interactive-management-frontend)** | `sheba.nvim` (`0.10+`) interactive management UI over `sheba --json`. |
-| **[`Future`](ROADMAP.md#future--team-ci-pinned-skills-additional-backends--hardening)** | Possible future candidates (not yet committed): `sheba check --ci`, pinned `sheba skill add <repo>@<sha>`, `zellij`/`wezterm`, worktree-mux binding, named proxies, `prompt`/`hook`/`subagent`, experimental OSC 7501, explicit `sheba run`, and OS hardening. |
+| **[`Future`](ROADMAP.md#future--team-ci-pinned-skills-additional-backends--hardening)** | Possible future candidates (not yet committed): `sheba check --ci`, pinned `sheba skill add <repo>@<sha>`, `zellij` / `herdr-core`, worktree-mux binding, named proxies, `prompt`/`hook`/`subagent`, experimental OSC 7501, explicit `sheba run`, and OS hardening. |
 
 See [docs/DESIGN.md](docs/DESIGN.md) for the authoritative architecture and contracts, and [ROADMAP.md](ROADMAP.md) for milestone exit gates.
 

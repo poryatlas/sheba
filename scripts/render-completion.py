@@ -1,0 +1,316 @@
+"""Regenerate the installed completion scripts from public command syntax."""
+
+import json
+import shlex
+import sys
+from pathlib import Path
+
+SHELLS = ("zsh", "bash", "fish")
+_HOST_IDS = ("pi", "codex", "dsh", "agy")
+_TARGET_IDS = (
+    "project_models",
+    "project_settings",
+    "user_config",
+    "user_mcp_config",
+    "user_plugins",
+)
+_HELP = ("--help", "-h")
+_CWD_JSON = ("--cwd", "--json")
+_CHECK = ("--host", "--profile", "--model", "--entry", "--evidence", "-C", *_CWD_JSON)
+_NATIVE = ("--host", "--target", "-C", *_CWD_JSON)
+_MUX_STATUS = ("--backend", "--cwd", "-C", "--json")
+_MUX_OPEN = (*_MUX_STATUS, "--split", "--window", "--size", "--title", "--no-focus")
+_MUX_OPTIONS = {
+    "status": _MUX_STATUS,
+    "open": _MUX_OPEN,
+    "run": (*_MUX_OPEN, "--wait"),
+}
+_PUBLIC_OPTIONS = {
+    "check": _CHECK,
+    "doctor": _CHECK,
+    "init": _CWD_JSON,
+    "grant": ("--revoke", "--scope", "-C", *_CWD_JSON),
+    "export-bin": ("--bin-dir", "--dry-run", "--prune", "--force", "--json"),
+    "claim": (*_NATIVE, "--accept-current"),
+    "release": _NATIVE,
+    "sync": (*_NATIVE, "--yes", "--profile", "--prune-retired-tombstones"),
+    "recover": _NATIVE,
+    "import": ("--host", "--dry-run", "--json"),
+    "model": (),
+    "mux": (),
+    "review": (
+        "--base",
+        "--head",
+        "--path",
+        "--focus",
+        "--annotations",
+        "--target",
+        "--backend",
+        "--cwd",
+        "-C",
+        "--wait",
+        "--json",
+    ),
+    "completion": (),
+}
+_MODEL_SET = ("--scope", "--host", *_CWD_JSON)
+_REVIEW_TARGETS = ("pane", "window", "direct")
+_ENUMS = {
+    "--host": _HOST_IDS,
+    "--target": _TARGET_IDS,
+    "--scope": ("project",),
+    "--evidence": ("-",),
+    "--backend": ("rex", "tmux", "zellij"),
+    "--split": ("right", "left", "above", "below"),
+}
+_FREE_FORM_OPTIONS = (
+    "--bin-dir",
+    "--cwd",
+    "-C",
+    "--profile",
+    "--model",
+    "--entry",
+    "--size",
+    "--title",
+    "--base",
+    "--head",
+    "--path",
+    "--focus",
+    "--annotations",
+)
+_TAKES_VALUE = {*_FREE_FORM_OPTIONS, *_ENUMS}
+
+
+def _bash_or_zsh(shell: str) -> str:
+    commands = " ".join((*_PUBLIC_OPTIONS, *_HELP))
+    help_options = " ".join(_HELP)
+    shells = " ".join(SHELLS)
+    options = "\n".join(
+        f"      {command}) candidates='{' '.join((*options, *_HELP))}' ;;"
+        for command, options in _PUBLIC_OPTIONS.items()
+        if command not in {"model", "mux", "completion"}
+    )
+    mux_subcommands = " ".join((*_MUX_OPTIONS, *_HELP))
+    mux_options = "\n".join(
+        f"            {subcommand}) candidates='{' '.join((*options, *_HELP))}' ;;"
+        for subcommand, options in _MUX_OPTIONS.items()
+    )
+    enums = "\n".join(
+        f"        {flag}) candidates='{' '.join(values)}' ;;"
+        for flag, values in _ENUMS.items()
+        if flag not in {"--scope", "--target"}
+    )
+    body = f"""  if (( index == 1 )); then
+    candidates='{commands}'
+  else
+    case "$command" in
+{options}
+      completion) candidates='{shells} {help_options}' ;;
+      model)
+        if (( index == 2 )); then
+          candidates='set {help_options}'
+        elif [[ "$subcommand" == set ]]; then
+          candidates='{" ".join((*_MODEL_SET, *_HELP))}'
+        fi
+        ;;
+      mux)
+        if (( index == 2 )); then
+          candidates='{mux_subcommands}'
+        else
+          case "$subcommand" in
+{mux_options}
+          esac
+        fi
+        ;;
+    esac
+    if [[ " $candidates " == *" $previous "* ]]; then
+      case "$previous" in
+{enums}
+        --scope)
+          candidates=''
+          if [[ "$command" == model && "$subcommand" == set ]]; then
+            candidates='{" ".join(_ENUMS["--scope"])}'
+          fi
+          ;;
+        --target)
+          if [[ "$command" == review ]]; then
+            candidates='{" ".join(_REVIEW_TARGETS)}'
+          else
+            candidates='{" ".join(_ENUMS["--target"])}'
+          fi
+          ;;
+        {"|".join(_FREE_FORM_OPTIONS)}) candidates='' ;;
+      esac
+    fi
+  fi
+"""
+    if shell == "bash":
+        guard = """  local i=1
+  while (( i < index )); do
+    if [[ "${COMP_WORDS[i]-}" == "--" ]]; then
+      COMPREPLY=()
+      return 0
+    fi
+    (( i += 1 ))
+  done
+"""
+        return (
+            """_sheba_complete() {
+  local index=$COMP_CWORD command="${COMP_WORDS[1]-}" subcommand="${COMP_WORDS[2]-}"
+  local previous="${COMP_WORDS[COMP_CWORD - 1]}" candidates=''
+"""
+            + guard
+            + body
+            + """  COMPREPLY=()
+  if [[ -n "$candidates" ]]; then
+    COMPREPLY=( $(compgen -W "$candidates" -- "${COMP_WORDS[COMP_CWORD]-}") ) || return 0
+  fi
+  return 0
+}
+complete -F _sheba_complete sheba
+"""
+        )
+    guard = """  local i=2
+  while (( i < CURRENT )); do
+    if [[ "${words[i]}" == "--" ]]; then
+      return 0
+    fi
+    (( i += 1 ))
+  done
+"""
+    return (
+        """#compdef sheba
+
+_sheba_complete() {
+  local index=$((CURRENT - 1)) command="${words[2]}" subcommand="${words[3]}"
+  local previous="${words[CURRENT - 1]}" candidates=''
+"""
+        + guard
+        + body
+        + """  if [[ -n "$candidates" ]]; then
+    compadd -- ${=candidates}
+  fi
+}
+if [[ "$funcstack[1]" == _sheba ]]; then
+  _sheba_complete "$@"
+else
+  compdef _sheba_complete sheba
+fi
+"""
+    )
+
+
+def _fish() -> str:
+    lines = [
+        """function __sheba_context
+    set -l tokens (commandline -opc)
+    if contains -- -- $tokens
+        return 1
+    end
+    if test (count $argv) -eq 1; and test "$argv[1]" = root
+        test (count $tokens) -eq 1
+    else if test (count $tokens) -eq 1
+        return 1
+    else if test (count $argv) -eq 2
+        test (count $tokens) -ge 3
+        and test "$tokens[2]" = "$argv[1]"
+        and test "$tokens[3]" = "$argv[2]"
+    else if test "$argv[1]" = model; or test "$argv[1]" = mux
+        test (count $tokens) -eq 2; and test "$tokens[2]" = "$argv[1]"
+    else
+        test (count $argv) -eq 1; and test "$tokens[2]" = "$argv[1]"
+    end
+end""",
+        "complete -c sheba -f",
+        f"complete -c sheba -n '__sheba_context root' -a '{' '.join(_PUBLIC_OPTIONS)}'",
+        "complete -c sheba -n '__sheba_context model' -a set",
+        f"complete -c sheba -n '__sheba_context mux' -a '{' '.join(_MUX_OPTIONS)}'",
+        f"complete -c sheba -n '__sheba_context completion' -a '{' '.join(SHELLS)}'",
+    ]
+    command_options = {
+        "root": (),
+        **_PUBLIC_OPTIONS,
+        "model set": _MODEL_SET,
+        **{f"mux {subcommand}": options for subcommand, options in _MUX_OPTIONS.items()},
+    }
+    for command, options in command_options.items():
+        for flag in (*options, *_HELP):
+            option = f"-l {flag[2:]}" if flag.startswith("--") else f"-s {flag[1:]}"
+            if flag in _TAKES_VALUE:
+                option += " -r -f"
+            values = _ENUMS.get(flag)
+            if command == "grant" and flag == "--scope":
+                values = None
+            elif command == "review" and flag == "--target":
+                values = _REVIEW_TARGETS
+            if values:
+                option += f" -a '{' '.join(values)}'"
+            lines.append(f"complete -c sheba -n '__sheba_context {command}' {option}")
+    return "\n".join(lines) + "\n"
+
+
+def completion_script(shell: str) -> str:
+    """Return a static completion script for an already validated shell."""
+    return _fish() if shell == "fish" else _bash_or_zsh(shell)
+
+
+_ROOT = Path(__file__).resolve().parents[1]
+_START = "# BEGIN GENERATED COMPLETIONS"
+_END = "# END GENERATED COMPLETIONS"
+
+
+def render_python(scripts: dict[str, str]) -> str:
+    lines = [
+        _START,
+        f"_HOST_IDS = ({', '.join(map(json.dumps, _HOST_IDS))})",
+        "_TARGET_IDS = (",
+        *(f"    {json.dumps(target)}," for target in _TARGET_IDS),
+        ")",
+        "_SCRIPTS = {",
+    ]
+    for shell, script in scripts.items():
+        assert '"""' not in script and script.endswith("\n")
+        lines.append(f'    "{shell}": r"""{script}""",')
+    return "\n".join([*lines, "}", _END])
+
+
+def render_launcher(scripts: dict[str, str]) -> str:
+    return "\n".join(
+        [
+            _START,
+            *(
+                f"                {shell}) completion={shlex.quote(script)} ;;"
+                for shell, script in scripts.items()
+            ),
+            _END,
+        ]
+    )
+
+
+def main() -> int:
+    scripts = {shell: completion_script(shell) for shell in SHELLS}
+    check = sys.argv[1:] == ["--check"]
+    stale = []
+    for name, generated in (
+        ("src/sheba/completion.py", render_python(scripts)),
+        ("scripts/sheba", render_launcher(scripts)),
+    ):
+        target = _ROOT / name
+        source = target.read_text(encoding="utf-8")
+        start = source.index(_START)
+        end = source.index(_END, start) + len(_END)
+        updated = source[:start] + generated + source[end:]
+        if source == updated:
+            continue
+        if check:
+            stale.append(name)
+        else:
+            target.write_text(updated, encoding="utf-8")
+    if stale:
+        paths = ", ".join(stale)
+        print(f"Run python scripts/render-completion.py to refresh {paths}", file=sys.stderr)
+    return int(bool(stale))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

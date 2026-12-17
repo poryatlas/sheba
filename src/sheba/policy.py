@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import os
 import re
+from collections import defaultdict
 from collections.abc import Callable, Sequence
-from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -19,8 +19,11 @@ from sheba.config import (
     validate_scope,
 )
 from sheba.git_identity import (
+    WorktreeState,
+    WorktreeStateKind,
     decide_clone_id_for_grant,
     identity_matches_record,
+    inspect_worktree_state,
     read_clone_id,
     resolve_worktree_details,
     verify_clone_for_authorization,
@@ -151,8 +154,10 @@ def _clone_authorization(
 ) -> tuple[str | None, CloneGrant | None, str | None]:
     clone_id = None
     if identity is not None and identity.reverse_gitdir_valid:
-        with suppress(ConflictOrDeniedError):
+        try:
             clone_id = read_clone_id(identity)
+        except ConflictOrDeniedError as exc:
+            return None, None, exc.code or "copied_clone_identity_mismatch"
 
     identities = machine.clone_identities if machine is not None else {}
     grants = machine.grants if machine is not None else {}
@@ -165,6 +170,61 @@ def _clone_authorization(
     ):
         return clone_id, grant, denial_reason
     return None, grant, denial_reason
+
+
+def _clone_identity_denial(reason: str | None) -> ConflictOrDeniedError | None:
+    if reason == "copied_linked_worktree":
+        return ConflictOrDeniedError(
+            "copied or unregistered linked worktree cannot use a clone grant",
+            code=reason,
+            hint="Register a valid git worktree (git worktree add) before running `sheba grant`.",
+        )
+    if reason == "copied_clone_identity_mismatch":
+        return ConflictOrDeniedError(
+            "the clone ID is bound to a different Git common directory",
+            code=reason,
+            hint="Run `sheba grant` in this copied clone to allocate an independent clone ID.",
+        )
+    if reason == "invalid_clone_id":
+        return ConflictOrDeniedError(
+            "invalid sheba-clone-id format",
+            code=reason,
+            hint=(
+                "Restore a valid sheba-clone-id or move the damaged file aside and rerun "
+                "`sheba grant`."
+            ),
+        )
+    return None
+
+
+def authorize_cwd_for_mux_or_review(
+    cwd: str | Path,
+    loaded_config: LoadedConfig | None,
+    *,
+    require_git: bool,
+    worktree_state: WorktreeState | None = None,
+) -> WorktreeIdentity | None:
+    """Authorize the final cwd and return its verified worktree identity when present."""
+    state = inspect_worktree_state(cwd) if worktree_state is None else worktree_state
+    if state.kind is WorktreeStateKind.BROKEN_GIT_MARKER:
+        raise ConflictOrDeniedError(
+            "Git worktree registration or metadata is unverifiable",
+            code="broken_git_marker",
+            hint=(
+                "Repair the Git worktree with `git worktree repair` or recreate it with "
+                "`git worktree add`."
+            ),
+        )
+    if state.identity is None:
+        if require_git:
+            raise InvalidInputError("cwd must be in a Git worktree", code="not_in_git_repo")
+        return None
+
+    machine = loaded_config.machine_config if loaded_config is not None else None
+    _, _, denial_reason = _clone_authorization(state.identity, machine)
+    if (denial := _clone_identity_denial(denial_reason)) is not None:
+        raise denial
+    return state.identity
 
 
 @dataclass(frozen=True)
@@ -218,20 +278,8 @@ class _VisibilityPolicy:
                     "to authorize required private resources."
                 ),
             )
-        if self.clone_denial_reason == "copied_linked_worktree":
-            return ConflictOrDeniedError(
-                "copied or unregistered linked worktree cannot use a clone grant",
-                code="copied_linked_worktree",
-                hint=(
-                    "Register a valid git worktree (git worktree add) before running `sheba grant`."
-                ),
-            )
-        if self.clone_denial_reason == "copied_clone_identity_mismatch":
-            return ConflictOrDeniedError(
-                "the clone ID is bound to a different Git common directory",
-                code="copied_clone_identity_mismatch",
-                hint="Run `sheba grant` in this copied clone to allocate an independent clone ID.",
-            )
+        if (denial := _clone_identity_denial(self.clone_denial_reason)) is not None:
+            return denial
         if self.grant is not None:
             if any(resource_key_for_scope(item, config) is not None for item in self.grant.scopes):
                 redacted_missing = sorted({_redact_scope(item) for item in missing_scopes})
@@ -281,6 +329,53 @@ def _mcp_dependencies(
             raise MissingBindingError("missing MCP endpoint binding")
         bindings.append((f"provider:{item.endpoint_ref}", provider))
     return tuple(bindings)
+
+
+def compute_unauthorized_env_names_for_cwd(
+    cwd: str | Path,
+    loaded_config: LoadedConfig | None,
+    *,
+    worktree_state: WorktreeState | None = None,
+) -> frozenset[str]:
+    """Find credential names whose full set of bindings lacks a grant for this cwd."""
+    if loaded_config is None or loaded_config.machine_config is None:
+        return frozenset()
+
+    state = inspect_worktree_state(cwd) if worktree_state is None else worktree_state
+    _, grant, _ = _clone_authorization(state.identity, loaded_config.machine_config)
+
+    required_scopes: dict[str, set[str]] = defaultdict(set)
+    for kind, bindings in (
+        ("provider", loaded_config.providers),
+        ("mcp_env", loaded_config.mcp_env),
+    ):
+        for binding in bindings.values():
+            if binding.env_var is not None and binding.visibility is Visibility.GRANTED_PROJECTS:
+                required_scopes[binding.env_var].add(f"{kind}:{binding.id}")
+
+    private_names = set(required_scopes)
+    for mcp in loaded_config.mcps.values():
+        dependencies = _mcp_dependencies(loaded_config, mcp)
+        names = {binding.env_var for _, binding in dependencies if binding.env_var is not None}
+        if (
+            mcp.visibility is Visibility.GRANTED_PROJECTS
+            and mcp.source_layer is SourceLayer.MACHINE
+        ):
+            private_names.update(names)
+        scopes = {f"mcp:{mcp.id}"} if mcp.visibility is Visibility.GRANTED_PROJECTS else set()
+        scopes.update(
+            scope
+            for scope, binding in dependencies
+            if binding.visibility is Visibility.GRANTED_PROJECTS
+        )
+        for name in names:
+            required_scopes[name].update(scopes)
+
+    return frozenset(
+        name
+        for name in private_names
+        if not all(grant_covers_scope(grant, scope) for scope in required_scopes[name])
+    )
 
 
 def _resource_opted_in(

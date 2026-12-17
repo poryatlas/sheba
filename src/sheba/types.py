@@ -4,7 +4,20 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from enum import IntEnum, StrEnum
+from enum import StrEnum
+
+from sheba._errors import ConflictOrDeniedError as ConflictOrDeniedError
+from sheba._errors import ExitCode as ExitCode
+from sheba._errors import HostUnavailableError as HostUnavailableError
+from sheba._errors import InvalidInputError as InvalidInputError
+from sheba._errors import LockBusyError as LockBusyError
+from sheba._errors import MissingBindingError as MissingBindingError
+from sheba._errors import PathError as PathError
+from sheba._errors import ShebaError as ShebaError
+from sheba._errors import StateIOError as StateIOError
+from sheba.mux._types import REX_TIMEOUT_RANGE as REX_TIMEOUT_RANGE
+from sheba.mux._types import MuxBackendId as MuxBackendId
+from sheba.mux._types import MuxSelectionSource as MuxSelectionSource
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
@@ -21,6 +34,18 @@ ENV_VAR_RE = re.compile(r"^[A-Z_][A-Z0-9_]{0,127}$")
 HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
 HEX16_RE = re.compile(r"^[0-9a-f]{16}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+# Mux and ReviewBridge bounds (003-v03-mux-review/data-model.md §1.3).
+REVIEW_MODULE_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+REVIEW_CMD_RE = re.compile(r"^[A-Z][A-Za-z0-9_]*$")
+BARE_EXEC_NAME_RE = re.compile(r"^[A-Za-z0-9._+-]{1,128}$")
+REVIEW_SESSION_ID_RE = re.compile(r"^rev_[0-9a-f]{24,32}$")
+MUX_SESSION_NAME_RE = re.compile(r"^(?!-)[^\x00-\x1f\x7f-\x9f]{1,128}$")
+TMUX_SOCKET_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+SPLIT_SIZE_RANGE = range(10, 91)
+AF_UNIX_PATH_MAX_SAFE = 100
+MAX_REVIEW_ANNOTATIONS = 1000
+MAX_REVIEW_COMMENTS = 1000
 
 RESERVED_DEFAULT_SHIM_NAMES: frozenset[str] = frozenset(
     {"sheba-pi", "sheba-codex", "sheba-dsh", "sheba-agy"}
@@ -84,16 +109,6 @@ VALID_SUBCOMMAND_KINDS: frozenset[str] = frozenset(
 # ---------------------------------------------------------------------------
 # Section 1: Core Enumerations & Status Vocabularies
 # ---------------------------------------------------------------------------
-
-
-class ExitCode(IntEnum):
-    SUCCESS = 0
-    CI_POLICY_FAILURE = 1
-    INVALID_INPUT_OR_SECURITY = 2
-    MISSING_BINDING = 3
-    CONFLICT_OR_DENIED = 4
-    HOST_UNAVAILABLE = 5
-    IO_OR_CORRUPT_STATE = 6
 
 
 class Visibility(StrEnum):
@@ -180,6 +195,68 @@ class CapabilityState(StrEnum):
     UNVERIFIED = "unverified"
 
 
+class MuxSplitDirection(StrEnum):
+    RIGHT = "right"
+    LEFT = "left"
+    ABOVE = "above"
+    BELOW = "below"
+
+
+class MuxTargetMode(StrEnum):
+    PANE = "pane"
+    WINDOW = "window"
+
+
+class VisibleRunStatus(StrEnum):
+    EXITED = "exited"
+    SIGNALED = "signaled"
+    SPAWN_FAILED = "spawn_failed"
+    CLOSED_EXTERNALLY = "closed_externally"
+    SERVER_DISCONNECTED = "server_disconnected"
+    INDETERMINATE = "indeterminate"
+
+
+class ReviewHookMode(StrEnum):
+    LUA_MODULE = "lua_module"
+    EX_COMMAND = "ex_command"
+    ARGV_TEMPLATE = "argv_template"
+
+
+class ReviewTargetMode(StrEnum):
+    PANE = "pane"
+    WINDOW = "window"
+    DIRECT = "direct"
+
+
+class ReviewDiffMode(StrEnum):
+    WORKING_TREE = "working_tree"
+    RANGE = "range"
+    PATHS = "paths"
+
+
+class ReviewSide(StrEnum):
+    OLD = "old"
+    NEW = "new"
+
+
+class ReviewSeverity(StrEnum):
+    INFO = "info"
+    WARNING = "warning"
+    ERROR = "error"
+
+
+class ReviewResultStatus(StrEnum):
+    SUBMITTED = "submitted"
+    CANCELLED = "cancelled"
+
+
+class ReviewCommentAction(StrEnum):
+    COMMENT = "comment"
+    REQUEST_CHANGE = "request_change"
+    APPROVE = "approve"
+    QUESTION = "question"
+
+
 class ArgPrecedence(StrEnum):
     CALLER_WINS = "caller-wins"
     PROFILE_WINS = "profile-wins"
@@ -212,72 +289,6 @@ class FieldDecisionState(StrEnum):
     CONVERGED_UNRECORDED = "converged_unrecorded"
     CONFLICT = "conflict"
     ORPHANED = "orphaned"
-
-
-# ---------------------------------------------------------------------------
-# Redacted Error Hierarchy
-# ---------------------------------------------------------------------------
-
-
-class ShebaError(Exception):
-    """Base error carrying a semantic ExitCode and redacted user message."""
-
-    exit_code: ExitCode = ExitCode.IO_OR_CORRUPT_STATE
-
-    def __init__(
-        self,
-        message: str,
-        *,
-        exit_code: ExitCode | None = None,
-        code: str = "sheba_error",
-        hint: str | None = None,
-    ) -> None:
-        super().__init__(message)
-        if exit_code is not None:
-            self.exit_code = exit_code
-        self.message = message
-        self.code = code
-        self.hint = hint
-
-
-class InvalidInputError(ShebaError):
-    exit_code = ExitCode.INVALID_INPUT_OR_SECURITY
-
-
-class MissingBindingError(ShebaError):
-    exit_code = ExitCode.MISSING_BINDING
-
-
-class ConflictOrDeniedError(ShebaError):
-    exit_code = ExitCode.CONFLICT_OR_DENIED
-
-
-class LockBusyError(ConflictOrDeniedError):
-    def __init__(self, message: str = "state lock is currently held by another process") -> None:
-        super().__init__(message, code="lock_busy")
-
-
-class HostUnavailableError(ShebaError):
-    exit_code = ExitCode.HOST_UNAVAILABLE
-
-
-class StateIOError(ShebaError):
-    exit_code = ExitCode.IO_OR_CORRUPT_STATE
-
-
-class PathError(ShebaError):
-    """Redacted local I/O boundary error (never exposes raw paths or OS error text)."""
-
-    exit_code = ExitCode.INVALID_INPUT_OR_SECURITY
-
-    def __init__(
-        self,
-        reason: str,
-        *,
-        exit_code: ExitCode = ExitCode.INVALID_INPUT_OR_SECURITY,
-        code: str = "unsafe_path",
-    ) -> None:
-        super().__init__(reason, exit_code=exit_code, code=code)
 
 
 # ---------------------------------------------------------------------------
@@ -880,6 +891,41 @@ class GlobalConfig:
     rules: dict[str, RuleResource] = field(default_factory=dict)
 
 
+# Machine-local configuration (003-v03-mux-review/data-model.md §2).
+@dataclass(frozen=True)
+class RexBackendConfig:
+    binary: str | None = None
+    socket: str | None = None
+    session: str | None = None
+    timeout_seconds: int = 10
+
+
+@dataclass(frozen=True)
+class TmuxBackendConfig:
+    binary: str | None = None
+    socket: str | None = None
+    socket_name: str | None = None
+    session: str | None = None
+
+
+@dataclass(frozen=True)
+class MuxConfig:
+    backend: MuxBackendId | None = None
+    editor_binary: str | None = None
+    rex: RexBackendConfig = RexBackendConfig()
+    tmux: TmuxBackendConfig = TmuxBackendConfig()
+
+
+@dataclass(frozen=True)
+class ReviewPluginConfig:
+    mode: ReviewHookMode
+    module: str | None = None
+    command: str | None = None
+    argv_template: tuple[str, ...] = ()
+    nvim_binary: str | None = None
+    target_mode: ReviewTargetMode = ReviewTargetMode.DIRECT
+
+
 @dataclass(frozen=True)
 class MachineConfig:
     schema_version: int = 1
@@ -899,6 +945,8 @@ class MachineConfig:
     skills: dict[str, SkillResource] = field(default_factory=dict)
     mcps: dict[str, McpResource] = field(default_factory=dict)
     rules: dict[str, RuleResource] = field(default_factory=dict)
+    mux: MuxConfig | None = None
+    review_plugin: ReviewPluginConfig | None = None
 
 
 @dataclass(frozen=True)
