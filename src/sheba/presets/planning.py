@@ -1,18 +1,29 @@
 """Inert launch decisions shared by preview, commit and the last check before exec."""
 
 import os
-from dataclasses import replace
+import sys
+from dataclasses import dataclass, replace
+from pathlib import Path
 
+from sheba import shim_state
+from sheba.config import load_trusted_catalogs, preset_instance
 from sheba.hosts import get_adapter
 from sheba.shims import _plan_launch, _verify_launch_environment
 from sheba.types import (
+    ConflictOrDeniedError,
     HostId,
+    HostUnavailableError,
     InvalidInputError,
     LoadedConfig,
     MissingBindingError,
     ProfileConfig,
+    ShebaError,
     SourceLayer,
+    Visibility,
 )
+
+from . import inventory, store
+from .publication import Target, conflict
 
 
 def with_profile(
@@ -71,3 +82,273 @@ def resolve_launch(name: str, instance: str, args: list[str], env: dict[str, str
             "Pi extensions conflict with endpoint policy", code="endpoint_lock_violation"
         )
     return plan
+
+
+def unqualified() -> HostUnavailableError:
+    return HostUnavailableError(
+        "no matching qualified preset release", code="preset_manifest_unqualified"
+    )
+
+
+def release(name: str, revision: str, mode: str):
+    if name == "dsh-lite":
+        raise unqualified()
+    if name != "pi-lite":
+        raise InvalidInputError("unknown preset name", code="invalid_preset")
+    catalog = inventory.load_catalog(name)
+    recipe = catalog.recipe(name, revision)
+    if mode not in recipe.allowed_modes or mode != "manual":
+        raise ConflictOrDeniedError(
+            "unsupported approval mode for this revision", code="preset_approval_unqualified"
+        )
+    pins = {
+        p.manifest: p
+        for p in catalog.qualifications
+        if (p.revision, p.name, p.mode) == (revision, name, mode)
+    }
+    matches = [
+        m
+        for m in catalog.manifests
+        if m.id in pins
+        and m.target.platform == sys.platform
+        and m.target.architecture == os.uname().machine
+    ]
+    if not matches:
+        raise unqualified()
+    return recipe, [(m, pins[m.id].evidence_ids) for m in matches]
+
+
+def artifact(binary: str, candidates):
+    """Admit only self-contained bundles. No script-controlled version probes."""
+    for manifest, ids in candidates:
+        target = manifest.target
+        with shim_state.open_digest_pinned_binary(binary, target.artifact_digest) as fd:
+            if fd is None:
+                continue
+            # Embedded loader bytes are covered by the artifact hash. A package tree
+            # with an external loader needs a separate verifier before it can qualify.
+            if target.loader.digest != target.artifact_digest:
+                continue
+            header = os.pread(fd, 256, 0)
+            if header.startswith(b"#!"):
+                interpreter = os.fsdecode(header.split(b"\n", 1)[0][2:].strip())
+                if not store.safe_path(interpreter) or any(c.isspace() for c in interpreter):
+                    continue
+                runtime = os.path.realpath(interpreter, strict=True)
+                if not store.safe_path(runtime):
+                    continue
+                with shim_state.open_digest_pinned_binary(
+                    runtime, target.runtime.digest
+                ) as runtime_fd:
+                    if runtime_fd is None:
+                        continue
+            elif target.runtime.digest != target.artifact_digest:
+                continue
+            return (
+                manifest,
+                ids,
+                store.file_identity(Path(binary), os.fstat(fd), target.artifact_digest),
+            )
+    raise unqualified()
+
+
+@dataclass(frozen=True)
+class Setup:
+    target: Target
+    cwd: dict
+    sheba: str
+    value: dict
+    instance_policy: dict | None
+    policy_path: Path
+    manifest: inventory.ComponentManifest
+    cached: bool
+    source: Path | None
+    destination: Path
+    extensions: tuple[Path, ...]
+    evidence: tuple[str, ...]
+    launch: object | None
+    blocker: str | None
+    dependent: bool
+
+    @property
+    def key(self):
+        return store.fingerprint(self.value)
+
+    @property
+    def context(self):
+        # Reproducible after immutable import and publication in the original directory.
+        launch = self.launch
+        return store.fingerprint(
+            dict(
+                cwd=self.cwd,
+                executable=self.sheba,
+                binding=self.key,
+                target=str(self.target.path),
+                extensions=[str(x) for x in self.extensions],
+                evidence=self.evidence,
+                manifest=self.manifest.id,
+                dependent=self.dependent,
+                inputs=launch.input_digests if launch else None,
+                denial=self.blocker,
+            )
+        )
+
+    def summary(self):
+        m = self.manifest
+        result = []
+        for entry, path in zip(m.entry_points, self.extensions, strict=False):
+            version = next(d.version for d in m.dependency_tree if d.path == entry.package)
+            result.append(
+                dict(
+                    role=entry.role,
+                    version=version,
+                    bytes=sum(o.byte_count for o in m.object.members),
+                    source=str(self.source or self.destination),
+                    path=str(path),
+                    verification="verified",
+                )
+            )
+        result.append(
+            dict(
+                role="display",
+                version=self.value["revision"],
+                source="wheel",
+                path=str(self.extensions[-1]),
+                bytes=self.extensions[-1].stat().st_size,
+                verification="verified",
+            )
+        )
+        resolution = self.launch.resolution if self.launch else None
+        return dict(
+            components=result,
+            instance=self.value["instance_id"],
+            revision=self.value["revision"],
+            host_version=m.target.host_version,
+            platform=f"{m.target.platform}/{m.target.architecture}",
+            model=resolution.model.id if resolution and resolution.model else None,
+            provider=resolution.provider.id if resolution and resolution.provider else None,
+            policy=dict(
+                requirement="assistance-ok" if self.instance_policy else None,
+                source=str(self.policy_path),
+                valid=bool(self.instance_policy),
+            ),
+            login="Dedicated instance. Separate native login may be needed.",
+            discovery="Explicit extensions only. Native project instructions remain available.",
+            coverage="Interactive prompts only. Stop and restart after loss of a handler.",
+        )
+
+
+def prepare(
+    target: Target,
+    env: dict,
+    cwd: str,
+    revision: str,
+    instance: str | None,
+    *,
+    source: str | None = None,
+    args: list[str] | None = None,
+    mode="manual",
+    activating=False,
+) -> Setup:
+    name = target.path.name
+    recipe, candidates = release(name, revision, mode)
+    config, _ = load_trusted_catalogs(env)
+    inst = preset_instance(config, HostId.PI, instance)
+    with_profile(config, HostId.PI, name, inst.id)
+    dependent = inst.visibility != Visibility.PUBLIC
+    try:
+        launch = resolve_launch(name, inst.id, args or [], env, cwd)
+        if launch.resolution.instance != inst:
+            raise conflict()
+        dependent |= launch.grant_dependent
+        blocker = None
+        binary = launch.argv[0]
+        cwd = launch.native.effective_cwd
+    except ShebaError as exc:
+        if activating or dependent or exc.exit_code not in (3, 4) or exc.code == "preset_resources":
+            raise
+        # A public recipe is installable even if the local coding model requires a grant.
+        from sheba.shims import _resolve_native_binary
+
+        binary = _resolve_native_binary(
+            HostId.PI, "pi", cwd, env, config.machine_config, shim_dir=str(target.path.parent)
+        )
+        launch = None
+        blocker = exc.code
+    manifest, ids, binary_id = artifact(binary, candidates)
+    root = store.directory(inst.root_dir)
+    path = Path(root["path"])
+    if path != Path(inst.root_dir):
+        raise conflict()
+    destination = target.path.parent.parent / "presets" / "objects" / manifest.object.tree_digest
+    excluded = (target.path.parent, target.state, path)
+    store.guard_roots([*excluded, destination.parent])
+    from sheba.hosts.pi import verify_preset_instance
+
+    verify_preset_instance(path, cwd, manifest.rule_digest)
+    policy_path, policy = store.operator_policy(target.state, inst.id, root)
+    if policy is None and (activating or target.entry.get("binding") and instance == inst.id):
+        raise ConflictOrDeniedError("instance policy is missing", code="preset_policy_missing")
+    display = inventory.display_path(recipe)
+    src = None
+    if source is not None:
+        src = Path(os.path.abspath(source))
+        inventory.verify_object(manifest.object, src, excluded=(*excluded, destination.parent))
+    try:
+        destination.lstat()
+    except FileNotFoundError:
+        if src is None:
+            raise MissingBindingError(
+                "supply the offline component tree", code="preset_source_required"
+            ) from None
+        cached = False
+    else:
+        inventory.verify_object(manifest.object, destination, private=True, excluded=excluded)
+        cached = True
+    extensions = (*(destination / e.path for e in manifest.entry_points), display)
+    # Keep the machine default separate from any per-project selection.
+    model = next(
+        (
+            layer.default_model
+            for layer in (config.machine_config, config.global_config)
+            if layer and layer.default_model
+        ),
+        None,
+    )
+    default = config.models.get(model)
+    value = dict(
+        schema_version=1,
+        host="pi",
+        instance_id=inst.id,
+        root=root,
+        binary=binary_id,
+        revision=revision,
+        model=model if default and default.visibility == Visibility.PUBLIC else None,
+        provenance=store.fingerprint(
+            [manifest.id, ids, default.source_layer if default else None, model]
+        ),
+        roles={
+            "permissions": manifest.object.tree_digest,
+            "display": recipe.ui_policy.display.digest,
+        },
+        rule_fingerprints={"permissions": manifest.rule_digest},
+        modes=["manual"],
+    )
+    store.check_record(value, store.BINDING)
+    return Setup(
+        target,
+        store.directory(cwd),
+        shim_state.resolve_sheba_bin(env),
+        value,
+        policy,
+        policy_path,
+        manifest,
+        cached,
+        src,
+        destination,
+        extensions,
+        ids,
+        launch,
+        blocker,
+        dependent,
+    )

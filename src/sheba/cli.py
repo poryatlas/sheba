@@ -73,16 +73,53 @@ def _parse_args(argv: list[str]):
                 return
             _write_text_checked(sys.stderr if file is None else file, message)
 
+    class _SingletonOption(argparse.Action):
+        def __call__(self, parser, namespace, values, option_string=None):
+            seen = getattr(namespace, "_seen_singletons", set())
+            if self.dest in seen:
+                namespace._duplicate_singleton = True
+            seen.add(self.dest)
+            namespace._seen_singletons = seen
+            setattr(namespace, self.dest, self.const if self.nargs == 0 else values)
+
     parser = _ArgumentParser(prog="sheba", allow_abbrev=False)
     commands = parser.add_subparsers(dest="command", required=True)
     check = commands.add_parser(
         "check", aliases=["doctor"], help="inspect host configuration", allow_abbrev=False
     )
-    check.add_argument("--host", choices=list(HostId))
-    check.add_argument("--profile", metavar="NAME")
-    check.add_argument("--model", metavar="NAME")
-    check.add_argument("--entry", metavar="LABEL")
-    check.add_argument("--evidence", metavar="-")
+    check.add_argument("--host", choices=list(HostId), action=_SingletonOption)
+    check.add_argument("--profile", metavar="NAME", action=_SingletonOption)
+    check.add_argument("--model", metavar="NAME", action=_SingletonOption)
+    check.add_argument("--preset", metavar="NAME", action=_SingletonOption)
+    check.add_argument("--entry", metavar="LABEL", action=_SingletonOption)
+    check.add_argument("--evidence", metavar="-", action=_SingletonOption)
+    check.add_argument("--cwd", "-C", metavar="DIR", action=_SingletonOption)
+    check.add_argument("--json", action=_SingletonOption, nargs=0, const=True, default=False)
+    preset = commands.add_parser("preset", help="manage a daily entry", allow_abbrev=False)
+    operations = preset.add_subparsers(dest="operation", required=True)
+    apply = operations.add_parser("apply", help="prepare or change an entry", allow_abbrev=False)
+    remove = operations.add_parser("remove", help="disable and remove an entry", allow_abbrev=False)
+    recover = operations.add_parser(
+        "recover", help="reconcile an interrupted change", allow_abbrev=False
+    )
+    for command in (apply, remove, recover):
+        command.add_argument("name", metavar="NAME")
+        acceptance = command.add_mutually_exclusive_group()
+        acceptance.add_argument(
+            "--dry-run", action=_SingletonOption, nargs=0, const=True, default=False
+        )
+        acceptance.add_argument("--accept-plan", metavar="DIGEST", action=_SingletonOption)
+        command.add_argument("--json", action=_SingletonOption, nargs=0, const=True, default=False)
+    apply.add_argument("--revision", metavar="ID", action=_SingletonOption)
+    apply.add_argument("--instance", metavar="ID", action=_SingletonOption)
+    apply.add_argument("--source", metavar="DIR", action=_SingletonOption)
+    apply.add_argument("--cwd", metavar="DIR", action=_SingletonOption)
+    apply.add_argument("--approval", choices=("manual", "smart"), action=_SingletonOption)
+    apply.add_argument("--review-model", metavar="ID", action=_SingletonOption)
+    for command in (remove, recover):
+        command.set_defaults(
+            revision=None, instance=None, source=None, cwd=None, approval=None, review_model=None
+        )
     init = commands.add_parser("init", help="create sheba.toml", allow_abbrev=False)
     grant = commands.add_parser("grant", help="manage a Git clone grant", allow_abbrev=False)
     grant_action = grant.add_mutually_exclusive_group()
@@ -92,11 +129,9 @@ def _parse_args(argv: list[str]):
     export.add_argument("--bin-dir", metavar="DIR")
     for flag in ("--dry-run", "--prune", "--force"):
         export.add_argument(flag, action="store_true")
-    commands.add_parser("_launch", add_help=False, allow_abbrev=False)
-    for command in (check, grant):
-        command.add_argument("--cwd", "-C", metavar="DIR")
+    grant.add_argument("--cwd", "-C", metavar="DIR")
     init.add_argument("--cwd", metavar="DIR")
-    for command in (check, init, grant, export):
+    for command in (init, grant, export):
         command.add_argument("--json", action="store_true")
     for name, help_text in _NATIVE_COMMANDS.items():
         command = commands.add_parser(name, help=help_text, allow_abbrev=False)
@@ -174,7 +209,34 @@ def _parse_args(argv: list[str]):
     )
     completion.add_argument("shell", choices=SHELLS)
 
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.command == "preset" or getattr(args, "preset", None) is not None:
+        _validate_preset_args(args)
+    return args
+
+
+def _validate_preset_args(args) -> None:
+    from sheba.presets.store import digest, valid_id
+
+    if getattr(args, "_duplicate_singleton", False):
+        raise _invalid_arguments()
+    if args.command != "preset":
+        if not valid_id(args.preset) or any(
+            value is not None for value in (args.host, args.profile, args.model)
+        ):
+            raise _invalid_arguments()
+        return
+    if (
+        not valid_id(args.name)
+        or any(
+            value is not None and not valid_id(value)
+            for value in (args.revision, args.instance, args.review_model)
+        )
+        or (args.accept_plan is not None and not digest(args.accept_plan))
+        or (args.review_model is not None and args.approval != "smart")
+        or args.source == ""
+    ):
+        raise _invalid_arguments()
 
 
 def _cmd_launch(argv: list[str]) -> int:
@@ -218,6 +280,26 @@ def _cmd_launch(argv: list[str]) -> int:
         os.getcwd(),
         shim_dir=options.get("--shim-dir"),
     )
+    return int(ExitCode.SUCCESS)
+
+
+def _cmd_preset_launch(argv: list[str]) -> int:
+    from sheba.presets.store import nonce, valid_id
+    from sheba.types import ExitCode
+
+    if (
+        len(argv) < 5
+        or argv[0] != "--name"
+        or argv[2] != "--installation-id"
+        or argv[4] != "--"
+        or not valid_id(argv[1])
+        or not nonce(argv[3])
+    ):
+        raise _invalid_arguments()
+
+    from sheba.shims import launch_preset
+
+    launch_preset(argv[1], argv[3], argv[5:], _environment(), os.getcwd())
     return int(ExitCode.SUCCESS)
 
 
@@ -1764,6 +1846,113 @@ def _print_check(report: dict) -> None:
     print(report["next_action"])
 
 
+def _preset_diagnostics(args, report: dict, cwd: str, evidence: dict | None) -> dict:
+    from sheba.safeio import path_to_utf8_surrogateescape, redact_secret_path
+    from sheba.shim_state import redact_shim_name
+    from sheba.types import CapabilityState, HostId
+
+    preset = report["preset"]
+    entry = args.preset if args.entry is None else path_to_utf8_surrogateescape(args.entry)
+    runtime, blocker = _runtime_readout(
+        evidence,
+        entry=entry,
+        host=HostId(report["host"]),
+        cwd=cwd,
+        has_declared=preset.get("provider") is not None and preset.get("model") is not None,
+        expected_provider=preset.get("provider"),
+        expected_model=preset.get("model"),
+        visible_resources={
+            (item["kind"], item["id"]) for item in report["resources"].get("catalog", ())
+        },
+        redact_label=_redact_scoped_label,
+    )
+    blockers = list(report["blockers"])
+    if blocker is not None:
+        blockers.append(blocker)
+    if runtime["status"] is CapabilityState.FAILED:
+        blockers.append("runtime_mismatch")
+    return report | {
+        "entry": redact_shim_name(entry),
+        "effective_cwd": redact_secret_path(path_to_utf8_surrogateescape(cwd)),
+        "runtime_observed": runtime,
+        "blockers": list(dict.fromkeys(blockers)),
+    }
+
+
+def _print_preset(report: dict) -> None:
+    import json
+
+    preset = report.get("preset") or {}
+    if "entry" in report:
+        print(f"{report['host']} preset {preset['id']!r} for {report['entry']!r}")
+        print(f"Working directory {report['effective_cwd']!r}")
+        print(f"Runtime observed {report['runtime_observed']['status']}")
+    else:
+        print(f"Preset {report['name']!r} {report['operation']} {report['status']}.")
+    for key in ("revision", "instance", "provider", "model", "approval", "activation", "launch"):
+        if (value := preset.get(key)) is not None:
+            print(f"{key.replace('_', ' ').capitalize()} {value}")
+    path = preset.get("path")
+    if path is not None:
+        label = "Launcher" if preset.get("launcher") == "verified" else "Proposed launcher"
+        print(f"{label} {path}")
+    for key in ("policy", "login", "discovery", "path_precedence", "affected_worktrees"):
+        if (value := preset.get(key, report.get(key))) is not None:
+            print(f"{key.replace('_', ' ').capitalize()} {json.dumps(value, ensure_ascii=False)}")
+    for component in preset.get("components", ()):
+        details = [
+            str(component[key])
+            for key in ("version", "verification", "source", "path")
+            if component.get(key) is not None
+        ]
+        if component.get("bytes") is not None:
+            details.append(f"{component['bytes']} bytes")
+        print(f"Component {component['role']} {' '.join(details)}".rstrip())
+    for change in report.get("changes", ()):
+        print(f"{change['action'].capitalize()} {change['target']}. {change['summary']}")
+    for blocker in report.get("blockers", ()):
+        print(f"Blocker {blocker}")
+    if report.get("plan_digest") is not None:
+        print(f"Plan digest {report['plan_digest']}")
+    if report.get("next_action") is not None:
+        print(report["next_action"])
+
+
+def _cmd_preset(args) -> int:
+    from sheba.presets.service import run_preset
+
+    diagnostics = args.command != "preset"
+    cwd = _resolve_cwd(args.cwd)
+    evidence = _read_evidence(args.evidence) if diagnostics else None
+
+    def confirm(message: str) -> bool:
+        if (
+            diagnostics
+            or args.json
+            or args.dry_run
+            or args.accept_plan is not None
+            or not sys.stdin
+            or not sys.stdin.isatty()
+            or not sys.stderr
+            or not sys.stderr.isatty()
+        ):
+            return False
+        _write_text_checked(sys.stderr, f"{message} [y/N] ")
+        answer = sys.stdin.readline()
+        return answer.endswith("\n") and answer.strip().casefold() in {"y", "yes"}
+
+    report, status = run_preset(args, cwd, _environment(), confirm)
+    if diagnostics:
+        report = _preset_diagnostics(args, report, cwd, evidence)
+    if args.json:
+        import json
+
+        _write_text_checked(sys.stdout, json.dumps(report) + "\n")
+    else:
+        _emit_stdout(lambda: _print_preset(report))
+    return status
+
+
 def _init(cwd: str | None) -> dict[str, object]:
     from sheba.git_identity import resolve_worktree_identity
     from sheba.safeio import (
@@ -2375,14 +2564,18 @@ def main(argv: list[str] | None = None) -> int:
 
     from sheba.types import ExitCode, ShebaError, StateIOError
 
-    is_launch = bool(arguments and arguments[0] == "_launch")
+    is_launch = arguments[:1] in (["_launch"], ["_preset-launch"])
     sheba_prefix = arguments[: arguments.index("--")] if "--" in arguments else arguments
     errors_as_json = not is_launch and "--json" in sheba_prefix
     try:
         if is_launch:
+            if arguments[0] == "_preset-launch":
+                return _cmd_preset_launch(arguments[1:])
             return _cmd_launch(arguments[1:])
         is_mux_run = arguments[:2] == ["mux", "run"]
         args = _parse_args(sheba_prefix if is_mux_run else arguments)
+        if args.command == "preset" or getattr(args, "preset", None) is not None:
+            return _cmd_preset(args)
         if args.command == "mux":
             cmd_argv = arguments[len(sheba_prefix) + 1 :] if is_mux_run else []
             if is_mux_run and not cmd_argv:

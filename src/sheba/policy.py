@@ -1260,14 +1260,25 @@ def _reconcile_grant_edit(
         )
         return replace(edit.result, reconciliation=reconciliation)
 
+    def coordinated(edit: _GrantEdit) -> GrantResult:
+        from sheba.safeio import machine_guard
+
+        if not edit.changed:
+            return apply_locked(edit)
+        parent = Path(edit.result.host_toml_path).parent
+        if not parent.exists():
+            ensure_private_dir(parent)
+        with machine_guard(parent, required=False):
+            return apply_locked(read_edit())
+
     with projection_state_lock(state_dir) as lock:
         edit = read_edit()
         if lock is not None:
-            return apply_locked(edit)
+            return coordinated(edit)
         if not edit.changed:
             return edit.result
     with acquire_state_lock(state_dir):
-        return apply_locked(read_edit())
+        return coordinated(read_edit())
 
 
 def grant_clone(

@@ -305,7 +305,11 @@ def export_shims(
     if configured_bin_dir is None:
         configured_bin_dir = env.get("XDG_DATA_HOME") or resolve_home_dir(env)
     state_dir = resolve_state_dir(env)
+    from sheba.shim_state import preset_bin_dir
+
+    preset_bin = preset_bin_dir(env)
     protected = (
+        preset_bin,
         state_dir / "state.lock",
         state_dir / "v1",
         state_dir / "projected",
@@ -327,8 +331,22 @@ def export_shims(
     }
 
     _check_state_overlap(directory, records, protected)
+
+    def export_manifest():
+        manifest = load_shim_manifest_readonly(state_dir) or ShimManifest()
+        if records.keys() & manifest.directories.get(str(preset_bin), {}).keys():
+            raise InvalidInputError("a preset already owns this name", code="shim_name_collision")
+        for preset_name in records.keys() & {"pi-lite", "dsh-lite"}:
+            from sheba.presets.store import load_entry
+
+            if load_entry(state_dir, preset_name).get("launcher"):
+                raise InvalidInputError(
+                    "installed preset name is reserved", code="shim_name_collision"
+                )
+        return manifest
+
     # Validate persisted state before creating the state lock.
-    manifest = load_shim_manifest_readonly(state_dir) or ShimManifest()
+    manifest = export_manifest()
     if prune:
         retired = manifest.directories.get(dir_key, {}).keys() - records.keys()
         _check_state_overlap(directory, retired, protected)
@@ -348,7 +366,7 @@ def export_shims(
             )
         if not dry_run:
             stack.enter_context(acquire_state_lock(state_dir))
-            manifest = load_shim_manifest_readonly(state_dir) or ShimManifest()
+            manifest = export_manifest()
             payload = _export_manifest_payload(manifest, dir_key, records, prune=prune)
         existing = manifest.directories.get(dir_key, {})
         retired = sorted(existing.keys() - records.keys()) if prune else []
@@ -1630,3 +1648,80 @@ def launch_host(
         except (ShebaError, OSError, ValueError):
             retire_projection_locked(state_dir, published.generation)
             raise
+
+
+def launch_preset(
+    name: str, installation_id: str, host_args: list[str], env: dict[str, str], cwd: str
+) -> NoReturn:
+    """Require both the active installation and its v1 ownership proof through exec."""
+    from sheba.config import load_machine_probe_settings, resolve_machine_config_path
+    from sheba.presets import planning, store
+    from sheba.presets.publication import Target, conflict
+    from sheba.safeio import machine_guard
+    from sheba.shim_state import _shim_loop
+
+    if env.get(_DEPTH_VAR, "0") != "0":
+        raise _shim_loop()
+    if name != "pi-lite" or not store.nonce(installation_id):
+        raise InvalidInputError("invalid preset launcher")
+    initial = resolve_existing_dir(cwd)
+
+    def active():
+        target = Target.read(env, name)
+        target.require_current(env, installation_id)
+        return target, store.binding(target.state, name, target.entry["binding"])
+
+    def ordinary():
+        target, binding = active()
+        setup = planning.prepare(
+            target,
+            env,
+            initial,
+            binding["revision"],
+            binding["instance_id"],
+            args=host_args,
+            activating=True,
+        )
+        if binding != setup.value or target.entry["selections"]:
+            raise conflict()
+        return setup
+
+    with ExitStack() as locks:
+        locks.enter_context(acquire_state_lock(resolve_state_dir(env)))
+        if len(host_args) == 1 and host_args[0] in _PROBES:
+            target, binding = active()
+            machine, _ = load_machine_probe_settings(env, HostId.PI)
+            binary = _resolve_native_binary(
+                HostId.PI, "pi", initial, env, machine, shim_dir=str(target.path.parent)
+            )
+            _, choices = planning.release(name, binding["revision"], "manual")
+            if planning.artifact(binary, choices)[2] != binding["binary"]:
+                raise conflict()
+            return _exec_host([binary, *host_args], _probe_env(env), initial)
+
+        if not (os.isatty(0) and os.isatty(1)):
+            raise ConflictOrDeniedError(
+                "use an interactive terminal", code="preset_terminal_required"
+            )
+        first = ordinary()
+        if first.dependent:
+            locks.enter_context(machine_guard(resolve_machine_config_path(env).parent))
+        current = ordinary()
+        if (
+            first.context != current.context
+            or first.target != current.target
+            or first.instance_policy != current.instance_policy
+            or first.launch != current.launch
+        ):
+            raise conflict()
+        plan = current.launch
+        args = [plan.argv[0]]
+        for path in current.extensions:
+            args.extend(("-e", str(path)))
+        args.extend(plan.argv[1:])
+        final = plan.final_env | {"PI_OFFLINE": "1"}
+        for key in ("PI_CODING_AGENT_SESSION_DIR", "NODE_OPTIONS", "NODE_PATH", "PI_PACKAGE_DIR"):
+            final.pop(key, None)
+        if store.directory(plan.native.effective_cwd) != current.cwd:
+            raise conflict()
+        return _exec_host(args, final, plan.native.effective_cwd)

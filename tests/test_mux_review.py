@@ -15428,6 +15428,7 @@ _T031_NATIVE_TARGETS = (
 _T031_PUBLIC_COMMANDS = {
     "check",
     "doctor",
+    "preset",
     "init",
     "grant",
     "export-bin",
@@ -15505,6 +15506,7 @@ def t031_audited_completion(v03_env: HermeticEnv, audited_sheba_entrypoint) -> C
         for forbidden in (
             "_exec",
             "_launch",
+            "_preset-launch",
             "internal-only-profile",
             "secret-mux-session",
             *canaries.all_tokens,
@@ -15591,8 +15593,29 @@ def _t031_completion_cases() -> dict[tuple[str, ...], set[str]]:
     }
     backends = {"rex", "tmux", "zellij"}
     splits = {"right", "left", "above", "below"}
+    diagnostic_flags = {
+        "--host",
+        "--profile",
+        "--model",
+        "--preset",
+        "--entry",
+        "--evidence",
+        "-C",
+        "--cwd",
+        "--json",
+        *_T031_HELP,
+    }
+    preset_change = {"--dry-run", "--accept-plan", "--json", *_T031_HELP}
     return {
         (): _T031_PUBLIC_COMMANDS | _T031_HELP,
+        ("check",): diagnostic_flags,
+        ("doctor",): diagnostic_flags,
+        ("preset",): {"apply", "remove", "recover", *_T031_HELP},
+        ("preset", "apply"): preset_change
+        | {"--revision", "--instance", "--source", "--cwd", "--approval", "--review-model"},
+        ("preset", "remove"): preset_change,
+        ("preset", "recover"): preset_change,
+        ("preset", "apply", "--approval"): {"manual", "smart"},
         ("model",): {"set", *_T031_HELP},
         ("completion",): {*_T031_SHELLS, *_T031_HELP},
         ("mux",): {"status", "open", "run", *_T031_HELP},

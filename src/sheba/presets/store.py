@@ -179,3 +179,164 @@ def save_record(path: Path, values: dict, *, exclusive: bool = False) -> None:
         if exclusive and safeio.safe_stat_at(fd, path.name) is not None:
             raise ConflictOrDeniedError("preset record exists", code="preset_exists")
         safeio.atomic_write_at(fd, path.name, data, allow_existing=not exclusive)
+
+
+# The persisted subsets are closed. Never deserialize native configuration or tool payloads.
+POLICY = {
+    "host": lambda x: x == "pi",
+    "instance_id": valid_id,
+    "root": lambda x: matches(x, DIRECTORY),
+    "decision_id": nonce,
+    "requirement": lambda x: x in ("mandatory", "assistance-ok"),
+}
+
+BINDING = {
+    "revision": valid_id,
+    "host": lambda x: x == "pi",
+    "binary": lambda x: matches(x, FILE),
+    "instance_id": valid_id,
+    "root": lambda x: matches(x, DIRECTORY),
+    "model": lambda x: x is None or valid_id(x),
+    "provenance": digest,
+    "roles": lambda x: matches(x, {"permissions": digest, "display": digest}),
+    "rule_fingerprints": lambda x: matches(x, {"permissions": digest}),
+    "modes": lambda x: x == ["manual"],
+}
+LAUNCHER = {
+    "path": safe_path,
+    "identity": lambda x: matches(x, FILE),
+    "digest": digest,
+    "sheba_bin": safe_path,
+}
+ROW = {
+    "name": valid_id,
+    "host": lambda x: x == "pi",
+    "profile": valid_id,
+    "sha256": digest,
+    "sheba_bin": safe_path,
+}
+PRECONDITION = {
+    "cwd": lambda x: matches(x, DIRECTORY),
+    "context": digest,
+    "prior": lambda x: x is None or nonce(x),
+    "policy_id": lambda x: x is None or nonce(x),
+    "provisional": lambda x: type(x) is bool,
+    "dependent": lambda x: type(x) is bool,
+}
+PENDING = {
+    "id": nonce,
+    "kind": lambda x: x in ("apply", "remove"),
+    "installation_id": nonce,
+    "accepted_digest": digest,
+    "precondition": lambda x: x is None or matches(x, PRECONDITION),
+    "current_binding": lambda x: x is None or digest(x),
+    "proposed_binding": lambda x: x is None or digest(x),
+    "before_row": lambda x: x is None or matches(x, ROW),
+    "after_row": lambda x: x is None or matches(x, ROW),
+    "before_file": lambda x: x is None or matches(x, FILE),
+    "after_file": lambda x: x is None or matches(x, FILE),
+    "phase": lambda x: x in ("staged", "disabling"),
+    "withdrawals": lambda x: x == [],
+}
+RETIRED = {
+    "name": valid_id,
+    "installation_id": nonce,
+    "change_id": nonce,
+    "activation": lambda x: x == "disabled",
+}
+ENTRY = {
+    **RETIRED,
+    "activation": lambda x: x in ("preparing", "active", "disabled"),
+    "launcher": lambda x: matches(x, LAUNCHER),
+    "binding": lambda x: x is None or digest(x),
+    "selections": lambda x: x == {},
+    "pending": lambda x: x is None or matches(x, PENDING),
+}
+
+
+def entry_path(state: Path, name: str) -> Path:
+    if not valid_id(name):
+        raise InvalidInputError("invalid entry name")
+    return state / "v1" / "presets" / name / "entry.json"
+
+
+def load_entry(state: Path, name: str) -> dict:
+    path = entry_path(state, name)
+    try:
+        data, _ = safeio.safe_read_bytes(
+            path.parent, path.name, require_owner=True, required_mode=0o600, require_root_mode=0o700
+        )
+    except FileNotFoundError:
+        return {}
+    item = decode(data)
+    if item.get("name") != name:
+        raise _invalid()
+    if "launcher" not in item:
+        return check_record(item, RETIRED)
+    check_record(item, ENTRY)
+    pending = item["pending"]
+    active = item["activation"] == "active"
+    if (active and not item["binding"]) or (not active and not pending):
+        raise _invalid()
+    if pending:
+        installing = pending["kind"] == "apply"
+        if (
+            pending["installation_id"] != item["installation_id"]
+            or installing != (item["activation"] != "disabled")
+            or installing != (pending["precondition"] is not None)
+            or installing != (pending["proposed_binding"] is not None)
+            or pending["current_binding"] != item["binding"]
+        ):
+            raise _invalid()
+    return item
+
+
+def transition(state: Path, item: dict, **changes) -> dict:
+    """Every committed step including retirement invalidates earlier acceptances."""
+    updated = item | changes | dict(schema_version=1, change_id=new_id())
+    check_record(updated, ENTRY if "launcher" in updated else RETIRED)
+    save_record(entry_path(state, updated["name"]), updated)
+    return updated
+
+
+def binding(state: Path, name: str, key: str, *, create: dict | None = None) -> dict:
+    if not digest(key):
+        raise _invalid()
+    path = entry_path(state, name).parent / "bindings" / f"{key}.json"
+    value = load_record(path, BINDING)
+    if value is None and create is not None:
+        value = check_record(create | {"schema_version": 1}, BINDING)
+        if fingerprint(value) != key:
+            raise _invalid()
+        save_record(path, value, exclusive=True)
+    if value is None or fingerprint(value) != key:
+        raise _invalid()
+    return value
+
+
+def operator_policy(
+    state: Path, instance: str, root: dict, *, create_id: str | None = None
+) -> tuple[Path, dict | None]:
+    if not valid_id(instance):
+        raise InvalidInputError("invalid instance")
+    path = state / "v1" / "presets" / "policy" / "pi" / f"{instance}.json"
+    if create_id is not None:
+        value = dict(
+            host="pi",
+            instance_id=instance,
+            root=root,
+            decision_id=create_id,
+            requirement="assistance-ok",
+        )
+        check_record(value | {"schema_version": 1}, POLICY)
+        save_record(path, value, exclusive=True)
+    value = load_record(path, POLICY)
+    if value and (
+        value["instance_id"] != instance
+        or value["root"] != root
+        or value["requirement"] != "assistance-ok"
+    ):
+        raise ConflictOrDeniedError(
+            "this instance cannot use prompt assistance", code="preset_policy_conflict"
+        )
+    return path, value

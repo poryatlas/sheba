@@ -2264,3 +2264,17 @@ def inspect_shim_status_readonly(
         env, loaded_config, host=host, profile=profile
     )
     return shim
+
+
+def preset_bin_dir(env: dict[str, str]) -> Path:
+    return _resolve_bin_dir(env, None).with_name("preset-bin")
+
+
+def render_preset_launcher(sheba_bin: str, name: str, installation_id: str) -> bytes:
+    from shlex import quote
+
+    return (
+        f"#!/bin/sh\n{SHIM_MARKER}\n"
+        f"exec {quote(sheba_bin)} _preset-launch --name {quote(name)} "
+        f'--installation-id {quote(installation_id)} -- "$@"\n'
+    ).encode()

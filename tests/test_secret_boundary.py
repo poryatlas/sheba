@@ -81,6 +81,7 @@ from sheba.types import (
     PendingIntent,
     VisibleRunStatus,
 )
+from test_presets import demo as demo
 
 _CONFIG_V1 = "schema_version = 1\n"
 _HOST_VERSIONS = {"pi": "pi 0.64.0", "codex": "codex-cli 0.172.0"}
@@ -7470,3 +7471,88 @@ def test_t106_selected_worktree_ref_never_reads_canary(
     assert result.returncode == 2, result.stderr
     assert not result.stdout
     assert json.loads(result.stderr)["error"]["code"] == "unsafe_path"
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("preset", "apply", "pi-lite", "--dry-run"),
+        ("preset", "apply", "pi-lite"),
+        ("check", "--preset", "pi-lite"),
+        ("doctor", "--preset", "pi-lite"),
+        ("preset", "remove", "pi-lite"),
+        ("preset", "recover", "pi-lite"),
+    ],
+)
+def test_preset_inert_commands(preset_boundary, boundary_env, args):
+    before = _snapshot(boundary_env)
+    result = preset_boundary.run(
+        *args,
+        "--json",
+        subprocess_setup="""
+def forbid_activity(event, args):
+    if event in ('socket.connect','socket.getaddrinfo','subprocess.Popen','os.exec'):
+        raise AssertionError('unexpected activity')
+sys.addaudithook(forbid_activity)
+""",
+    )
+    assert result.returncode == (5 if args == ("preset", "apply", "pi-lite") else 0), result.stderr
+    assert json.loads(result.stdout)["schema_version"] == 1
+    _assert_no_write_opens(result)
+    _assert_snapshot_preserved(boundary_env, before)
+
+
+@pytest.mark.parametrize("private", [False, True])
+def test_preset_dual_trace_lifecycle(preset_boundary, boundary_env, demo, private):
+    from sheba.policy import grant_clone
+    from sheba.presets import store
+
+    h = boundary_env
+    demo.prepare(h, private=private)
+    cwd = Path(demo.cwd)
+    if private:
+        grant_clone(cwd, h.env)
+    root = h.root / "dedicated"
+    store.operator_policy(
+        h.sheba_state_dir, "personal", store.directory(root), create_id=store.new_id()
+    )
+    binary = demo.obs.hosts["pi"].binary
+    bootstrap = dedent(f"""
+        from pathlib import Path
+        from sheba.presets import inventory
+        inventory.load_catalog=lambda name:inventory.Catalog.parse({demo.catalog_bytes!r})
+        inventory.display_path=lambda recipe:Path({str(demo.display)!r})
+        os.isatty=lambda fd:True
+    """)
+
+    def run(*args, handoff=False, expected=0):
+        result = preset_boundary.run(
+            *args, cwd=cwd, subprocess_setup=bootstrap, stop_at_binary=binary if handoff else None
+        )
+        assert result.returncode == expected, result.stderr + result.stdout
+        if not result.strace_available:
+            pytest.skip("BLOCKED / unverified, missing OS file tracer")
+        if not handoff:
+            return json.loads(result.stdout)
+        return result.stdout
+
+    apply = ("preset", "apply", "pi-lite", "--source", demo.source, "--json")
+    digest = run(*apply, "--dry-run")["plan_digest"]
+    assert digest
+    assert run(*apply, "--accept-plan", digest)["status"] == "applied"
+    assert run(*apply)["status"] == "unchanged"
+    assert run("check", "--preset", "pi-lite", "--json")["preset"]["launch"] == "ready"
+    assert run("preset", "recover", "pi-lite", "--json")["status"] == "unchanged"
+    prefix = (
+        "_preset-launch",
+        "--name",
+        "pi-lite",
+        "--installation-id",
+        json.loads(demo.entry.read_bytes())["installation_id"],
+        "--",
+    )
+    assert run(*prefix, "--version", handoff=True).endswith("\n")
+    assert run(*prefix, "hello", handoff=True) == ""
+    remove = ("preset", "remove", "pi-lite", "--json")
+    digest = run(*remove, "--dry-run")["plan_digest"]
+    assert run(*remove, "--accept-plan", digest)["status"] == "removed"

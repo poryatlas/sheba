@@ -16411,3 +16411,39 @@ def test_phase5_agy_rechecks_packages_through_publication(
             _cli_in_env(env.env, repo, capsys, "recover", "--target", "user_plugins")
         )
         assert recovered["status"] == "rolled_back"
+
+
+@pytest.mark.parametrize("alias", [False, True])
+def test_preset_export_directory_reserved_even_with_force(preset_lab, alias):
+    from sheba.shims import export_shims
+    from sheba.types import InvalidInputError
+
+    h = preset_lab.laptop
+    h.write_host_toml("schema_version=1\n")
+    dest = h.xdg_data / "sheba" / "preset-bin"
+    dest.mkdir(parents=True, mode=0o700)
+    if alias:
+        (h.root / "alias").symlink_to(dest)
+        dest = h.root / "alias"
+    with pytest.raises(InvalidInputError):
+        export_shims(h.root, h.env, bin_dir=str(dest), force=True, prune=True)
+    assert not list(dest.iterdir())
+    assert not h.sheba_state_dir.exists()
+
+
+def test_preset_machine_lock_blocks_other_state_writer(preset_lab):
+    from sheba.policy import grant_clone, revoke_clone
+    from sheba.safeio import acquire_state_lock, machine_guard
+    from sheba.types import LockBusyError
+
+    lab = preset_lab
+    repo = lab.worktrees.main
+    h = lab.workstation
+    h.write_host_toml("schema_version=1\n")
+    grant_clone(repo, h.env)
+    before = lab.snapshot_files(lab.shared_machine)
+    with acquire_state_lock(h.sheba_state_dir), machine_guard(lab.shared_machine.parent):
+        with pytest.raises(LockBusyError):
+            revoke_clone(repo, lab.alternate_state.env)
+        assert before == lab.snapshot_files(lab.shared_machine)
+    assert revoke_clone(repo, lab.alternate_state.env).status == "revoked"

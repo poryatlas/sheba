@@ -145,3 +145,499 @@ def test_preset_independent_sinks(preset_lab):
         send(sinks.review, b"judge")
         assert [r.body for r in sinks.coding.requests] == [b"work"]
         assert [r.body for r in sinks.review.requests] == [b"judge"]
+
+
+@pytest.fixture
+def demo(preset_lab, monkeypatch):
+    """Only tests supply a release catalog for the synthetic, self-contained host."""
+    import json
+    import os
+    import sys
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from sheba.presets import inventory, service
+    from sheba.shims import launch_preset
+    from test_preset_inventory import release_catalog
+
+    entries = {}
+
+    class Demo:
+        lab = preset_lab
+
+        def prepare(self, h, tag="laptop", *, private=False):
+            obs = getattr(self.lab, tag + "_observations")
+            self.h = h
+            self.obs = obs
+            self.cwd = str(self.lab.worktrees.main)
+            self.launcher = h.xdg_data / "sheba" / "preset-bin" / "pi-lite"
+            self.entry = h.sheba_state_dir / "v1" / "presets" / "pi-lite" / "entry.json"
+            inst = h.root / "dedicated"
+            inst.mkdir(mode=0o700)
+            (inst / "settings.json").write_text('{"packages":[]}')
+            rules = inst / "extensions/pi-permission-system/config.json"
+            rules.parent.mkdir(parents=True)
+            rules.write_bytes(
+                b'{"permission":{"*":"ask"},"authorizerChain":[],"permissionReviewLog":false,"debugLog":false}'
+            )
+            h.write_host_toml(f'''schema_version=1
+[defaults]
+model="{tag}"
+[hosts.pi]
+binary="{obs.hosts["pi"].binary}"
+[hosts.pi.instances.personal]
+root_dir="{inst}"
+visibility="public"
+[providers.openai]
+protocol="openai-compatible"
+auth_kind="none"
+base_url="https://api.openai.com/v1"
+visibility="public"
+[models.{tag}]
+provider="openai"
+remote_id="{tag}-model"
+visibility="{"granted-projects" if private else "public"}"
+''')
+            source = h.root / "source"
+            package = source / "node_modules/@example/permissions"
+            package.mkdir(parents=True)
+            (package / "index.ts").write_bytes(b"synthetic extension")
+            (package / "LICENSE").write_bytes(b"synthetic license")
+            (package / "package.json").write_bytes(b"synthetic package metadata")
+            self.source = str(source)
+            self.display = h.root / "pi-lite-1.ts"
+            self.display.write_bytes(b"synthetic display")
+            data = release_catalog.__wrapped__()
+            m = data["manifests"][0]
+
+            def sha(path):
+                import hashlib
+
+                return hashlib.sha256(path.read_bytes()).hexdigest()
+
+            m["artifact_digest"] = sha(obs.hosts["pi"].binary)
+            m["platform"] = sys.platform
+            m["architecture"] = os.uname().machine
+            m["rule_digest"] = sha(rules)
+            m["runtime"]["digest"] = sha(Path(sys.executable))
+            m["loader"]["digest"] = m["artifact_digest"]
+            self.catalog_bytes = json.dumps(data).encode()
+            entries[tag] = (inventory.Catalog.parse(self.catalog_bytes), self.display)
+            self.select(tag)
+            return self
+
+        def select(self, tag):
+            catalog, display = entries[tag]
+            monkeypatch.setattr(inventory, "load_catalog", lambda name: catalog)
+            monkeypatch.setattr(inventory, "display_path", lambda recipe: display)
+
+        def run(self, op="apply", answer=True, **kw):
+            arg = SimpleNamespace(
+                **(
+                    dict(
+                        command="preset",
+                        name="pi-lite",
+                        operation=op,
+                        revision=None,
+                        instance=None,
+                        approval=None,
+                        review_model=None,
+                        source=None,
+                        dry_run=False,
+                        json=False,
+                        accept_plan=None,
+                    )
+                    | kw
+                )
+            )
+            return service.run_preset(arg, self.cwd, self.h.env, lambda text: answer)
+
+        def launch(self, *args):
+            token = json.loads(self.entry.read_bytes())["installation_id"]
+            return launch_preset("pi-lite", token, list(args), self.h.env, self.cwd)
+
+    return Demo()
+
+
+def test_preset_two_machines_prepare_and_launch(demo, monkeypatch):
+    import json
+    import os
+
+    lab = demo.lab
+    for tag in ("laptop", "workstation"):
+        h = getattr(lab, tag)
+        demo.prepare(h, tag)
+        assert demo.run(source=demo.source, dry_run=True)[0]["plan_digest"] is None
+        assert demo.run(source=demo.source, answer=False)[1] == 4
+        assert not demo.entry.exists()
+        result, code = demo.run(source=demo.source)
+        assert code == 0 and result["status"] == "applied", result
+        assert demo.launcher.stat().st_mode & 0o777 == 0o700
+        before = lab.snapshot_files(
+            demo.entry, demo.launcher, h.sheba_state_dir / "v1" / "shims.json"
+        )
+        assert demo.run()[0]["status"] == "unchanged"
+        assert before == lab.snapshot_files(*before)
+        assert not demo.obs.processes
+        pid = os.fork()
+        if pid == 0:
+            try:
+                monkeypatch.setattr(os, "isatty", lambda fd: True)
+                demo.launch("literal ; $ not shell")
+            finally:
+                os._exit(100)
+        assert os.waitpid(pid, 0)[1] == 0
+        assert demo.obs.processes == ["pi"]
+        capture = json.loads(demo.obs.hosts["pi"].capture.read_text())
+        assert tag + "-model" in capture["argv"]
+        assert capture["argv"][-1] == "literal ; $ not shell"
+        assert capture["argv"].count("-e") == 2
+        assert capture["env"]["PI_OFFLINE"] == "1"
+
+
+def test_preset_retire_and_reinstall(demo):
+    import json
+
+    from sheba.shims import launch_preset
+    from sheba.types import ShebaError
+
+    demo.prepare(demo.lab.laptop)
+    assert demo.run(source=demo.source)[1] == 0
+    old_id = json.loads(demo.entry.read_bytes())["installation_id"]
+    preview, _ = demo.run("remove", dry_run=True)
+    assert preview["plan_digest"]
+    assert demo.run("remove", accept_plan=preview["plan_digest"], json=True)[1] == 0
+    assert demo.run("remove")[0]["status"] == "unchanged"
+    assert not demo.launcher.exists()
+    assert demo.run("remove", accept_plan=preview["plan_digest"])[1] == 4
+    digest = demo.run(dry_run=True)[0]["plan_digest"]
+    assert digest
+    assert demo.run(accept_plan=digest, json=True)[1] == 0
+    with pytest.raises(ShebaError):
+        launch_preset("pi-lite", old_id, ["--help"], demo.h.env, demo.cwd)
+    assert demo.run("remove")[1] == 0
+    assert demo.run(accept_plan=digest)[1] == 4
+
+
+@pytest.mark.parametrize(
+    "event", ["intent", "publication", "manifest", "activation", "disable", "unlink", "cleanup"]
+)
+def test_preset_interruption(demo, event, monkeypatch):
+    import json
+    import os
+
+    from sheba.types import ShebaError
+
+    demo.prepare(demo.lab.laptop)
+    removing = event in ("disable", "unlink", "cleanup")
+    if removing:
+        assert demo.run(source=demo.source)[1] == 0
+    pid = os.fork()
+    if pid == 0:
+        try:
+            from sheba.presets import store
+            from sheba.presets.publication import Target
+
+            transition = store.transition
+
+            def interrupt(*args, **kw):
+                item = transition(*args, **kw)
+                stage = {"disabled": "disable", "active": "activation", "preparing": "intent"}[
+                    item["activation"]
+                ]
+                if stage == event:
+                    os._exit(93)
+                return item
+
+            monkeypatch.setattr(store, "transition", interrupt)
+            merge = Target.merge
+
+            def publish(self, *, remove=False):
+                if event == "publication":
+                    os._exit(93)
+                merge(self, remove=remove)
+                if event == ("cleanup" if remove else "manifest"):
+                    os._exit(93)
+
+            monkeypatch.setattr(Target, "merge", publish)
+            unlink = Target.unlink
+
+            def remove(self):
+                unlink(self)
+                if event == "unlink":
+                    os._exit(93)
+
+            monkeypatch.setattr(Target, "unlink", remove)
+            if removing:
+                demo.run("remove")
+            else:
+                demo.run(source=demo.source)
+        finally:
+            os._exit(2)
+    assert os.waitpid(pid, 0)[1] == 93 << 8
+    if event != "activation":
+        with pytest.raises(ShebaError):
+            demo.launch("--help")
+    demo.cwd = str(demo.lab.worktrees.linked)
+    result, code = demo.run("recover")
+    if event == "intent":
+        assert not demo.launcher.exists()
+        assert json.loads(demo.entry.read_bytes())["activation"] != "active"
+        assert demo.run("remove")[1] == 0
+    else:
+        assert code == 0, result
+        assert demo.launcher.exists() != removing
+        assert json.loads(demo.entry.read_bytes())["activation"] == (
+            "disabled" if removing else "active"
+        )
+        assert demo.run("recover")[0]["status"] == "unchanged"
+
+
+def test_preset_modified_launcher_survives_disablement(demo):
+    from sheba.types import ShebaError
+
+    demo.prepare(demo.lab.laptop)
+    assert demo.run(source=demo.source)[1] == 0
+    demo.launcher.write_text("hand edited")
+    result, code = demo.run("remove")
+    assert code == 4 and result["preset"]["activation"] == "disabled"
+    assert demo.launcher.read_text() == "hand edited"
+    with pytest.raises(ShebaError):
+        demo.launch("--version")
+    demo.launcher.unlink()
+    assert demo.run("recover")[1] == 0
+
+
+@pytest.mark.parametrize(
+    "argument",
+    [
+        ("--version", "hello"),
+        ("--help", "--no-session"),
+        ("--mode", "rpc"),
+        ("--mode=json",),
+        ("-p", "query"),
+        ("--print",),
+        ("--approve",),
+        ("--profile", "override"),
+        ("--model", "other"),
+        ("--extension", "npm:foo"),
+        ("-e", "external.ts"),
+        ("--tools", "write"),
+        ("--session-dir", "somewhere"),
+        ("--no-context-files",),
+        ("--system-prompt", "other"),
+        ("@reference",),
+    ],
+)
+def test_preset_terminal_rejects_other_modes(demo, argument, monkeypatch):
+    from sheba import shims
+    from sheba.types import ShebaError
+
+    demo.prepare(demo.lab.laptop)
+    assert demo.run(source=demo.source)[1] == 0
+    monkeypatch.setattr(shims.os, "isatty", lambda fd: True)
+    monkeypatch.setattr(shims, "_exec_host", lambda *a: pytest.fail("handed off"))
+    with pytest.raises(ShebaError):
+        demo.launch(*argument)
+
+
+def test_preset_public_preparation_with_private_coding_route(demo, monkeypatch):
+    from sheba import safeio, shims
+    from sheba.policy import grant_clone, revoke_clone
+    from sheba.types import LockBusyError, ShebaError
+
+    lab = demo.lab
+    h = lab.workstation
+    demo.prepare(h, "workstation", private=True)
+    result, code = demo.run(source=demo.source)
+    assert code == 0 and result["blockers"] and result["preset"]["launch"] == "blocked", result
+    monkeypatch.setattr(shims.os, "isatty", lambda fd: True)
+    calls = []
+
+    def handoff(argv, env, cwd):
+        with pytest.raises(LockBusyError):
+            revoke_clone(demo.cwd, lab.alternate_state.env)
+        calls.append((argv, cwd))
+
+    monkeypatch.setattr(shims, "_exec_host", handoff)
+    with pytest.raises(ShebaError):
+        demo.launch("hello")
+    grant_clone(demo.cwd, h.env)
+    demo.launch("--cwd", str(lab.worktrees.linked), "hello")
+    assert len(calls) == 1 and calls[0][1] == str(lab.worktrees.linked)
+    with safeio.machine_guard(lab.shared_machine.parent), pytest.raises(LockBusyError):
+        demo.launch()
+    revoke_clone(demo.cwd, lab.alternate_state.env)
+    with pytest.raises(ShebaError):
+        demo.launch()
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("fd", [0, 1])
+def test_preset_exact_probe_and_terminal_interlocks(demo, monkeypatch, fd):
+    from sheba import safeio, shims
+    from sheba.types import LockBusyError, ShebaError
+
+    h = demo.lab.laptop
+    demo.prepare(h)
+    assert demo.run(source=demo.source)[1] == 0
+    monkeypatch.setattr(shims.os, "isatty", lambda stream: stream != fd)
+    calls = []
+
+    def handoff(argv, env, cwd):
+        with pytest.raises(LockBusyError), safeio.acquire_state_lock(h.sheba_state_dir):
+            pass
+        calls.append((argv, env, cwd))
+
+    monkeypatch.setattr(shims, "_exec_host", handoff)
+    with pytest.raises(ShebaError):
+        demo.launch()
+    (demo.lab.worktrees.main / "sheba.toml").write_text("malformed")
+    for arg in shims._PROBES:
+        demo.launch(arg)
+        argv, env, cwd = calls[-1]
+        assert len(argv) == 2 and argv[-1] == arg
+        assert env == shims._probe_env(h.env)
+    assert len(calls) == 4
+
+
+def test_preset_policy_loss_and_changed_ownership(demo, monkeypatch):
+    import json
+
+    from sheba import shims
+    from sheba.types import ShebaError
+
+    h = demo.lab.laptop
+    demo.prepare(h)
+    report, code = demo.run(source=demo.source)
+    assert code == 0
+    policy = h.sheba_state_dir / "v1/presets/policy/pi/personal.json"
+    saved = json.loads(policy.read_bytes())
+    monkeypatch.setattr(shims.os, "isatty", lambda fd: True)
+    monkeypatch.setattr(shims, "_exec_host", lambda *a: pytest.fail("handed off"))
+    for change in (dict(requirement="mandatory"), dict(instance_id="wrong")):
+        policy.write_text(json.dumps(saved | change))
+        with pytest.raises(ShebaError):
+            demo.launch()
+        assert demo.run()[1] == 4
+    policy.unlink()
+    with pytest.raises(ShebaError):
+        demo.launch()
+    assert demo.run()[1] == 4
+    assert not policy.exists()
+    raw = demo.launcher.read_bytes()
+    demo.launcher.rename(demo.launcher.with_suffix(".old"))
+    demo.launcher.write_bytes(raw)
+    demo.launcher.chmod(0o700)
+    with pytest.raises(ShebaError):
+        demo.launch("--help")
+    assert demo.run("remove")[1] == 4
+    assert demo.launcher.read_bytes() == raw
+
+
+@pytest.mark.parametrize(
+    "change", ["missing", "mandatory", "mismatch", "new-decision", "different-directory", "revoke"]
+)
+def test_recovery_requires_original_authority(demo, monkeypatch, change):
+    import json
+    from pathlib import Path
+
+    from sheba.policy import grant_clone, revoke_clone
+    from sheba.presets.publication import Target
+
+    h = demo.lab.laptop
+    demo.prepare(h, private=True)
+    grant_clone(demo.cwd, h.env)
+
+    class Interrupted(Exception):
+        pass
+
+    def stop(*args, **kwargs):
+        raise Interrupted
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(Target, "merge", stop)
+        with pytest.raises(Interrupted):
+            demo.run(source=demo.source)
+    original = Path(demo.cwd)
+    demo.cwd = str(demo.lab.worktrees.linked)
+    policy = h.sheba_state_dir / "v1/presets/policy/pi/personal.json"
+    data = json.loads(policy.read_text())
+    if change == "missing":
+        policy.unlink()
+    elif change == "different-directory":
+        original.rename(original.with_name("old-checkout"))
+        original.mkdir()
+    elif change == "revoke":
+        revoke_clone(original, h.env)
+    else:
+        data.update(
+            {
+                "mandatory": {"requirement": "mandatory"},
+                "mismatch": {"instance_id": "other"},
+                "new-decision": {"decision_id": "1" * 32},
+            }[change]
+        )
+        policy.write_text(json.dumps(data))
+    before = demo.lab.snapshot_files(policy, demo.entry, demo.launcher)
+    result, code = demo.run("recover")
+    assert code in (3, 4), result
+    assert demo.lab.snapshot_files(*before) == before
+    # A proved staged inode cannot silently replace a missing ownership row.
+    assert demo.run("remove")[1] == 4
+    assert demo.launcher.exists()
+    demo.launcher.unlink()
+    assert demo.run("recover")[1] == 0
+
+
+def test_interrupted_preparation_merges_one_row(demo, monkeypatch):
+    import json
+
+    from sheba.presets.publication import Target
+    from sheba.shims import export_shims
+
+    h = demo.lab.laptop
+    demo.prepare(h)
+
+    class Interrupted(Exception):
+        pass
+
+    def stop(*args, **kwargs):
+        raise Interrupted
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(Target, "merge", stop)
+        with pytest.raises(Interrupted):
+            demo.run(source=demo.source)
+    path = h.sheba_state_dir / "v1/shims.json"
+    sibling = h.root / "sibling"
+    export_shims(demo.cwd, h.env, bin_dir=str(sibling))
+    rows = json.loads(path.read_bytes())["directories"][str(sibling)]
+    assert demo.run("recover")[1] == 0
+    assert json.loads(path.read_bytes())["directories"][str(sibling)] == rows
+    assert demo.run("remove")[1] == 0
+    assert json.loads(path.read_bytes())["directories"][str(sibling)] == rows
+
+
+def test_preset_protects_existing_name_and_path(demo):
+    from sheba.shims import export_shims
+    from sheba.types import ShebaError
+
+    h = demo.lab.laptop
+    demo.prepare(h)
+    other = h.root / "another"
+    other.mkdir()
+    binary = other / "pi-lite"
+    binary.write_text("existing")
+    binary.chmod(0o700)
+    h.env["PATH"] = str(other) + ":" + h.env["PATH"]
+    result, code = demo.run(source=demo.source)
+    assert code == 0
+    assert "shadowed" in result["preset"]["path_precedence"]
+    cfg = h.sheba_config_dir / "host.toml"
+    with cfg.open("a") as f:
+        f.write('\n[profiles.pi-lite]\nhost="pi"\nshim_name="pi-lite"\n')
+    with pytest.raises(ShebaError):
+        export_shims(demo.cwd, h.env, bin_dir=str(other), force=True, prune=True)
+    assert binary.read_text() == "existing"
+    assert demo.run("remove")[1] == 0
