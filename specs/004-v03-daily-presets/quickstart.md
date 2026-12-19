@@ -1,6 +1,6 @@
 # Validation guide for daily presets
 
-The [plan](plan.md) defines proposed work. Only the baseline commands below run on the planning commit. The remaining commands are acceptance targets once their respective slice exists. A missing host, prerequisite, tracer or environment is `BLOCKED / unverified`. A future test that has not run is `NOT RUN / unverified`.
+The [implementation record](tasks.md) separates executed scenarios from pending qualification. The CLI supports read-only previews. The shipped catalog deliberately blocks positive installations. Use hermetic fixtures for lifecycle checks and treat the native installation examples as future acceptance targets. A missing host, prerequisite, tracer or environment is `BLOCKED / unverified`. A future test that has not run is `NOT RUN / unverified`.
 
 ## Baseline on the current checkout
 
@@ -22,6 +22,15 @@ uv run --frozen --offline pytest -q
 ```
 
 Review capability records and any skips or missing prerequisites independently of the process exit code.
+
+## Implemented checks
+
+```bash
+uv run --frozen --offline pytest -q -rs tests/test_preset*.py tests/test_host_evidence.py
+uv run --frozen --offline pytest -q tests/test_secret_boundary.py -k preset
+```
+
+On a disposable Linux x86_64 test machine, the native opt-ins take absolute paths to verified public artifacts. Set `SHEBA_TEST_CODEX_PUBLIC_ROOTS_BIN` for the client-owned roots experiment and `SHEBA_TEST_AGY_161_BIN` for unauthenticated AGY controls. For the Pi experiments supply `SHEBA_TEST_PI_PRESET_BIN` and `SHEBA_TEST_PI_PRESET_PERMISSIONS_ENTRY` (the package's `src/index.ts`) and a matching `_SHA256` companion for each. Verify the entire isolated dependency tree before enabling the opt-ins. The entry hashes alone cannot identify transitive imports. See the [evidence limits](../../docs/daily-presets.md#observations-on-2026-12-20). A skipped opt-in supplies no runtime evidence.
 
 ## Prepare isolated trials
 

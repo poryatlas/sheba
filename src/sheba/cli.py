@@ -1841,6 +1841,15 @@ def _print_check(report: dict) -> None:
         f"(provider {runtime['provider']!r}, model {runtime['model']!r}{session})"
     )
     print(f"Launcher shim {report['shim']['name']} is {report['shim']['status']}.")
+    if report["host"] == "codex":
+        if report["entry"] == "standalone":
+            print(
+                "Native Codex terminal tools include /statusline, /permissions, /diff and /review."
+            )
+        print(
+            "Resuming a task can resend earlier skill content. After withdrawal, "
+            "start a new task to exclude that history."
+        )
     for blocker in report["blockers"]:
         print(f"Blocker {blocker}")
     print(report["next_action"])

@@ -156,6 +156,22 @@ The isolated Linux lifecycle tests verified pane creation, wait, and cleanup on 
 
 Both backends also met their goals in all three runs on a separately precompiled installation of the same wheel. [Benchmark results and earlier misses](specs/003-v03-mux-review/mux-evaluation.md#phase-25-paired-wheel-runs) · [v0.3 Quickstart](specs/003-v03-mux-review/quickstart.md).
 
+## Daily presets after v0.3
+
+The [daily presets CLI](docs/daily-presets.md) can explain what is missing on this machine. These commands are read-only. Check `blockers` and `can_apply` even when a preview exits successfully.
+
+```sh
+sheba preset apply pi-lite --dry-run --json
+sheba check --preset pi-lite --json
+sheba doctor --preset dsh-lite --json
+```
+
+**No daily launcher is qualified yet.** Keep using your existing entry. Pi's experimental terminal footer and manual prompts worked in isolated trials, but losing the extension during reload allowed an unconfirmed write. Both smart modes are blocked. DSH also needs an independently verified stable release.
+
+For a qualified recipe, preparation will require a verified offline component tree and a dedicated instance that may need a separate login. Sheba does not install dependencies or edit shell startup files. An interrupted operation is inspected with `sheba preset recover pi-lite --dry-run`. Recovery applies only to the recorded installation. Removing an entry preserves host data.
+
+Smart approval will require separate consent in each worktree. Stale consent blocks launch. Select `--approval manual` on the affected worktree to withdraw it. Stop older processes separately. For Codex, start a new task after withdrawing a skill to exclude its previous content from the next request.
+
 ## Delivery Plan
 
 | Release | Focus |

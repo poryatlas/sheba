@@ -299,3 +299,17 @@ def test_private_launch_prefix_preserves_full_native_arguments(preset_service, m
     assert len(received) == 1
     output = capsys.readouterr()
     assert not output.out and output.err == "sheba: invalid command line arguments\n"
+
+
+@pytest.mark.parametrize("entry", ["standalone", "app-server"])
+def test_codex_guidance_separates_terminal_commands_and_resume(entry, v02_env, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "_environment", lambda: v02_env.env)
+    monkeypatch.chdir(v02_env.root)
+    args = ["check", "--host", "codex", "--entry", entry]
+    assert cli.main(args) == 0
+    plain = capsys.readouterr().out
+    assert ("Native Codex terminal" in plain) == (entry == "standalone")
+    assert "new task" in plain and "resend" in plain
+    assert cli.main([*args, "--json"]) == 0
+    structured = json.loads(capsys.readouterr().out)
+    assert structured["schema_version"] == 1 and structured["next_action"] in plain

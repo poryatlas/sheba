@@ -1,8 +1,10 @@
 # Daily presets for Sheba
 
-**Proposed v0.3 supplement · 2026-12-19 · base `cb8c3b2`**
+**v0.3 supplement · implementation snapshot 2026-12-20 · base `cb8c3b2`**
 
-Status **design for review**. All preset commands, examples and tests below describe proposed work. The [product contracts](DESIGN.md), [constitution](../.specify/memory/constitution.md) and [release gates](../ROADMAP.md) still govern. This proposal assigns no package version and leaves v0.4 for `sheba.nvim`.
+**The CLI is available. No daily launcher has passed release qualification.** The first read-only checks are `sheba preset apply pi-lite --dry-run --json` and `sheba doctor --preset dsh-lite --json`. Inspect the blockers even on exit 0. Keep the existing native entry. A verified local source alone cannot unlock an unqualified combination.
+
+The examples below describe the intended experience once a matching release is admitted. See [observations](#observations-on-2026-12-20) and the [validation guide](../specs/004-v03-daily-presets/quickstart.md) for what was actually exercised. The [product contracts](DESIGN.md), [constitution](../.specify/memory/constitution.md) and [release gates](../ROADMAP.md) still govern. This work assigns no package version and leaves v0.4 for `sheba.nvim`.
 
 ## 1. What a user should get
 
@@ -267,6 +269,28 @@ Select the latest stable release for each target platform when qualifying a cand
 | DSH | [0.3.0-rc.4](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.3.0-rc.4), prerelease | The [adapter](../src/sheba/hosts/dsh.py) needs a stable native artifact, verified isolation and a manual terminal baseline before smart trials. Native admission remains BLOCKED / `unverified`. Exclude wrappers. |
 
 OMP is outside the maintenance plan. No adapter, preset, extension qualification, migration or cleanup is planned. Leave existing installations and user data untouched.
+
+### Observations on 2026-12-20
+
+These Linux x86_64 observations cover disposable homes only. A successful measurement can expose a failed capability. Each cell applies only to the listed host and entry.
+
+| Probe | Execution and observed capability | Release decision |
+| --- | --- | --- |
+| Installed wheel and synthetic launchers, L0/L1 | PASS / `passed` for inert diagnostics, guarded preparation, reapplication, authorization, withdrawal, scoped recovery and conflicting ownership. The two-machine positive lifecycle used synthetic releases. | No native release inferred. Production catalog has no qualified manifest. |
+| [Pi 1.10.0 terminal](../tests/test_host_evidence.py) with Jiti 2.7.0, gotgenes 53.0.0 and each footer revision, L2 | PASS for resize markers at 60, 69, 70, 90, 119, 120 and 130 cells, wide CJK project name, branch updates and a synthetic prompt. Exact row counts were checked separately in the rendering harness. The parser read a synthetic Bash command via WASM. | Experimental observations only. The host uses a separate loader. No matched two-machine or four-way warm performance result. |
+| Same Pi terminal with instrumented model and synthetic rules, L2 | PASS / `passed` for the tested ordinary read, sensitive fixture refusal and write counts **0 / 1 / 0 / 0** for deny, allow once, deny and timeout. Each revision made 14 local coding requests, zero reviewer requests and zero MCP calls. | **FAIL / `failed` for continuous enforcement**. Removing the provider and reloading allowed one write without confirmation on each revision. Both remained ineligible. |
+| [Codex 0.179.0 app-server](../tests/test_preset_codex.py), L2 | PASS / `passed` for client-controlled public roots in two processes, two projects and two restarts, with 11 mock requests. Withdrawal excluded the skill from fresh work before a list refresh. Resumed history still sent the original body. | Keep native `/statusline`, `/permissions`, `/diff` and `/review` guidance. **Start a new task after withdrawal** to exclude old history. Managed launch and T3 remain `unverified`. |
+| [AGY 1.6.1](../tests/test_preset_agy.py), L2 | PASS for the terminal login selector, native MCP enumeration against an empty control and ACP protocol 1 initialization. ACP session creation returned authentication required. | BLOCKED / `unverified` for authenticated terminal and ACP selection, duplicate precedence and effects. Keep native entry and credentials separate. |
+| DSH native terminal, L2 | BLOCKED / `unverified`. The available wrapper and a prerelease do not establish a verified stable tuple. | No manual or smart launcher. |
+| [Exact diff feedback](../tests/test_mux_review.py) and other entries | PASS for protected synthetic targets and the existing headless Neovim 0.11.2 protocol tests. Optional skill source controls passed with fixtures. | End-to-end full review, real skill benefit and actual T3 parity remain NOT RUN / `unverified`. No new aliases. |
+
+**Reproduction scope.** The Pi CLI SHA-256 was `e79626f2dd6f94aa45d30f3fa63cd84319a6eefcd150b353cfaf274366926774`. The Codex and AGY tests pin their binary hashes in source. The reduced Pi tree omitted six native prebuilds and the 9,912,254-byte generated `src/parser.c` from tree-sitter-bash 0.25.1. Both WASM files and notices remained. This demonstrated parser initialization without relaxing the importer. Runtime and loader binding, prevention of remembered approvals and full policy coverage remain unresolved. The test wrapper, saved trust challenge and test timeout are specific to these probes. No performance improvement is claimed.
+
+**Smart approval metrics (SC-007 and SC-008).** Neither Pi nor DSH qualified its same-revision manual prerequisite. Each has 0 of 100 native matched pairs attempted. Completion, interruption savings, false approvals, false refusals, reviewer requests per pair, median and p95 wait and destination costs are all unknown. Synthetic transition and measurement tests do not measure reviewer judgment. No live review request was authorized or made.
+
+**Constitution check.** I keeps unmodified hosts, the v1 ownership row and a separate activation decision. II preserves three-layer selection, grants and final-directory checks. III preserves the bounded I/O and secret-open tests. IV leaves every native write window unchanged, including earlier versions' evidence. V keeps orchestration and review clients thin. VI records test status separately from observed capabilities. This supplement does not change the v0.2 or v0.3 milestone verdicts.
+
+### Native guidance and pending gates
 
 **Codex continuity.** The base [renderer](../src/sheba/hosts/codex.py) can place persistent state in a per-launch resource directory. Isolated 0.178.0 observations motivate four tests on the new candidate. Sheba blocked both launch types with and without a skill on 0.178.0. No 0.179.0 runtime claim follows from these observations.
 

@@ -146,6 +146,22 @@ sheba review main..HEAD --annotations notes/findings.json --wait --json
 
 同一份 wheel 单独预编译安装后，两种后端的三轮测量也均达标。[基准结果与此前未达标记录](specs/003-v03-mux-review/mux-evaluation.md#phase-25-paired-wheel-runs) · [v0.3 快速上手](specs/003-v03-mux-review/quickstart.md)。
 
+## v0.3 补充版的日常配方
+
+[日常配方命令](docs/daily-presets.md)可以检查本机缺少的条件。下面三条命令只读。预览退出码为 0 时，仍要看 `blockers` 和 `can_apply`。
+
+```sh
+sheba preset apply pi-lite --dry-run --json
+sheba check --preset pi-lite --json
+sheba doctor --preset dsh-lite --json
+```
+
+**当前没有通过验收的日常启动入口。** 请继续使用现有入口。Pi 的实验性状态栏与人工询问已在隔离终端实测，但重载时丢失审批扩展后，出现过未经确认的写入。Pi 和 DSH 的智能审批均未开放，DSH 还缺少已核验的原生稳定版。
+
+配方通过验收后，准备时需要已核验的离线组件和专用实例，可能需要单独登录。Sheba 不会自动安装依赖或修改 shell 启动文件。中断后可用 `sheba preset recover pi-lite --dry-run` 查看恢复计划。恢复只处理已记录的安装，移除入口会保留宿主数据。
+
+智能审批将按工作树单独征得同意。旧同意失效后会阻止启动，可以在对应工作树用 `--approval manual` 撤回。旧进程需要单独退出。Codex 撤下技能后，请新建任务，避免下一次请求再次发送历史内容。
+
 ## 交付计划速览
 
 - **`v0.1`**：三层配置 + 防复制授权 + 最终态门禁、`check`/`doctor`/`init`、Pi & Codex 启动器导出（`sheba export-bin`），以及按 `host@version × target` 独立开放的安全原生写。
