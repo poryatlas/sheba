@@ -25,9 +25,9 @@ Paths are repository-relative. Use Python 3.12+ and the existing standard librar
 
 **Purpose**: Establish the baseline and a repeatable test environment.
 
-- [ ] T001 Run the focused baseline in `specs/004-v03-daily-presets/quickstart.md` against the prepared checkout. Record the revision, Python version, selected tests and any pre-existing failures separately from new evidence.
-- [ ] T002 [P] Initialize `src/sheba/presets/__init__.py` and expose a package resource locator for the catalog with no import-time discovery, I/O or extra runtime dependencies.
-- [ ] T003 [P] Extend `tests/conftest.py` with two independent HOME/XDG layouts, a shared Machine file with alternate state roots, main and linked worktrees, separate coding and review sinks, fake executables and independent file, process and effect counters.
+- [X] T001 Run the focused baseline in `specs/004-v03-daily-presets/quickstart.md` against the prepared checkout. Record the revision, Python version, selected tests and any pre-existing failures separately from new evidence.
+- [X] T002 [P] Initialize `src/sheba/presets/__init__.py` and expose a package resource locator for the catalog with no import-time discovery, I/O or extra runtime dependencies.
+- [X] T003 [P] Extend `tests/conftest.py` with two independent HOME/XDG layouts, a shared Machine file with alternate state roots, main and linked worktrees, separate coding and review sinks, fake executables and independent file, process and effect counters.
 
 ## Phase 2: Foundational (Blocking Prerequisites)
 
@@ -280,3 +280,7 @@ Each row gives two independent assignments after the indicated prerequisites. Se
 ## Evidence notes
 
 Use `PASS`, `FAIL`, `BLOCKED` or `NOT RUN` for test execution and `passed`, `failed`, `unmet` or `unverified` for capability. L0/L1 cannot promote native support. L2 terminal results cannot promote an orchestrated entry. Use actual L3 evidence for those claims. Keep real-reviewer trials separate from offline runs and require specific consent. No task is completed by generating this list.
+
+### Implementation evidence
+
+- T001 · `843641a`, Python 3.12.14, focused [baseline selection](quickstart.md#baseline-on-the-current-checkout) across configuration, resources and shims. 18 passed, no observed pre-existing failures. This is regression evidence only.
