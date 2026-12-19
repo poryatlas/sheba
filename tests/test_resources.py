@@ -1925,6 +1925,213 @@ def test_wiped_state_and_cross_state_revoke_use_the_current_grant(
     assert not current.exists()
 
 
+@pytest.mark.parametrize("checkpoint", ["before_fence", "after_fence", "after_witness"])
+def test_preset_alternate_state_sync_retirement_interrupted_across_grant_restore(
+    preset_lab, monkeypatch, checkpoint
+):
+    from sheba import policy, safeio, state
+    from sheba.config import load_machine_config
+    from sheba.presets import consent, store
+
+    lab = preset_lab
+    repo = lab.worktrees.main
+    active, alternate = lab.workstation, lab.alternate_state
+    machine = lab.shared_machine
+    applied = policy.grant_clone(repo, active.env, raw_scopes=["model:fixture"])
+    config, _ = load_machine_config(active.env)
+    grant = config.grants[applied.clone_id]
+    with safeio.acquire_state_lock(active.sheba_state_dir), safeio.machine_guard(machine.parent):
+        generation = consent.current_generation(active.sheba_state_dir, machine, grant, create=True)
+    assert generation
+    witness = machine.parent / "preset-grants" / f"{grant.clone_id}.json"
+    fence = machine.parent / f".sheba-retired-{grant.clone_id}"
+    old_bytes, old_info = machine.read_bytes(), machine.stat()
+    changed_bytes = old_bytes.replace(b"model:fixture", b"model:changed")
+    assert changed_bytes != old_bytes
+    machine.write_bytes(changed_bytes)
+    os.utime(machine, ns=(old_info.st_atime_ns, old_info.st_mtime_ns))
+    assert os.path.samestat(machine.stat(), old_info)
+    config, _ = load_machine_config(active.env)
+    changed = config.grants[applied.clone_id]
+    assert consent.current_generation(active.sheba_state_dir, machine, changed) is None
+    assert not alternate.sheba_state_dir.exists()
+
+    class Interrupted(BaseException):
+        pass
+
+    save = store.save_record
+    unlink = consent._unlink_record
+
+    def interrupt_fence(path, *args, **kwargs):
+        if path == fence:
+            raise Interrupted
+        return save(path, *args, **kwargs)
+
+    def interrupt_witness(path, *args, **kwargs):
+        if path == witness:
+            if checkpoint == "after_witness":
+                unlink(path, *args, **kwargs)
+            raise Interrupted
+        return unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as paused:
+        if checkpoint == "before_fence":
+            paused.setattr(store, "save_record", interrupt_fence)
+        else:
+            paused.setattr(consent, "_unlink_record", interrupt_witness)
+        with pytest.raises(Interrupted):
+            state.sync_target(repo, alternate.env, host="pi")
+    assert fence.exists() == (checkpoint != "before_fence")
+    assert witness.exists() == (checkpoint != "after_witness")
+    assert not (alternate.sheba_state_dir / "projected").exists()
+
+    machine.write_bytes(old_bytes)
+    os.utime(machine, ns=(old_info.st_atime_ns, old_info.st_mtime_ns))
+    assert os.path.samestat(machine.stat(), old_info)
+    config, _ = load_machine_config(active.env)
+    restored = config.grants[applied.clone_id]
+    assert restored == grant
+    observed = consent.current_generation(active.sheba_state_dir, machine, restored)
+    if checkpoint == "before_fence":
+        # Reversion before the first durable invalidation cannot be inferred on restart.
+        assert observed == generation
+        machine.write_bytes(changed_bytes)
+        state.sync_target(repo, alternate.env, host="pi")
+        machine.write_bytes(old_bytes)
+    else:
+        assert observed is None
+        state.sync_target(repo, alternate.env, host="pi")
+    assert not witness.exists() and not fence.exists()
+    assert consent.current_generation(active.sheba_state_dir, machine, restored) is None
+
+
+@pytest.mark.parametrize("failures", ["fence", "witness", "both"])
+def test_preset_revoke_attempts_independent_invalidations_and_retains_unproven_fence(
+    preset_lab, monkeypatch, failures
+):
+    from sheba import policy, safeio
+    from sheba.config import load_machine_config
+    from sheba.presets import consent, store
+    from sheba.types import ConflictOrDeniedError
+
+    lab = preset_lab
+    repo = lab.worktrees.main
+    active, alternate = lab.workstation, lab.alternate_state
+    machine = lab.shared_machine
+    granted = policy.grant_clone(repo, active.env, raw_scopes=["model:fixture"])
+    config, _ = load_machine_config(active.env)
+    grant = config.grants[granted.clone_id]
+    with safeio.acquire_state_lock(active.sheba_state_dir), safeio.machine_guard(machine.parent):
+        assert consent.current_generation(active.sheba_state_dir, machine, grant, create=True)
+    witness = machine.parent / "preset-grants" / f"{grant.clone_id}.json"
+    fence = machine.parent / f".sheba-retired-{grant.clone_id}"
+    save, unlink = store.save_record, consent._unlink_record
+    attempted = []
+
+    def save_fence(path, *args, **kwargs):
+        if path == fence:
+            attempted.append("fence")
+            if failures in {"fence", "both"}:
+                raise OSError("fixture fence failure")
+        return save(path, *args, **kwargs)
+
+    def remove_witness(path, *args, **kwargs):
+        if path == witness:
+            attempted.append("witness")
+            if failures in {"witness", "both"}:
+                raise OSError("fixture witness failure")
+        return unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(store, "save_record", save_fence)
+        fault.setattr(consent, "_unlink_record", remove_witness)
+        result = policy.revoke_clone(repo, alternate.env)
+        assert attempted[:2] == ["fence", "witness"]
+        assert result.status == "revoked"
+        assert result.preset_retirement == ("retired" if failures == "fence" else "incomplete")
+        config, _ = load_machine_config(active.env)
+        assert grant.clone_id not in config.grants
+        assert witness.exists() == (failures != "fence")
+        assert fence.exists() == (failures == "witness")
+        if failures != "fence":
+            with pytest.raises(ConflictOrDeniedError, match="retirement is incomplete"):
+                policy.grant_clone(repo, alternate.env, raw_scopes=["model:fixture"])
+
+    if failures != "fence":
+        retry = policy.revoke_clone(repo, alternate.env)
+        assert retry.status == "already_ungranted" and retry.preset_retirement == "retired"
+    assert not witness.exists() and not fence.exists()
+
+
+def test_preset_machine_contention_keeps_cross_state_grant_and_witness_intact(preset_lab):
+    from sheba import policy, safeio
+    from sheba.config import load_machine_config
+    from sheba.presets import consent
+    from sheba.types import LockBusyError
+
+    lab = preset_lab
+    repo = lab.worktrees.main
+    active, alternate = lab.workstation, lab.alternate_state
+    machine = lab.shared_machine
+    granted = policy.grant_clone(repo, active.env, raw_scopes=["model:fixture"])
+    config, _ = load_machine_config(active.env)
+    grant = config.grants[granted.clone_id]
+    with safeio.acquire_state_lock(active.sheba_state_dir), safeio.machine_guard(machine.parent):
+        generation = consent.current_generation(active.sheba_state_dir, machine, grant, create=True)
+        assert generation
+        before = machine.read_bytes()
+        with pytest.raises(LockBusyError):
+            policy.revoke_clone(repo, alternate.env)
+        assert machine.read_bytes() == before
+        assert consent.current_generation(active.sheba_state_dir, machine, grant) == generation
+    assert policy.revoke_clone(repo, alternate.env).status == "revoked"
+    assert consent.current_generation(active.sheba_state_dir, machine, grant) is None
+
+
+@pytest.mark.parametrize("point", ["before_machine_replace", "after_machine_replace"])
+def test_preset_revoke_preserves_retired_authority_across_interrupted_machine_commit(
+    preset_lab, monkeypatch, point
+):
+    from sheba import policy, safeio, tomledit
+    from sheba.config import load_machine_config
+    from sheba.presets import consent
+
+    lab = preset_lab
+    active, alternate = lab.workstation, lab.alternate_state
+    repo = lab.worktrees.main
+    machine = lab.shared_machine
+    result = policy.grant_clone(repo, active.env, raw_scopes=["model:fixture"])
+    config, _ = load_machine_config(active.env)
+    grant = config.grants[result.clone_id]
+    with safeio.acquire_state_lock(active.sheba_state_dir), safeio.machine_guard(machine.parent):
+        assert consent.current_generation(active.sheba_state_dir, machine, grant, create=True)
+    old = machine.read_bytes()
+    fence = machine.parent / f".sheba-retired-{grant.clone_id}"
+    witness = machine.parent / "preset-grants" / f"{grant.clone_id}.json"
+
+    class Interrupted(BaseException):
+        pass
+
+    commit = tomledit.commit_host_toml_edits
+
+    def interrupt_commit(*args, **kwargs):
+        if point == "after_machine_replace":
+            commit(*args, **kwargs)
+        raise Interrupted
+
+    with monkeypatch.context() as fault:
+        fault.setattr(tomledit, "commit_host_toml_edits", interrupt_commit)
+        with pytest.raises(Interrupted):
+            policy.revoke_clone(repo, alternate.env)
+    assert fence.exists() and not witness.exists()
+    assert (machine.read_bytes() == old) == (point == "before_machine_replace")
+    machine.write_bytes(old)
+    assert consent.current_generation(active.sheba_state_dir, machine, grant) is None
+    retry = policy.revoke_clone(repo, alternate.env)
+    assert retry.status == "revoked" and retry.preset_retirement == "retired"
+    assert not fence.exists() and not witness.exists()
+
+
 def test_check_and_doctor_report_only_complete_live_generations(
     v02_env,
     worktree_fixtures,
