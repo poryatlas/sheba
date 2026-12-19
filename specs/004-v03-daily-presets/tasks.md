@@ -84,7 +84,7 @@ Paths are repository-relative. Use Python 3.12+ and the existing standard librar
 
 - [X] T028 [P] [US2] Cover [Pi terminal acceptance](contracts/launch.md#pi-terminal-acceptance) in `tests/test_shims.py`. Exercise redirected streams, mixed probe arguments, RPC, print, JSON, conflicting profiles, trust or package overrides, copied grants, private environment filtering, endpoint locks and unsupported projections.
 - [X] T029 [P] [US2] Add [manual decision](contracts/approval.md#decision-order) tests to `tests/test_preset_approval.py`. Unit-test absent, mandatory and mismatched policies and exercise their refusal at activation and ordinary launch, then cover reads, sensitive targets, writes, edits, commands, unfamiliar tools and stale confirmations.
-- [ ] T030 [P] [US2] Build opt-in PTY trials in `tests/test_host_evidence.py` for the actual extension order, isolated help and version, instruction marker, width changes, branch and prompt events, reload, rule loss, handler loss and session replacement. Instrument reviewer traffic and effects separately.
+- [X] T030 [P] [US2] Build opt-in PTY trials in `tests/test_host_evidence.py` for the actual extension order, isolated help and version, instruction marker, width changes, branch and prompt events, reload, rule loss, handler loss and session replacement. Instrument reviewer traffic and effects separately.
 
 ### Implementation for User Story 2
 
@@ -304,3 +304,5 @@ Use `PASS`, `FAIL`, `BLOCKED` or `NOT RUN` for test execution and `passed`, `fai
 - Independent review · Reproduced five regressions and verified all five fixes. Bulk pruning cannot retire a managed row after DATA relocation. A nested repository cannot withdraw its parent’s consent. Broken ownership still permits a durable withdrawal or disablement, with cleanup deferred. Diagnostics compare runtime evidence to the remote coding ID, and recovery retains the original directory’s launch blocker.
 
 - T086, T092 · 157 focused v1 and exact-target checks passed, including 13 strict cases on the final test file. Initial run overlapped fixture source edits and was repeated after stabilizing them. 33 native Neovim 0.11.2 headless cases passed. The internal full-review path requires an authorized observer and rejects changes to the diff, worktree and line anchors. No production rendering or end-to-end full preset is qualified.
+
+- T030, T035–T038, T068–T069 · First-party display digests are frozen separately. Both revisions passed simulated width, privacy and disposal checks and installed wheel checks. Four isolated native Linux PTY cases reproduced the observed manual results and the provider-loss failure on both revisions. Full package locks, two-machine authorization, exact handoff parity and throughput evidence remain outstanding. No complete manual baseline means no smart admission. A permission service registering or returning a decision does not identify a reviewer.

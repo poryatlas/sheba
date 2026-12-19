@@ -25,6 +25,7 @@ exclude = ["/src/sheba/presets/catalog/**"]
 "skills" = "sheba/_bundled_skills"
 "src/sheba/presets/catalog/pi-lite.json" = "sheba/presets/catalog/pi-lite.json"
 "src/sheba/presets/catalog/pi-footer.ts" = "sheba/presets/catalog/pi-footer.ts"
+"src/sheba/presets/catalog/pi-footer-v2.ts" = "sheba/presets/catalog/pi-footer-v2.ts"
 
 [tool.hatch.build.targets.wheel.shared-scripts]
 "scripts/sheba" = "sheba"

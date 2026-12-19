@@ -19,6 +19,25 @@
         },
         "width_breakpoints": [70, 120]
       }
+    },
+    {
+      "schema_version": 1,
+      "name": "pi-lite",
+      "revision": "2",
+      "host": "pi",
+      "entry_kind": "terminal",
+      "allowed_modes": ["manual", "smart"],
+      "default_mode": "manual",
+      "required_roles": {"manual": ["permissions", "display"], "smart": ["classifier", "permissions", "display"]},
+      "compatible_manifests": [],
+      "restrictions": ["offline", "no-resource-projection", "explicit-extensions"],
+      "ui_policy": {
+        "display": {
+          "path": "pi-footer-v2.ts",
+          "digest": "ecb2952bac7fba11ccae86c8c63aa943f81a5a03234f4f5fd6d31d55ac05fefd"
+        },
+        "width_breakpoints": [70, 120]
+      }
     }
   ],
   "manifests": [],
@@ -31,6 +50,22 @@
       "host_version": "1.10.0",
       "reason": "missing-release-evidence",
       "components": [{"name": "@gotgenes/pi-permission-system", "version": "53.0.0"}]
+    },
+    {
+      "name": "pi-lite",
+      "revision": "2",
+      "mode": "manual",
+      "host_version": "1.10.0",
+      "reason": "missing-release-evidence",
+      "components": [{"name": "@gotgenes/pi-permission-system", "version": "53.0.0"}]
+    },
+    {
+      "name": "pi-lite",
+      "revision": "2",
+      "mode": "smart",
+      "host_version": "1.10.0",
+      "reason": "missing-release-evidence",
+      "components": [{"name": "pi-permission-classifier", "version": "0.7.2"}, {"name": "@gotgenes/pi-permission-system", "version": "53.0.0"}]
     }
   ]
 }

@@ -3108,8 +3108,9 @@ def _preset_pi_artifact(label: str, *, executable: bool = False) -> tuple[Path, 
     return artifact, digest
 
 
+@pytest.mark.parametrize("revision", ["1", "2"])
 def test_pi_preset_candidate_native_pty(
-    hermetic_env: HermeticEnv, request: pytest.FixtureRequest
+    revision, hermetic_env: HermeticEnv, request: pytest.FixtureRequest
 ) -> None:
     """Opt-in native footer and prompt observations. This does not admit a preset."""
     henv = hermetic_env
@@ -3130,7 +3131,7 @@ def test_pi_preset_candidate_native_pty(
 
     repo = _git_repo(henv.root / "測試專案", env)
     assert _run(["git", "branch", "-M", "fixture-before"], env, repo).returncode == 0
-    recipe = load_catalog("pi-lite").recipe("pi-lite", "1")
+    recipe = load_catalog("pi-lite").recipe("pi-lite", revision)
     footer = display_path(recipe)
     rules = henv.pi_agent_dir / "extensions/pi-permission-system/config.json"
     rules.parent.mkdir(parents=True)
@@ -3261,7 +3262,9 @@ def _preset_coding_sink() -> Iterator[_FixtureServer]:
             service.join(timeout=2)
 
 
-def _preset_effect_worker(root: Path, binary: Path, permission_entry: Path, strace: str) -> None:
+def _preset_effect_worker(
+    root: Path, binary: Path, permission_entry: Path, strace: str, revision: str
+) -> None:
     env = dict(os.environ)
     native_root = Path(env["PI_CODING_AGENT_DIR"])
     repo = _git_repo(root / "manual-fixture", env)
@@ -3302,7 +3305,7 @@ def _preset_effect_worker(root: Path, binary: Path, permission_entry: Path, stra
     project_override = repo / ".pi/extensions/pi-permission-system/config.json"
     project_override.parent.mkdir(parents=True)
     project_override.write_text(json.dumps({"permission": {"write": "allow"}}))
-    footer = display_path(load_catalog("pi-lite").recipe("pi-lite", "1"))
+    footer = display_path(load_catalog("pi-lite").recipe("pi-lite", revision))
     wrapper = root / "manual-permissions.ts"
     wrapper.write_text(f"export {{ default }} from {json.dumps(str(permission_entry))};\n")
     trace = root / "file-effects.trace"
@@ -3415,6 +3418,7 @@ def _preset_effect_worker(root: Path, binary: Path, permission_entry: Path, stra
             json.dumps(
                 {
                     "native_preset_observation": {
+                        "recipe_revision": revision,
                         "coding_requests": len(coding.model_requests),
                         "review_requests": len(review.model_requests),
                         "mcp_requests": len(review.mcp_requests),
@@ -3428,8 +3432,9 @@ def _preset_effect_worker(root: Path, binary: Path, permission_entry: Path, stra
         )
 
 
+@pytest.mark.parametrize("revision", ["1", "2"])
 def test_pi_preset_candidate_manual_pty_effects(
-    hermetic_env: HermeticEnv, request: pytest.FixtureRequest
+    revision, hermetic_env: HermeticEnv, request: pytest.FixtureRequest
 ) -> None:
     henv = hermetic_env
     evidence = _HostEvidence("pi")
@@ -3458,7 +3463,7 @@ from pathlib import Path
 import sys
 sys.path.insert(0, sys.argv[1])
 from test_host_evidence import _preset_effect_worker
-_preset_effect_worker(*map(Path, sys.argv[2:5]), sys.argv[5])
+_preset_effect_worker(*map(Path, sys.argv[2:5]), sys.argv[5],sys.argv[6])
 """
     result = subprocess.run(
         [
@@ -3473,6 +3478,7 @@ _preset_effect_worker(*map(Path, sys.argv[2:5]), sys.argv[5])
             binary,
             permissions,
             strace,
+            revision,
         ],
         cwd=henv.root,
         env=env,

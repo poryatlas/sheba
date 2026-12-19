@@ -134,7 +134,7 @@ def test_installed_wheel_loads_pi_catalog_and_exact_first_party_display(tmp_path
         prefix = "sheba/presets/catalog/"
         assert {
             name.removeprefix(prefix) for name in archive.namelist() if name.startswith(prefix)
-        } == {"pi-lite.json", "pi-footer.ts"}
+        } == {"pi-lite.json", "pi-footer.ts", "pi-footer-v2.ts"}
         assert (
             archive.read(f"{prefix}pi-footer.ts")
             == display_path(load_catalog("pi-lite").recipe("pi-lite", "1")).read_bytes()
@@ -170,6 +170,7 @@ def test_installed_wheel_loads_pi_catalog_and_exact_first_party_display(tmp_path
             """from sheba.presets.inventory import load_catalog, display_path
 catalog = load_catalog('pi-lite')
 assert not catalog.qualifications
+assert display_path(catalog.recipe('pi-lite','2')).name == 'pi-footer-v2.ts'
 print(display_path(catalog.recipe('pi-lite', '1')))
 """,
         ],
@@ -183,7 +184,8 @@ print(display_path(catalog.recipe('pi-lite', '1')))
     assert Path(run.stdout.strip()).is_relative_to(install)
 
 
-def test_footer_widths_events_and_disposal(tmp_path):
+@pytest.mark.parametrize("revision", ["1", "2"])
+def test_footer_widths_events_and_disposal(tmp_path, revision):
     node = shutil.which("node")
     if node is None:
         pytest.skip("BLOCKED/unverified: Node.js is unavailable")
@@ -203,11 +205,11 @@ export function truncateToWidth(text, cells) {
 }
 """)
     filename = tmp_path / "footer.ts"
-    shutil.copyfile(display_path(load_catalog("pi-lite").recipe("pi-lite", "1")), filename)
+    shutil.copyfile(display_path(load_catalog("pi-lite").recipe("pi-lite", revision)), filename)
     run = subprocess.run(
         [node, "--input-type=module", "-"],
         cwd=tmp_path,
-        env={"HOME": str(tmp_path), "PATH": os.defpath},
+        env={"HOME": str(tmp_path), "PATH": os.defpath, "REVISION": revision},
         input=r"""
 import assert from 'node:assert/strict';
 import { visibleWidth } from '@earendil-works/pi-tui';
@@ -230,7 +232,12 @@ const ctx = {
     });
   } },
 };
-activate({ on: (event, handler) => {
+const permissions = new Map();
+activate({ events: {on(name, callback) {
+  assert.ok(!permissions.has(name));
+  permissions.set(name, callback);
+  return () => permissions.delete(name);
+}}, on: (event, handler) => {
   assert.ok(!handlers.has(event));
   handlers.set(event, handler);
   return () => handlers.delete(event);
@@ -252,12 +259,21 @@ fire('ui_prompt_start', { title: 'PRIVATE_PROMPT_PAYLOAD' });
 assert.match(footer.render(60)[0], /^Waiting for you/);
 assert.ok(!footer.render(130).join(' ').includes('PRIVATE_PROMPT_PAYLOAD'));
 fire('ui_prompt_end');
+if (process.env.REVISION === '2') {
+  assert.match(footer.render(130)[2], /Reviewer unknown/);
+  permissions.get('permissions:decision')({result:'deny',value:'PRIVATE_PAYLOAD'});
+  assert.match(footer.render(130)[0], /Refused/);
+  assert.ok(!footer.render(130).join(' ').includes('PRIVATE_PAYLOAD'));
+  permissions.get('permissions:decision')({result:'allow',resolution:'authorizer_allowed'});
+  assert.match(footer.render(130)[2], /Reviewer unknown/);
+}
 const usage = { input: 12, output: 7, cacheRead: 8, cost: { total: 0.02 } };
 fire('message_end', { message: { role: 'assistant', usage } });
 assert.match(footer.render(130)[2], /12 in/);
 assert.match(footer.render(130)[2], /\$0\.02/);
 fire('session_shutdown', { reason: 'reload' });
 assert.equal(clearCount, 1);
+assert.equal(permissions.size, 0);
 assert.deepEqual([...handlers.keys()], ['session_start', 'session_shutdown']);
 fire('session_start', { reason: 'reload' });
 assert.match(footer.render(130)[0], /^Manual prompts unverified\. Restart Pi\./);
