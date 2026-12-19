@@ -209,7 +209,7 @@ Paths are repository-relative. Use Python 3.12+ and the existing standard librar
 
 - [X] T083 [P] [US7] Test clean comparisons, remaining resource origins, unavailable tiers, independent permissions, unknowns and cross-entry evidence rejection in `tests/test_presets.py` against [structured diagnostics](contracts/cli-contract.md#structured-results).
 - [ ] T084 [P] [US7] Add separate Codex, AGY terminal, ACP and actual T3 scenarios to `tests/test_host_evidence.py`. Capture exact selected sources and effective human decisions. Reject evidence borrowed from a different version, entry, project or process.
-- [ ] T085 [P] [US7] Add optional skill source, notice, duplicate, discovery, explicit invocation, withdrawal and actual-use tests in `tests/test_resources.py`. Include a workflow description with no independent execution.
+- [X] T085 [P] [US7] Add optional skill source, notice, duplicate, discovery, explicit invocation, withdrawal and actual-use tests in `tests/test_resources.py`. Include a workflow description with no independent execution.
 - [X] T086 [P] [US7] Exercise [ReviewBridge v1](../../docs/DESIGN.md#52-neovim-ai-diff-review-plugin-interface-reviewbridge-v1) in `tests/test_mux_review.py` with exact file, change, side and line, moved targets, invalid results, cancellation, clean close and missing editor. Check comment confidentiality and zero tool authorization.
 
 ### Implementation for User Story 7
@@ -310,3 +310,5 @@ Use `PASS`, `FAIL`, `BLOCKED` or `NOT RUN` for test execution and `passed`, `fai
 - T064, T067, T097 · 153 focused checks passed, including concurrent handoff and withdrawal, the synthetic recipient and disclosure limits, and the installed-wheel checks on isolated homes with tracing controls. A synthetic recipient proves the fixture contract only. No live reviewer was contacted. Qualified-host wheel scenarios remain blocked separately.
 
 - T084, T089 · Isolated Linux x86_64 AGY 1.6.1, one test passed and two blocked after recording the login selector in a real terminal and an ACP 1 handshake followed by authentication required. Synthetic MCP inventory appeared only with the declared source. No authenticated selection, approval or actual T3 results.
+
+- T085, T091 · Opt-in inventory checks bind the collected tree, reviewed attribution hashes for redistribution, explicit source and fresh-task withdrawal. The synthetic controls reject duplicate names, stale evidence and workflow text without independent work. No third-party content shipped. The real 12-task comparison is NOT RUN.

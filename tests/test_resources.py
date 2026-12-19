@@ -3994,3 +3994,75 @@ def test_phase6_import_screens_runner_token_url_and_keeps_benign_mcp_env(
     )
     assert "leaky_provider" not in machine["providers"]
     assert any(entry["reason"] == "omitted_unsafe_endpoint" for entry in codex["redactions"])
+
+
+def test_optional_skill_qualification_tracks_source_and_invocation(skill_tree_factory):
+    from sheba.presets.inventory import SkillObservation, verify_skill_trial
+    from sheba.resources.collect import collect_skill
+
+    package = skill_tree_factory.corp_runbook()
+    snapshot = collect_skill(_skill(package))
+    target = package / "SKILL.md"
+    selection = (target, snapshot.tree_sha256)
+    observed = SkillObservation(
+        available=(selection,),
+        implicit=(),
+        explicit=selection,
+        after_withdrawal=(),
+        fresh_task=(),
+    )
+    expected = dict(
+        opted_in=True,
+        expected_id=snapshot.skill_id,
+        expected_tree=snapshot.tree_sha256,
+        target=target,
+        invocation="explicit",
+        notices=None,
+    )
+    # A local original can be qualified without claiming redistribution.
+    verify_skill_trial(snapshot, observed, **expected)
+    notices = {item.relpath: item.sha256 for item in snapshot.entries if item.is_license}
+    verify_skill_trial(snapshot, observed, **(expected | {"notices": notices}))
+    verify_skill_trial(
+        snapshot,
+        replace(observed, implicit=(selection,)),
+        **(expected | {"invocation": "discoverable"}),
+    )
+    for invalid in (
+        {"opted_in": False},
+        {"expected_id": "other"},
+        {"expected_tree": "0" * 64},
+        {"notices": {}},
+        {"notices": {"LICENSE": "0" * 64}},
+        {"invocation": "discoverable"},
+    ):
+        with pytest.raises(ShebaError, match="optional skill"):
+            verify_skill_trial(snapshot, observed, **(expected | invalid))
+    duplicate = (package.parent / "elsewhere" / "SKILL.md", snapshot.tree_sha256)
+    for invalid in (
+        {"available": ()},
+        {"available": (selection, duplicate)},
+        {"implicit": (selection,)},
+        {"explicit": None},
+        {"explicit": duplicate},
+        {"explicit": (target, "f" * 64)},
+        {"after_withdrawal": (selection,)},
+        {"fresh_task": (selection,)},
+        {"fresh_task": (duplicate,)},
+        {"after_withdrawal": None},
+    ):
+        with pytest.raises(ShebaError, match="optional skill"):
+            verify_skill_trial(snapshot, replace(observed, **invalid), **expected)
+
+    # A matching workflow description alone is not evidence of independent work.
+    with pytest.raises(ShebaError, match="independent execution"):
+        verify_skill_trial(snapshot, observed, **expected, require_collaboration=True)
+    same_worker = replace(observed, completed_by=("first", "first"))
+    with pytest.raises(ShebaError, match="independent execution"):
+        verify_skill_trial(snapshot, same_worker, **expected, require_collaboration=True)
+    verify_skill_trial(
+        snapshot,
+        replace(observed, completed_by=("first", "second")),
+        **expected,
+        require_collaboration=True,
+    )

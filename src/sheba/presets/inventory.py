@@ -25,6 +25,7 @@ from sheba.types import (
     HostUnavailableError,
     InvalidInputError,
     MissingBindingError,
+    SkillSnapshot,
     StateIOError,
 )
 
@@ -977,3 +978,67 @@ def import_object(
                 with _object_dir_at(parent_fd, destination.name, private=True) as existing_fd:
                     _walk_object(existing_fd, children, private=True)
             _verify_object_parent(parent_fd, destination.parent)
+
+
+type SkillCopy = tuple[Path, str]
+
+
+@dataclass(frozen=True)
+class SkillObservation:
+    """One host trial, restricted to the skill's name. None means unobserved."""
+
+    available: tuple[SkillCopy, ...] | None
+    implicit: tuple[SkillCopy, ...] | None
+    explicit: SkillCopy | None
+    after_withdrawal: tuple[SkillCopy, ...] | None
+    fresh_task: tuple[SkillCopy, ...] | None
+    completed_by: tuple[str, ...] = ()
+
+
+def verify_skill_trial(
+    snapshot: SkillSnapshot,
+    observed: SkillObservation,
+    *,
+    opted_in: bool,
+    expected_id: str,
+    expected_tree: str,
+    target: Path,
+    invocation: Literal["explicit", "discoverable"],
+    notices: Mapping[str, str] | None,
+    require_collaboration: bool = False,
+) -> None:
+    """Compare a collected local tree with trusted same-entry observations.
+
+    Only an independently reviewed set of notice hashes can qualify redistribution.
+    Omitting it limits this check to local use. An explicit observation comes from
+    the body actually selected, and completion identities from returned work.
+    """
+    _require(
+        opted_in is True
+        and snapshot.skill_id == expected_id
+        and digest(expected_tree)
+        and snapshot.tree_sha256 == expected_tree
+        and target.is_absolute()
+        and ".." not in target.parts
+        and target.name == "SKILL.md",
+        "optional skill source",
+    )
+    if notices is not None:
+        actual = {entry.relpath: entry.sha256 for entry in snapshot.entries if entry.is_license}
+        _require(bool(actual) and actual == notices, "optional skill attribution")
+    selected = (target, expected_tree)
+    _require(
+        invocation in ("explicit", "discoverable")
+        and observed.available == (selected,)
+        and observed.implicit == ((selected,) if invocation == "discoverable" else ())
+        and observed.explicit == selected,
+        "optional skill invocation",
+    )
+    _require(
+        observed.after_withdrawal == () and observed.fresh_task == (), "optional skill withdrawal"
+    )
+    if require_collaboration:
+        _require(
+            len({worker.strip() for worker in observed.completed_by if worker.strip()}) >= 2,
+            "independent execution",
+        )
