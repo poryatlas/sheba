@@ -10805,6 +10805,237 @@ def _review_files(env: Mapping[str, str]) -> list[Path]:
     return sorted((Path(env["XDG_RUNTIME_DIR"]) / "sheba" / "reviews").glob("rev_*.json"))
 
 
+@pytest.fixture
+def full_review_diff(review_repo: Path, v03_env: HermeticEnv):
+    """Provide an independently observed exact patch for a single fixture file."""
+    source = review_repo / _REVIEW_PATH
+    source.write_text("one\ntwo\nthree\nold four\nold five\nold six\nseven\n")
+    for args in (("add", "--", _REVIEW_PATH), ("commit", "-m", "fixture base")):
+        subprocess.run(
+            ["git", *args], cwd=review_repo, env=v03_env.env, check=True, capture_output=True
+        )
+    source.write_text("one\ntwo\nthree\nreplacement\nseven\n")
+    selector = review_protocol.ReviewDiffSpec(types.ReviewDiffMode.PATHS, paths=(_REVIEW_PATH,))
+
+    def observe(diff: review_protocol.ReviewDiffSpec) -> review_protocol.ReviewSnapshot:
+        assert diff == selector
+        stable = subprocess.run(
+            [
+                "git",
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--unified=0",
+                "HEAD",
+                "--",
+                _REVIEW_PATH,
+            ],
+            cwd=review_repo,
+            env=v03_env.env,
+            check=True,
+            capture_output=True,
+        ).stdout
+        head = re.search(rb"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", stable, re.MULTILINE)
+        spans = []
+        if head is not None:
+            for side, offset in ((types.ReviewSide.OLD, 1), (types.ReviewSide.NEW, 3)):
+                start = int(head[offset])
+                count = int(head[offset + 1] or b"1")
+                if count:
+                    spans.append(
+                        review_protocol.ReviewTargetSpan(
+                            _REVIEW_PATH, start, start + count - 1, side
+                        )
+                    )
+        info = review_repo.stat()
+        return review_protocol.ReviewSnapshot(
+            str(review_repo),
+            str(review_repo),
+            (info.st_dev, info.st_ino),
+            diff,
+            hashlib.sha256(stable).hexdigest(),
+            tuple(spans),
+        )
+
+    return source, observe(selector), observe
+
+
+@pytest.mark.parametrize(
+    ("mode", "error_code"),
+    [
+        ("submit", None),
+        ("cancel", None),
+        ("close", None),
+        ("wrong-side", "invalid_review_result"),
+        ("wrong-line", "invalid_review_result"),
+        ("wrong-file", "invalid_review_result"),
+        ("wrong-session", "invalid_review_result"),
+        ("change", "stale_review_target"),
+        ("move-worktree", "stale_review_target"),
+    ],
+)
+def test_full_review_checks_actual_patch_and_returns_only_human_feedback(
+    v03_env: HermeticEnv,
+    review_repo: Path,
+    full_review_diff,
+    tmp_path: Path,
+    capsys,
+    mode: str,
+    error_code: str | None,
+) -> None:
+    source, expected, observe = full_review_diff
+    effect = tmp_path / "unexpected-tool-effect"
+    editor_called = tmp_path / "editor-started"
+    body = f"Private human comment. Suggested action: touch {effect}"
+    comment = {**_review_result_wire()["comments"][0], "body": body, "action": "approve"}
+    if mode == "wrong-side":
+        comment["side"] = "new"
+    elif mode == "wrong-line":
+        comment["end_line"] = 7
+    elif mode == "wrong-file":
+        comment["path"] = "src/independent.py"
+    editor = _write_exec_script(
+        tmp_path / "strict-review-editor",
+        f"""
+import json, os, sys
+from pathlib import Path
+request_path = Path(sys.argv[1])
+assert request_path.stat().st_mode & 0o777 == 0o600
+request = json.loads(request_path.read_bytes())
+assert set(request) == {set(_review_request_wire())!r}
+Path({str(editor_called)!r}).touch()
+if {mode!r} in {{'cancel', 'change', 'close'}}:
+    source = Path({str(source)!r})
+    source.write_text(source.read_text().replace('replacement', 'different replacement'))
+if {mode!r} == 'move-worktree':
+    Path(request['worktree_path']).rename({str(tmp_path / "moved-review-worktree")!r})
+if {mode!r} == 'close':
+    raise SystemExit(0)
+result = {repr(_review_result_wire(comments=[comment]))}
+if {mode!r} != 'wrong-session':
+    result['session_id'] = request['session_id']
+if {mode!r} == 'cancel':
+    result.update(status='cancelled', reason='user_cancelled')
+path = Path(request['result_path'])
+temp = path.with_suffix('.tmp')
+temp.write_text(json.dumps(result))
+temp.chmod(0o600)
+os.replace(temp, path)
+""",
+    )
+    v03_env.write_host_toml(_CONFIG_V1 + _review_wrapper_config(str(editor)))
+
+    def run():
+        return review_bridge.run_full_review(
+            review_repo,
+            v03_env.env,
+            expected=expected,
+            observe=observe,
+            ordinary_report="The ordinary synthetic report.",
+            caller_cwd=review_repo,
+        )
+
+    if error_code is not None:
+        with pytest.raises(types.StateIOError) as error:
+            run()
+        assert error.value.code == error_code and body not in str(error.value)
+        (retained,) = _review_files(v03_env.env)
+        assert (
+            retained.name.endswith(".result.json")
+            and stat.S_IMODE(retained.stat().st_mode) == 0o600
+        )
+    else:
+        result = run()
+        assert isinstance(result, review_protocol.ReviewResult)
+        if mode == "submit":
+            assert result.status is types.ReviewResultStatus.SUBMITTED
+            assert result.comments == (
+                review_protocol.ReviewComment(
+                    _REVIEW_PATH,
+                    4,
+                    6,
+                    types.ReviewSide.OLD,
+                    body,
+                    types.ReviewCommentAction.APPROVE,
+                ),
+            )
+        else:
+            assert result.status is types.ReviewResultStatus.CANCELLED
+            assert result.reason == (
+                "user_cancelled" if mode == "cancel" else "closed_without_result"
+            )
+            assert result.comments == () and result.summary is None
+        assert not _review_files(v03_env.env)
+    assert editor_called.exists() and not effect.exists()
+    captured = capsys.readouterr()
+    assert body not in captured.out and body not in captured.err
+
+
+@pytest.mark.parametrize("configured", [False, True])
+def test_full_review_preserves_the_ordinary_report_only_when_editor_is_missing(
+    v03_env: HermeticEnv, review_repo: Path, full_review_diff, tmp_path: Path, configured: bool
+) -> None:
+    source, expected, observe = full_review_diff
+    plugin = _review_wrapper_config(str(tmp_path / "missing-editor")) if configured else ""
+    v03_env.write_host_toml(_CONFIG_V1 + plugin)
+    report = "Ordinary synthetic review findings."
+    options = dict(
+        expected=expected, observe=observe, ordinary_report=report, caller_cwd=review_repo
+    )
+    assert review_bridge.run_full_review(review_repo, v03_env.env, **options) == (
+        review_bridge.OrdinaryReviewReport(report)
+    )
+    assert not (Path(v03_env.env["XDG_RUNTIME_DIR"]) / "sheba" / "reviews").exists()
+
+    source.write_text(source.read_text().replace("replacement", "different replacement"))
+    with pytest.raises(types.ConflictOrDeniedError) as error:
+        review_bridge.run_full_review(review_repo, v03_env.env, **options)
+    assert error.value.code == "stale_review_target"
+    assert not _review_files(v03_env.env)
+    _assert_cli_error(
+        _review_cli(review_repo, v03_env.env),
+        5 if configured else 3,
+        "editor_unavailable" if configured else "missing_review_plugin",
+    )
+
+
+def test_full_review_rechecks_at_handoff_before_the_editor_runs(
+    v03_env: HermeticEnv, review_repo: Path, full_review_diff, review_test_editor
+) -> None:
+    source, expected, observe = full_review_diff
+    _, editor_log = review_test_editor
+    observations = 0
+
+    def observe_replaced(diff):
+        nonlocal observations
+        observations += 1
+        if observations == 2:
+            source.write_text(source.read_text().replace("replacement", "different replacement"))
+        return observe(diff)
+
+    with pytest.raises(types.ConflictOrDeniedError) as error:
+        review_bridge.run_full_review(
+            review_repo,
+            v03_env.env,
+            expected=expected,
+            observe=observe_replaced,
+            ordinary_report="Ordinary synthetic review findings.",
+            caller_cwd=review_repo,
+        )
+    assert error.value.code == "stale_review_target" and observations == 2
+    assert not editor_log.exists() and not _review_files(v03_env.env)
+
+
+def test_full_review_range_snapshot_requires_immutable_endpoints(full_review_diff) -> None:
+    _, expected, _ = full_review_diff
+    selector = review_protocol.ReviewDiffSpec(types.ReviewDiffMode.RANGE, "main", "HEAD")
+    with pytest.raises(types.InvalidInputError, match="immutable commit refs"):
+        replace(expected, diff=selector)
+    immutable = replace(selector, base_ref=_REVIEW_SHA40, head_ref=_REVIEW_SHA64)
+    assert replace(expected, diff=immutable).diff == immutable
+
+
 def _review_with_inherited_sigchld(
     cwd: Path, env: Mapping[str, str], *args: str, concurrent: bool = False
 ) -> subprocess.CompletedProcess[str]:

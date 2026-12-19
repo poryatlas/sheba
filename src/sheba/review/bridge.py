@@ -13,7 +13,7 @@ import unicodedata
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from sheba import config, git_identity, mux, policy, safeio
@@ -33,6 +33,7 @@ from sheba.types import (
     PathError,
     ReviewHookMode,
     ReviewPluginConfig,
+    ReviewResultStatus,
     ReviewTargetMode,
     ShebaError,
     StateIOError,
@@ -74,6 +75,50 @@ class DetachedReview:
     request_path: str
     result_path: str
     pane_id: PaneId
+
+
+@dataclass(frozen=True)
+class OrdinaryReviewReport:
+    """The caller's ordinary report when a full review editor is unavailable."""
+
+    report: str = field(repr=False)
+    reason: str = "editor_unavailable"
+
+
+class _FullReviewEditorUnavailable(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class _FullReviewTarget:
+    expected: protocol.ReviewSnapshot
+    observe: Callable[[protocol.ReviewDiffSpec], protocol.ReviewSnapshot]
+
+    def verify(
+        self,
+        repo_root: str,
+        worktree: safeio.PinnedDirectory,
+        diff: protocol.ReviewDiffSpec,
+        *,
+        for_result: bool,
+    ) -> None:
+        error = StateIOError if for_result else ConflictOrDeniedError
+        expected = self.expected
+        if (repo_root, worktree.path, (worktree.dev, worktree.ino), diff) == (
+            expected.repo_root,
+            expected.worktree_path,
+            expected.worktree_identity,
+            expected.diff,
+        ):
+            try:
+                observed = self.observe(diff)
+            except (ShebaError, OSError, ValueError):
+                raise error(
+                    "the review target could not be reverified", code="stale_review_target"
+                ) from None
+            if observed == expected:
+                return
+        raise error("the verified review target has changed", code="stale_review_target")
 
 
 @dataclass(frozen=True)
@@ -972,18 +1017,44 @@ def _check_selected_worktree_ref(ref: str, git_fd: int, common_fd: int) -> None:
             safeio.safe_stat_at(git_fd, name)
 
 
+def _resolve_review_editor(
+    plugin: ReviewPluginConfig,
+    machine: MachineConfig,
+    caller_env: Mapping[str, str],
+    caller_cwd: str,
+) -> str:
+    if plugin.mode is ReviewHookMode.ARGV_TEMPLATE:
+        candidate = plugin.argv_template[0]
+    else:
+        default_editor = machine.mux.editor_binary if machine.mux is not None else None
+        candidate = plugin.nvim_binary or default_editor or "nvim"
+    editor = safeio.resolve_executable_in_caller_path(
+        candidate, caller_env.get("PATH"), caller_cwd, screen_protected=True
+    )
+    if editor is None or not os.path.isabs(editor):
+        raise HostUnavailableError(
+            "host-local review editor is unavailable", code="editor_unavailable"
+        )
+    return os.path.abspath(editor)
+
+
 def _editor_command(
     plugin: ReviewPluginConfig,
     machine: MachineConfig,
     caller_env: Mapping[str, str],
     caller_cwd: str,
     request_path: str,
+    *,
+    executable: str | None = None,
 ) -> tuple[list[str], dict[str, str]]:
+    editor = executable or _resolve_review_editor(plugin, machine, caller_env, caller_cwd)
     if plugin.mode is ReviewHookMode.ARGV_TEMPLATE:
-        argv = [request_path if arg == "{request_path}" else arg for arg in plugin.argv_template]
+        argv = [
+            editor,
+            *(request_path if arg == "{request_path}" else arg for arg in plugin.argv_template[1:]),
+        ]
         extra_env: dict[str, str] = {}
     else:
-        default_editor = machine.mux.editor_binary if machine.mux is not None else None
         extra_env = {"SHEBA_REVIEW_REQUEST": request_path}
         if plugin.mode is ReviewHookMode.LUA_MODULE:
             assert plugin.module is not None
@@ -993,15 +1064,7 @@ def _editor_command(
             assert plugin.command is not None
             extra_env["SHEBA_REVIEW_CMD"] = plugin.command
             hook = _EX_HOOK
-        argv = [plugin.nvim_binary or default_editor or "nvim", "-c", hook, "--"]
-    editor = safeio.resolve_executable_in_caller_path(
-        argv[0], caller_env.get("PATH"), caller_cwd, screen_protected=True
-    )
-    if editor is None or not os.path.isabs(editor):
-        raise HostUnavailableError(
-            "host-local review editor is unavailable", code="editor_unavailable"
-        )
-    argv[0] = os.path.abspath(editor)
+        argv = [editor, "-c", hook, "--"]
     return argv, extra_env
 
 
@@ -1056,6 +1119,8 @@ def _finish_review(
     request_path: Path,
     worktree: safeio.PinnedDirectory,
     reviews_fd: int,
+    *,
+    accept_feedback: Callable[[protocol.ReviewResult], protocol.ReviewResult] | None = None,
 ) -> protocol.ReviewResult:
     if outcome.status is VisibleRunStatus.SPAWN_FAILED:
         raise HostUnavailableError("failed to launch review editor", code="spawn_failed")
@@ -1089,6 +1154,8 @@ def _finish_review(
     result = protocol.parse_review_result_json(raw, expected_session_id=request.session_id)
     for comment in result.comments:
         verify_worktree_relative_containment(worktree, comment.path, for_result=True)
+    if accept_feedback is not None:
+        result = accept_feedback(result)
     # Prepare canonical wire output and recheck reviews_dir before accepting or unlinking.
     protocol.serialize_review_result(result)
     _verify_reviews_dir_identity(request_path.parent, reviews_fd)
@@ -1148,6 +1215,7 @@ def _launch_review(
     as_json: bool,
     verify_repo_paths: Callable[[], None],
     report_cleanup_failure: Callable[[MuxCleanupFailure], None] | None,
+    full_target: _FullReviewTarget | None = None,
 ) -> protocol.ReviewResult | DetachedReview:
     payload = protocol.serialize_review_request(request)
     reviews_fd = safeio.open_runtime_dir_fd(request_path.parent)
@@ -1160,6 +1228,10 @@ def _launch_review(
         try:
             _verify_reviews_dir_identity(request_path.parent, reviews_fd)
             verify_repo_paths()
+            if full_target is not None:
+                full_target.verify(request.repo_root, worktree, request.diff, for_result=False)
+                verify_repo_paths()
+                _verify_reviews_dir_identity(request_path.parent, reviews_fd)
             if adapter is None:
                 assert worktree.fd is not None
                 outcome = _run_direct(
@@ -1193,8 +1265,31 @@ def _launch_review(
                 return DetachedReview(
                     request.session_id, target, str(request_path), request.result_path, pane
                 )
+
+            def accept_feedback(result: protocol.ReviewResult) -> protocol.ReviewResult:
+                assert full_target is not None
+                if result.status is ReviewResultStatus.SUBMITTED:
+                    try:
+                        verify_repo_paths()
+                        full_target.verify(
+                            request.repo_root, worktree, request.diff, for_result=True
+                        )
+                        verify_repo_paths()
+                    except ConflictOrDeniedError:
+                        raise StateIOError(
+                            "the verified review target has changed", code="stale_review_target"
+                        ) from None
+                return protocol.full_review_feedback(result, full_target.expected)
+
             try:
-                result = _finish_review(outcome, request, request_path, worktree, reviews_fd)
+                result = _finish_review(
+                    outcome,
+                    request,
+                    request_path,
+                    worktree,
+                    reviews_fd,
+                    accept_feedback=accept_feedback if full_target is not None else None,
+                )
             except ShebaError as exc:
                 if outcome.cleanup_failure is not None:
                     diagnostic = outcome.cleanup_failure.message
@@ -1228,6 +1323,7 @@ def run_review(
     caller_cwd: str | Path | None = None,
     launcher_wrapper: Callable[[Sequence[str]], list[str]] | None = None,
     report_cleanup_failure: Callable[[MuxCleanupFailure], None] | None = None,
+    _full_target: _FullReviewTarget | None = None,
 ) -> protocol.ReviewResult | DetachedReview:
     """Authorize a worktree, publish one request, and launch its configured editor."""
     caller_cwd = os.getcwd() if caller_cwd is None else os.path.abspath(caller_cwd)
@@ -1255,12 +1351,16 @@ def run_review(
             )
             assert identity is not None
             machine = loaded.machine_config if loaded is not None else None
-            if machine is None or machine.review_plugin is None:
+            plugin = machine.review_plugin if machine is not None else None
+            if plugin is None and _full_target is None:
                 raise MissingBindingError(
                     "configure [review_plugin] in host.toml", code="missing_review_plugin"
                 )
-            plugin = machine.review_plugin
-            target = cli_target or plugin.target_mode or ReviewTargetMode.DIRECT
+            target = (
+                cli_target
+                or (plugin.target_mode if plugin is not None else None)
+                or ReviewTargetMode.DIRECT
+            )
             if target is ReviewTargetMode.DIRECT and cli_backend is not None:
                 raise InvalidInputError(
                     "--backend requires a pane or window review target",
@@ -1400,6 +1500,19 @@ def run_review(
                     )
                 # Non-ref selectors still require the same metadata preflight.
                 prepare_git()
+                executable = None
+                if _full_target is not None:
+                    verify_repo_paths()
+                    _full_target.verify(repo_root, worktree, diff, for_result=False)
+                    if machine is None or plugin is None:
+                        raise _FullReviewEditorUnavailable
+                    try:
+                        executable = _resolve_review_editor(plugin, machine, env, caller_cwd)
+                    except HostUnavailableError as exc:
+                        if exc.code != "editor_unavailable":
+                            raise
+                        raise _FullReviewEditorUnavailable from None
+                assert machine is not None and plugin is not None
                 focus_spec = (
                     protocol.parse_focus_spec(focus, literal_exists=literal_exists)
                     if focus is not None
@@ -1412,6 +1525,11 @@ def run_review(
                     literal_exists(focus_spec.path)
                 for note in notes:
                     literal_exists(note.path)
+                    if _full_target is not None and not _full_target.expected.contains(note):
+                        raise InvalidInputError(
+                            "review annotation does not match a verified diff line",
+                            code="invalid_review_annotations",
+                        )
 
                 reviews_dir = _resolve_reviews_dir(env)
                 session_id = f"rev_{secrets.token_hex(12)}"
@@ -1429,7 +1547,7 @@ def run_review(
                     str(result_path),
                 )
                 argv, extra_env = _editor_command(
-                    plugin, machine, env, caller_cwd, str(request_path)
+                    plugin, machine, env, caller_cwd, str(request_path), executable=executable
                 )
                 clean_caller_env = {
                     key: value for key, value in env.items() if not key.startswith("SHEBA_REVIEW_")
@@ -1460,4 +1578,38 @@ def run_review(
                     as_json=as_json,
                     verify_repo_paths=verify_repo_paths,
                     report_cleanup_failure=report_cleanup_failure,
+                    full_target=_full_target,
                 )
+
+
+def run_full_review(
+    cwd: str | Path,
+    env: dict[str, str],
+    *,
+    expected: protocol.ReviewSnapshot,
+    observe: Callable[[protocol.ReviewDiffSpec], protocol.ReviewSnapshot],
+    ordinary_report: str,
+    annotations: str | None = None,
+    caller_cwd: str | Path | None = None,
+) -> protocol.ReviewResult | OrdinaryReviewReport:
+    """Return verified human feedback or the ordinary report when the editor is missing.
+
+    The trusted caller supplies the diff and anchors it presented and a fresh observer
+    of those authorized inputs. The v1 request and result carry no added fields.
+    """
+    try:
+        result = run_review(
+            cwd,
+            env,
+            base_ref=expected.diff.base_ref,
+            head_ref=expected.diff.head_ref,
+            paths=expected.diff.paths,
+            annotations=annotations,
+            wait=True,
+            caller_cwd=caller_cwd,
+            _full_target=_FullReviewTarget(expected, observe),
+        )
+    except _FullReviewEditorUnavailable:
+        return OrdinaryReviewReport(ordinary_report)
+    assert isinstance(result, protocol.ReviewResult)
+    return result
