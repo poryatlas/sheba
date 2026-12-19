@@ -16,6 +16,8 @@
 | **[v0.4](#v04--shebanvim-interactive-management-frontend)** | Rich visual management inside Neovim consuming the same CLI read/error model | `sheba.nvim` (`0.10+`) modular UI frontend over `sheba --json` for configs, models, plugins, resources, visibility, shims, and review launch |
 | **[Future](#future--team-ci-pinned-skills-additional-backends--hardening)** | Exploratory candidates (possible future support, not yet committed) | Uncommitted candidates: `check --ci`, `skill add <repo>@<sha>`, `zellij` / `herdr-core`, worktree-mux binding, named proxies, `prompt`/`hook`/`subagent`, experimental OSC 7501, explicit `sheba run` & OS hardening |
 
+**Proposed v0.3 supplement** · [Daily presets](docs/daily-presets.md) describes one reversible Pi terminal setup, the compatibility work it needs, and separate admission tests for other entries. The proposal leaves the v0.3 release gate and v0.4 scope unchanged.
+
 ---
 
 ## v0.1 · 3-Layer Config Core, Pi & Codex Launch & T3 Code Shims

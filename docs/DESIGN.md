@@ -122,6 +122,8 @@ Shipped under `skills/` and managed via Sheba's `skill` registry:
 - **`adversarial-review`**: Evidence-first design and code review checklist enforcing honest status separation.
 - **`ai-diff-review`**: Produces structured diff annotations (`ReviewRequest v1`) and invokes the custom Neovim AI diff review plugin via `sheba review` (`v0.3`).
 
+The [daily presets proposal](daily-presets.md) explores how to prepare a flat profile on each machine, verify its launch conditions and remove it without changing hand-written configuration. Its commands and release gates are proposed additions.
+
 ---
 
 ## 5. Multiplexer Bridge (`MuxAdapter`) & AI Diff Review Contract (`ReviewBridge`, `v0.3`)
