@@ -266,10 +266,12 @@ def prepare_retirement(
     fence, fence_failed = _retirement_record(fence_path, _FENCE)
     if identity is not None:
         expected = _clone_ref(clone_id, identity)
-        if any(
-            record is not None and record.values["clone"] != expected for record in (witness, local)
-        ):
+        if witness is not None and witness.values["clone"] != expected:
             return Retirement(False, fence_path, None)
+        if local is not None and local.values["clone"] != expected:
+            # Preserve the unrelated local object. A valid shared witness still
+            # belongs to the withdrawing clone and must be retired independently.
+            local, local_failed = None, True
     if fence is not None and fence.values["clone_id"] != clone_id:
         fence, fence_failed = None, True
     existing_fence = fence is not None

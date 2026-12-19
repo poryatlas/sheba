@@ -151,11 +151,14 @@ def _plan(args, cwd, env, plan):
 
     if op == "remove":
         if "launcher" in item:
+            affected = [key[:12] for key in item.get("selections", ())]
+            plan.preset["affected_worktrees"] = affected
             change(
                 "disable",
                 t.path,
                 "Remove the verified launcher and row. Keep instance, policy and objects. "
-                "Exit old processes separately.",
+                "Exit old processes separately."
+                + (" Withdraw review for all listed worktrees." if affected else ""),
             )
             if t.status() == "conflict":
                 plan.blockers.append("preset_cleanup_conflict")
@@ -175,6 +178,10 @@ def _plan(args, cwd, env, plan):
     selection = None
     if item.get("selections"):
         selection = enrollment.matching_selection(cwd, item["selections"])
+        if selection and getattr(args, "approval", None) != "manual":
+            # Failure to revalidate a saved choice is distinct from no prior choice.
+            plan.preset["consent"].update(state="stale", worktree=selection[:12])
+            plan.preset["review_state"] = "stale"
         if selection and getattr(args, "approval", None) == "manual":
             plan.withdraw = selection
             plan.preset["approval"] = "manual"
@@ -451,7 +458,13 @@ def _diagnostic(plan: Plan):
         shim=dict(name=name, path=p["path"], status=p["launcher"]),
         preset=p,
         blockers=plan.blockers,
-        next_action=_remedy(plan.blockers[0], name) if plan.blockers else None,
+        next_action=(
+            _remedy("preset_review_stale", name)
+            if p["consent"]["state"] == "stale"
+            else _remedy(plan.blockers[0], name)
+            if plan.blockers
+            else None
+        ),
     )
 
 

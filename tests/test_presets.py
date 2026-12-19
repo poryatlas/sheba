@@ -1084,3 +1084,53 @@ def test_preset_concurrent_worktree_launch_and_withdrawal(smart_demo, monkeypatc
         demo.launch("work")
         assert calls == [(demo.cwd, 3), (linked, 2), (demo.cwd, 2)]
         assert not sinks.review.requests and not sinks.coding.requests
+
+
+def test_smart_import_keeps_original_consent(smart_demo):
+    demo = smart_demo
+    assert demo.run(**demo.smart_args)[1] == 0
+    before = demo.entry.read_bytes()
+    objects = demo.launcher.parent.parent / "presets" / "objects"
+    (cached,) = (
+        folder for folder in objects.iterdir() if (folder / "node_modules" / "classifier").exists()
+    )
+    cached.rename(demo.h.root / "detached-cache")
+    plan, code = demo.run(**demo.smart_args, dry_run=True)
+    assert code == 0 and plan["plan_digest"]
+    result, code = demo.run(**demo.smart_args, accept_plan=plan["plan_digest"], json=True)
+    assert code == 0 and cached.is_dir(), result
+    assert demo.entry.read_bytes() == before
+
+
+def test_smart_removal_lists_all_worktrees(smart_demo):
+    demo = smart_demo
+    assert demo.run(**demo.smart_args)[1] == 0
+    demo.cwd = str(demo.lab.worktrees.linked)
+    assert demo.run(**demo.smart_args)[1] == 0
+    preview, code = demo.run("remove", dry_run=True)
+    affected = preview["preset"]["affected_worktrees"]
+    assert code == 0 and len(set(affected)) == 2
+    prompts = []
+    assert demo.run("remove", answer=lambda text: prompts.append(text) or False)[1] == 4
+    assert all(hint in prompts[0] for hint in affected)
+    assert "withdraw" in prompts[0].lower()
+
+
+def test_smart_diagnostics_identify_invalidated_grant(smart_demo):
+    from sheba.policy import grant_clone, revoke_clone
+
+    demo = smart_demo
+    assert demo.run(**demo.smart_args)[1] == 0
+
+    def check():
+        return demo.run(command="check", preset="pi-lite")[0]
+
+    hint = check()["preset"]["consent"]["worktree"]
+    revoke_clone(demo.cwd, demo.h.env)
+    for renewed in (False, True):
+        if renewed:
+            grant_clone(demo.cwd, demo.h.env)
+        result = check()
+        assert result["preset"]["consent"]["state"] == "stale"
+        assert result["preset"]["consent"]["worktree"] == hint
+        assert "--approval manual" in result["next_action"]

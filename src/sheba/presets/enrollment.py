@@ -246,7 +246,9 @@ def enroll(intent: Enrollment, env: dict):
             excluded=setup.excluded,
         )
     grant = setup.launch.config.machine_config.grants[intent.scope["clone"]]
-    generation = consent.current_generation(target.state, intent.machine, grant, create=True)
+    generation = consent.current_generation(
+        target.state, intent.machine, grant, create=not intent.current
+    )
     if not generation:
         raise stale()
     from .publication import Target
@@ -271,6 +273,11 @@ def enroll(intent: Enrollment, env: dict):
         or intent.generation not in (generation, None)
     ):
         raise stale()
+    if intent.current:
+        # Repairing the immutable object never renews an operator's consent.
+        if not check.current or check.selected != intent.selected:
+            raise stale()
+        return
     key = store.new_id()
     record = dict(intent.scope, id=key, generation=generation, confirmed_at=time_ns())
     store.save_record(review_path(target, key), record, exclusive=True)

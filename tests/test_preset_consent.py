@@ -139,3 +139,28 @@ def test_alternate_grant_replacement_cannot_revive_prior_generation(preset_lab, 
     assert updated.status == "updated" and updated.preset_retirement == "retired"
     machine.write_bytes(old_machine)
     assert consent.current_generation(state, machine, grant) is None
+
+
+def test_other_state_foreign_generation_cannot_block_shared_retirement(preset_lab, grant):
+    import json
+
+    from sheba.presets import store
+
+    lab = preset_lab
+    state, machine = lab.workstation.sheba_state_dir, lab.shared_machine
+    with _coordinated(state, machine):
+        assert consent.current_generation(state, machine, grant, create=True)
+    record = json.loads(consent._paths(state, machine, grant.clone_id)[0].read_bytes())
+    other, witness, fence = consent._paths(
+        lab.alternate_state.sheba_state_dir, machine, grant.clone_id
+    )
+    record["clone"]["id"] = store.new_id()
+    store.save_record(other, record, exclusive=True)
+    foreign = other.read_bytes()
+    before = machine.read_bytes()
+    result = policy.revoke_clone(lab.worktrees.main, lab.alternate_state.env)
+    assert result.status == "revoked" and result.preset_retirement == "incomplete"
+    assert other.read_bytes() == foreign
+    machine.write_bytes(before)
+    assert consent.current_generation(state, machine, grant) is None
+    assert not witness.exists() and fence.exists()
