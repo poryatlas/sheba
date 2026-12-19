@@ -2914,8 +2914,19 @@ def test_phase6_completion_is_static_and_public(v02_env, monkeypatch, capsys, sh
             options = [line for line in lines if f"__sheba_context {command}'" in line]
             assert all(any(f"-l {flag}" in line for line in options) for flag in required)
         else:
-            [options] = [line for line in lines if line.lstrip().startswith(f"{command}) ")]
+            # The top-level and preset verbs both include recover. Inspect each
+            # case in its own command context so their options cannot leak across.
+            top_level, _, nested = script.partition('case "$subcommand"')
+            [options] = [
+                line for line in top_level.splitlines() if line.lstrip().startswith(f"{command}) ")
+            ]
             assert all(f"--{flag}" in options for flag in required)
+            if command == "recover":
+                [preset] = [
+                    line for line in nested.splitlines() if line.lstrip().startswith("recover) ")
+                ]
+                assert "--target" not in preset and "--accept-plan" not in options
+                assert "--dry-run" in preset and "--accept-plan" in preset
     for choice in ("project", "pi", "codex", "dsh", "agy", "zsh", "bash", "fish"):
         assert choice in script
     assert "_launch" not in script and "internal-only-profile" not in script
