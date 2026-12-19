@@ -56,10 +56,31 @@ export default function activate(pi: ExtensionAPI): void {
 
     ctx.ui.setFooter((tui, theme, data) => {
       const request = () => tui.requestRender();
-      const offBranch = data.onBranchChange(request);
+      const unsubscribers = [
+        data.onBranchChange(request),
+        pi.on("ui_prompt_start", () => { waiting = true; request(); }),
+        pi.on("ui_prompt_end", () => { waiting = false; request(); }),
+        pi.on("agent_start", () => { running = true; request(); }),
+        pi.on("agent_end", () => { running = false; tools.clear(); request(); }),
+        pi.on("tool_execution_start", (event) => { tools.add(event.toolCallId); request(); }),
+        pi.on("tool_execution_end", (event) => { tools.delete(event.toolCallId); request(); }),
+        pi.on("model_select", (event) => { model = event.model; request(); }),
+        pi.on("thinking_level_select", (event) => { effort = event.level; request(); }),
+        pi.on("session_compact", request),
+        pi.on("session_tree", () => { resetUsage(); waiting = false; stale = true; request(); }),
+        pi.on("message_end", ({ message }) => {
+          if (message.role !== "assistant") return;
+          const usage = message.usage;
+          input = sum(input, usage.input);
+          output = sum(output, usage.output);
+          cacheRead = sum(cacheRead, usage.cacheRead);
+          totalCost = sum(totalCost, usage.cost?.total);
+          request();
+        }),
+      ];
       const detach = () => {
         if (dispose !== detach) return;
-        offBranch();
+        for (const unsubscribe of unsubscribers) unsubscribe();
         redraw = undefined;
         dispose = undefined;
       };
@@ -107,25 +128,6 @@ export default function activate(pi: ExtensionAPI): void {
     });
   });
 
-  pi.on("ui_prompt_start", () => { waiting = true; redraw?.(); });
-  pi.on("ui_prompt_end", () => { waiting = false; redraw?.(); });
-  pi.on("agent_start", () => { running = true; redraw?.(); });
-  pi.on("agent_end", () => { running = false; tools.clear(); redraw?.(); });
-  pi.on("tool_execution_start", (event) => { tools.add(event.toolCallId); redraw?.(); });
-  pi.on("tool_execution_end", (event) => { tools.delete(event.toolCallId); redraw?.(); });
-  pi.on("model_select", (event) => { model = event.model; redraw?.(); });
-  pi.on("thinking_level_select", (event) => { effort = event.level; redraw?.(); });
-  pi.on("session_compact", () => redraw?.());
-  pi.on("session_tree", () => { resetUsage(); waiting = false; stale = true; redraw?.(); });
-  pi.on("message_end", ({ message }) => {
-    if (message.role !== "assistant") return;
-    const usage = message.usage;
-    input = sum(input, usage.input);
-    output = sum(output, usage.output);
-    cacheRead = sum(cacheRead, usage.cacheRead);
-    totalCost = sum(totalCost, usage.cost?.total);
-    redraw?.();
-  });
   pi.on("session_shutdown", () => {
     running = waiting = false;
     stale = true;

@@ -230,7 +230,11 @@ const ctx = {
     });
   } },
 };
-activate({ on: (event, handler) => handlers.set(event, handler), getThinkingLevel: () => 'low' });
+activate({ on: (event, handler) => {
+  assert.ok(!handlers.has(event));
+  handlers.set(event, handler);
+  return () => handlers.delete(event);
+}, getThinkingLevel: () => 'low' });
 const fire = (event, fields = {}) => handlers.get(event)(fields, ctx);
 fire('session_start', { reason: 'startup' });
 for (const [width, rows] of [[60, 1], [69, 1], [70, 2], [90, 2], [119, 2], [120, 3], [130, 3]]) {
@@ -254,6 +258,7 @@ assert.match(footer.render(130)[2], /12 in/);
 assert.match(footer.render(130)[2], /\$0\.02/);
 fire('session_shutdown', { reason: 'reload' });
 assert.equal(clearCount, 1);
+assert.deepEqual([...handlers.keys()], ['session_start', 'session_shutdown']);
 fire('session_start', { reason: 'reload' });
 assert.match(footer.render(130)[0], /^Manual prompts unverified\. Restart Pi\./);
 assert.match(footer.render(130)[2], /-- in/);
