@@ -951,3 +951,97 @@ def test_smart_withdraw_only_here_and_change_instance_policy(smart_demo):
     demo.cwd = main
     assert demo.run()[0]["preset"]["consent"]["state"] == "valid"
     assert len(store.load_entry(demo.h.sheba_state_dir, "pi-lite")["selections"]) == 1
+
+
+def test_export_prune_cannot_reclaim_preset_after_data_root_change(demo):
+    from sheba.shims import export_shims
+
+    h = demo.lab.laptop
+    demo.prepare(h)
+    assert demo.run(source=demo.source)[1] == 0
+    before = demo.lab.snapshot_files(demo.entry, demo.launcher, h.sheba_state_dir / "v1/shims.json")
+    moved = h.env | {"XDG_DATA_HOME": str(h.root / "different-data")}
+    with pytest.raises(ShebaError, match="preset"):
+        export_shims(demo.cwd, moved, bin_dir=str(demo.launcher.parent), force=True, prune=True)
+    assert demo.lab.snapshot_files(*before) == before
+
+
+def test_nested_git_root_cannot_withdraw_parent_selection(smart_demo):
+    from pathlib import Path
+
+    from conftest import init_git_repo
+
+    demo = smart_demo
+    assert demo.run(**demo.smart_args)[1] == 0
+    parent = demo.cwd
+    nested = Path(parent) / "nested"
+    nested.mkdir()
+    init_git_repo(nested, env=demo.h.env)
+    demo.cwd = str(nested)
+    before = demo.entry.read_bytes()
+    result, code = demo.run(approval="manual")
+    assert code == 0 and not result["changes"] and result["preset"]["approval"] == "manual"
+    assert demo.entry.read_bytes() == before
+    demo.cwd = parent
+    assert demo.run()[0]["preset"]["consent"]["state"] == "valid"
+
+
+def test_preset_runtime_uses_remote_model_and_keeps_reviewer_unknown(demo):
+    from types import SimpleNamespace
+
+    from sheba.cli import _preset_diagnostics
+
+    demo.prepare(demo.lab.laptop)
+    assert demo.run(source=demo.source)[1] == 0
+    report, code = demo.run(command="check", preset="pi-lite")
+    assert code == 0, report
+    evidence = dict(
+        host="pi", entry="pi-lite", session_id="fixture", cwd=demo.cwd, provider="openai"
+    )
+    for observed, status in (("laptop-model", "passed"), ("laptop", "failed")):
+        result = _preset_diagnostics(
+            SimpleNamespace(preset="pi-lite", entry=None),
+            report,
+            demo.cwd,
+            dict(evidence, model=observed),
+        )
+        assert result["runtime_observed"]["status"] == status
+        assert result["preset"]["reviewer"]["observed"] is None
+
+
+def test_retirement_and_withdrawal_survive_broken_ownership(smart_demo):
+    from sheba.presets import store
+
+    demo = smart_demo
+    assert demo.run(**demo.smart_args)[1] == 0
+    path = demo.h.sheba_state_dir / "v1/shims.json"
+    original = path.read_bytes()
+    path.write_bytes(b"invalid")
+    assert demo.run(approval="manual")[1] == 0
+    assert not store.load_entry(demo.h.sheba_state_dir, "pi-lite")["selections"]
+    result, code = demo.run("remove")
+    assert code == 4 and result["preset"]["activation"] == "disabled"
+    assert path.read_bytes() == b"invalid" and demo.launcher.exists()
+    path.write_bytes(original)
+    with pytest.raises(ShebaError):
+        demo.launch("--help")
+    assert demo.run("recover")[1] == 0
+    assert not demo.launcher.exists()
+
+
+def test_public_recovery_preserves_private_coding_blocker(demo, monkeypatch):
+    from sheba.presets.publication import Target
+
+    demo.prepare(demo.lab.laptop, private=True)
+
+    def stop(self):
+        raise InterruptedError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Target, "merge", stop)
+        with pytest.raises(InterruptedError):
+            demo.run(source=demo.source)
+    report, code = demo.run("recover")
+    assert code == 0 and report["status"] == "recovered"
+    assert report["preset"]["activation"] == "active"
+    assert report["blockers"] and report["preset"]["launch"] == "blocked"

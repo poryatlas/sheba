@@ -346,7 +346,12 @@ def export_shims(
         manifest = load_shim_manifest_readonly(state_dir) or ShimManifest()
         if records.keys() & manifest.directories.get(str(preset_bin), {}).keys():
             raise InvalidInputError("a preset already owns this name", code="shim_name_collision")
-        for preset_name in records.keys() & {"pi-lite", "dsh-lite"}:
+        # A previous installation may live under a different XDG_DATA_HOME.
+        # Retiring its v1 row from an ordinary export would strand a live entry.
+        touched = set(records)
+        if prune:
+            touched.update(manifest.directories.get(dir_key, {}))
+        for preset_name in touched & {"pi-lite", "dsh-lite"}:
             from sheba.presets.store import load_entry
 
             if load_entry(state_dir, preset_name).get("launcher"):

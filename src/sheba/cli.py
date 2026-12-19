@@ -1860,7 +1860,7 @@ def _preset_diagnostics(args, report: dict, cwd: str, evidence: dict | None) -> 
         cwd=cwd,
         has_declared=preset.get("provider") is not None and preset.get("model") is not None,
         expected_provider=preset.get("provider"),
-        expected_model=preset.get("model"),
+        expected_model=preset.get("remote_model") or preset.get("model"),
         visible_resources={
             (item["kind"], item["id"]) for item in report["resources"].get("catalog", ())
         },

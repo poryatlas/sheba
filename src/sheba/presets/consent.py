@@ -61,7 +61,20 @@ _FENCE = {
 def worktree_hints(cwd: str) -> tuple[str, ...]:
     """Find a former selection by path even when its Git proof has become stale."""
     root = Path(safeio.resolve_existing_dir(cwd))
-    return tuple(safeio.sha256_bytes(os.fsencode(path)) for path in (root, *root.parents))
+    hints = []
+    for path in (root, *root.parents):
+        hints.append(safeio.sha256_bytes(os.fsencode(path)))
+        # Even a broken nested repository marks a different authority boundary.
+        try:
+            (path / ".git").lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise ConflictOrDeniedError(
+                "cannot identify worktree boundary", code="preset_review_stale"
+            ) from exc
+        break
+    return tuple(hints)
 
 
 def _clone_ref(clone_id: str, identity: CloneGrant | WorktreeIdentity) -> dict:

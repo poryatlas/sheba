@@ -168,6 +168,8 @@ def _plan(args, cwd, env, plan):
         if pending["kind"] == "apply":
             plan.setup = _resume(t, env)
             plan.preset.update(plan.setup.summary())
+            if plan.setup.blocker:
+                plan.blockers.append(plan.setup.blocker)
         change("recover", t.path, "Complete the recorded " + pending["kind"] + " only.")
         return
     selection = None
@@ -359,6 +361,8 @@ def _disable(plan: Plan, env):
     if item["activation"] != "disabled":
         pending = _intent(item, plan, item["launcher"], None)
         store.transition(t.state, item, activation="disabled", pending=pending, selections={})
+    if t.collision:
+        raise conflict()
     current = Target.read(env, t.path.name)
     current.unlink()
     current = Target.read(env, t.path.name)
@@ -502,7 +506,10 @@ def run_preset(
     op = "check" if diagnostic else args.operation
 
     def snapshot():
-        t = Target.read(env, name)
+        withdrawing = op == "remove" or (
+            op == "apply" and getattr(args, "approval", None) == "manual"
+        )
+        t = Target.read(env, name, withdrawing=withdrawing)
         return Plan(op, t, _describe(t, env, cwd), [], [])
 
     plan = snapshot()

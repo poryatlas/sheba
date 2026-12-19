@@ -8,6 +8,7 @@ from pathlib import Path
 from sheba import shim_state
 from sheba.config import load_trusted_catalogs, preset_instance
 from sheba.hosts import get_adapter
+from sheba.safeio import redact_secret_component as _visible_model
 from sheba.shims import _plan_launch, _verify_launch_environment
 from sheba.types import (
     ConflictOrDeniedError,
@@ -238,6 +239,11 @@ class Setup:
             host_version=m.target.host_version,
             platform=f"{m.target.platform}/{m.target.architecture}",
             model=resolution.model.id if resolution and resolution.model else None,
+            remote_model=(
+                _visible_model(resolution.remote_model_id)
+                if resolution and resolution.remote_model_id
+                else None
+            ),
             provider=resolution.provider.id if resolution and resolution.provider else None,
             policy=dict(
                 requirement="assistance-ok" if self.instance_policy else None,

@@ -27,12 +27,19 @@ class Target:
     collision: bool
 
     @classmethod
-    def read(cls, env: dict, name: str):
+    def read(cls, env: dict, name: str, *, withdrawing: bool = False):
         state = safeio.resolve_state_dir(env)
         path = shim_state.preset_bin_dir(env) / name
         store.guard_roots([path.parent, state])
         entry = store.load_entry(state, name)
-        manifest = shim_state.load_shim_manifest_readonly(state) or ShimManifest()
+        try:
+            manifest = shim_state.load_shim_manifest_readonly(state) or ShimManifest()
+        except ShebaError as exc:
+            if not withdrawing or not entry.get("launcher"):
+                raise
+            # Authority can be withdrawn from a verified entry even when ownership is
+            # unknowable. Refuse every activation or destructive operation in this state.
+            return cls(state, path, entry, {"conflict": exc.code}, None, True)
         row = manifest.directories.get(str(path.parent), {}).get(name)
         collision = any(
             name in rows and directory != str(path.parent)
