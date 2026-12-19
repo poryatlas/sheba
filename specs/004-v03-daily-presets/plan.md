@@ -12,11 +12,11 @@ Then qualify one optional smart reviewer per worktree and entry. Pi and DSH must
 
 ## Technical Context
 
-**Language/Version**: Python 3.12+ for the CLI. TypeScript for one host-loaded Pi display extension using public Pi APIs.
+**Language/Version**: Python 3.12+ for the CLI. TypeScript for one host-loaded Pi display per revision using public Pi APIs. Keep prior revision assets immutable.
 
 **Primary Dependencies**: Existing Python standard library, Hatchling packaging, frozen development dependencies and Git. No added Python runtime dependencies. The release contains the recipe and footer. A verified external local tree supplies the permission provider and its dependencies. The [candidate matrix](research.md#1-which-versions-can-supply-evidence) records the evidence boundary for each host.
 
-**Storage**: Existing three-tier configuration and Sheba XDG directories. Immutable local components, one reserved launcher directory, v1 ownership rows and atomic entry records. Independent instance policy, grant continuity and per-worktree consent. For smart use, an owner-only Machine witness ties the grant generation to one state root. A separate retirement marker blocks stale consent across roots if cleanup fails. Losing continuity requires fresh consent. The existing `state.lock` controls state changes. A descriptor lock on the shared Machine directory coordinates smart grant changes across state roots. No native settings or session migration.
+**Storage**: Existing three-tier configuration and Sheba XDG directories. Immutable local components, one reserved launcher directory, v1 ownership rows and atomic entry records. Independent instance policy, grant continuity and per-worktree consent. For smart use, an owner-only Machine witness ties the grant generation to one state root. A separate retirement marker blocks stale consent across roots if cleanup fails. Losing continuity requires fresh consent. The existing `state.lock` controls state changes. Starting in P1, a descriptor lock on the shared Machine directory serializes cooperating grant changes with every grant-dependent preset handoff across state roots. P2 also protects enrollment and reconciles grant fingerprints in the shared witness. A purely local withdrawal or cleanup uses only the local state lock. For external edits, the [durable invalidation boundary](data-model.md#grant-continuity) distinguishes reconciliation from a read interrupted before it can take effect. No native settings or session migration.
 
 **Testing**: pytest with disposable HOME/XDG and synthetic providers, fault injection, independent effect counts, dual secret-open controls, real PTY tests and separate orchestrated observations. Frozen Ruff and repository verification. See the [validation guide](quickstart.md).
 
@@ -54,6 +54,7 @@ specs/004-v03-daily-presets/
 ├── spec.md
 ├── checklists/requirements.md
 ├── plan.md
+├── tasks.md
 ├── research.md
 ├── data-model.md
 ├── contracts/
@@ -71,7 +72,7 @@ Planned layout. The new package, assets and tests are implementation targets.
 src/sheba/
 ├── presets/
 │   ├── __init__.py
-│   ├── catalog/                  portable manifests and Pi footer
+│   ├── catalog/                  recipe manifests and revision-specific Pi displays
 │   ├── inventory.py              trusted inventory and offline verification
 │   ├── planning.py               pure decisions, diff and confirmation digest
 │   ├── store.py                  safe records, intent and recovery
@@ -116,11 +117,11 @@ tests/
 | --- | --- | --- |
 | 1 · two machines | FR-001–008 | SC-001, SC-002. L0 plan and report parity, L1 offline preparation, L2 two native instances. |
 | 2 · Pi manual | FR-009–014 | SC-003, SC-004, SC-009. L1 argument and environment guards. L2 PTY, reload and paired measurements. |
-| 3 · lifecycle | FR-015–019 | SC-002, SC-005. L1 interruption, concurrent revocation, marker conflicts, old IDs, exact probes and dual open audits. |
-| 4 · worktree consent | FR-020–024 | SC-006. L1 copies, siblings, cross-state and interrupted withdrawal. L2 simultaneous modes on one instance. |
-| 5 · Pi smart | FR-025–030 | SC-004, SC-006–008. L2 real host, synthetic routing and separately consented reviewer evaluation. |
-| 6 · DSH | FR-009, FR-020–029, FR-031 | SC-004, SC-006–008. Independent L2 terminal baseline, native pending approval and cancellation. |
-| All stages and 7 · other entries | FR-032–036 | SC-010, SC-011. L2 continuity, skills and review. L3 actual terminal and T3 evidence for orchestrated claims. |
+| 3 · lifecycle | FR-015–019 | SC-002, SC-005. L1 interruption, original-context recovery, cross-root manual revocation races, marker conflicts, old IDs, exact probes and dual open audits. |
+| 4 · worktree consent | FR-020–024, FR-029 | SC-006. L1 copies, siblings, cross-state and interrupted withdrawal. L2 simultaneous modes on one instance. |
+| 5 · Pi smart | FR-025–030 | SC-004, SC-006–008. L2 isolated real host with simulated routing. Measure reviewer quality separately with explicit consent. |
+| 6 · DSH | FR-009, FR-020–029, FR-031 | SC-004, SC-006–008. Independent L2 terminal baseline, native pending approval, cancellation and persistent session OFF. Evaluate reviewer quality separately. |
+| All stages and 7 · other entries | FR-032–036 | SC-010, SC-011. L2 continuity, skills and review. L3 matched terminal and actual T3 evidence for orchestrated claims. |
 
 ## Evidence at planning time
 
@@ -128,4 +129,4 @@ tests/
 - Both new smart integrations are NOT RUN / unverified. Stable native DSH admission remains BLOCKED / unverified.
 - Codex, AGY and T3 have no new admission from this plan. Preserve all existing evidence at its original scope. Publish no new capability inferred from a diagnostic, a lower test tier or this document.
 
-Phase 1 ends with these contracts and validation guide. Task decomposition belongs to the subsequent Spec Kit phase.
+Follow the [task dependencies](tasks.md#dependencies--execution-order) for implementation. Freeze the recipe name, revision, stable platform manifest and shared components before qualification. A smart entry needs a manual result matching those shared inputs and its own smart result for the selected reviewer. Record the two modes separately. A changed reviewer or reviewer-only component requires fresh smart trials. Keep separately consented reviewer measurements outside the credential-free L2 suite.

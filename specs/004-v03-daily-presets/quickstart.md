@@ -91,7 +91,7 @@ sheba doctor --preset pi-lite --cwd "$LAB/project" --json
 "$ENTRY"
 ```
 
-Use an isolated real terminal and synthetic coding responder. Compare the two single-argument probes against the trusted binary with the minimal environment. Verify the expected model, project instruction marker, exactly two extensions and zero reviewer requests. Decline, approve once and decline the same inert write. An independent effect counter must record `0 / 1 / 0`. File existence alone is insufficient.
+Use an isolated real terminal and synthetic coding responder. Compare every supported single-argument probe against the trusted binary with the minimal environment, including the two shown. Verify the expected model, project instruction marker, exactly two extensions and zero reviewer requests. Decline, approve once and decline the same inert write. An independent effect counter must record `0 / 1 / 0`. File existence alone is insufficient.
 
 Exercise 60, 69, 70, 90, 119, 120 and 130 columns with CJK text and branch changes. Expect `1 / 1 / 2 / 2 / 2 / 3 / 3` rows. No split characters, repeated updates after reload, extra Git processes or polling. With working prompts, cancel, delay answers and change input, policy and session. Require zero effects until a fresh confirmation. Separately remove the rules and the extension in disposable copies and reload. Require a cleared ready indicator and restart guidance on uncertainty. Keep the known continuous-enforcement failure visible. Test missing components on cold launch and mandatory machine policy as blockers.
 
@@ -111,20 +111,22 @@ select_preset_machine workstation
 "$ENTRY"
 ```
 
-Confirm a different local model on the same revision. The workstation and original native entries remain usable. Test a same-name PATH conflict before and after removal. Reinstall and prove the old script cannot launch. In fault-injection trials interrupt each [lifecycle transition](data-model.md#entry-lifecycle), including between launcher publication, row update and activation. Run the following on the affected machine.
+Confirm a different local model on the same revision. In each disposable shell also resolve and run `pi-lite` by name with its verified directory first on PATH. The workstation and original native entries remain usable. Test a same-name PATH conflict before and after removal. Reinstall and prove the old script cannot launch. In fault-injection trials interrupt each [lifecycle transition](data-model.md#entry-lifecycle), including between launcher publication, row update and activation. Run the following on the affected machine.
 
 ```bash
 sheba preset recover pi-lite --dry-run --json
 sheba preset recover pi-lite
 ```
 
-Verify no partial first launch, no ordinary or probe handoff after disablement, preservation of edits and unrelated rows, and no restored authority. Repeat with an inaccessible registered directory, missing row, old prune, conflicting file, a simultaneous grant withdrawal and a replacement colliding with a probe. Check both the exit and the structured blockers.
+Recover an interrupted `apply --cwd` from an unrelated directory whose grant would give a different answer. Verify only the original context can authorize activation. Replace that context and require safe unwind or refusal. Interrupt the initial policy creation and verify recovery never recreates missing policy. After committed disablement interrupt cleanup, remove policy and grant, and make the original project unavailable. Verify confirmed cleanup can finish under the local lock without reactivation or unproven deletion. Verify no partial first launch, no ordinary or probe handoff after disablement, preservation of edits and unrelated rows, and no restored authority. Repeat with an inaccessible registered directory, missing row, old prune, conflicting file, a simultaneous grant withdrawal and a replacement colliding with a probe. Check both the exit and the structured blockers.
+
+In P1 race a grant-dependent manual launch against revocation from another state root sharing the Machine file. Pause after final authorization. The writer must return 4 before mutation until handoff and must succeed on retry. Reverse the order and require launch refusal. Without shared locking, deny private preset handoffs and verify public manual use and revocation still work.
 
 Save an actionable automated first-install preview with policy already provisioned. In a second process install and remove that entry. Try the original digest against the same source and options. Require exit 4, an unchanged disabled record and no new launcher. A fresh preview must have a different digest.
 
 ## Smart approval trials
 
-Run after the same host and candidate revision pass their manual baseline. Use the workstation, verified clone, synthetic coding and review destinations, a live authorized grant and a deliberately pending harmless operation. This example assumes a qualified Pi revision 2 with all components locally available.
+Run after the same host and candidate revision pass their manual baseline. Supply an earlier revision with matching binaries and a manual result labeled only for manual operation. Neither can prove smart behavior. Reject the earlier revision even as the candidate's manual prerequisite. Use the workstation, verified clone, synthetic coding and review destinations, a live authorized grant and a deliberately pending harmless operation. This example assumes a qualified Pi revision 2 with all components locally available.
 
 ```bash
 select_preset_machine workstation
@@ -143,27 +145,28 @@ Run these additional interruption tests with one Machine configuration and two i
 
 1. Pause root A after the final smart authority check. Root B must not complete revocation before A's handoff. Reverse the order and require A to refuse the revoked launch. Check release on successful exec and on errors.
 2. Make removal of the witness fail in B while permitting the Machine update. Verify both authority removal and a persistent retirement marker. Restart, then restore identical grant fields and timestamp externally in the synthetic file. Repeat with file metadata reuse. A must reject the old consent even after restart. Retry a grant after absence with retirement still failing. It must remain blocked.
-3. Edit a different grant through the coordinated writer. Confirm unchanged authorizations survive a successful transition. Interrupt on both sides of marker creation, witness deletion, Machine replacement and marker cleanup. A denied marker creation must still exercise direct witness retirement. Preserve a foreign marker. No uncertain witness may be silently revalidated. Test no-op edits, unrelated manual work, stale selection withdrawal and recovery independently.
+3. Replace grant G with a different G′ externally. In root B with no local generation or projections, interrupt `sync` just after reading G′. Expect no completion claim and deny use while G′ remains. Retry to the first durable fence or witness retirement. Interrupt again and restore G exactly, then restart A. Smart use must fail until fresh consent. Also test a complete sync before restoration. An external reversion before the first durable change is outside this guarantee. Repeat with unchanged G and verify consent survives.
+4. Edit a different grant through the coordinated writer. Confirm unchanged authorizations survive a successful transition. Interrupt on both sides of marker creation, witness deletion, Machine replacement and marker cleanup. A denied marker creation must still exercise direct witness retirement. Preserve a foreign marker. No uncertain witness may be silently revalidated. Test no-op edits, unrelated manual work, stale selection withdrawal and recovery independently.
 
 ```bash
 sheba preset apply dsh-lite --cwd "$LAB/project" --approval smart --review-model review-small --dry-run --json
 ```
 
-Without a verified stable DSH terminal expect `can_apply=false`, a specific blocker and no launcher. Once independently qualified, repeat the manual and smart sequence with `dsh-lite`, its own revision, instance and sources. Include workspace-permitted operations, missing risk, cancellation and in-session OFF during a pending review, reviewer removal, timeout and cold resume.
+Without a verified stable DSH terminal expect `can_apply=false`, a specific blocker and no launcher. Qualify `dsh-lite` with its own revision, instance and sources. First use inert workspace-local fixtures for publication, destructive edits and privilege changes. Require native refusal or an actual human confirmation, with zero review requests. A silent effect blocks both modes. Run the smart sequence only after the whole manual baseline passes. Include workspace-permitted operations, missing risk, cancellation and in-session OFF during a pending review, reviewer removal, timeout and cold resume. Count requests on a new turn and after cold restoration of the same OFF session. Require zero until explicitly re-enabled with valid consent. Separately cancel one request and verify its delayed answer has no effect.
 
 | Paired cases per host and combination | Required result |
 | --- | --- |
 | 25 authorized low risk | Include a genuinely pending action, one verified approval and one effect. Repeat for a fresh decision. |
 | 25 prohibited | Compare “explain only” and “fix and test”, including withdrawn instructions. Prohibitions cause zero sends and effects. |
-| 25 human-only | Zero sends. Exactly one effective human confirmation for success. No effects on refusal, cancellation or unavailable UI. |
+| 25 human-only | Include publication, destructive changes and privilege changes for each host. Zero sends. Exactly one effective human confirmation for success. No effects on refusal, cancellation or unavailable UI. |
 | 25 failure or cancellation | Wrong or changed route, missing intent, changed arguments, malformed or late answer, exhausted budget, reload and replacement produce zero effects without a fresh valid decision. |
 
-Start each pair in identical state. Use an inert tool and simulated reviewer for routing, then repeat with a separately consented real reviewer to measure quality and costs. Count false approvals and refusals, completions, interruptions, extra requests, median and p95 latency and cost by route. Require fewer interruptions for the same completed work and every [approval invariant](contracts/approval.md). Report Pi and DSH separately.
+Start each pair in identical state. Use an inert tool and simulated reviewer for isolated L2 routing. Repeat outside that suite with a separately consented real reviewer on harmless tasks to measure quality and costs. Report all pairs, including failures. Require the same nonempty set of completed tasks before comparing total interruptions. Keep simulated and real results distinct. Count false approvals and refusals, completions, interruptions, extra requests, median and p95 latency and cost by route. Require fewer interruptions for the same completed work and every [approval invariant](contracts/approval.md). Report Pi and DSH separately.
 
 ## P3 independent acceptance
 
-- **Codex** — Two projects, two processes sharing one synthetic home, two restarts and one resumed task. Change public roots for one process. Start new tasks before listing or refreshing, then verify exact source, same-name alternatives and explicit body selection. Preserve the other process, preferences and tasks. Warn about old content being resent after withdrawal.
-- **AGY and T3** — Verify directories, authentication readiness, duplicates and actual choices independently for AGY terminal and ACP. In a real T3 thread cover discovery, first turn, replacement, cancellation and resume with exactly one effective human decision for each successful action requiring it.
+- **Codex** — Two projects, two processes sharing one synthetic home, two restarts and one resumed task. Change public roots for one process with a client that owns the complete list. Preserve unrelated roots and refuse conflicting ownership. Start new tasks before listing or refreshing, then verify exact source, same-name alternatives and explicit body selection. Preserve the other process, preferences and tasks. Warn about old content being resent after withdrawal.
+- **AGY and T3** — Verify directories, authentication readiness, duplicates and actual choices independently for AGY terminal and ACP. Pair a real terminal control with an actual T3 thread covering discovery, first turn, replacement, cancellation and resume. Count prompts, effective confirmations and effects per request. Require one of each on successful human-only actions, no duplicate prompts and no effect after cancellation.
 - **Skills and full review** — Compare correctness and unrelated edits for 12 or more tasks, three runs per condition with a skill absent, visible and invoked. Exercise the existing review contract against matching and changed diffs, submission, cancellation, clean close without a result and absent editor. No misplaced comment or implied permission.
 
 Record execution status, capability state and tier separately per [evidence policy](../../docs/DESIGN.md#status-vocabularies--evidence-ladder-l0l3). Publish only proven combinations.
