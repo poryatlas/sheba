@@ -87,3 +87,32 @@ Revocation of the grant itself must remain possible even if both mechanisms repo
 **PendingDecision** is transient host state. Key it by session, turn, unique request, working directory, tool, final arguments and targets, instruction and policy identity, expiry and route. A decision is single-use, terminal on cancellation or refusal, and invalid after change. See the [approval contract](contracts/approval.md). No persistent execution tickets, model payloads or session history.
 
 **QualificationEvidence** records host, version, artifact, platform, component and rule set, instance type, entry, scope, capability, test tier, date, trial label, test status, capability state and redacted observations. Preserve observed reviewer separately from requested reviewer. Counts, cost and latency are optional only when unknown and explicitly marked as such. Evidence does not authorize future operations.
+
+## Field references
+
+The task list uses `Entity.field` for the following logical fields. Each entity links to its governing definition. These names also identify facts described in prose, nested values and derived checks. They do not prescribe additional stored keys, change the v1 row or require persisting transient decisions.
+
+| Entity | Fields |
+| --- | --- |
+| [Record](#roots-and-invariants) | `schema_version` |
+| [DirectoryIdentity](#roots-and-invariants) | `path`, `device`, `inode` |
+| [FileIdentity](#roots-and-invariants) | `path`, `device`, `inode`, `digest`, `owner`, `type`, `mode` |
+| [RecipeRevision](#recipe-and-component-manifest) | `name`, `revision`, `host`, `entry_kind`, `allowed_modes`, `default_mode`, `required_roles`, `compatible_manifests`, `restrictions`, `ui_policy` |
+| [ComponentManifest](#recipe-and-component-manifest) | `host_version`, `artifact_digest`, `platform`, `architecture`, `runtime`, `loader`, `names`, `versions`, `entry_points`, `dependency_tree`, `peers`, `allowed_modes`, `notices`, `rule_digest`, `allowed_actions`, `fields`, `deadline`, `per_turn_limit`, `fallback` |
+| [ComponentObject](#recipe-and-component-manifest) | `path`, `type`, `byte_count`, `executable`, `digest`, `tree_digest` |
+| [InstancePolicy](#local-policy-and-binding) | `host`, `instance_id`, `root`, `decision_id`, `requirement` |
+| [LocalBinding](#local-policy-and-binding) | `revision`, `host`, `binary`, `instance_id`, `root`, `model`, `provenance`, `roles`, `rule_fingerprints`, `modes` |
+| [WorktreeKey](#local-policy-and-binding) | `clone_id`, `common_dir`, `root`, `git_dir`, `reverse_registration`, `identity_hint` |
+| [Selection](#local-policy-and-binding) | `worktree`, `consent` |
+| [EntryRecord](#entry-and-plan) | `name`, `change_id`, `installation_id`, `activation`, `launcher`, `binding`, `selections`, `pending` |
+| [Launcher](#entry-and-plan) | `path`, `identity`, `digest`, `sheba_bin` |
+| [ShimRecord](#entry-and-plan) | `name`, `host`, `profile`, `sha256`, `sheba_bin` |
+| [ChangePlan](#entry-and-plan) | `operation`, `selectors`, `cwd`, `policy`, `host`, `bindings`, `components`, `verification`, `availability`, `affected_selections`, `installed_state`, `installation_id`, `change_id`, `script`, `row`, `grants`, `action`, `result`, `evidence_ids`, `changes`, `digest` |
+| [PendingOperation](#entry-and-plan) | `id`, `kind`, `installation_id`, `accepted_digest`, `current_binding`, `proposed_binding`, `before_row`, `after_row`, `before_file`, `after_file`, `phase`, `withdrawals` |
+| [GrantGeneration](#grant-continuity) | `id`, `clone`, `grant_fingerprint`, `state_root`, `witness` |
+| [GrantFingerprint](#grant-continuity) | `scopes`, `identity`, `timestamp` |
+| [MachineWitness](#grant-continuity) | `clone`, `machine`, `state_root`, `generation` |
+| [RetirementFence](#grant-continuity) | `schema_version`, `kind`, `clone_id`, `operation_id` |
+| [ReviewConsent](#consent-decisions-and-evidence) | `id`, `installation_id`, `binding`, `worktree`, `clone`, `generation`, `instance`, `policy`, `components`, `rules`, `provider`, `model`, `destination`, `actions`, `categories`, `timeout`, `per_turn_limit`, `fallback`, `confirmed_at` |
+| [PendingDecision](#consent-decisions-and-evidence) | `session`, `turn`, `request`, `cwd`, `tool`, `arguments`, `targets`, `instructions`, `policy`, `expiry`, `route` |
+| [QualificationEvidence](#consent-decisions-and-evidence) | `host`, `version`, `artifact`, `platform`, `components`, `rules`, `instance_type`, `entry`, `scope`, `capability`, `tier`, `date`, `trial`, `test_status`, `capability_state`, `observations`, `requested_reviewer`, `observed_reviewer`, `counts`, `cost`, `latency` |
