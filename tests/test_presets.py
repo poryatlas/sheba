@@ -250,7 +250,9 @@ visibility="{"granted-projects" if private else "public"}"
                     | kw
                 )
             )
-            return service.run_preset(arg, self.cwd, self.h.env, lambda text: answer)
+            return service.run_preset(
+                arg, self.cwd, self.h.env, answer if callable(answer) else lambda text: answer
+            )
 
         def launch(self, *args):
             token = json.loads(self.entry.read_bytes())["installation_id"]
@@ -309,6 +311,10 @@ def test_preset_retire_and_reinstall(demo):
     assert demo.run("remove", accept_plan=preview["plan_digest"], json=True)[1] == 0
     assert demo.run("remove")[0]["status"] == "unchanged"
     assert not demo.launcher.exists()
+    from sheba.shim_state import load_shim_manifest_readonly
+
+    manifest = load_shim_manifest_readonly(demo.h.sheba_state_dir)
+    assert not manifest or str(demo.launcher.parent) not in manifest.directories
     assert demo.run("remove", accept_plan=preview["plan_digest"])[1] == 4
     digest = demo.run(dry_run=True)[0]["plan_digest"]
     assert digest
@@ -464,7 +470,7 @@ def test_preset_public_preparation_with_private_coding_route(demo, monkeypatch):
         demo.launch("hello")
     grant_clone(demo.cwd, h.env)
     demo.launch("--cwd", str(lab.worktrees.linked), "hello")
-    assert len(calls) == 1 and calls[0][1] == str(lab.worktrees.linked)
+    assert len(calls) == 1 and calls[0][1].path == str(lab.worktrees.linked)
     with safeio.machine_guard(lab.shared_machine.parent), pytest.raises(LockBusyError):
         demo.launch()
     revoke_clone(demo.cwd, lab.alternate_state.env)
@@ -641,3 +647,307 @@ def test_preset_protects_existing_name_and_path(demo):
         export_shims(demo.cwd, h.env, bin_dir=str(other), force=True, prune=True)
     assert binary.read_text() == "existing"
     assert demo.run("remove")[1] == 0
+
+
+def test_preset_recovery_does_not_consume_native_state(demo, monkeypatch):
+    from sheba import state
+    from sheba.policy import grant_clone, revoke_clone
+    from sheba.presets.publication import Target
+
+    h = demo.lab.laptop
+    demo.prepare(h)
+    assert demo.run(source=demo.source)[1] == 0
+
+    class Crash(Exception):
+        pass
+
+    def crash(*args, **kwargs):
+        raise Crash
+
+    with monkeypatch.context() as pause:
+        pause.setattr(Target, "unlink", crash)
+        with pytest.raises(Crash):
+            demo.run("remove")
+    before = demo.lab.snapshot_files(demo.entry, demo.launcher)
+    state.recover_target(demo.cwd, h.env)
+    grant_clone(demo.cwd, h.env)
+    state.sync_target(demo.cwd, h.env, host="pi", yes=True)
+    revoke_clone(demo.cwd, h.env)
+    assert demo.lab.snapshot_files(*before) == before
+    state_files = demo.lab.snapshot_files(
+        h.sheba_state_dir / "v1/ledger.json",
+        h.sheba_state_dir / "v1/projections.json",
+        h.sheba_config_dir / "host.toml",
+        h.root / "dedicated/settings.json",
+    )
+    assert demo.run("recover")[1] == 0
+    assert demo.lab.snapshot_files(*state_files) == state_files
+
+
+@pytest.mark.parametrize("name", ["pi-lite", "dsh-lite"])
+def test_unadmitted_preview_is_not_approval(preset_lab, name):
+    from types import SimpleNamespace
+
+    from sheba.presets.service import run_preset
+
+    h = preset_lab.laptop
+    for mode in ("manual", "smart"):
+        args = SimpleNamespace(
+            command="preset",
+            operation="apply",
+            name=name,
+            dry_run=True,
+            json=True,
+            approval=mode,
+            review_model="observer" if mode == "smart" else None,
+        )
+        report, code = run_preset(
+            args, str(h.root), h.env, lambda _: pytest.fail("unexpected prompt")
+        )
+        assert code == 0 and report["plan_digest"] is None and not report["can_apply"]
+        assert report["blockers"]
+        p = report["preset"]
+        assert p["comparison"]["clean"]["added"] == []
+        assert p["comparison"]["clean"]["native_discovery"] == "unknown"
+        assert p["comparison"]["full"]["available"] is False
+        assert not p["comparison"]["orchestrated"]["available"]
+        if name == "pi-lite":
+            assert p["candidates"][0]["host_version"] == "1.10.0"
+            assert p["candidates"][0]["reason"] == "missing-release-evidence"
+        else:
+            assert report["blockers"] == ["dsh_stable_artifact_unverified"]
+        assert p["reviewer"]["observed"] is None
+        assert p["reviewer"]["status"] == "unverified"
+        assert p["usage"]["coding"]["requests"] is None
+        assert p["usage"]["review"]["requests"] is None
+        assert not h.sheba_state_dir.exists()
+
+
+def test_scoped_withdrawal_survives_lost_policy_and_grant(demo):
+    from sheba import safeio
+    from sheba.policy import grant_clone, revoke_clone
+    from sheba.presets import consent, store
+
+    h = demo.lab.laptop
+    demo.prepare(h)
+    grant_clone(demo.cwd, h.env)
+    assert demo.run(source=demo.source)[1] == 0
+    current = store.load_entry(h.sheba_state_dir, "pi-lite")
+    here = consent.worktree_hints(demo.cwd)[0]
+    there = consent.worktree_hints(str(demo.lab.worktrees.linked))[0]
+    assert here != there
+    selections = {here: store.new_id(), there: store.new_id()}
+    store.transition(h.sheba_state_dir, current, selections=selections)
+    revoke_clone(demo.cwd, h.env)
+    (h.sheba_state_dir / "v1/presets/policy/pi/personal.json").unlink()
+    with safeio.machine_guard(h.sheba_config_dir):
+        report, code = demo.run(approval="manual", dry_run=True)
+        assert code == 0 and report["plan_digest"]
+        result, code = demo.run(approval="manual", json=True, accept_plan=report["plan_digest"])
+        assert code == 0 and result["preset"]["launch"] == "blocked"
+    after = store.load_entry(h.sheba_state_dir, "pi-lite")
+    assert after["selections"] == {there: selections[there]}
+    assert after["binding"] == current["binding"]
+    assert after["change_id"] != current["change_id"]
+
+
+def test_smart_requires_qualified_pair_and_explicit_review_model(demo):
+    demo.prepare(demo.lab.laptop)
+    assert demo.run(source=demo.source)[1] == 0
+    before = demo.lab.snapshot_files(demo.entry, demo.launcher)
+    for args in ({"approval": "smart"}, {"approval": "smart", "review_model": "laptop"}):
+        report, code = demo.run(dry_run=True, **args)
+        assert code == 0 and not report["can_apply"]
+        assert report["plan_digest"] is None and report["blockers"]
+        assert demo.run(**args)[1] in (3, 4, 5)
+    assert demo.lab.snapshot_files(*before) == before
+
+
+@pytest.fixture
+def smart_demo(demo, monkeypatch):
+    import json
+    from copy import deepcopy
+    from pathlib import Path
+
+    from sheba.hosts.pi import PiAdapter
+    from sheba.policy import grant_clone
+    from sheba.presets import inventory
+    from test_preset_inventory import _add_package
+
+    h = demo.lab.laptop
+    demo.prepare(h)
+    grant_clone(demo.cwd, h.env)
+    demo.config = h.sheba_config_dir / "host.toml"
+    with demo.config.open("a") as f:
+        f.write("""
+[providers.review]
+protocol="openai-compatible"
+auth_kind="none"
+base_url="https://review.invalid/v1"
+visibility="granted-projects"
+[models.observer]
+provider="review"
+remote_id="synthetic-model"
+visibility="granted-projects"
+""")
+    data = json.loads(demo.catalog_bytes)
+    recipe = data["recipes"][0]
+    recipe["revision"] = "2"
+    recipe["allowed_modes"].append("smart")
+    recipe["required_roles"]["smart"] = ["classifier", "permissions", "display"]
+    recipe["compatible_manifests"].append("smart-linux")
+    data["qualifications"][0]["revision"] = "2"
+    m = deepcopy(data["manifests"][0])
+    m.update(
+        id="smart-linux",
+        allowed_modes=["smart"],
+        review=dict(
+            allowed_actions=["edit"],
+            fields=["paths"],
+            deadline=15,
+            per_turn_limit=3,
+            fallback="ask",
+        ),
+    )
+    package = _add_package(m, "", "classifier")
+    m["entry_points"].insert(
+        0, dict(role="classifier", package=package, path=package + "/index.ts")
+    )
+    data["manifests"].append(m)
+    data["qualifications"].append(
+        dict(
+            name="pi-lite",
+            revision="2",
+            mode="smart",
+            manifest=m["id"],
+            evidence_ids=["synthetic-review"],
+        )
+    )
+    data["candidates"] = []
+    demo.release = data
+
+    def load(name):
+        return inventory.Catalog.parse(json.dumps(data).encode())
+
+    monkeypatch.setattr(inventory, "load_catalog", load)
+    monkeypatch.setattr(
+        PiAdapter,
+        "verified_review_scope",
+        lambda self, scope: scope["model"] == "observer" and scope["provider"] == "review",
+        raising=False,
+    )
+    report, code = demo.run(source=demo.source, revision="2")
+    assert code == 0, report
+    classifier = Path(demo.source) / package
+    classifier.mkdir()
+    (classifier / "index.ts").write_bytes(b"synthetic extension")
+    (classifier / "LICENSE").write_bytes(b"synthetic license")
+    (classifier / "package.json").write_bytes(b"{}")
+    demo.smart_args = dict(approval="smart", review_model="observer", source=demo.source)
+    return demo
+
+
+def test_smart_enrollment_is_explicit_and_reversible(smart_demo, monkeypatch):
+    from sheba import shims
+    from sheba.policy import grant_clone, revoke_clone
+    from sheba.presets import store
+    from sheba.types import ShebaError
+
+    demo = smart_demo
+    h = demo.h
+    args = demo.smart_args
+    assert demo.run(**args, json=True)[1] == 4
+    preview, code = demo.run(**args, dry_run=True)
+    assert code == 0 and not preview["can_apply"] and not preview["plan_digest"]
+    assert preview["preset"]["reviewer"]["requested"] == "observer"
+    assert preview["preset"]["consent"]["categories"] == ["paths"]
+    assert "review.invalid" not in str(preview)
+    assert demo.run(**args, answer=False)[1] == 4
+    result, code = demo.run(**args)
+    assert code == 0 and result["status"] == "applied", result
+    first = store.load_entry(h.sheba_state_dir, "pi-lite")
+    assert len(first["selections"]) == 1
+    assert demo.run()[0]["status"] == "unchanged"
+    calls = []
+    monkeypatch.setattr(shims.os, "isatty", lambda fd: True)
+    monkeypatch.setattr(shims, "_exec_host", lambda argv, env, cwd: calls.append(argv))
+    demo.launch("hello")
+    demo.launch("--cwd", str(demo.lab.worktrees.linked), "hello")
+    assert [args.count("-e") for args in calls] == [3, 2]
+    assert "classifier" in calls[0][2]
+    assert "classifier" not in str(calls[1])
+    revoke_clone(demo.cwd, h.env)
+    grant_clone(demo.cwd, h.env)
+    with pytest.raises(ShebaError):
+        demo.launch("hello")
+    assert demo.run(approval="manual")[1] == 0
+    demo.launch("hello")
+    assert calls[-1].count("-e") == 2
+    assert not store.load_entry(h.sheba_state_dir, "pi-lite")["selections"]
+
+
+def test_smart_must_match_manual_baseline_and_actual_route(smart_demo):
+    demo = smart_demo
+    assert demo.run(**(demo.smart_args | {"review_model": "laptop"}))[1] == 4
+    demo.release["qualifications"].pop(0)
+    assert demo.run(**demo.smart_args)[1] in (4, 5)
+
+
+def test_smart_reconsent_after_route_change_and_uncommitted_consent(smart_demo, monkeypatch):
+    from sheba import shims
+    from sheba.presets import store
+
+    demo = smart_demo
+    calls = []
+    original = demo.entry.read_bytes()
+
+    def decline_changes(message):
+        calls.append(message)
+        return len(calls) == 1
+
+    result, code = demo.run(**demo.smart_args, answer=decline_changes)
+    assert code == 4 and len(calls) == 2
+    assert all(
+        x in calls[0]
+        for x in (
+            "review/observer",
+            "paths",
+            "edit",
+            "Extra model charges",
+            "until withdrawn",
+            "per turn",
+            "Fallback ask",
+        )
+    )
+    assert "review.invalid" not in str(calls)
+    assert demo.entry.read_bytes() == original
+    assert not store.load_entry(demo.h.sheba_state_dir, "pi-lite")["selections"]
+    assert demo.run(**demo.smart_args)[1] == 0
+    demo.config.write_text(demo.config.read_text().replace("review.invalid", "moved.invalid"))
+    monkeypatch.setattr(shims.os, "isatty", lambda _: True)
+    monkeypatch.setattr(shims, "_exec_host", lambda *_: pytest.fail("stale reviewer launched"))
+    with pytest.raises(ShebaError):
+        demo.launch("test")
+    result, code = demo.run(**demo.smart_args, dry_run=True)
+    assert code == 0 and result["preset"]["consent"]["state"] == "stale"
+    assert "moved.invalid" not in str(result)
+    assert not result["can_apply"] and not result["plan_digest"]
+    assert demo.run(**demo.smart_args, json=True)[1] == 4
+    assert demo.run(**demo.smart_args)[1] == 0
+    assert demo.run()[0]["status"] == "unchanged"
+
+
+def test_smart_withdraw_only_here_and_change_instance_policy(smart_demo):
+    from sheba.presets import store
+
+    demo = smart_demo
+    assert demo.run(**demo.smart_args)[1] == 0
+    main = demo.cwd
+    demo.cwd = str(demo.lab.worktrees.linked)
+    assert demo.run(**demo.smart_args)[1] == 0
+    assert len(store.load_entry(demo.h.sheba_state_dir, "pi-lite")["selections"]) == 2
+    assert demo.run(approval="manual")[1] == 0
+    assert demo.run()[0]["preset"]["approval"] == "manual"
+    demo.cwd = main
+    assert demo.run()[0]["preset"]["consent"]["state"] == "valid"
+    assert len(store.load_entry(demo.h.sheba_state_dir, "pi-lite")["selections"]) == 1

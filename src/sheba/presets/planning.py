@@ -47,6 +47,14 @@ def resolve_launch(name: str, instance: str, args: list[str], env: dict[str, str
     """Resolve only the dedicated Pi terminal. No projections, probes or writes."""
     if name != "pi-lite":
         raise InvalidInputError("unsupported preset terminal")
+    if any(
+        k in ("PI_CODING_AGENT_SESSION_DIR", "PI_IS_SUBAGENT")
+        or k.startswith(("PI_AGENT_ROUTER_", "PI_SUBAGENT_"))
+        for k in env
+    ):
+        raise ConflictOrDeniedError(
+            "unexpected Pi session or approval forwarding", code="preset_pi_environment"
+        )
     adapter = get_adapter(HostId.PI)
     parsed = adapter.parse_args(args, cwd)
     if (
@@ -92,12 +100,15 @@ def unqualified() -> HostUnavailableError:
 
 def release(name: str, revision: str, mode: str):
     if name == "dsh-lite":
-        raise unqualified()
+        raise HostUnavailableError(
+            "DSH needs an independently verified stable terminal",
+            code=get_adapter(HostId.DSH).preset_blocker(),
+        )
     if name != "pi-lite":
         raise InvalidInputError("unknown preset name", code="invalid_preset")
     catalog = inventory.load_catalog(name)
     recipe = catalog.recipe(name, revision)
-    if mode not in recipe.allowed_modes or mode != "manual":
+    if mode not in recipe.allowed_modes:
         raise ConflictOrDeniedError(
             "unsupported approval mode for this revision", code="preset_approval_unqualified"
         )
@@ -169,6 +180,7 @@ class Setup:
     launch: object | None
     blocker: str | None
     dependent: bool
+    excluded: tuple[Path, ...]
 
     @property
     def key(self):
@@ -274,20 +286,35 @@ def prepare(
             HostId.PI, "pi", cwd, env, config.machine_config, shim_dir=str(target.path.parent)
         )
         launch = None
-        blocker = exc.code
+        blocker = exc.code.partition(":")[0]
     manifest, ids, binary_id = artifact(binary, candidates)
     root = store.directory(inst.root_dir)
     path = Path(root["path"])
     if path != Path(inst.root_dir):
         raise conflict()
     destination = target.path.parent.parent / "presets" / "objects" / manifest.object.tree_digest
-    excluded = (target.path.parent, target.state, path)
-    store.guard_roots([*excluded, destination.parent])
+    manifest_state = shim_state.load_shim_manifest_readonly(target.state)
+    other_roots = tuple(
+        Path(other.root_dir)
+        for other in config.instances.values()
+        if other != inst and other.root_dir
+    ) + tuple(
+        Path(d)
+        for d in (manifest_state.directories if manifest_state else ())
+        if Path(d) != target.path.parent
+    )
+    excluded = (target.path.parent, target.state, path, *other_roots)
+    store.guard_roots([target.path.parent, target.state, path, destination.parent], other_roots)
     from sheba.hosts.pi import verify_preset_instance
 
     verify_preset_instance(path, cwd, manifest.rule_digest)
     policy_path, policy = store.operator_policy(target.state, inst.id, root)
-    if policy is None and (activating or target.entry.get("binding") and instance == inst.id):
+    old_key = target.entry.get("binding")
+    if policy is None and (
+        activating
+        or old_key
+        and store.binding(target.state, name, old_key)["instance_id"] == inst.id
+    ):
         raise ConflictOrDeniedError("instance policy is missing", code="preset_policy_missing")
     display = inventory.display_path(recipe)
     src = None
@@ -351,4 +378,40 @@ def prepare(
         launch,
         blocker,
         dependent,
+        excluded,
+    )
+
+
+def candidate_details(name: str, revision: str) -> dict:
+    """Describe the blocked combination without suggesting its components are installed."""
+    if name != "pi-lite":
+        return {}
+    catalog = inventory.load_catalog(name)
+    matching = [c for c in catalog.candidates if (c.name, c.revision) == (name, revision)]
+    return dict(
+        candidates=[
+            dict(
+                mode=c.mode,
+                host_version=c.host_version,
+                reason=c.reason,
+                dependencies=[f"{n}@{v}" for n, v in c.components],
+            )
+            for c in matching
+        ]
+    )
+
+
+def compare_entries(name: str) -> dict:
+    """Clean describes the preset contribution only. Other discovery stays independent."""
+    return dict(
+        clean=dict(
+            added=[],
+            native_discovery="unknown",
+            project="unknown",
+            orchestrator="unknown",
+            permission_change=False,
+        ),
+        lite=dict(entry="terminal", host=name.split("-")[0], requires_qualification=True),
+        orchestrated=dict(available=False, reason="separate_entry_evidence_required"),
+        full=dict(available=False, reason="feedback_unverified", permission_change=False),
     )

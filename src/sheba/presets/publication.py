@@ -109,7 +109,9 @@ class Target:
             if current:
                 return
             rows[name] = ShimRecord(**expected)
-        payload = shims._export_manifest_payload(manifest, directory, rows, prune=True)
+        payload = shims._export_manifest_payload(
+            manifest, directory, rows, prune=True, retire_empty=remove
+        )
         safeio.atomic_write_bytes(
             self.state, "v1/shims.json", payload, mode=0o600, create_parents=True
         )

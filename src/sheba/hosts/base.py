@@ -812,3 +812,59 @@ class PendingDecision:
             and math.isfinite(self.expiry)
             and 0 <= now < self.expiry
         )
+
+
+@dataclass(frozen=True, kw_only=True)
+class ApprovalObservation:
+    """Public host signals for this request only. Never infer them from a coding reply."""
+
+    state: str = "unknown"
+    requested: str | None = None
+    observed: str | None = None
+    requests: int | None = None
+    latency_ms: float | None = None
+    cost: float | None = None
+
+    def report(self) -> dict:
+        import math
+
+        from sheba.presets.store import valid_id
+
+        actual = self.observed is not None
+        if (
+            self.state
+            not in (
+                "unknown",
+                "configured",
+                "registered",
+                "consulted",
+                "waiting",
+                "fallback",
+                "refused",
+                "stale",
+            )
+            or any(not valid_id(x) for x in (self.requested, self.observed) if x is not None)
+            or self.requests is not None
+            and (type(self.requests) is not int or self.requests < 0)
+            or any(
+                type(x) not in (float, int) or not math.isfinite(x) or x < 0
+                for x in (self.latency_ms, self.cost)
+                if x is not None
+            )
+            or (actual or self.state == "consulted")
+            and not self.requests
+            or actual
+            and self.state in ("unknown", "registered", "configured", "stale")
+        ):
+            raise InvalidInputError("inconsistent approval observation")
+        status = "unverified"
+        if actual and self.requested is not None:
+            status = "passed" if self.observed == self.requested else "failed"
+        return dict(
+            review_state=self.state,
+            reviewer=dict(requested=self.requested, observed=self.observed, status=status),
+            usage=dict(
+                coding=dict(requests=None, latency_ms=None, cost=None),
+                review=dict(requests=self.requests, latency_ms=self.latency_ms, cost=self.cost),
+            ),
+        )

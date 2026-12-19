@@ -403,3 +403,29 @@ def test_matched_trials_require_identical_work_and_fewer_total_interruptions(
     assert not report.violations
     assert report.equivalent_workload is (comparison == "equal_interruptions")
     assert not report.meets_comparison
+
+
+@pytest.mark.parametrize(
+    "state",
+    ["unknown", "configured", "registered", "consulted", "waiting", "fallback", "refused", "stale"],
+)
+def test_preset_review_observation_keeps_unknowns_and_distinct_counts(state):
+    from sheba.hosts.base import ApprovalObservation
+    from sheba.types import InvalidInputError
+
+    observed = state in ("consulted", "fallback", "refused")
+    event = ApprovalObservation(
+        state=state,
+        requested="reviewer",
+        observed="reviewer" if observed else None,
+        requests=1 if observed else None,
+    )
+    result = event.report()
+    assert result["review_state"] == state
+    assert result["reviewer"]["status"] == ("passed" if observed else "unverified")
+    assert result["usage"]["coding"]["requests"] is None
+    assert result["usage"]["review"]["cost"] is None
+    if observed:
+        assert replace(event, observed="different").report()["reviewer"]["status"] == "failed"
+    with pytest.raises(InvalidInputError):
+        replace(event, observed="reviewer", requests=0).report()

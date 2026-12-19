@@ -15,6 +15,7 @@ from typing import NoReturn, TypedDict
 
 from sheba.safeio import (
     MAX_DATA_FILE_BYTES,
+    PinnedDirectory,
     acquire_state_lock,
     atomic_write_at,
     atomic_write_bytes,
@@ -23,6 +24,7 @@ from sheba.safeio import (
     has_secret_path_component,
     is_host_env_value_usable,
     is_io_oserror,
+    open_pinned_directory,
     open_publish_dir,
     path_from_utf8_surrogateescape,
     path_to_utf8_surrogateescape,
@@ -146,10 +148,18 @@ def _validate_manifest_persisted_paths(manifest: ShimManifest) -> None:
 
 
 def _export_manifest_payload(
-    manifest: ShimManifest, dir_key: str, records: dict[str, ShimRecord], *, prune: bool
+    manifest: ShimManifest,
+    dir_key: str,
+    records: dict[str, ShimRecord],
+    *,
+    prune: bool,
+    retire_empty: bool = False,
 ) -> bytes:
     updated = records if prune else manifest.directories.get(dir_key, {}) | records
-    merged = replace(manifest, directories=manifest.directories | {dir_key: updated})
+    directories = manifest.directories | {dir_key: updated}
+    if retire_empty and not updated:
+        del directories[dir_key]
+    merged = replace(manifest, directories=directories)
     _validate_manifest_persisted_paths(merged)
     payload = serialize_shim_manifest(merged)
     if len(payload) > MAX_DATA_FILE_BYTES:
@@ -1147,11 +1157,18 @@ _EXEC_NON_IO_ERRNOS = frozenset(
 
 
 def _exec_host(
-    argv: list[str], env: dict[str, str], cwd: str, *, binary_fd: int | None = None
+    argv: list[str],
+    env: dict[str, str],
+    cwd: str | PinnedDirectory,
+    *,
+    binary_fd: int | None = None,
 ) -> NoReturn:
     if cwd:
         try:
-            os.chdir(path_from_utf8_surrogateescape(cwd))
+            if isinstance(cwd, PinnedDirectory):
+                os.fchdir(cwd.fd)
+            else:
+                os.chdir(path_from_utf8_surrogateescape(cwd))
         except (OSError, UnicodeEncodeError) as exc:
             if isinstance(exc, OSError) and is_io_oserror(exc):
                 raise PathError(
@@ -1682,9 +1699,11 @@ def launch_preset(
             args=host_args,
             activating=True,
         )
-        if binding != setup.value or target.entry["selections"]:
+        if binding != setup.value:
             raise conflict()
-        return setup
+        from sheba.presets import enrollment
+
+        return enrollment.for_launch(setup, env)
 
     with ExitStack() as locks:
         locks.enter_context(acquire_state_lock(resolve_state_dir(env)))
@@ -1703,12 +1722,13 @@ def launch_preset(
             raise ConflictOrDeniedError(
                 "use an interactive terminal", code="preset_terminal_required"
             )
-        first = ordinary()
+        first, first_proof = ordinary()
         if first.dependent:
             locks.enter_context(machine_guard(resolve_machine_config_path(env).parent))
-        current = ordinary()
+        current, current_proof = ordinary()
         if (
-            first.context != current.context
+            first_proof != current_proof
+            or first.context != current.context
             or first.target != current.target
             or first.instance_policy != current.instance_policy
             or first.launch != current.launch
@@ -1722,6 +1742,7 @@ def launch_preset(
         final = plan.final_env | {"PI_OFFLINE": "1"}
         for key in ("PI_CODING_AGENT_SESSION_DIR", "NODE_OPTIONS", "NODE_PATH", "PI_PACKAGE_DIR"):
             final.pop(key, None)
-        if store.directory(plan.native.effective_cwd) != current.cwd:
-            raise conflict()
-        return _exec_host(args, final, plan.native.effective_cwd)
+        with open_pinned_directory(plan.native.effective_cwd) as (pinned, _):
+            if store.directory(pinned) != current.cwd:
+                raise conflict()
+            return _exec_host(args, final, pinned)

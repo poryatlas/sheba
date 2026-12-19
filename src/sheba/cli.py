@@ -1896,7 +1896,20 @@ def _print_preset(report: dict) -> None:
     if path is not None:
         label = "Launcher" if preset.get("launcher") == "verified" else "Proposed launcher"
         print(f"{label} {path}")
-    for key in ("policy", "login", "discovery", "path_precedence", "affected_worktrees"):
+    for key in (
+        "policy",
+        "login",
+        "discovery",
+        "path_precedence",
+        "affected_worktrees",
+        "coverage",
+        "candidates",
+        "review_state",
+        "reviewer",
+        "consent",
+        "usage",
+        "comparison",
+    ):
         if (value := preset.get(key, report.get(key))) is not None:
             print(f"{key.replace('_', ' ').capitalize()} {json.dumps(value, ensure_ascii=False)}")
     for component in preset.get("components", ()):
@@ -2176,6 +2189,9 @@ def _grant(args) -> dict[str, object]:
         "granted_at": result.granted_at,
         "projections_reconciled": counts,
     }
+    for key in ("preset_retirement", "projection_cleanup"):
+        if (status := getattr(result, key, None)) is not None:
+            payload[key] = status
     if args.revoke or counts["removed_generations"] or counts["rewritten_generations"]:
         payload["running_processes_note"] = (
             "Already-running host processes retain previously loaded context in memory "
@@ -2639,6 +2655,9 @@ def main(argv: list[str] | None = None) -> int:
                 status = report["status"].replace("_", " ")
                 print(f"Grant for {report['common_dir_realpath']!r} is {status}.")
                 _print_projection_counts(report["projections_reconciled"])
+                for field in ("preset_retirement", "projection_cleanup"):
+                    if field in report:
+                        print(f"{field.replace('_', ' ').capitalize()} {report[field]}.")
                 if "running_processes_note" in report:
                     print(report["running_processes_note"])
             elif args.command == "model":

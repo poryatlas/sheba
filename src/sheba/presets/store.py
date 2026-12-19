@@ -236,7 +236,7 @@ PENDING = {
     "before_file": lambda x: x is None or matches(x, FILE),
     "after_file": lambda x: x is None or matches(x, FILE),
     "phase": lambda x: x in ("staged", "disabling"),
-    "withdrawals": lambda x: x == [],
+    "withdrawals": lambda x: type(x) is list and all(digest(i) for i in x),
 }
 RETIRED = {
     "name": valid_id,
@@ -249,7 +249,7 @@ ENTRY = {
     "activation": lambda x: x in ("preparing", "active", "disabled"),
     "launcher": lambda x: matches(x, LAUNCHER),
     "binding": lambda x: x is None or digest(x),
-    "selections": lambda x: x == {},
+    "selections": lambda x: type(x) is dict and all(digest(k) and nonce(v) for k, v in x.items()),
     "pending": lambda x: x is None or matches(x, PENDING),
 }
 

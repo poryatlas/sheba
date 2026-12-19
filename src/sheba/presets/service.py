@@ -9,9 +9,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from sheba import safeio, shim_state
+from sheba.hosts.base import ApprovalObservation
 from sheba.types import ConflictOrDeniedError, InvalidInputError, ShebaError
 
-from . import inventory, planning, store
+from . import enrollment, inventory, planning, store
 from .publication import Target, conflict
 
 
@@ -45,9 +46,10 @@ def _describe(t: Target, env, cwd):
         launch="blocked",
         components=[],
         affected_worktrees=[],
+        comparison=planning.compare_entries(t.path.name),
+        **ApprovalObservation().report(),
         policy=dict(requirement=None, source=None, valid=False),
         consent=dict(state="none", worktree=None, categories=[], fallback=None, limits=None),
-        reviewer=dict(requested=None, observed=None, status="unverified"),
     )
 
 
@@ -59,6 +61,12 @@ class Plan:
     changes: list
     blockers: list
     setup: planning.Setup | None = None
+    withdraw: str | None = None
+    review: enrollment.Enrollment | None = None
+
+    @property
+    def needs_consent(self):
+        return self.review is not None and not self.review.current
 
     @property
     def needs_policy(self):
@@ -70,6 +78,8 @@ class Plan:
         return store.fingerprint(
             dict(
                 operation=self.op,
+                withdraw=self.withdraw,
+                review=[self.review.scope, self.review.generation] if self.review else None,
                 entry=self.target.entry,
                 path=str(self.target.path),
                 file=self.target.file,
@@ -83,7 +93,9 @@ class Plan:
         )
 
     def report(self, status, next_action=None, *, code=0):
-        can_apply = code == 0 and (status != "preview" or not self.needs_policy)
+        can_apply = code == 0 and (
+            status != "preview" or not (self.needs_policy or self.needs_consent)
+        )
         return dict(
             schema_version=1,
             operation=self.op,
@@ -158,20 +170,52 @@ def _plan(args, cwd, env, plan):
             plan.preset.update(plan.setup.summary())
         change("recover", t.path, "Complete the recorded " + pending["kind"] + " only.")
         return
+    selection = None
+    if item.get("selections"):
+        selection = enrollment.matching_selection(cwd, item["selections"])
+        if selection and getattr(args, "approval", None) == "manual":
+            plan.withdraw = selection
+            plan.preset["approval"] = "manual"
+            plan.preset["affected_worktrees"] = [selection[:12]]
+            change(
+                "withdraw",
+                name,
+                "Stop review on future launches here. Cancel, exit and restart all old processes.",
+            )
+            return
     if pending:
         raise denied("preset_recovery_required")
     old = store.binding(t.state, name, item["binding"]) if item.get("binding") else {}
     revision = getattr(args, "revision", None) or old.get("revision", "1")
     instance = getattr(args, "instance", None) or old.get("instance_id")
-    mode = getattr(args, "approval", None) or "manual"
+    mode = getattr(args, "approval", None) or ("smart" if selection else "manual")
     plan.preset.update(revision=revision, approval=mode)
     if old:
         t.require_current(env, item["installation_id"])
     elif t.status() != "absent":
         raise conflict()
+    source = getattr(args, "source", None)
+    if mode == "smart":
+        planning.release(name, revision, "smart")
     setup = planning.prepare(
-        t, env, cwd, revision, instance, source=getattr(args, "source", None), mode=mode
+        t, env, cwd, revision, instance, source=source if mode == "manual" else None
     )
+    if mode == "smart":
+        reviewer = getattr(args, "review_model", None)
+        if not selection and not reviewer:
+            raise denied("preset_review_model_required")
+        plan.preset.update(review_state="stale" if selection else "unknown")
+        review = enrollment.resolve(setup, env, reviewer=reviewer, source=source)
+        if not review.current:
+            if not reviewer:
+                raise enrollment.stale()
+            change("enroll", name, "Bind review consent to this worktree and the verified grant.")
+        plan.review = review
+        plan.preset.update(review.summary())
+        setup = review.setup
+    elif item.get("selections") and item["binding"] != setup.key:
+        plan.preset["affected_worktrees"] = [s[:12] for s in item["selections"]]
+        change("withdraw", name, "Invalidate all worktree consents for the old binding.")
     plan.setup = setup
     plan.preset.update(setup.summary())
     if setup.blocker:
@@ -218,7 +262,9 @@ def _intent(item, plan, launcher, policy_id):
         before_file=t.file if t.file == launcher["identity"] else None,
         after_file=launcher["identity"] if setup else None,
         phase="staged" if setup else "disabling",
-        withdrawals=[],
+        withdrawals=sorted(item.get("selections", {}))
+        if not setup or item.get("binding") != setup.key
+        else [],
         precondition=dict(
             cwd=setup.cwd,
             context=setup.context,
@@ -242,7 +288,7 @@ def _stage(plan: Plan, env: dict):
             setup.manifest.object,
             setup.source,
             setup.destination,
-            excluded=(target.state, path.parent, Path(setup.value["root"]["path"])),
+            excluded=setup.excluded,
         )
     store.binding(target.state, path.name, setup.key, create=setup.value)
     policy_id = store.new_id() if plan.needs_policy else setup.instance_policy["decision_id"]
@@ -298,7 +344,12 @@ def _activate(plan: Plan, env):
     ):
         raise conflict()
     store.transition(
-        current.state, current.entry, binding=setup.key, pending=None, activation="active"
+        current.state,
+        current.entry,
+        binding=setup.key,
+        pending=None,
+        activation="active",
+        selections={} if current.entry["binding"] != setup.key else current.entry["selections"],
     )
 
 
@@ -322,6 +373,14 @@ def _disable(plan: Plan, env):
 
 
 def _remedy(code, name):
+    if code == "dsh_stable_artifact_unverified":
+        return "Keep the native DSH entry. A verified stable binary, Core and TUI are required."
+    if code == "dsh_core_tui_isolation_unverified":
+        return "Keep the native DSH entry until its terminal isolation and approval checks pass."
+    if code == "preset_review_stale":
+        return f"Withdraw with sheba preset apply {name} --approval manual --cwd DIR."
+    if code == "preset_approval_unqualified":
+        return "Keep manual approval until this revision qualifies for review."
     if code == "preset_recovery_required":
         return f"Run sheba preset recover {name} --dry-run."
     if code == "preset_manifest_unqualified":
@@ -345,18 +404,91 @@ def _diagnostic(plan: Plan):
         plan.blockers.append("preset_inactive")
     if plan.changes:
         plan.blockers.append("preset_drift")
+    from dataclasses import asdict
+
+    from sheba.types import ResourceFootprint
+
+    declared = None
+    resources = dict(catalog=[], effective=[], effective_footprint=asdict(ResourceFootprint()))
+    launch = plan.setup.launch if plan.setup else None
+    if launch:
+        from sheba.cli import _declared_report, _resource_report
+        from sheba.hosts import get_adapter
+        from sheba.policy import visible_resources
+
+        identity = launch.identity
+        resolution = launch.resolution
+        root = identity.worktree_root if identity and identity.reverse_gitdir_valid else None
+        visible = visible_resources(launch.config, resolution, worktree_root=root)
+        declared = _declared_report(resolution, launch.config, {(i.kind, i.id) for i in visible})
+        resources = _resource_report(
+            visible,
+            resolution,
+            get_adapter(resolution.host).capability(),
+            p.get("host_version"),
+            safeio.redact_secret_component,
+        )
     return dict(
         schema_version=1,
         host=name.split("-")[0],
         profile=name,
-        declared=dict(provider=p.get("provider"), model=p.get("model"), instance=p["instance"]),
-        resources=dict(catalog=[], effective=[], blockers=[]),
-        on_disk=dict(status="unverified"),
+        declared=declared,
+        resources=resources,
+        on_disk=dict(
+            provider=None,
+            model=None,
+            source=None,
+            config_observe_status="unverified",
+            baseline_status="unverified",
+            drifted=None,
+            projected_generations=[],
+            affected_instances=[],
+        ),
         shim=dict(name=name, path=p["path"], status=p["launcher"]),
         preset=p,
         blockers=plan.blockers,
         next_action=_remedy(plan.blockers[0], name) if plan.blockers else None,
     )
+
+
+def _confirmation(plan: Plan) -> str:
+    p = plan.preset
+    lines = [f"{plan.op.capitalize()} {p['id']} at {p['path']} ({p['path_precedence']})."]
+    if plan.setup:
+        lines.extend(
+            [
+                f"Revision {p['revision']} · {p['platform']} · Pi {p['host_version']} · "
+                f"instance {p['instance']} · approval {p['approval']}",
+                f"Coding provider {p.get('provider') or 'unknown'}, "
+                f"model {p.get('model') or 'unknown'}",
+                p["login"],
+                p["discovery"],
+                p["coverage"],
+            ]
+        )
+        for c in p["components"]:
+            lines.append(
+                f"{c['role']} {c['version']} ({c['bytes']} bytes) from {c['source']} to {c['path']}"
+            )
+    if plan.review:
+        reviewer, consent = p["reviewer"], p["consent"]
+        lines.extend(
+            [
+                f"Review via {reviewer['provider']}/{reviewer['requested']} "
+                f"for worktree {consent['worktree']}.",
+                "Actions " + ", ".join(consent["actions"]),
+                "May send " + ", ".join(consent["categories"]),
+                f"Up to {consent['limits']['per_turn']} per turn, "
+                f"{consent['limits']['timeout_seconds']} seconds each. "
+                f"Fallback {consent['fallback']}.",
+                *(consent[k] for k in ("duration", "witness", "recovery", "logging", "cost")),
+            ]
+        )
+    if p.get("affected_worktrees"):
+        lines.append("Affected worktrees " + ", ".join(p["affected_worktrees"]))
+    lines.extend(f"{c['target']} — {c['summary']}" for c in plan.changes)
+    lines.extend(f"Blocked launch · {b}" for b in plan.blockers)
+    return "\n".join(lines)
 
 
 def run_preset(
@@ -379,7 +511,9 @@ def run_preset(
     except ShebaError as exc:
         if exc.exit_code in (2, 6):
             raise
-        plan.blockers.append(exc.code)
+        plan.blockers.append(exc.code.partition(":")[0])
+        if exc.code in ("preset_manifest_unqualified", "preset_approval_unqualified"):
+            plan.preset.update(planning.candidate_details(name, plan.preset["revision"]))
         if diagnostic:
             return _diagnostic(plan), 0
         if args.dry_run:
@@ -393,12 +527,17 @@ def run_preset(
         hint = (
             f"Run sheba preset {op} {name} interactively to establish policy."
             if plan.needs_policy
+            else "Select the reviewer and confirm disclosure interactively."
+            if plan.needs_consent
             else None
         )
         return plan.report("preview" if plan.changes else "unchanged", hint), 0
     try:
         if args.accept_plan is not None and (
-            not plan.changes or plan.needs_policy or args.accept_plan != plan.digest
+            not plan.changes
+            or plan.needs_policy
+            or plan.needs_consent
+            or args.accept_plan != plan.digest
         ):
             raise denied("preset_plan_changed")
         if not plan.changes:
@@ -407,11 +546,16 @@ def run_preset(
             if args.json:
                 raise denied("preset_confirmation_required")
             if plan.needs_policy and not confirm(
+                f"For {plan.preset['instance']} at {plan.setup.value['root']['path']}. "
                 "Prompt assistance may disappear on reload. Decline if continuous enforcement "
                 "is required. Accept assistance for this dedicated instance?"
             ):
                 raise denied("preset_confirmation_required")
-            preview = store.canonical(plan.report("preview")).decode()
+            preview = _confirmation(plan)
+            if plan.needs_consent:
+                if not confirm(preview + "\nAllow this disclosure until withdrawn or invalidated?"):
+                    raise denied("preset_consent_required")
+                preview = f"Review disclosure accepted provisionally for {name}."
             if not confirm(preview + "\nConfirm these changes?"):
                 raise denied("preset_confirmation_required")
         from sheba.config import resolve_machine_config_path
@@ -429,7 +573,14 @@ def run_preset(
                 raise denied("preset_plan_changed") from exc
             if plan.digest != fresh.digest:
                 raise denied("preset_plan_changed")
-            if fresh.setup:
+            if fresh.withdraw:
+                item = fresh.target.entry
+                selections = item["selections"].copy()
+                del selections[fresh.withdraw]
+                store.transition(fresh.target.state, item, selections=selections)
+            elif fresh.review:
+                enrollment.enroll(fresh.review, env)
+            elif fresh.setup:
                 _activate(fresh, env)
             else:
                 _disable(fresh, env)
@@ -437,15 +588,22 @@ def run_preset(
             plan.preset.update(refreshed.preset)
             if fresh.setup:
                 plan.preset.update(fresh.setup.summary())
+                if fresh.review:
+                    plan.preset.update(fresh.review.summary())
+                    plan.preset["consent"]["state"] = "valid"
+                    plan.preset["review_state"] = "configured"
                 plan.preset["policy"].update(requirement="assistance-ok", valid=True)
                 plan.preset["launch"] = "blocked" if plan.blockers else "ready"
+            elif fresh.withdraw:
+                plan.blockers.append("preset_recheck_required")
+                plan.preset["affected_worktrees"] = [fresh.withdraw[:12]]
             else:
                 plan.blockers.clear()
             return plan.report(
                 {"remove": "removed", "apply": "applied", "recover": "recovered"}[op]
             ), 0
     except ShebaError as exc:
-        plan.blockers.append(exc.code)
+        plan.blockers.append(exc.code.partition(":")[0])
         if exc.code == "preset_launcher_conflict":
             plan.preset = snapshot().preset
         return plan.report("blocked", _remedy(exc.code, name), code=exc.exit_code), int(
