@@ -3154,11 +3154,15 @@ def test_pi_preset_candidate_native_pty(
     wrapper = henv.root / "manual-permissions.ts"
     wrapper.write_text(f"export {{ default }} from {json.dumps(str(permissions))};\n")
     with _preset_terminal([*exact, "-e", wrapper, "-e", footer], env, repo) as terminal:
-        terminal.expect(b"Prompts unverified")
-        terminal.resize(90)
-        terminal.expect(b"Manual prompts unverified", b"active tools")
-        terminal.resize(130)
-        terminal.expect(b"active tools", b"-- cost", b"fixture-before")
+        for width in (60, 69, 70, 90, 119, 120, 130):
+            if width != 60:
+                terminal.resize(width)
+            if width < 70:
+                terminal.expect(b"Prompts unverified")
+            elif width < 120:
+                terminal.expect(b"Manual prompts unverified", b"active tools")
+            else:
+                terminal.expect(b"active tools", b"-- cost", b"fixture-before", repo.name.encode())
         assert _run(["git", "branch", "-M", "fixture-after"], env, repo).returncode == 0
         terminal.expect(b"fixture-after")
         rules.unlink()
@@ -3167,6 +3171,28 @@ def test_pi_preset_candidate_native_pty(
         wrapper.unlink()
         terminal.send(b"/reload\r")
         terminal.expect(b"Manual prompts unverified. Restart Pi.")
+
+    # Exercise the actual parser in a separate cold Pi process. A visible
+    # extension alone cannot establish that the lazy WASM imports work.
+    parser = permissions.parent / "access-intent/bash/parser.ts"
+    probe = henv.root / "parser-probe.ts"
+    probe.write_text(f"""
+import {{ getParser }} from {json.dumps(str(parser))};
+export default function(pi) {{
+  pi.registerCommand("parser-probe", {{ handler: async (_, ctx) => {{
+    const tree = (await getParser()).parse("echo fixture");
+    if (tree?.rootNode.type === "program" && !tree.rootNode.hasError &&
+        tree.rootNode.child(0)?.type === "command") {{
+      ctx.ui.notify("FIXTURE_PARSED", "info");
+    }}
+    tree?.delete();
+  }} }});
+}}
+""")
+    with _preset_terminal([*exact, "-e", probe, "-e", footer], env, repo) as terminal:
+        terminal.expect(b"Prompts unverified")
+        terminal.send(b"/parser-probe\r")
+        terminal.expect(b"FIXTURE_PARSED")
 
     # An independent synthetic command observes the host prompt event, without a model or tools.
     effect = repo / "fixture-effect"
@@ -3198,7 +3224,7 @@ export default function(pi) {{
         evidence,
         ExecutionStatus.PASS,
         CapabilityState.UNVERIFIED,
-        "Observed isolated native metadata, footer and synthetic prompt lifecycle. "
+        "Observed isolated native metadata, footer, WASM parser and synthetic prompt lifecycle. "
         "Manual permission coverage remains unverified.",
     )
 
