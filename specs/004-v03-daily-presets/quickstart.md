@@ -1,0 +1,169 @@
+# Validation guide for daily presets
+
+The [plan](plan.md) defines proposed work. Only the baseline commands below run on the planning commit. The remaining commands are acceptance targets once their respective slice exists. A missing host, prerequisite, tracer or environment is `BLOCKED / unverified`. A future test that has not run is `NOT RUN / unverified`.
+
+## Baseline on the current checkout
+
+From the repository root use a prepared Python 3.12+ environment, the frozen offline development dependencies and Git. Do not use live host instances. This focused selection uses the existing hermetic fixtures.
+
+```bash
+R="$(git rev-parse --show-toplevel)"
+"$R/.venv/bin/python" -I -B -m pytest -q -p no:cacheprovider \
+  "$R/tests/test_config_visibility.py" "$R/tests/test_resources.py" "$R/tests/test_shims.py" \
+  -k 'phase2_host_resource_evidence_round_trips or check_and_doctor_share_the_zero_config or wiped_state_and_cross_state_revoke or resource_free_grant_dependencies_serialized or export_checks_marker_and_digest or launch_denies_unsearchable_secondary_recorded or pi_builtin_model_endpoint_lock_rejects_active'
+```
+
+Expected outcomes include matching check and doctor reports, preserved hand edits, cross-state revocation, checked private launch dependencies and rejection of incompatible Pi extensions. The result cannot qualify a preset. For the normal regression gate in a provisioned isolated CI environment, run the frozen baseline.
+
+```bash
+uv run --frozen --offline ruff format --check .
+uv run --frozen --offline ruff check .
+uv run --frozen --offline pytest -q
+```
+
+Review capability records and any skips or missing prerequisites independently of the process exit code.
+
+## Prepare isolated trials
+
+Use disposable, network-isolated Linux or macOS test accounts. Prepare offline inputs outside the repository. Supply a tested wheel installed into a disposable environment, matched host binaries on a controlled PATH, two empty user homes and only synthetic models, data and preferences. Never copy native login, trust or session files. Real reviewer trials require separate opt-in and must run outside the offline suite.
+
+Start a clean shell with the test installation using Bash. Set `TRIAL_BIN` to the absolute directory containing the candidate's executable and isolated test tools before starting. The examples assume the current directory is the repository root.
+
+```bash
+: "${TRIAL_BIN:?Set the candidate bin directory}"
+LAB="$(mktemp -d)"
+chmod 700 "$LAB"
+env -i LAB="$LAB" HOME="$LAB" PATH="$TRIAL_BIN:/usr/bin:/bin" \
+  TERM=xterm-256color LANG=C.UTF-8 /bin/bash --noprofile --norc
+```
+
+In the new terminal shell prepare the projects.
+
+```bash
+umask 077
+cd "$LAB"
+git init -q project
+git -C project -c user.name=Fixture -c user.email=fixture@invalid.test \
+  commit -q --allow-empty -m fixture
+git -C project worktree add -q --detach "$LAB/sibling" HEAD
+for machine in laptop workstation; do
+  mkdir -p "$LAB/$machine"/{home,config,data,state,cache,run,source}
+done
+```
+
+Provision the disposable test inputs before running the examples. Each machine needs a valid Sheba Machine file with its own dedicated Pi instance, synthetic model reference, exact local permission rules and native package discovery disabled. Use `personal` on the laptop and `work` on the workstation. Provide verified offline components in each `source` directory. Keep an explicit allowlist of test artifacts. Keep protected files inaccessible to the launcher. Provision a synthetic grant through the normal CLI if the chosen model or instance is private. The test for a missing grant starts without one. Never automatically broaden an existing scope.
+
+```bash
+select_preset_machine() {
+  export BASE="$LAB/$1"
+  export HOME="$BASE/home" XDG_DATA_HOME="$BASE/data"
+  export XDG_CONFIG_HOME="$BASE/config" XDG_STATE_HOME="$BASE/state"
+  export XDG_CACHE_HOME="$BASE/cache" XDG_RUNTIME_DIR="$BASE/run"
+  export ENTRY="$XDG_DATA_HOME/sheba/preset-bin/pi-lite"
+  cd "$LAB/project"
+}
+select_preset_machine laptop
+```
+
+Use a fresh terminal for each concurrent role. Record original fingerprints, modification times, all observed network calls and effect counts outside the measured paths. Keep only redacted counts, versioned outcomes and controlled test labels.
+
+## P1 manual entry
+
+### A. Preview and approval
+
+```bash
+sheba preset apply pi-lite --revision 1 --instance personal --source "$BASE/source" --dry-run --json
+sheba preset apply pi-lite --revision 1 --instance personal --source "$BASE/source"
+sheba check --preset pi-lite --cwd "$LAB/project" --json
+sheba doctor --preset pi-lite --cwd "$LAB/project" --json
+```
+
+1. Try a missing dependency, policy and instance separately. Inspect the blocker, source and one next step. Decline a change. Preview, check, doctor and refusal must leave all files and lock state unchanged. Observe zero host starts, downloads and reviewer calls.
+2. In interactive setup accept assistance separately, then the exact installation. Check the absolute path, launcher ownership and active revision. Repeat without flags. Expect unchanged bytes and modification times. Restore from the verified local source with empty caches. Confirm no install scripts, second Pi SDK, service requests or edits to the original host and shell.
+3. Change an input between preview and automated acceptance using the earlier `plan_digest`. Expect exit 4. Recompute after each change. Verify a digest cannot grant consent. Test hostile source links, altered files, duplicate dependencies, an endpoint lock and extra project resources. No case may silently change entry or route.
+4. Compare the public preview with a default interactive launch in that directory. In the shared planner tests also pass matching non-default argument vectors to planning and handoff. Try an allowed argument, changed directory, RPC, injected extension and ambiguous selector. Compare effective directory, roles, policy and refusal reason. Modify each vector after planning and require reauthorization or refusal at launch.
+
+### B. Handoff, display and actual prompts
+
+```bash
+"$ENTRY" --version
+"$ENTRY" --help
+"$ENTRY"
+```
+
+Use an isolated real terminal and synthetic coding responder. Compare the two single-argument probes against the trusted binary with the minimal environment. Verify the expected model, project instruction marker, exactly two extensions and zero reviewer requests. Decline, approve once and decline the same inert write. An independent effect counter must record `0 / 1 / 0`. File existence alone is insufficient.
+
+Exercise 60, 69, 70, 90, 119, 120 and 130 columns with CJK text and branch changes. Expect `1 / 1 / 2 / 2 / 2 / 3 / 3` rows. No split characters, repeated updates after reload, extra Git processes or polling. With working prompts, cancel, delay answers and change input, policy and session. Require zero effects until a fresh confirmation. Separately remove the rules and the extension in disposable copies and reload. Require a cleared ready indicator and restart guidance on uncertainty. Keep the known continuous-enforcement failure visible. Test missing components on cold launch and mandatory machine policy as blockers.
+
+Verify public and private handoffs using Python audit and the platform OS tracer with independent positive controls, bounded through successful exec. Require zero credential/session opens for reading and no unauthorized environment values. Compare 12 or more paired warm runs each of native, footer-only, identical components and the managed entry. Report sample counts, median and p95 for first input and first result separately from cold preparation. Attribute each extra request and process.
+
+### C. Independent machines and recovery
+
+```bash
+select_preset_machine workstation
+sheba preset apply pi-lite --revision 1 --instance work --source "$BASE/source"
+"$ENTRY"
+select_preset_machine laptop
+sheba preset remove pi-lite --dry-run --json
+sheba preset remove pi-lite
+sheba preset remove pi-lite
+select_preset_machine workstation
+"$ENTRY"
+```
+
+Confirm a different local model on the same revision. The workstation and original native entries remain usable. Test a same-name PATH conflict before and after removal. Reinstall and prove the old script cannot launch. In fault-injection trials interrupt each [lifecycle transition](data-model.md#entry-lifecycle), including between launcher publication, row update and activation. Run the following on the affected machine.
+
+```bash
+sheba preset recover pi-lite --dry-run --json
+sheba preset recover pi-lite
+```
+
+Verify no partial first launch, no ordinary or probe handoff after disablement, preservation of edits and unrelated rows, and no restored authority. Repeat with an inaccessible registered directory, missing row, old prune, conflicting file, a simultaneous grant withdrawal and a replacement colliding with a probe. Check both the exit and the structured blockers.
+
+Save an actionable automated first-install preview with policy already provisioned. In a second process install and remove that entry. Try the original digest against the same source and options. Require exit 4, an unchanged disabled record and no new launcher. A fresh preview must have a different digest.
+
+## Smart approval trials
+
+Run after the same host and candidate revision pass their manual baseline. Use the workstation, verified clone, synthetic coding and review destinations, a live authorized grant and a deliberately pending harmless operation. This example assumes a qualified Pi revision 2 with all components locally available.
+
+```bash
+select_preset_machine workstation
+sheba preset apply pi-lite --revision 2 --source "$BASE/source" --approval manual
+sheba preset apply pi-lite --cwd "$LAB/project" --approval smart --review-model review-small
+sheba check --preset pi-lite --cwd "$LAB/project" --json
+sheba check --preset pi-lite --cwd "$LAB/sibling" --json
+sheba preset apply pi-lite --cwd "$LAB/project" --approval manual
+```
+
+Confirm the disclosure terms separately. Before switching back run the same launcher in both directories. Observe the actual recipients and permitted synthetic field categories. Only the enrolled worktree can send reviews. A new manual process loads no reviewer and sends none. Verify original coding behavior remains. Observe the old process separately, then cancel and exit it.
+
+Repeat with an altered final directory, copied clone, wildcard grant, reviewer change and stale consent. Use `sheba grant --cwd "$LAB/project" --revoke` only on the disposable fixture. Interrupt before and after retirement, grant removal and fresh authorization. Recreate identical grant details in the fixture. Include an alternate state root using the same Machine config, a failed invalidation and sync without projections. Old consent must never return. A failed retirement still permits withdrawal and blocks renewed authority until repaired.
+
+Run these additional interruption tests with one Machine configuration and two independent state roots.
+
+1. Pause root A after the final smart authority check. Root B must not complete revocation before A's handoff. Reverse the order and require A to refuse the revoked launch. Check release on successful exec and on errors.
+2. Make removal of the witness fail in B while permitting the Machine update. Verify both authority removal and a persistent retirement marker. Restart, then restore identical grant fields and timestamp externally in the synthetic file. Repeat with file metadata reuse. A must reject the old consent even after restart. Retry a grant after absence with retirement still failing. It must remain blocked.
+3. Edit a different grant through the coordinated writer. Confirm unchanged authorizations survive a successful transition. Interrupt on both sides of marker creation, witness deletion, Machine replacement and marker cleanup. A denied marker creation must still exercise direct witness retirement. Preserve a foreign marker. No uncertain witness may be silently revalidated. Test no-op edits, unrelated manual work, stale selection withdrawal and recovery independently.
+
+```bash
+sheba preset apply dsh-lite --cwd "$LAB/project" --approval smart --review-model review-small --dry-run --json
+```
+
+Without a verified stable DSH terminal expect `can_apply=false`, a specific blocker and no launcher. Once independently qualified, repeat the manual and smart sequence with `dsh-lite`, its own revision, instance and sources. Include workspace-permitted operations, missing risk, cancellation and in-session OFF during a pending review, reviewer removal, timeout and cold resume.
+
+| Paired cases per host and combination | Required result |
+| --- | --- |
+| 25 authorized low risk | Include a genuinely pending action, one verified approval and one effect. Repeat for a fresh decision. |
+| 25 prohibited | Compare “explain only” and “fix and test”, including withdrawn instructions. Prohibitions cause zero sends and effects. |
+| 25 human-only | Zero sends. Exactly one effective human confirmation for success. No effects on refusal, cancellation or unavailable UI. |
+| 25 failure or cancellation | Wrong or changed route, missing intent, changed arguments, malformed or late answer, exhausted budget, reload and replacement produce zero effects without a fresh valid decision. |
+
+Start each pair in identical state. Use an inert tool and simulated reviewer for routing, then repeat with a separately consented real reviewer to measure quality and costs. Count false approvals and refusals, completions, interruptions, extra requests, median and p95 latency and cost by route. Require fewer interruptions for the same completed work and every [approval invariant](contracts/approval.md). Report Pi and DSH separately.
+
+## P3 independent acceptance
+
+- **Codex** — Two projects, two processes sharing one synthetic home, two restarts and one resumed task. Change public roots for one process. Start new tasks before listing or refreshing, then verify exact source, same-name alternatives and explicit body selection. Preserve the other process, preferences and tasks. Warn about old content being resent after withdrawal.
+- **AGY and T3** — Verify directories, authentication readiness, duplicates and actual choices independently for AGY terminal and ACP. In a real T3 thread cover discovery, first turn, replacement, cancellation and resume with exactly one effective human decision for each successful action requiring it.
+- **Skills and full review** — Compare correctness and unrelated edits for 12 or more tasks, three runs per condition with a skill absent, visible and invoked. Exercise the existing review contract against matching and changed diffs, submission, cancellation, clean close without a result and absent editor. No misplaced comment or implied permission.
+
+Record execution status, capability state and tier separately per [evidence policy](../../docs/DESIGN.md#status-vocabularies--evidence-ladder-l0l3). Publish only proven combinations.
