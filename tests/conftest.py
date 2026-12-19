@@ -3466,3 +3466,13 @@ def run_in_controlling_pty(
                     os.close(fd)
         if proc is not None and proc.poll() is None:
             _stop_fixture_process(proc)
+
+
+@pytest.fixture
+def preset_action():
+    """One synthetic human decision. The host, never Sheba, owns the live action."""
+    from sheba.hosts.base import PendingDecision
+
+    return PendingDecision(
+        "s1", "t1", "q1", "cwd", "write", "a", "target", "intent", "rules", 10, "human"
+    )

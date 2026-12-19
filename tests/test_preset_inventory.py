@@ -1,0 +1,355 @@
+import hashlib
+import json
+from copy import deepcopy
+from dataclasses import replace
+
+import pytest
+
+from sheba._errors import HostUnavailableError, InvalidInputError, MissingBindingError
+from sheba.presets.inventory import (
+    Catalog,
+    ComponentManifest,
+    ComponentObject,
+    HostTarget,
+    RecipeRevision,
+    RuntimeIdentity,
+)
+from sheba.presets.store import canonical
+
+_PACKAGE = "node_modules/@example/permissions"
+
+
+def _raw(value):
+    return json.dumps(value).encode()
+
+
+def _digest(value):
+    return hashlib.sha256(value).hexdigest()
+
+
+def _file(path, content):
+    return {
+        "path": path,
+        "type": "file",
+        "byte_count": len(content),
+        "executable": False,
+        "digest": _digest(content),
+    }
+
+
+def _dir(path):
+    return {"path": path, "type": "directory", "byte_count": 0, "executable": False, "digest": None}
+
+
+def _tree(members):
+    return {
+        "schema_version": 1,
+        "members": members,
+        "tree_digest": _digest(canonical(sorted(members, key=lambda member: member["path"]))),
+    }
+
+
+@pytest.fixture
+def release_catalog():
+    recipe = {
+        "schema_version": 1,
+        "name": "pi-lite",
+        "revision": "1",
+        "host": "pi",
+        "entry_kind": "terminal",
+        "allowed_modes": ["manual"],
+        "default_mode": "manual",
+        "required_roles": {"manual": ["permissions", "display"]},
+        "compatible_manifests": ["manual-linux"],
+        "restrictions": ["offline", "no-resource-projection", "explicit-extensions"],
+        "ui_policy": {
+            "display": {"path": "pi-lite-1.ts", "digest": _digest(b"synthetic display")},
+            "width_breakpoints": [70, 120],
+        },
+    }
+    manifest = {
+        "schema_version": 1,
+        "id": "manual-linux",
+        "host": "pi",
+        "host_version": "1.10.0",
+        "artifact_digest": _digest(b"synthetic host"),
+        "platform": "linux",
+        "architecture": "x86_64",
+        "runtime": {"name": "node", "version": "24.0.0", "digest": _digest(b"synthetic node")},
+        "loader": {"name": "jiti", "version": "2.0.0", "digest": _digest(b"synthetic loader")},
+        "entry_points": [
+            {"role": "permissions", "package": _PACKAGE, "path": f"{_PACKAGE}/index.ts"}
+        ],
+        "dependency_tree": [
+            {
+                "path": _PACKAGE,
+                "name": "@example/permissions",
+                "version": "1.0.0",
+                "dependencies": [],
+                "license": "MIT",
+                "notices": [f"{_PACKAGE}/LICENSE"],
+            }
+        ],
+        "peers": [],
+        "allowed_modes": ["manual"],
+        "notices": [f"{_PACKAGE}/LICENSE"],
+        "rule_digest": _digest(b"synthetic rule set"),
+        "object": _tree(
+            [
+                _dir("node_modules"),
+                _dir("node_modules/@example"),
+                _dir(_PACKAGE),
+                _file(f"{_PACKAGE}/index.ts", b"synthetic extension"),
+                _file(f"{_PACKAGE}/package.json", b"synthetic package metadata"),
+                _file(f"{_PACKAGE}/LICENSE", b"synthetic license"),
+            ]
+        ),
+        "review": None,
+    }
+    return {
+        "schema_version": 1,
+        "recipes": [recipe],
+        "manifests": [manifest],
+        "qualifications": [
+            {
+                "name": "pi-lite",
+                "revision": "1",
+                "mode": "manual",
+                "manifest": "manual-linux",
+                "evidence_ids": ["synthetic-manual"],
+            }
+        ],
+        "candidates": [
+            {
+                "name": "pi-lite",
+                "revision": "1",
+                "mode": "smart",
+                "host_version": "1.10.0",
+                "reason": "missing-release-evidence",
+            }
+        ],
+    }
+
+
+def _target(manifest):
+    return HostTarget(
+        host=manifest["host"],
+        host_version=manifest["host_version"],
+        artifact_digest=manifest["artifact_digest"],
+        platform=manifest["platform"],
+        architecture=manifest["architecture"],
+        runtime=RuntimeIdentity(**manifest["runtime"]),
+        loader=RuntimeIdentity(**manifest["loader"]),
+    )
+
+
+def test_catalog_selects_exact_qualified_tuple(release_catalog):
+    catalog = Catalog.parse(_raw(release_catalog))
+    manifest = release_catalog["manifests"][0]
+    target = _target(manifest)
+    recipe = catalog.recipe("pi-lite", "1")
+
+    assert recipe == RecipeRevision.parse(_raw(release_catalog["recipes"][0]))
+    assert catalog.qualified_manifest(recipe, target, "manual") == ComponentManifest.parse(
+        _raw(manifest)
+    )
+    assert catalog.match(
+        recipe,
+        host_version=target.host_version,
+        artifact_digest=target.artifact_digest,
+        platform=target.platform,
+        architecture=target.architecture,
+        mode="manual",
+    ) == (catalog.qualified_manifest(recipe, target, "manual"),)
+    assert catalog.candidates[0].mode == "smart"
+    with pytest.raises(MissingBindingError):
+        catalog.recipe("pi-lite", "2")
+    with pytest.raises(HostUnavailableError):
+        catalog.qualified_manifest(recipe, target, "smart")
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("host_version", "1.10.1"),
+        ("artifact_digest", _digest(b"different executable")),
+        ("platform", "darwin"),
+        ("architecture", "aarch64"),
+        ("runtime", RuntimeIdentity("node", "24.0.0", _digest(b"different runtime"))),
+        ("loader", RuntimeIdentity("jiti", "2.0.1", _digest(b"different loader"))),
+    ],
+)
+def test_catalog_rejects_different_observed_target(release_catalog, key, value):
+    catalog = Catalog.parse(_raw(release_catalog))
+    target = replace(_target(release_catalog["manifests"][0]), **{key: value})
+    with pytest.raises(HostUnavailableError):
+        catalog.qualified_manifest(catalog.recipe("pi-lite", "1"), target, "manual")
+
+
+def test_candidate_or_another_revision_cannot_supply_missing_release_evidence(release_catalog):
+    rev2 = deepcopy(release_catalog["recipes"][0])
+    rev2["revision"] = "2"
+    release_catalog["recipes"].append(rev2)
+    release_catalog["candidates"][0].update(revision="2", mode="manual")
+    catalog = Catalog.parse(_raw(release_catalog))
+    target = _target(release_catalog["manifests"][0])
+    assert catalog.qualified_manifest(catalog.recipe("pi-lite", "1"), target, "manual")
+    with pytest.raises(HostUnavailableError):
+        catalog.qualified_manifest(catalog.recipe("pi-lite", "2"), target, "manual")
+
+    reused_pin = deepcopy(release_catalog["qualifications"][0])
+    reused_pin["revision"] = "2"
+    release_catalog["qualifications"].append(reused_pin)
+    with pytest.raises(InvalidInputError):
+        Catalog.parse(_raw(release_catalog))
+
+
+@pytest.mark.parametrize("raw", [b"\xff", b'{"schema_version":1,"schema_version":1}'])
+def test_catalog_rejects_invalid_encoding_and_duplicate_keys(raw):
+    with pytest.raises(InvalidInputError):
+        Catalog.parse(raw)
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("revision", 1),
+        ("host", "unknown"),
+        ("entry_kind", "rpc"),
+        ("allowed_modes", ["manual", "smart"]),
+        ("default_mode", "smart"),
+        ("required_roles", {"manual": ["display", "permissions"]}),
+        ("ui_policy", {"display": "pi-lite-1.ts"}),
+        ("restrictions", ["offline"]),
+        ("extra", False),
+    ],
+)
+def test_recipe_closes_fields_and_roles(release_catalog, key, value):
+    recipe = release_catalog["recipes"][0]
+    recipe[key] = value
+    with pytest.raises(InvalidInputError):
+        RecipeRevision.parse(_raw(recipe))
+
+
+@pytest.mark.parametrize(
+    "path", ["a/../b", "a//b", "a/./b", "/a", "a\\b", "a/", ".git/config", "auth.json", "a.node"]
+)
+def test_inventory_rejects_path_aliases_and_unsupported_members(path):
+    with pytest.raises(InvalidInputError):
+        ComponentObject.parse(_raw(_tree([_dir("a"), _file(path, b"fixture")])))
+
+
+def test_inventory_rejects_duplicate_paths_and_wrong_digest():
+    item = _file("LICENSE", b"fixture")
+    with pytest.raises(InvalidInputError):
+        ComponentObject.parse(_raw(_tree([item, item])))
+    with pytest.raises(InvalidInputError):
+        ComponentObject.parse(_raw(_tree([item, _file("license", b"fixture")])))
+    tree = _tree([item])
+    item["byte_count"] += 1
+    with pytest.raises(InvalidInputError):
+        ComponentObject.parse(_raw(tree))
+
+
+@pytest.mark.parametrize(
+    "change", ["dependency", "peer", "native", "sdk", "notice", "entry-point", "review", "extra"]
+)
+def test_manifest_rejects_inconsistent_release_metadata(release_catalog, change):
+    manifest = release_catalog["manifests"][0]
+    package = manifest["dependency_tree"][0]
+    if change == "dependency":
+        package["dependencies"] = ["node_modules/undeclared"]
+    elif change == "peer":
+        manifest["peers"] = [{"name": "unknown-peer", "version": "1.0.0"}]
+    elif change == "native":
+        manifest["object"] = _tree(
+            [*manifest["object"]["members"], _file(f"{_PACKAGE}/a.node", b"")]
+        )
+    elif change == "sdk":
+        sdk = "node_modules/@earendil-works/pi-coding-agent"
+        manifest["object"] = _tree(
+            [*manifest["object"]["members"], _dir("node_modules/@earendil-works"), _dir(sdk)]
+        )
+    elif change == "notice":
+        package["notices"] = [f"{_PACKAGE}/not-shipped.txt"]
+    elif change == "entry-point":
+        manifest["entry_points"][0]["path"] = f"{_PACKAGE}/not-shipped.ts"
+    elif change == "review":
+        manifest["review"] = {"deadline": 15}
+    else:
+        package["script"] = "synthetic install hook"
+    with pytest.raises(InvalidInputError):
+        ComponentManifest.parse(_raw(manifest))
+
+
+def _add_package(manifest, parent, name):
+    package = f"{parent}node_modules/{name}"
+    manifest["dependency_tree"].append(
+        {
+            "path": package,
+            "name": name,
+            "version": "1.0.0",
+            "dependencies": [],
+            "license": "MIT",
+            "notices": [f"{package}/LICENSE"],
+        }
+    )
+    manifest["notices"].append(f"{package}/LICENSE")
+    members = manifest["object"]["members"]
+    if parent:
+        members.append(_dir(f"{parent}node_modules"))
+    manifest["object"] = _tree(
+        [
+            *members,
+            _dir(package),
+            _file(f"{package}/package.json", b"{}"),
+            _file(f"{package}/LICENSE", b"synthetic license"),
+            _file(f"{package}/index.ts", b"synthetic extension"),
+        ]
+    )
+    return package
+
+
+def test_manifest_checks_nested_and_shadowed_dependencies(release_catalog):
+    manifest = release_catalog["manifests"][0]
+    top_shared = _add_package(manifest, "", "shared")
+    extra = _add_package(manifest, "", "extra")
+    nested_shared = _add_package(manifest, f"{_PACKAGE}/", "shared")
+    manifest["dependency_tree"][0]["dependencies"] = [nested_shared, extra]
+    manifest["dependency_tree"][2]["dependencies"] = [top_shared]
+
+    parsed = ComponentManifest.parse(_raw(manifest))
+    assert parsed.names == ("@example/permissions", "shared", "extra", "shared")
+    manifest["dependency_tree"][0]["dependencies"] = [top_shared, extra]
+    with pytest.raises(InvalidInputError, match="shadowed dependency"):
+        ComponentManifest.parse(_raw(manifest))
+
+
+def test_manifest_accepts_declared_smart_limits_and_rejects_invalid_limits(release_catalog):
+    manifest = release_catalog["manifests"][0]
+    package = _add_package(manifest, "", "classifier")
+    manifest["entry_points"].insert(
+        0, {"role": "classifier", "package": package, "path": f"{package}/index.ts"}
+    )
+    manifest["allowed_modes"] = ["smart"]
+    review = {
+        "allowed_actions": ["synthetic-action"],
+        "fields": ["arguments", "paths"],
+        "deadline": 15.0,
+        "per_turn_limit": 3,
+        "fallback": "deny",
+    }
+    manifest["review"] = review
+    assert ComponentManifest.parse(_raw(manifest)).review.per_turn_limit == 3
+    for key, value in (
+        ("allowed_actions", []),
+        ("fields", ["paths", "paths"]),
+        ("deadline", float("inf")),
+        ("deadline", 10**400),
+        ("deadline", 0),
+        ("per_turn_limit", True),
+        ("fallback", "allow"),
+    ):
+        manifest["review"] = {**review, key: value}
+        with pytest.raises(InvalidInputError):
+            ComponentManifest.parse(_raw(manifest))

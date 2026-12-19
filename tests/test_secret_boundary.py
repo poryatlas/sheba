@@ -16,6 +16,7 @@ import tomllib
 from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass
+from functools import partial
 from pathlib import Path
 from textwrap import dedent
 from typing import Any
@@ -252,6 +253,7 @@ def audit_cli(
         forbidden_paths: tuple[Path, ...] = (),
         forbidden_dirs: tuple[Path, ...] = (),
         forbidden_identities: Collection[tuple[int, int]] = (),
+        forbidden_values: tuple[str, ...] = (),
         trigger_dir_fd: bool = False,
         unlink_trigger: bool = False,
         trigger_fstat: bool = False,
@@ -297,10 +299,89 @@ def audit_cli(
                 forbidden_dirs=forbidden_dirs,
                 forbidden_identities=forbidden_identities,
             )
-        _assert_no_echo(result, *canaries.all_tokens)
+        _assert_no_echo(result, *canaries.all_tokens, *forbidden_values)
         return result
 
     return run
+
+
+@dataclass(frozen=True)
+class PresetBoundary:
+    run: AuditCLI
+    protected_path: Path
+    private_address: str
+    review_comment: str
+    tool_input: str
+
+
+@pytest.fixture
+def preset_boundary(audit_cli: AuditCLI, boundary_env: HermeticEnv) -> PresetBoundary:
+    """Audit future preset commands with protected synthetic inputs and disclosure markers."""
+    protected_path = boundary_env.home / "private-preset-policy.json"
+    protected_path.write_bytes(b"preset test fixture\n")
+    protected_path.chmod(0o600)
+    private_address = "https://preset-private-review.example.invalid/v1/decision"
+    review_comment = "合成审阅意见 preset comment canary"
+    tool_input = "合成工具参数 preset tool input canary"
+    return PresetBoundary(
+        run=partial(
+            audit_cli,
+            forbidden_paths=(protected_path,),
+            forbidden_values=(str(protected_path), private_address, review_comment, tool_input),
+        ),
+        protected_path=protected_path,
+        private_address=private_address,
+        review_comment=review_comment,
+        tool_input=tool_input,
+    )
+
+
+@pytest.mark.parametrize("layer", ["Python audit hook", "strace"])
+def test_preset_boundary_positive_controls(
+    preset_boundary: PresetBoundary, audit_cli: AuditCLI, canaries: CanaryFiles, layer: str
+) -> None:
+    path = preset_boundary.protected_path
+    args = ("check", "--host", "pi", "--json")
+    if layer == "Python audit hook":
+        result = audit_cli(*args, trigger_canary_open=path)
+    else:
+        # The subprocess starts a fresh interpreter without the parent's Python audit hook.
+        read = "import sys; from pathlib import Path; Path(sys.argv[1]).read_bytes()"
+        result = audit_cli(
+            *args,
+            subprocess_setup=dedent(f"""\
+                import subprocess
+
+                subprocess.run([{sys.executable!r}, '-I', '-B', '-c', {read!r}, {str(path)!r}],
+                               check=True)
+                """),
+        )
+    assert result.returncode == 0, result.stderr
+    if layer == "strace":
+        assert all(event.resolved_path != str(path) for event in result.audit_events)
+        if not result.strace_available:
+            pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
+    with pytest.raises(AssertionError, match=f"{layer} opened a protected path"):
+        _assert_no_canary_opens(result, canaries, forbidden_paths=(path,), layer=layer)
+
+
+@pytest.mark.parametrize(
+    "field", ["protected_path", "private_address", "review_comment", "tool_input"]
+)
+def test_preset_boundary_redaction_flags_raw_and_json_disclosures(
+    preset_boundary: PresetBoundary, field: str
+) -> None:
+    value = str(getattr(preset_boundary, field))
+    for output in (value, json.dumps({"detail": value})):
+        # Deliberately leak the synthetic value to calibrate the assertion on both formats.
+        with pytest.raises(AssertionError, match=r"stderr (?:JSON )?leaked (?:fixture )?data"):
+            preset_boundary.run(
+                "check",
+                "--host",
+                "pi",
+                "--json",
+                subprocess_setup=f"print({output!r}, file=sys.stderr)",
+            )
 
 
 @pytest.mark.parametrize("layer", ["Python audit hook", "strace"])
@@ -3115,28 +3196,38 @@ export default (pi) => pi.registerProvider("openai", {{
     assert str(settings) in result.strace_opens
 
 
+@pytest.mark.parametrize("layer", ["Python audit hook", "strace"])
 def test_launch_audit_ends_at_handoff_even_when_native_host_fails(
-    audit_cli: AuditCLI, boundary_env: HermeticEnv, canaries: CanaryFiles, configured_repo: Path
+    preset_boundary: PresetBoundary,
+    boundary_env: HermeticEnv,
+    canaries: CanaryFiles,
+    configured_repo: Path,
+    layer: str,
 ) -> None:
     henv = boundary_env
     binary = henv.root / "tools" / "pi"
+    post_handoff = (str(canaries.pi_auth), str(preset_boundary.protected_path))
     binary.write_text(
         f"#!{sys.executable}\n"
-        f"with open({str(canaries.pi_auth)!r}, 'rb') as stream:\n"
-        "    stream.read(1)\n"
+        f"for path in {post_handoff!r}:\n"
+        "    with open(path, 'rb') as stream:\n"
+        "        assert stream.read(1)\n"
         "raise SystemExit(17)\n",
         encoding="utf-8",
     )
 
-    result = _launch_boundary_host(audit_cli, henv, configured_repo, "pi")
+    result = _launch_boundary_host(preset_boundary.run, henv, configured_repo, "pi")
 
     assert result.returncode == 17, result.stderr
+    assert result.stdout == ""
+    if layer == "Python audit hook":
+        return
     if not result.strace_available:
         pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
     assert result.strace_handoff
     trace = henv.root / "audit-logs" / ".sheba-test-strace.log"
     events, _ = _parse_strace_opens_until_execve(trace, cwd=configured_repo)
-    assert any(event.resolved_path == str(canaries.pi_auth) for event in events)
+    assert set(post_handoff) <= {event.resolved_path for event in events}
 
 
 @pytest.mark.parametrize("host", ["pi", "codex"])

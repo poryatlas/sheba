@@ -639,3 +639,176 @@ class HostAdapter(Protocol):
         *,
         authorized_instance: HostInstance | None = None,
     ) -> bool: ...
+
+
+@dataclass(frozen=True, kw_only=True)
+class QualificationEvidence:
+    """An observed trial, independent of the v1 coding-session input format.
+
+    Components are the shared ordered digests including the runtime and loader.
+    The scope digest binds any reviewer-specific components and route.
+    """
+
+    recipe_revision: tuple[str, str] | None
+    mode: str | None
+    host: str
+    version: str
+    artifact: str
+    platform: tuple[str, str]
+    components: tuple[str, ...]
+    rules: str
+    instance_type: str
+    entry: str
+    scope: str
+    capability: str
+    tier: str
+    date: str
+    trial: str
+    test_status: str
+    capability_state: str
+    observations: tuple[str, ...] = ()
+    requested_reviewer: str | None = None
+    observed_reviewer: str | None = None
+    counts: tuple[int, ...] | None = None
+    cost: float | None = None
+    latency: float | None = None
+
+    def __post_init__(self):
+        import math
+        import re
+        from datetime import date
+
+        from sheba.presets.store import digest, valid_id
+
+        try:
+            date.fromisoformat(self.date)
+            status = ExecutionStatus(self.test_status)
+            capability = CapabilityState(self.capability_state)
+        except (ValueError, TypeError):
+            raise InvalidInputError("invalid qualification status or date") from None
+        if (
+            self.host not in HostId
+            or self.tier not in ("L0", "L1", "L2", "L3")
+            or self.mode not in (None, "manual", "smart")
+            or (self.recipe_revision is None and self.mode is not None)
+            or (self.recipe_revision is not None and len(self.recipe_revision) != 2)
+            or not re.fullmatch(r"\d+\.\d+\.\d+", self.version)
+            or len(self.platform) != 2
+            or not all(
+                valid_id(x)
+                for x in (
+                    *(self.recipe_revision or ()),
+                    *self.platform,
+                    self.entry,
+                    self.instance_type,
+                    self.capability,
+                    self.trial,
+                    *self.observations,
+                    *(
+                        x
+                        for x in (self.requested_reviewer, self.observed_reviewer)
+                        if x is not None
+                    ),
+                )
+            )
+            or not all(digest(x) for x in (self.artifact, self.rules, self.scope, *self.components))
+            or (capability == CapabilityState.PASSED and status != ExecutionStatus.PASS)
+            or (self.counts is not None and any(type(n) is not int or n < 0 for n in self.counts))
+            or any(
+                type(x) not in (int, float) or not math.isfinite(x) or x < 0
+                for x in (self.cost, self.latency)
+                if x is not None
+            )
+        ):
+            raise InvalidInputError("invalid qualification evidence")
+
+    def _shared(self):
+        return (
+            self.recipe_revision,
+            self.host,
+            self.version,
+            self.artifact,
+            self.platform,
+            self.components,
+            self.rules,
+            self.instance_type,
+            self.entry,
+            self.tier,
+        )
+
+    def admits(
+        self,
+        target: QualificationEvidence,
+        *,
+        mode: str,
+        baseline: QualificationEvidence | None = None,
+    ) -> bool:
+        """Compare a release trial with an independently identified stable target."""
+        if (
+            self._shared() != target._shared()
+            or self.mode != mode
+            or target.mode != mode
+            or self.capability != target.capability
+            or self.scope != target.scope
+            or self.date != target.date
+            or self.test_status != ExecutionStatus.PASS
+            or self.capability_state != CapabilityState.PASSED
+            or not self.components
+            or self.recipe_revision is None
+            or self.tier != ("L2" if self.entry == "terminal" else "L3")
+        ):
+            return False
+        if mode == "manual":
+            return (
+                self.capability == "manual"
+                and self.requested_reviewer is None
+                and self.observed_reviewer is None
+            )
+        return (
+            mode == "smart"
+            and self.capability == "smart"
+            and self.requested_reviewer is not None
+            and self.requested_reviewer == target.requested_reviewer == self.observed_reviewer
+            and baseline is not None
+            and baseline._shared() == self._shared()
+            and baseline.admits(baseline, mode="manual")
+        )
+
+    def report(self) -> dict:
+        """Only controlled labels and aggregate measurements may be exported."""
+        from dataclasses import asdict
+
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class PendingDecision:
+    """Opaque host observations used to qualify one effect. Never stored or executed."""
+
+    session: str
+    turn: str
+    request: str
+    cwd: str
+    tool: str
+    arguments: str
+    targets: str
+    instructions: str
+    policy: str
+    expiry: float
+    route: str
+
+    def verified_effect(self, final: PendingDecision, *, now: float, consumptions: int) -> bool:
+        import math
+
+        return (
+            self == final
+            and type(consumptions) is int
+            and consumptions == 1
+            and all(
+                isinstance(value, str) and value
+                for key, value in vars(self).items()
+                if key != "expiry"
+            )
+            and math.isfinite(self.expiry)
+            and 0 <= now < self.expiry
+        )

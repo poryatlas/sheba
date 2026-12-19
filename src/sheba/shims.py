@@ -1195,6 +1195,7 @@ def _plan_launch(
     shim_dir: str | None,
     effective_uid_fn: Callable[[], int],
     previous_generation: ProjectionGeneration | None = None,
+    preset_instance: str | None = None,
 ) -> _LaunchPlan:
     """Plan an isolated launch without making any projection or state changes."""
     from sheba.config import load_config, load_machine_host_settings
@@ -1237,6 +1238,10 @@ def _plan_launch(
         worktree_root=identity.worktree_root if identity is not None else None,
         input_digests=input_digests,
     )
+    if preset_instance is not None:
+        from sheba.presets.planning import with_profile
+
+        config = with_profile(config, adapter.host_id, profile, preset_instance)
     public_only = (
         parsed.subcommand_kind == "spawned_reused_daemon"
         or parsed.has_unverifiable_session_workspace
@@ -1266,6 +1271,8 @@ def _plan_launch(
             authorized_instance=resolution.instance,
         )
     active = (*resolution.skills_enabled, *resolution.mcps_enabled, *resolution.rules_enabled)
+    if preset_instance is not None and (active or resolution.plugins_enabled or public_only):
+        raise ConflictOrDeniedError("incompatible preset resources", code="preset_resources")
     if active and (validate_resource_args := getattr(adapter, "validate_resource_args", None)):
         validate_resource_args(parsed)
     if adapter.host_id is HostId.CODEX and active:
