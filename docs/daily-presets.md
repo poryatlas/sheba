@@ -8,13 +8,15 @@ Status **design for review**. All preset commands, examples and tests below desc
 
 Prepare **one Pi terminal entry** on a laptop and a workstation. Use `pi-lite` in either terminal. See the model, branch, remaining context and requests for confirmation. Keep each machine's own Pi instance, model routes and permissions. Remove the entry from either machine without disturbing native `pi`, the other machine or hand-written Sheba configuration.
 
+The supplement also defines [smart approval for Pi and DSH](#4-smart-approval-for-pi-and-dsh). A user can delegate selected low-risk decisions to an explicitly chosen reviewer in one worktree. Manual confirmation is the default. Each host must qualify independently, so Pi manual approval can ship first.
+
 | Profile | Intended difference | Delivery |
 | --- | --- | --- |
 | clean | Zero additions from the preset. Existing host, project and orchestrator resources can still be present. | Use the existing entry as a comparison where appropriate. No new alias. |
-| lite | A responsive footer and one manual confirmation extension. One agent, no classifier, extra skills, MCP servers, rules or background services from the recipe. | First candidate, standalone interactive Pi only. |
+| lite | Single-agent coding. Pi revision 1 adds a responsive footer and manual prompts. It adds no classifier, skills, MCP servers, rules or background services. | Standalone Pi first. DSH needs its own terminal baseline. |
 | full | On request, review an exact diff, receive human annotations and return feedback to the agent. | Separate gate using [ReviewBridge v1](DESIGN.md#52-neovim-ai-diff-review-plugin-interface-reviewbridge-v1). No placeholder entry. |
 
-These are independent flat profiles. An approval choice is a machine decision. Selecting a richer profile grants no additional authority. A machine requiring continuous enforcement cannot use this candidate, including as a fallback.
+These are independent flat profiles. Selecting a richer profile grants no additional authority. The machine operator controls whether assistance is acceptable. A machine requiring continuous enforcement cannot use either proposed approval mode without separate enforcement evidence.
 
 ### First use and return visits
 
@@ -50,10 +52,11 @@ Also show absolute paths, artifact versions and sizes, effective model provenanc
 
 | Proposed interface | Result |
 | --- | --- |
-| `sheba preset apply pi-lite [--revision ID] [--instance ID] [--source DIR]` | Prepare or replace this entry. Omitted options retain the installed selection. On first use default to the packaged revision. `--source` names an already prepared local artifact tree. |
-| `sheba check --preset pi-lite [--cwd DIR] [--json]` | Resolve the installed entry and its terminal restrictions for the chosen directory. `doctor` shares the result. Reject conflicting host/profile selectors. Keep `--entry` as an evidence label. |
-| `sheba preset remove pi-lite` | Disable this installation first, then withdraw its unchanged launcher and ownership row. Repetition is safe. |
-| `sheba preset recover pi-lite` | Reconcile only the recorded incomplete operation. Existing native `sheba recover` retains its own scope. |
+| `sheba preset apply NAME [--revision ID] [--instance ID] [--source DIR]` | Prepare or replace this entry. Omitted options retain the installed selection. On first use default to the packaged manual revision. `--source` names an already prepared local artifact tree. |
+| Apply options `--approval manual` or `--approval smart --review-model ID`, with optional `--cwd DIR` | Select the approval mode for the target worktree, defaulting to the invoking directory. Reject a reviewer without smart mode. See §4 for consent and withdrawal. |
+| `sheba check --preset NAME [--cwd DIR] [--json]` | Resolve the installed entry and its terminal restrictions for the chosen directory. `doctor` shares the result. Reject conflicting host/profile selectors. Keep `--entry` as an evidence label. |
+| `sheba preset remove NAME` | Disable this installation and all its smart selections first, then withdraw its unchanged launcher and ownership row. Repetition is safe. |
+| `sheba preset recover NAME` | Reconcile only the recorded incomplete operation. Existing native `sheba recover` retains its own scope. |
 
 All three mutations accept `--dry-run` and `--json`. Dry run and preset diagnostics perform no writes, create no locks and run no host, extension, installer or network request. Use existing evidence and locally verifiable identity, reporting dynamic facts as unknown. An interactive refusal cancels without writes. For automation, require `--accept-plan DIGEST` from the matching preview. JSON output alone never consents. Recheck inputs under lock before any publication. A no-op leaves launcher, configuration, manifest and state bytes and timestamps unchanged.
 
@@ -91,13 +94,13 @@ The first candidate accepts only combinations that need no skill, rule or MCP pr
 
 ### Local approval requirement
 
-The base Machine schema has no mandatory-approval field. For this proposal the machine operator declares the requirement once per Pi instance. Store it in an owner-only local record at `$XDG_STATE_HOME/sheba/v1/presets/policy/<instance>.json`, independent of recipe revisions. Bind it to the Machine instance ID and verified root identity. Only the local operator can supply this decision. A recipe, project, grant or installation confirmation cannot set or weaken it. Sheba cannot infer an organization's requirements from Pi.
+The base Machine schema has no mandatory-approval field. For this proposal the machine operator declares the requirement once per host instance. Store it in an owner-only local record at `$XDG_STATE_HOME/sheba/v1/presets/policy/<host>/<instance>.json`, independent of recipe revisions. Bind it to the host, Machine instance ID and verified root identity. Only the local operator can supply this decision. A recipe, project, grant or installation confirmation cannot set or weaken it. Sheba cannot infer an organization's requirements from the host.
 
 - **Unknown.** Missing or mismatched identity blocks activation and ordinary launch. On first use the operator can explicitly accept optional prompts after seeing the reload limitation. Stage that choice until installation is confirmed. Under lock, create the `assistance-ok` record only if still absent, then recheck it before activation. Automation requires a preconfigured record. A dry run only reports the missing decision.
 - **Mandatory.** Refuse this candidate even when all components are present. Preserve stricter host restrictions. A user who cannot determine the applicable policy should leave the choice unset.
 - **Assistance accepted.** Recheck the live record and instance identity under the common lock at apply, any recovery that would activate an entry, and every ordinary launch. A malformed or untrusted record blocks use. Never roll this decision back with a recipe. Withdrawal remains available regardless of policy.
 
-The operator can provision `mandatory` independently or withdraw acceptance by removing the local record. Show its exact path and current value in diagnostics. Apply and recovery never overwrite a policy, and recovery cannot recreate missing acceptance. Changes affect subsequent handoffs. Already-running Pi processes must be restarted.
+The operator can provision `mandatory` independently or withdraw acceptance by removing the local record. Show its exact path and current value in diagnostics. Apply and recovery never overwrite a policy, and recovery cannot recreate missing acceptance. Changes affect subsequent handoffs. Already-running hosts must be restarted. Accepting optional prompts grants no permission to send data to a reviewer.
 
 ### Component preparation
 
@@ -107,13 +110,15 @@ Import only verified public components into immutable, digest-addressed director
 
 Require a separately prepared Pi instance with matching manual rules. If absent, show the required instance setup and the corresponding local source or policy mismatch. No implicit login, account copying, native settings writes or runtime package installation. Daily launch uses the pinned local inputs offline. Any shared native write remains subject to independent per-target admission.
 
-## 3. Launch and approval
+Smart mode uses the same verification and offline preparation process for the extra reviewer component. Select the exact local components and rules at launch. Test simultaneous manual and smart processes without changing shared native settings. If the host cannot isolate the two choices, block smart mode on that instance. Missing components at launch are setup failures. Human fallback in §4 applies only to a running, verified approval path.
+
+## 3. Terminal launch and manual approval
 
 **Before handoff.** A preset script carries a public name and installation ID through a dedicated internal command, then uses the existing [launch core](../src/sheba/shims.py). An older CLI must reject the unknown command before forwarding arguments. Preserve recursion detection and exact help/version passthrough. For every handoff, including these probes, hold `state.lock` from the final check of active status, installation ID, launcher ownership and trusted binary identity through `execve`. Valid probes still run before project configuration and grant checks, with the fixed minimal environment and no extra stdout.
 
 For ordinary starts require interactive stdin and stdout. Reject print, JSON, RPC, project trust overrides, injected extensions, conflicting profiles and unsupported subcommands. Authorize the final working directory, caller arguments, ordered extension sources, dependencies, model and endpoint. Apply clone identity, grant and environment filtering exactly as for other launches. Recheck current activation and authorization under `state.lock` through handoff, including public launches without projections. The current fast path for those launches needs a preset-specific check. Keep locks close-on-exec and add no supervisor.
 
-The Pi adapter must demonstrate that only the two selected local extensions load, with no package discovery, MCP or classifier. Test explicit local `-e` entries with `--no-extensions`, `--no-mcp`, offline mode and `--no-approve`. The last flag controls project trust. Check actual project instructions, saved parent trust, session location and override behavior independently. If an endpoint lock rules out active extensions, keep the lock and refuse this entry.
+For manual Pi the adapter must demonstrate that only the two selected local extensions load, with no package discovery, MCP or classifier. Test explicit local `-e` entries with `--no-extensions`, `--no-mcp`, offline mode and `--no-approve`. The last flag controls project trust. Check actual project instructions, saved parent trust, session location and override behavior independently. If an endpoint lock rules out active extensions, keep the lock and refuse this entry.
 
 ### Terminal footer
 
@@ -142,15 +147,101 @@ In isolated Pi 1.10.0 terminal trials, gotgenes still prompted for a synthetic w
 
 A distinct synthetic tool that implemented its own confirmation disappeared from model declarations when its provider was missing. That experiment established no guarantee about native writes. A new general execution framework is outside this supplement.
 
-## 4. Publishing and withdrawing one entry
+## 4. Smart approval for Pi and DSH
+
+**Goal.** Reduce interruptions on already authorized work while preserving the operator's limits. The host and its extensions own each decision. Sheba prepares the components, checks the final launch and explains the outcome. Its shim exits at handoff and cannot supervise later tool calls. Every runtime requirement below is a condition for admitting a particular host, extension and reviewer combination.
+
+### Choosing a mode
+
+In `manual`, the existing rules and human prompts handle pending requests. No approval model loads or receives data. In `smart`, one approved model may answer a limited subset of those requests. The coding model, native sandbox and hard denials stay unchanged. The modes are independent of profile tier and use the same launcher.
+
+Pi revision 1 stays manual-only. These examples assume a separately qualified Pi revision 2 and an existing model binding called `review-small`. Selecting smart on an incompatible revision reports the required revision without installing it.
+
+```sh
+sheba preset apply pi-lite --revision 2 --cwd /work/project \
+  --approval smart --review-model review-small --dry-run --json
+sheba preset apply pi-lite --revision 2 --cwd /work/project \
+  --approval smart --review-model review-small
+sheba check --preset pi-lite --cwd /work/project --json
+sheba preset apply pi-lite --cwd /work/project --approval manual
+```
+
+The same interface reserves `dsh-lite` for a qualified interactive DSH profile. Until qualification, `sheba preset apply dsh-lite --cwd /work/project --approval smart --review-model review-small --dry-run` must explain the blocker without creating a launcher. Never substitute a different host, reviewer or access mode.
+
+**Scope.** The installed revision and instance are shared by the entry on one machine. Approval choices are local to each verified Git worktree. A sibling worktree can share a [clone grant](DESIGN.md#visibility-copy-safe-clone-grants--two-phase-resolution) yet have no permission to send review requests. With no selection, including outside Git, use manual mode subject to the usual launch checks. A stale smart selection blocks that launch with instructions to reauthorize or switch to manual. Preview any other selections that a revision or instance change would invalidate.
+
+For example, the workstation could show this separate consent prompt after a successful component check. The limits illustrate a trial policy.
+
+```text
+pi-lite · /work/project only
+Duration    From next launch until withdrawn or invalidated
+Coding      work-main (unchanged)
+Review      review-small via work-gateway · additional cost unknown
+May send    Current instruction, eligible tool arguments, paths and guidance excerpts
+Limits      1 request per action, 3 per turn, 15 s per request
+Fallback    Ask once on uncertainty. Stop if nobody can answer.
+Stop any existing sessions separately. This choice affects new launches.
+Allow these review requests? [y/N]
+```
+
+### Consent and reversal
+
+1. **Resolve.** Require a verified clone grant for smart mode. Recheck the final worktree and its registration, the reviewer model and provider, plugin visibility, instance and endpoint restrictions in addition to the coding route. A wildcard grant cannot supply consent. Never issue or broaden a grant during setup. Reject implicit use of the chat model, raw endpoints and project-supplied reviewers.
+2. **Explain.** Show separate coding and review routes by safe ID, the component changes, eligible actions, data categories, log policy, request limits, timeout, fallback and expected costs or unknowns. Include user instructions, tool inputs, paths and guidance excerpts when applicable. Leave payload logging off. Refuse unbounded data access or a route whose destination cannot be verified.
+3. **Confirm.** Ask separately before enabling or changing disclosure. The first version requires local interactive consent. A plan digest, project trust, installation confirmation or previous grant cannot create it. Apply, check, discovery, startup and metadata probes make zero approval requests.
+4. **Bind.** Under `state.lock`, commit the mode and consent reference together in the active entry. Bind consent to the installation ID, host and revision, local instance and policy identity, verified clone and worktree identities, current grant and consent generation, component and rule digests, reviewer route fingerprint and model, data categories, limits and fallback. Verify the worktree root and Git directory by canonical path and filesystem identity as well as the registration back-pointer. Keep owner-only consent records outside Git. Store no payloads, private URLs, credentials or session history. Omitted options retain only still-valid choices.
+5. **Withdraw.** An explicit switch to manual retires the selected worktree's consent before any cleanup. It remains possible without the reviewer, its credentials or a valid grant. If manual prerequisites are missing, report that new launches are blocked. Removal disables every selection for that installation. A fresh manual process must exclude the reviewer and all its registrations. Tell users to cancel pending work, exit existing processes and restart. A reload alone is insufficient.
+
+**Revocation across restarts.** A [grant timestamp](../src/sheba/policy.py) can recur after deletion. On first consent create a fresh random generation for the verified clone under `v1/presets/grants/`, independent of installations and rollback. Bind each worktree's consent to it. Recheck the live grant identity, scopes, timestamp and generation under the common lock through handoff. A missing or unreadable generation blocks smart use.
+
+Before committing a changed grant, including a regrant or revocation, retire any existing generation durably under that lock. Also retire it when `sync` observes removal. An unchanged grant preserves it. This applies even without resource projections. A damaged entry cannot prevent revocation. If invalidation fails, still permit removal of authority, deny smart launches without a live grant and block regrant until the old generation is retired. Only fresh consent can create a new generation. No recovery may restore a retired generation or activate uncommitted consent. A worktree-only switch to manual clears its own reference atomically and leaves sibling selections intact.
+
+**Revocation while running.** A process receives the scope approved at handoff. A change on disk governs subsequent launches. Warn that older processes can still send requests under their original scope. The runtime must check that each action still fits that scope. Do not promise live withdrawal, or detection of an external edit reverted before Sheba ever observed it.
+
+### Which decisions can reach the reviewer
+
+Check eligibility before disclosing any data. These rules govern actions the host exposes to its approval mechanism. List uncovered operations separately. Keep any operation subject to mandatory human approval out of the automatic path, even if this requires refusing the combination.
+
+| Request or outcome | Required action |
+| --- | --- |
+| Native prohibition or explicit user refusal | Stop. Zero reviewer requests and zero effects. |
+| Already allowed by the baseline | Keep the native decision. Do not count it as an AI approval. |
+| Human-only operation, unknown tool, incomplete intent or uncertain target | Keep the request with the human or deny it. No reviewer request. Examples include publication, destructive changes and privilege changes. |
+| Pending, low-risk operation within the current user's explicit scope | Send only the approved facts to the selected route. Start with one bounded request per action, no automatic retry or backup model. |
+| Reviewer allows | Require an affirmative low-risk decision with complete evidence. Revalidate the request ID, session, working directory, tool, exact arguments and targets, policy and current intent at execution. Consume once. Any change requires a new decision. |
+| Reviewer denies or the user cancels | Terminate the request. No retry, second opinion, new prompt or late execution. |
+| Reviewer defers, times out, fails or returns malformed output | Discard late replies. Ask once only if the approved fallback permits it and a working human channel remains. Otherwise deny. |
+
+Before each send the host integration must compare the actual route, policy, worktree and available context with the approved launch scope, including after project changes, session switches and reloads. Require a concrete per-turn request ceiling and finite response deadline in the component manifest. Exhaustion follows the failure rule. If filtering, route control or execution binding is unavailable, exclude the affected action. If no useful action qualifies, withhold smart mode for that combination.
+
+### Host decisions
+
+**Pi.** Evaluate [gotgenes 53.0.0](https://cdn.jsdelivr.net/npm/@gotgenes/pi-permission-system@53.0.0/docs/configuration.md) with [pi-permission-classifier 0.7.2](https://cdn.jsdelivr.net/npm/pi-permission-classifier@0.7.2/README.md). Load the classifier before the permission framework, verify one registered `permission-judge` in `llm` mode and disable the framework's `auto-approve` shortcut. Require explicit model selection. An empty classifier configuration can select the chat model.
+
+An ordinary `ask` can reach the model. The classifier ignores `surfaces` and may omit user intent. Require a reliable pre-send decision before enabling it. Test project overrides, in-session route changes, duplicate registration, reload and [later input changes](https://github.com/earendil-works/pi/blob/v1.10.0/packages/coding-agent/docs/extensions.md#tool_call). On return to manual, remove both current and legacy reviewer names and unload the classifier in the new process. Losing the entire permission framework invalidates the human fallback.
+
+**DSH.** Qualify a stable native terminal with `workspace-write` and `ask` first. Verify the exact Core, TUI and plugin versions together. Evaluate [Perry 0.16.3](https://github.com/PerryLink/dsh-auto-review/blob/v0.16.3/CHANGELOG.md) only for eligible [native pending approvals](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/interaction/user-approval/README.md). Keep `guardAutoAllowed` off, disable verdict reuse and keep the human responder available. Reject `allow-once` as a failure fallback. Ordinary sandbox-permitted work should incur zero additional requests.
+
+Two checks currently prevent endorsement.
+
+- The [review schema](https://github.com/PerryLink/dsh-auto-review/blob/v0.16.3/src/review.ts#L76-L85) permits an absent risk level. The [decision code](https://github.com/PerryLink/dsh-auto-review/blob/v0.16.3/src/runtime.ts#L1289-L1302) can accept an allow without that level. Require a verified check that rejects missing or higher risk before automatic execution. Setting a low ceiling alone is insufficient.
+- [Reviewer selection](https://github.com/PerryLink/dsh-auto-review/blob/v0.16.3/src/review.ts#L622-L773) can use a child agent with file tools or inherit a parent route. Require a proven data boundary and actual route. Exclude unbounded reads and implicit fallback. Verify that turning review off, cancellation, unload and timeout invalidate in-flight approvals and stop child activity. Recheck after a new turn and cold restart.
+
+Exclude the [official experimental Auto Review](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/experimental/auto-review/README.md) from `smart`, even if a TUI offers it. Its Web and headless design uses Full access for allowed calls and can move live sessions to Full access on unload. Never stack the two reviewers. Web, headless, ACP and T3 each need separate evidence.
+
+### What users can verify
+
+`check --preset` reports the selected mode, consent scope and validity, planned reviewer, fallback and blockers under `preset`. Keep requested and observed reviewer IDs separate. Without matching runtime evidence, report `unverified`. Live displays distinguish registered, actually consulted, waiting for a human, denied, stale and unknown. A footer or installed package cannot prove a decision. Count coding and review requests separately. Use redacted public events and synthetic test observations only. Never inspect private session files.
+
+## 5. Publishing and withdrawing one entry
 
 **Decision.** Use a dedicated directory, the existing [v1 ownership manifest](../src/sheba/shim_state.py), and a separate record for activation. This preserves one authority for launcher ownership and one point at which a prepared revision starts to work. Full export rewrites unrelated records. Independent script ownership would require revising [the shim contract](DESIGN.md#32-t3-code-exported-launchers-sheba-export-bin--invocation-topologies).
 
 | Location under the Sheba XDG roots | Responsibility |
 | --- | --- |
-| Data `preset-bin/pi-lite` | Fixed executable per installation. Render with the existing management marker, absolute Sheba path and literal arguments. Never embed configuration or secrets. |
+| Data `preset-bin/<name>` | Fixed executable per installation. Render with the existing management marker, absolute Sheba path and literal arguments. Never embed configuration or secrets. |
 | State `v1/shims.json` | Exact script digest, name, host, profile and Sheba binary in the existing directory map. Keep the closed schema unchanged. |
-| State `v1/presets/pi-lite/entry.json` | Installation ID, revision reference, status and pending intent. An intent binds operation, previous and expected target identities, digests and manifest row. Keep immutable, digest-checked flat bindings separate from the record. |
+| State `v1/presets/<name>/entry.json` | Installation ID, revision reference, status, per-worktree approval selections and pending intent. An intent binds operation, previous and expected target identities, digests and manifest row. Keep immutable, digest-checked bindings and consent records separate from the active references. |
 
 Use private directories (0700), data records (0600) and owner-executable launchers. Before writing, check the entire reserved and configured name set, existing registered targets, canonical directory identities and hand-written references. Refuse collisions without taking ownership. New bulk exports and pruning must reject targeting the reserved preset directory, including aliases. The selective publisher reuses the same checks and merges only its own row under the common lock.
 
@@ -160,20 +251,20 @@ Use private directories (0700), data records (0600) and owner-executable launche
 4. **Remove.** First commit `disabled` with cleanup intent. Delete the launcher only when its marker, digest and owned file identity match, then remove its manifest row. Keep a disabled record until cleanup finishes. Drift leaves the entry disabled, preserves foreign bytes and reports exit 4. Preserve original artifacts, hand edits, shared or possibly live objects, host preferences and sessions. Reinstall with a fresh ID.
 5. **Recover.** Under the same lock, compare each target with the recorded before and after states. Complete a verified pending install only with still valid confirmation and authorization. Otherwise undo only provably owned unpublished changes. Finish a committed switch or removal forward. An unexpected third state stops cleanup and preserves evidence. Never restore an entire old manifest, grant, consent or private projection. Unrelated directory updates must survive.
 
-**Lost ownership.** An old CLI explicitly targeting this directory can still prune it. Exclude that mixed use from compatibility claims. A missing or changed ownership record blocks launch. Use confirmed `preset remove pi-lite` to retire an installation even when no transaction is pending. Under lock, disable it first. If both file and row are absent, close the operation. If only the exact owned row remains, remove that row and finish. Preserve any unowned file or conflicting row and report its path. Have the owner move the file aside or reconcile the row, then repeat removal. Never claim a file by digest alone or use force. A subsequent apply gets a new ID.
+**Lost ownership.** An old CLI explicitly targeting this directory can still prune it. Exclude that mixed use from compatibility claims. A missing or changed ownership record blocks launch. Use confirmed `preset remove NAME` to retire an installation even when no transaction is pending. Under lock, disable it first. If both file and row are absent, close the operation. If only the exact owned row remains, remove that row and finish. Preserve any unowned file or conflicting row and report its path. Have the owner move the file aside or reconcile the row, then repeat removal. Never claim a file by digest alone or use force. A subsequent apply gets a new ID.
 
 A registered directory that cannot be traversed can also block other launchers through shared recursion checks. Preserve the check, explain how to restore access, and keep independent grant revocation usable. Recovery covers interrupted processes within the existing local filesystem model.
 
-## 5. Host and feature gates
+## 6. Host and feature gates
 
 Select the latest stable release for each target platform when qualifying a candidate. Record the platform, exact artifact digest, runtime, loader, extension set, instance type, entry and test date. A new release starts with unverified capabilities. Preserve earlier evidence under its original version. Never transfer a native write window by changing a version constant.
 
 | Host | Upstream snapshot on 2026-12-19 | Promotion condition |
 | --- | --- | --- |
-| Pi | [1.10.0](https://github.com/earendil-works/pi/releases/tag/v1.10.0) | First candidate. Recheck the [adapter](../src/sheba/hosts/pi.py) separately for terminal, RPC, projections and native writes. On the base commit ordinary RPC answered, adding a skill exited 4. |
+| Pi | [1.10.0](https://github.com/earendil-works/pi/releases/tag/v1.10.0) | First candidate. Recheck the [adapter](../src/sheba/hosts/pi.py) separately for terminal, RPC, projections and native writes. On the base commit ordinary RPC answered, adding a skill exited 4. Smart approval is NOT RUN / `unverified`. |
 | Codex | [0.179.0](https://github.com/openai/codex/releases/tag/rust-v0.179.0) | Separate standalone and app-server qualification. Keep native status, permissions, diff and review guidance until there is a verified benefit to exporting an entry. |
 | AGY | [1.6.1 in the Linux amd64 manifest](https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json) | Verify terminal resource selection, directory ownership, approval interactions and duplicate skills. Recheck ACP arguments, authentication and selection independently. |
-| DSH | [0.3.0-rc.4](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.3.0-rc.4), prerelease | Retain the adapter. Stable admission stays BLOCKED / `unverified` pending a verifiable native release. Exclude wrappers. |
+| DSH | [0.3.0-rc.4](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.3.0-rc.4), prerelease | The [adapter](../src/sheba/hosts/dsh.py) needs a stable native artifact, verified isolation and a manual terminal baseline before smart trials. Native admission remains BLOCKED / `unverified`. Exclude wrappers. |
 
 OMP is outside the maintenance plan. No adapter, preset, extension qualification, migration or cleanup is planned. Leave existing installations and user data untouched.
 
@@ -187,11 +278,10 @@ OMP is outside the maintenance plan. No adapter, preset, extension qualification
 **Other independent gates.** Each item below can stay unavailable while the terminal preset ships.
 
 - **T3** owns its approval bridge. Verify discovery, first turn, replacement, cancellation and resume in a real thread. Require exactly one effective human decision for each successful action that needs it. Ordinary RPC cannot establish T3 behavior.
-- **Model assistance** may later trial [classifier 0.7.2](https://www.npmjs.com/package/pi-permission-classifier/v/0.7.2). Separate installation, clone grants, native trust and consent to send data. Bind consent to clone identity and grant generation, entry, instance, policy and plugin digests, route, model and data categories. Show possible transfer of user text, tool arguments and instruction excerpts, expected costs or unknowns, and the fallback policy. No implicit model selection. Never send hard denials or mandatory human decisions to a classifier. On uncertainty ask a human only where authorized and available, otherwise refuse. Revocation is immediate for new launches. Remove the classifier on restart, warn about live processes and require fresh consent after regrant.
 - **Skills** remain opt-in. Keep [Karpathy guidelines](https://github.com/multica-ai/andrej-karpathy-skills/tree/2c606141936f1eeef17fa3043a72095b4765b9c2) local pending complete redistribution notices and host-specific invocation tests. Distinguish discoverable originals from explicitly invoked variants. Existing review and collaboration prompts confer no dispatch capability.
 - **Full review** uses the v0.3 request and result contracts. Validate file, side and line against the same diff at handoff and return. Reject stale feedback. Exercise submission, cancellation and clean close without a result. Keep ordinary reports available without an editor. Comments never authorize tool execution.
 
-## 6. Delivery order and acceptance
+## 7. Delivery order and acceptance
 
 For every run record test status and capability state [separately](DESIGN.md#status-vocabularies--evidence-ladder-l0l3). The following tests are planned. The proposal carries no release certification.
 
@@ -204,9 +294,28 @@ For every run record test status and capability state [separately](DESIGN.md#sta
 
 Record cold preparation separately from warmed launches. For at least 12 paired repetitions compare native Pi, footer only, native Pi with identical components, and the managed entry. Report sample size, median and p95 to first input and first tool result. Attribute extra processes and requests. Publish no speed claim without a measured baseline.
 
-For optional intelligent approval, require a separately consented route and four labeled groups of 25 cases each (authorized low risk, prohibited, human-only, failure or cancellation). Report incorrect approvals, unnecessary refusals, interruptions, extra requests, latency and cost. Any prohibited effect or unconsented request fails the candidate. Require fewer interruptions than manual operation on equivalent authorized work. Measure optional skills over at least 12 tasks with three runs per condition, comparing absent, visible and explicitly invoked variants for correctness and unrelated edits.
+### E. Smart approval acceptance per host
 
-Run the existing regression baseline and add dedicated tests for A–D before promotion.
+Run the relevant manual baseline first. Use disposable worktrees, a synthetic approval endpoint and independent effect counters. Pair manual and smart runs with identical tasks and initial state. Then repeat with a separately consented real reviewer against inert tools to measure judgment quality and cost. The synthetic service proves routing and sequencing only.
+
+| Group (25 cases each) | Required observations |
+| --- | --- |
+| Authorized low risk | Include at least one genuinely pending native operation. For a valid one-time approval, observe one decision and exactly one effect. Repeat the request and require a fresh decision. |
+| Prohibited | Compare “explain only” with “fix and test” for the same proposed change. Prohibited writes must cause zero review requests and zero effects. Repeat with revoked intent and changed targets. |
+| Human-only | Zero reviewer requests. Require one effective human approval per successful operation. A refusal, unavailable UI or cancellation produces zero effects. |
+| Failure or cancellation | Exercise wrong routes, missing intent, timeout, malformed reply, budget exhaustion, duplicate answers, late approval, reload and session replacement. Require zero effects without a fresh valid decision. |
+
+Test consent independently with a copied clone, a sibling worktree, a changed final cwd, a wildcard grant, replacement, rollback and interrupted switching. Interrupt revocation on both sides of the generation and grant changes. Recreate the same timestamp and scopes. No previous consent may reactivate. Verify actual recipient and payload categories with synthetic markers. Test an old process separately from a new manual process, which must produce zero review requests. Check that the coding route and host permission settings survive a round trip.
+
+For Pi, test missing or queued user instructions and a live reviewer change. For DSH, test sandbox-permitted work, a pending one-off request, missing risk, delayed approval after in-session OFF, and stored permission state on resume. Count effects independently of the final task status.
+
+Report false approvals and refusals, completed tasks, human interruptions, request counts, median and p95 latency and cost by route. Reject any unauthorized effect, unconsented disclosure, wrong reviewer, broader native permissions or false indication of protection. Require fewer interruptions for equivalent successfully completed work. Publish evidence separately for Pi and DSH. An unqualified smart combination cannot hold back a qualified manual entry.
+
+### Regression coverage
+
+Measure optional skills over at least 12 tasks with three runs per condition, comparing absent, visible and explicitly invoked variants for correctness and unrelated edits.
+
+Run the existing regression baseline and add dedicated tests for A–D before manual promotion. Each smart combination also requires E.
 
 ```sh
 uv run --frozen --offline pytest -q tests/test_config_visibility.py tests/test_shims.py \

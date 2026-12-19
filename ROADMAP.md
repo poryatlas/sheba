@@ -16,7 +16,7 @@
 | **[v0.4](#v04--shebanvim-interactive-management-frontend)** | Rich visual management inside Neovim consuming the same CLI read/error model | `sheba.nvim` (`0.10+`) modular UI frontend over `sheba --json` for configs, models, plugins, resources, visibility, shims, and review launch |
 | **[Future](#future--team-ci-pinned-skills-additional-backends--hardening)** | Exploratory candidates (possible future support, not yet committed) | Uncommitted candidates: `check --ci`, `skill add <repo>@<sha>`, `zellij` / `herdr-core`, worktree-mux binding, named proxies, `prompt`/`hook`/`subagent`, experimental OSC 7501, explicit `sheba run` & OS hardening |
 
-**Proposed v0.3 supplement** · [Daily presets](docs/daily-presets.md) describes one reversible Pi terminal setup, the compatibility work it needs, and separate admission tests for other entries. The proposal leaves the v0.3 release gate and v0.4 scope unchanged.
+**Proposed v0.3 supplement** · [Daily presets](docs/daily-presets.md) starts with a reversible Pi terminal setup and manual prompts. [Smart approval for Pi and DSH](docs/daily-presets.md#4-smart-approval-for-pi-and-dsh) has separate opt-in and acceptance tests per host. DSH requires a qualified stable native release first. The v0.3 release gate and v0.4 scope stay unchanged.
 
 ---
 
