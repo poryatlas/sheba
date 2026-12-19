@@ -14690,3 +14690,34 @@ def test_phase6_model_set_rejects_runner_token_shaped_model_id(
     assert runner_id not in captured.out + captured.err
     assert json.loads(captured.err)["error"]["code"] == "invalid_model"
     assert not (repo / "sheba.toml").exists()
+
+
+def test_preset_flat_profile_only_after_validation(preset_lab):
+    from sheba.config import load_config, preset_instance
+    from sheba.presets.planning import resolve_launch
+    from sheba.types import HostId, ShebaError
+
+    lab = preset_lab
+    h = lab.laptop
+    repo = lab.worktrees.main
+    h.write_host_toml(f"""schema_version=1
+[hosts.pi.instances.a]
+root_dir="{h.root}/isolated-a"
+visibility="public"
+[hosts.pi.instances.b]
+root_dir="{h.root}/isolated-b"
+""")
+    cfg = load_config(repo, h.env)
+    with pytest.raises(ShebaError):
+        preset_instance(cfg, HostId.PI, None)
+    assert preset_instance(cfg, HostId.PI, "a").id == "a"
+    args = ["--cwd", str(repo), "hello"]
+    plan = resolve_launch("pi-lite", "a", args, h.env, str(h.root))
+    assert plan.native.effective_cwd == str(repo) and "hello" in plan.argv
+    assert plan.resolution.instance.id == "a"
+    assert "pi-lite" not in load_config(repo, h.env).profiles
+    with pytest.raises(ShebaError):
+        resolve_launch("pi-lite", "b", args, h.env, str(h.root))
+    (repo / "sheba.toml").write_text('schema_version=1\n[hosts.pi]\nprofile="pi-lite"\n')
+    with pytest.raises(ShebaError):
+        resolve_launch("pi-lite", "a", args, h.env, str(h.root))

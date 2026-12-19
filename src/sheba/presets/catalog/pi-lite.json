@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "recipes": [
+    {
+      "schema_version": 1,
+      "name": "pi-lite",
+      "revision": "1",
+      "host": "pi",
+      "entry_kind": "terminal",
+      "allowed_modes": ["manual"],
+      "default_mode": "manual",
+      "required_roles": {"manual": ["permissions", "display"]},
+      "compatible_manifests": [],
+      "restrictions": ["offline", "no-resource-projection", "explicit-extensions"],
+      "ui_policy": {
+        "display": {
+          "path": "pi-footer.ts",
+          "digest": "02b8919833e34c18dd531a4ea2639a0ca1479c7c047a4c7ce5c2fbe753689915"
+        },
+        "width_breakpoints": [70, 120]
+      }
+    }
+  ],
+  "manifests": [],
+  "qualifications": [],
+  "candidates": [
+    {
+      "name": "pi-lite",
+      "revision": "1",
+      "mode": "manual",
+      "host_version": "1.10.0",
+      "reason": "missing-release-evidence",
+      "components": [{"name": "@gotgenes/pi-permission-system", "version": "53.0.0"}]
+    }
+  ]
+}

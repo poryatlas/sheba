@@ -2210,3 +2210,23 @@ def merge_preferences(
         explicit_cli_model=cli_model is not None,
         explicit_cli_profile=cli_profile is not None,
     )
+
+
+def preset_instance(
+    config: LoadedConfig | None, host: HostId, selector: str | None
+) -> HostInstance:
+    """Bind only an explicit instance or an unambiguous instance from the trusted catalogs."""
+    choices = (
+        []
+        if config is None
+        else [
+            item
+            for (kind, name), item in config.instances.items()
+            if kind == host and (selector is None or selector == name)
+        ]
+    )
+    if len(choices) != 1:
+        raise MissingBindingError(
+            "select a configured instance with --instance", code="preset_instance_required"
+        )
+    return choices[0]

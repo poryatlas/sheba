@@ -53,7 +53,9 @@ from sheba.safeio import (
     _directory_fd,
     contains_native_label_credential,
     defer_termination_signals,
+    directories_overlap,
     is_host_env_value_usable,
+    is_inside_any_git_worktree,
     is_protected_segment,
     path_contains_projection_root,
     path_exists_preserving_io,
@@ -109,6 +111,10 @@ from sheba.types import (
 )
 
 _PINNED_VERSION = "0.85.1"
+_PRESET_PERMISSION_DIR = "extensions/pi-permission-system"
+_PRESET_RULES = f"{_PRESET_PERMISSION_DIR}/config.json"
+_PRESET_RESOURCE_LISTS = frozenset({"packages", "extensions", "skills", "prompts", "themes"})
+_PRESET_RESOURCE_DIRS = ("agents", "packages", "skills", "prompts", "themes", "mcp.json", "hooks")
 _RESOURCE_PATH_OPTIONS = frozenset({"--skill", "--prompt-template", "--theme", "--extension"})
 _PROMPT_INPUT_OPTIONS = frozenset({"--system-prompt", "--append-system-prompt"})
 _RESOURCE_DISCOVERY_OPTIONS = {
@@ -413,6 +419,111 @@ def _read_json_object(
     if allow_empty and text == "":
         return {}, info
     return _parse_json_object(text, allow_duplicates=allow_duplicates), info
+
+
+def _preset_instance_error(reason: str) -> ConflictOrDeniedError:
+    return ConflictOrDeniedError(f"dedicated Pi instance {reason}", code="preset_pi_instance")
+
+
+def _preset_instance_json(root: Path, relative: str, *, digest: str | None = None) -> dict:
+    try:
+        raw, info = safe_read_bytes(root, relative, require_owner=True)
+        if info.st_mode & 0o7133 or (digest is not None and sha256_bytes(raw) != digest):
+            raise _preset_instance_error("has changed or has unsafe settings or rules")
+        return _parse_json_object(raw.decode("utf-8"))
+    except (ValueError, RecursionError):
+        raise _preset_instance_error("has malformed settings or rules") from None
+
+
+def _check_preset_permission_rules(rules: dict) -> None:
+    permissions = rules.get("permission")
+    if (
+        rules.keys()
+        - {"permission", "authorizerChain", "permissionReviewLog", "debugLog", "yoloMode"}
+        or rules.get("authorizerChain") != []
+        or rules.get("permissionReviewLog") is not False
+        or rules.get("debugLog") is not False
+        or rules.get("yoloMode", False) is not False
+        or not isinstance(permissions, dict)
+        or permissions.get("*") != "ask"
+    ):
+        raise _preset_instance_error("requires the pinned manual rule set")
+    for tool, rule in permissions.items():
+        # The release digest pins the exact approved exceptions and sensitive denials.
+        if (
+            isinstance(rule, dict)
+            and tool in {"read", "grep", "find", "ls", "path"}
+            and rule
+            and all(
+                isinstance(action, str)
+                and action in ("ask", "deny", "allow")
+                and (action != "allow" or tool == "path" or pattern != "*")
+                for pattern, action in rule.items()
+            )
+        ):
+            continue
+        if rule not in ("ask", "deny"):
+            raise _preset_instance_error("contains an unapproved permission exception")
+
+
+def verify_preset_instance(root: Path, cwd: str, rule_digest: str) -> None:
+    """Check the separate Pi terminal instance without loading its auth or session data."""
+    project = Path(resolve_existing_dir(cwd))
+    if (
+        not root.is_absolute()
+        or directories_overlap(root, project)
+        or is_inside_any_git_worktree(root)
+    ):
+        raise _preset_instance_error("must be outside the worktree")
+    try:
+        for relative, expected in (
+            ((), None),
+            (("extensions",), {"pi-permission-system"}),
+            (("extensions", "pi-permission-system"), {"config.json"}),
+        ):
+            with _directory_fd(root, relative) as fd:
+                info = os.fstat(fd)
+                if info.st_uid != os.geteuid() or info.st_mode & 0o7022:
+                    raise _preset_instance_error("has unsafe directory permissions")
+                if expected is not None and set(os.listdir(fd)) != expected:
+                    raise _preset_instance_error("contains another extension or rule source")
+        settings = _preset_instance_json(root, "settings.json")
+        rules = _preset_instance_json(root, _PRESET_RULES, digest=rule_digest)
+    except FileNotFoundError:
+        raise _preset_instance_error("is missing its settings or permission rules") from None
+    if (
+        settings.keys() - (_PRESET_RESOURCE_LISTS | {"defaultProjectTrust", "sessionDir"})
+        or any(settings.get(key, []) != [] for key in _PRESET_RESOURCE_LISTS)
+        or settings.get("defaultProjectTrust", "ask") not in ("ask", "never")
+        or settings.get("sessionDir", str(root / "sessions")) != str(root / "sessions")
+        or any(
+            path_exists_preserving_io(root / name, follow_symlinks=False)
+            for name in _PRESET_RESOURCE_DIRS
+        )
+    ):
+        raise _preset_instance_error("has incompatible discovery, trust, or session settings")
+    with suppress(FileNotFoundError):
+        info = (root / "sessions").lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o7022:
+            raise _preset_instance_error("has an unsafe session directory")
+    try:
+        trust = _preset_instance_json(root, "trust.json")
+    except FileNotFoundError:
+        trust = {}
+    if any(value is not None and type(value) is not bool for value in trust.values()):
+        raise _preset_instance_error("has unverified saved trust")
+    for directory in (project, *project.parents):
+        if (
+            trust.get(str(directory)) is True
+            or trust.get(path_to_utf8_surrogateescape(directory)) is True
+        ):
+            raise _preset_instance_error("has saved project or parent approval")
+        if any(
+            path_exists_preserving_io(directory / _PROJECT_DIR / name, follow_symlinks=False)
+            for name in (*_PRESET_RESOURCE_DIRS, "extensions", "settings.json", "models.json")
+        ):
+            raise _preset_instance_error("would use an additional project configuration source")
+    _check_preset_permission_rules(rules)
 
 
 def _worktree_root(cwd: str) -> str:

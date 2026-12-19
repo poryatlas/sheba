@@ -2,16 +2,31 @@
 
 from __future__ import annotations
 
+import os
 import re
-from collections.abc import Callable, Mapping
+import stat
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass
+from pathlib import Path
+from secrets import token_hex
+from shutil import rmtree
 from sys import float_info
 from types import MappingProxyType
 from typing import Literal, cast
 
 from sheba import safeio
-from sheba.presets.store import decode, digest, fingerprint, valid_id
-from sheba.types import HostUnavailableError, InvalidInputError, MissingBindingError, StateIOError
+from sheba._safe_path import _mkdir_at, _open_verified_directory_at, _redact_os_errors
+from sheba._safe_write import _fsync_directory, _rename_noreplace_at
+from sheba.presets import catalog_dir
+from sheba.presets.store import decode, digest, fingerprint, guard_roots, valid_id
+from sheba.types import (
+    ConflictOrDeniedError,
+    HostUnavailableError,
+    InvalidInputError,
+    MissingBindingError,
+    StateIOError,
+)
 
 type Mode = Literal["manual", "smart"]
 
@@ -27,6 +42,19 @@ _PACKAGE = re.compile(r"(?:@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*")
 _SEGMENT = re.compile(r"[A-Za-z0-9_@+-][A-Za-z0-9_@.+-]{0,254}(?<!\.)")
 _NATIVE = re.compile(r"\.(?:node|so(?:\.[0-9]+)*|dll|dylib|exe|o|a)$", re.IGNORECASE)
 _NOTICE = re.compile(r"(?:licen[cs]e|copying|notice|third[-_]party[-_]notices?)(?:[.\-_].+)?", re.I)
+_MAX_OBJECT_BYTES = 64 * 1024 * 1024
+_MAX_OBJECT_DEPTH = 32
+_NATIVE_MAGIC = (
+    b"\x7fELF",
+    b"\xfe\xed\xfa\xce",
+    b"\xce\xfa\xed\xfe",
+    b"\xfe\xed\xfa\xcf",
+    b"\xcf\xfa\xed\xfe",
+    b"\xca\xfe\xba\xbe",
+    b"\xbe\xba\xfe\xca",
+    b"\xca\xfe\xba\xbf",
+    b"\xbf\xba\xfe\xca",
+)
 
 
 def _require(condition: bool, field: str) -> None:
@@ -122,7 +150,7 @@ def _path(value: object) -> str:
 @dataclass(frozen=True)
 class DisplayAsset:
     path: str
-    digest: str
+    digest: str | None
 
 
 @dataclass(frozen=True)
@@ -143,7 +171,9 @@ class UIPolicy:
             and 0 < widths[0] < widths[1],
             "display widths",
         )
-        return cls(DisplayAsset(path, _digest(display["digest"])), (widths[0], widths[1]))
+        digest_value = display["digest"]
+        checksum = None if digest_value is None else _digest(digest_value)
+        return cls(DisplayAsset(path, checksum), (widths[0], widths[1]))
 
 
 @dataclass(frozen=True)
@@ -212,7 +242,12 @@ class InventoryMember:
         path = _path(data["path"])
         kind = _enum(data["type"], ("file", "directory"))
         size, executable = data["byte_count"], data["executable"]
-        _require(type(size) is int and size >= 0 and type(executable) is bool, "member metadata")
+        _require(
+            type(size) is int
+            and 0 <= size <= safeio.MAX_DATA_FILE_BYTES
+            and type(executable) is bool,
+            "member metadata",
+        )
         if kind == "file":
             _require(_NATIVE.search(path) is None, "native dependency")
             return cls(path, kind, size, executable, _digest(data["digest"]))
@@ -237,10 +272,15 @@ class ComponentObject:
         )
         paths = _unique(tuple(member.path.casefold() for member in members))
         _require(bool(paths), "empty component inventory")
+        _require(sum(member.byte_count for member in members) <= _MAX_OBJECT_BYTES, "tree size")
         directories = {member.path for member in members if member.type == "directory"}
         for member in members:
             parent, _, _ = member.path.rpartition("/")
-            _require(not parent or parent in directories, "inventory parent directory")
+            _require(
+                member.path.count("/") < _MAX_OBJECT_DEPTH
+                and (not parent or parent in directories),
+                "inventory parent directory",
+            )
         checksum = _digest(data["tree_digest"])
         _require(
             checksum == fingerprint([asdict(member) for member in members]), "component tree digest"
@@ -490,16 +530,20 @@ class Candidate:
     mode: Mode
     host_version: str
     reason: str
+    components: tuple[tuple[str, str], ...]
 
     @classmethod
     def _parse(cls, value: object) -> Candidate:
-        data = _closed(value, "name revision mode host_version reason")
+        data = _closed(value, "name revision mode host_version reason components")
+        components = _sequence(data["components"], _versioned_name)
+        _unique(tuple(name for name, _ in components))
         return cls(
             _identifier(data["name"]),
             _identifier(data["revision"]),
             _mode(data["mode"]),
             _version(data["host_version"]),
             _enum(data["reason"], ("missing-release-evidence",)),
+            components,
         )
 
 
@@ -561,6 +605,7 @@ class Catalog:
             _require(
                 recipe is not None
                 and manifest is not None
+                and recipe.ui_policy.display.digest is not None
                 and pin.manifest in recipe.compatible_manifests
                 and pin.mode in manifest.allowed_modes,
                 "release qualification reference",
@@ -631,3 +676,303 @@ class Catalog:
             "no release qualification matches the preset revision, mode and host inputs",
             code="preset_manifest_unqualified",
         )
+
+
+def load_catalog(name: str) -> Catalog:
+    """Load a named catalog from the installed package."""
+    try:
+        raw, _ = safeio.safe_read_bytes(catalog_dir(), f"{_identifier(name)}.json")
+    except FileNotFoundError:
+        raise MissingBindingError(
+            "preset catalog is unavailable", code="preset_catalog_missing"
+        ) from None
+    catalog = Catalog.parse(raw)
+    _require(
+        bool(catalog.recipes) and all(recipe.name == name for recipe in catalog.recipes),
+        "catalog name",
+    )
+    return catalog
+
+
+def display_path(recipe: RecipeRevision) -> Path:
+    """Verify the packaged first-party display before returning its path."""
+    asset = recipe.ui_policy.display
+    basename = _path(asset.path)
+    _require("/" not in basename and basename.endswith(".ts"), "bundled display path")
+    root = catalog_dir()
+    if asset.digest is not None:
+        try:
+            raw, _ = safeio.safe_read_bytes(root, basename)
+        except FileNotFoundError:
+            pass
+        else:
+            if safeio.sha256_bytes(raw) == asset.digest:
+                return root / basename
+    raise HostUnavailableError(
+        "preset display digest is unavailable or has changed", code="preset_display_unverified"
+    )
+
+
+def _object_check(condition: bool) -> None:
+    if not condition:
+        raise ConflictOrDeniedError(
+            "local component tree does not match the verified inventory",
+            code="preset_object_mismatch",
+        )
+
+
+def _children(tree: ComponentObject) -> dict[str, dict[str, InventoryMember]]:
+    # Protect filesystem operations even if a caller constructed the dataclass directly.
+    validated = ComponentObject._parse(
+        {
+            "schema_version": 1,
+            "tree_digest": tree.tree_digest,
+            "members": [asdict(member) for member in tree.members],
+        }
+    )
+    result: dict[str, dict[str, InventoryMember]] = {"": {}}
+    for member in validated.members:
+        parent, _, name = member.path.rpartition("/")
+        result[parent][name] = member
+        if member.type == "directory":
+            result[member.path] = {}
+    return result
+
+
+def _object_mode(executable: bool) -> int:
+    return 0o500 if executable else 0o400
+
+
+def _object_metadata(info: os.stat_result) -> tuple[int, ...]:
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_mode,
+        info.st_uid,
+        info.st_nlink,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
+
+
+def _safe_member_mode(info: os.stat_result, expected: int, private: bool) -> bool:
+    mode = stat.S_IMODE(info.st_mode)
+    return info.st_uid == os.geteuid() and (mode == expected if private else not mode & 0o7022)
+
+
+@contextmanager
+def _object_dir_at(parent_fd: int, name: str, *, private: bool) -> Iterator[int]:
+    info = os.lstat(name, dir_fd=parent_fd)
+    _object_check(stat.S_ISDIR(info.st_mode) and _safe_member_mode(info, 0o700, private))
+    fd = _open_verified_directory_at(parent_fd, name, info)
+    identity = _object_metadata(info)
+    try:
+        _object_check(_object_metadata(os.fstat(fd)) == identity)
+        yield fd
+        _object_check(_object_metadata(os.lstat(name, dir_fd=parent_fd)) == identity)
+    finally:
+        os.close(fd)
+
+
+def _is_native(raw: bytes) -> bool:
+    if raw.startswith(_NATIVE_MAGIC):
+        return True
+    if raw.startswith(b"MZ") and len(raw) >= 64:
+        offset = int.from_bytes(raw[60:64], "little")
+        return raw[offset : offset + 4] == b"PE\0\0"
+    return False
+
+
+def _read_object_file(fd: int, basename: str, member: InventoryMember, *, private: bool) -> bytes:
+    initial = os.lstat(basename, dir_fd=fd)
+    mode = _object_mode(member.executable)
+    _object_check(
+        stat.S_ISREG(initial.st_mode)
+        and initial.st_nlink == 1
+        and _safe_member_mode(initial, mode, private)
+        and initial.st_size == member.byte_count
+        and bool(initial.st_mode & 0o111) == member.executable
+    )
+    raw, opened = safeio.safe_read_bytes_at(
+        fd,
+        basename,
+        require_owner=True,
+        required_mode=mode if private else None,
+        max_bytes=member.byte_count,
+    )
+    identity = _object_metadata(initial)
+    _object_check(
+        _object_metadata(opened) == identity
+        and _object_metadata(os.lstat(basename, dir_fd=fd)) == identity
+        and len(raw) == member.byte_count
+        and safeio.sha256_bytes(raw) == member.digest
+        and not _is_native(raw)
+    )
+    return raw
+
+
+def _walk_object(
+    fd: int,
+    children: Mapping[str, Mapping[str, InventoryMember]],
+    *,
+    private: bool,
+    contents: dict[str, bytes] | None = None,
+    path: str = "",
+) -> None:
+    expected = children[path]
+    seen = set()
+    with os.scandir(fd) as entries:
+        for entry in entries:
+            member = expected.get(entry.name)
+            _object_check(member is not None and entry.name not in seen)
+            seen.add(entry.name)
+            if member.type == "directory":
+                with _object_dir_at(fd, entry.name, private=private) as inner_fd:
+                    _walk_object(
+                        inner_fd, children, private=private, contents=contents, path=member.path
+                    )
+            else:
+                raw = _read_object_file(fd, entry.name, member, private=private)
+                if contents is not None:
+                    contents[member.path] = raw
+    _object_check(seen == expected.keys())
+
+
+@contextmanager
+def _object_io() -> Iterator[None]:
+    try:
+        with _redact_os_errors():
+            yield
+    except FileNotFoundError:
+        raise ConflictOrDeniedError(
+            "local component tree is missing or has changed", code="preset_object_mismatch"
+        ) from None
+
+
+def _read_object(
+    path: Path,
+    children: Mapping[str, Mapping[str, InventoryMember]],
+    *,
+    private: bool,
+    contents: dict[str, bytes] | None = None,
+) -> None:
+    with safeio.open_pinned_directory(path) as (pinned, fd):
+        info = os.fstat(fd)
+        _object_check(_safe_member_mode(info, 0o700, private))
+        _walk_object(fd, children, private=private, contents=contents)
+        _object_check(_object_metadata(os.fstat(fd)) == _object_metadata(info))
+        _object_check(
+            safeio.pin_authorized_directory(path) == (pinned.path, pinned.dev, pinned.ino)
+        )
+
+
+def verify_object(
+    tree: ComponentObject, path: Path, *, private: bool = False, excluded: Iterable[Path] = ()
+) -> None:
+    """Verify the complete installed or supplied tree without changing disk state."""
+    if private:
+        _require(path.name == _digest(tree.tree_digest), "object destination")
+    guard_roots((path.parent if private else path,), excluded)
+    children = _children(tree)
+    with _object_io():
+        if private:
+            with safeio.open_publish_dir(path.parent, require_exact_mode=0o700) as parent_fd:
+                with _object_dir_at(parent_fd, path.name, private=True) as fd:
+                    _walk_object(fd, children, private=True)
+                _verify_object_parent(parent_fd, path.parent)
+        else:
+            _read_object(path, children, private=False)
+
+
+def _stage_object(
+    fd: int,
+    children: Mapping[str, Mapping[str, InventoryMember]],
+    contents: Mapping[str, bytes],
+    path: str = "",
+) -> None:
+    for name, member in children[path].items():
+        if member.type == "directory":
+            _mkdir_at(fd, name)
+            child_fd = safeio.open_directory_fd(name, dir_fd=fd)
+            try:
+                _stage_object(child_fd, children, contents, member.path)
+            finally:
+                os.close(child_fd)
+        else:
+            safeio.atomic_write_at(
+                fd,
+                name,
+                contents[member.path],
+                mode=_object_mode(member.executable),
+                allow_existing=False,
+            )
+    _fsync_directory(fd)
+
+
+def _publish_object(
+    parent_fd: int,
+    destination: Path,
+    children: Mapping[str, Mapping[str, InventoryMember]],
+    contents: Mapping[str, bytes],
+) -> None:
+    with safeio.scoped_private_umask():
+        staging = f".object-{token_hex(16)}"
+        os.mkdir(staging, 0o700, dir_fd=parent_fd)
+    initial = os.lstat(staging, dir_fd=parent_fd)
+    try:
+        staged_fd = _open_verified_directory_at(parent_fd, staging, initial)
+        try:
+            _stage_object(staged_fd, children, contents)
+            _object_check(
+                os.path.samestat(os.fstat(staged_fd), os.lstat(staging, dir_fd=parent_fd))
+            )
+        finally:
+            os.close(staged_fd)
+        try:
+            _verify_object_parent(parent_fd, destination.parent)
+            if not _rename_noreplace_at(parent_fd, staging, destination.name):
+                raise ConflictOrDeniedError(
+                    "atomic component publication is unavailable",
+                    code="preset_object_publish_unsupported",
+                )
+        except FileExistsError:
+            with _object_dir_at(parent_fd, destination.name, private=True) as existing_fd:
+                _walk_object(existing_fd, children, private=True)
+        else:
+            _fsync_directory(parent_fd)
+    finally:
+        with suppress(FileNotFoundError):
+            if os.path.samestat(initial, os.lstat(staging, dir_fd=parent_fd)):
+                rmtree(staging, dir_fd=parent_fd)
+
+
+def _verify_object_parent(fd: int, path: Path) -> None:
+    opened = os.fstat(fd)
+    _, dev, ino = safeio.pin_authorized_directory(path)
+    _object_check(
+        (opened.st_dev, opened.st_ino) == (dev, ino) and _safe_member_mode(opened, 0o700, True)
+    )
+
+
+def import_object(
+    tree: ComponentObject, source: Path, destination: Path, *, excluded: Iterable[Path] = ()
+) -> None:
+    """Verify source bytes and atomically publish or verify an existing private object."""
+    _require(destination.name == _digest(tree.tree_digest), "object destination")
+    # The validated digest is the only component that may resemble a credential label.
+    guard_roots((source, destination.parent), excluded)
+    children = _children(tree)
+    contents: dict[str, bytes] = {}
+    with _object_io():
+        _read_object(source, children, private=False, contents=contents)
+        safeio.ensure_private_dir(destination.parent)
+        with safeio.open_publish_dir(destination.parent, require_exact_mode=0o700) as parent_fd:
+            try:
+                os.lstat(destination.name, dir_fd=parent_fd)
+            except FileNotFoundError:
+                _publish_object(parent_fd, destination, children, contents)
+            else:
+                with _object_dir_at(parent_fd, destination.name, private=True) as existing_fd:
+                    _walk_object(existing_fd, children, private=True)
+            _verify_object_parent(parent_fd, destination.parent)

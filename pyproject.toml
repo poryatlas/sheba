@@ -18,10 +18,13 @@ dev = [
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/sheba"]
+exclude = ["/src/sheba/presets/catalog/**"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "src/00_sheba_no_bytecode.pth" = "00_sheba_no_bytecode.pth"
 "skills" = "sheba/_bundled_skills"
+"src/sheba/presets/catalog/pi-lite.json" = "sheba/presets/catalog/pi-lite.json"
+"src/sheba/presets/catalog/pi-footer.ts" = "sheba/presets/catalog/pi-footer.ts"
 
 [tool.hatch.build.targets.wheel.shared-scripts]
 "scripts/sheba" = "sheba"

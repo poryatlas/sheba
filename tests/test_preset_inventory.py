@@ -1,11 +1,22 @@
 import hashlib
 import json
+import os
+import socket
+import stat
+import subprocess
 from copy import deepcopy
 from dataclasses import replace
 
 import pytest
 
-from sheba._errors import HostUnavailableError, InvalidInputError, MissingBindingError
+from sheba import safeio
+from sheba._errors import (
+    HostUnavailableError,
+    InvalidInputError,
+    MissingBindingError,
+    ShebaError,
+    StateIOError,
+)
 from sheba.presets.inventory import (
     Catalog,
     ComponentManifest,
@@ -13,6 +24,10 @@ from sheba.presets.inventory import (
     HostTarget,
     RecipeRevision,
     RuntimeIdentity,
+    display_path,
+    import_object,
+    load_catalog,
+    verify_object,
 )
 from sheba.presets.store import canonical
 
@@ -126,6 +141,7 @@ def release_catalog():
                 "mode": "smart",
                 "host_version": "1.10.0",
                 "reason": "missing-release-evidence",
+                "components": [],
             }
         ],
     }
@@ -353,3 +369,134 @@ def test_manifest_accepts_declared_smart_limits_and_rejects_invalid_limits(relea
         manifest["review"] = {**review, key: value}
         with pytest.raises(InvalidInputError):
             ComponentManifest.parse(_raw(manifest))
+
+
+@pytest.fixture
+def local_component(tmp_path):
+    source = tmp_path / "component-source"
+    package = source / _PACKAGE
+    package.mkdir(parents=True)
+    files = {"index.ts": b"fixture source", "LICENSE": b"fixture license notice"}
+    members = [_dir("node_modules"), _dir("node_modules/@example"), _dir(_PACKAGE)]
+    for name, content in files.items():
+        (package / name).write_bytes(content)
+        members.append(_file(f"{_PACKAGE}/{name}", content))
+    (package / "index.ts").chmod(0o700)
+    members[-2]["executable"] = True
+    tree = ComponentObject.parse(_raw(_tree(members)))
+    destination = tmp_path / "objects" / tree.tree_digest
+    return source, destination, tree
+
+
+def test_import_is_offline_and_reuses_verified_bytes(local_component, monkeypatch, tmp_path):
+    source, destination, tree = local_component
+    cache = tmp_path / "empty-cache"
+    cache.mkdir()
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache))
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("offline import may not start a process or create a socket")
+
+    monkeypatch.setattr(socket, "socket", unexpected)
+    monkeypatch.setattr(subprocess, "Popen", unexpected)
+    verify_object(tree, source)
+    assert not destination.parent.exists()
+    import_object(tree, source, destination)
+    verify_object(tree, destination, private=True)
+    before = destination.stat()
+    import_object(tree, source, destination)
+    assert destination.stat() == before
+    assert not list(cache.iterdir())
+    assert list(destination.parent.iterdir()) == [destination]
+    assert (destination / _PACKAGE / "LICENSE").read_bytes() == b"fixture license notice"
+    assert stat.S_IMODE((destination / _PACKAGE / "index.ts").stat().st_mode) == 0o500
+    assert stat.S_IMODE((destination / _PACKAGE / "LICENSE").stat().st_mode) == 0o400
+    assert stat.S_IMODE(destination.stat().st_mode) == 0o700
+
+
+@pytest.mark.parametrize(
+    "change", ["missing-notice", "bytes", "mode", "extra-dir", "symlink", "hardlink"]
+)
+def test_invalid_source_leaves_destination_untouched(local_component, change):
+    source, destination, tree = local_component
+    notice = source / _PACKAGE / "LICENSE"
+    if change == "missing-notice":
+        notice.unlink()
+    elif change == "bytes":
+        notice.write_bytes(b"fixture altered notice")
+    elif change == "mode":
+        notice.chmod(0o700)
+    elif change == "extra-dir":
+        (source / "extra-directory").mkdir()
+    elif change in {"symlink", "hardlink"}:
+        target = source.parent / "fixture-notice"
+        notice.rename(target)
+        if change == "symlink":
+            notice.symlink_to(target)
+        else:
+            os.link(target, notice)
+    with pytest.raises(ShebaError):
+        import_object(tree, source, destination)
+    assert not destination.parent.exists()
+
+
+def test_verifier_never_reads_unexpected_protected_members(local_component, monkeypatch):
+    source, destination, tree = local_component
+    (source / _PACKAGE / "auth.json").write_bytes(b"fixture protected file")
+    read = safeio.safe_read_bytes_at
+
+    def watch(fd, name, **kwargs):
+        assert name != "auth.json"
+        return read(fd, name, **kwargs)
+
+    monkeypatch.setattr(safeio, "safe_read_bytes_at", watch)
+    with pytest.raises(ShebaError):
+        import_object(tree, source, destination)
+    assert not destination.exists()
+
+
+def test_import_preserves_unverified_destination(local_component):
+    source, destination, tree = local_component
+    destination.parent.mkdir(mode=0o700)
+    destination.mkdir(mode=0o700)
+    before = destination.stat()
+    with pytest.raises(ShebaError):
+        import_object(tree, source, destination)
+    assert destination.stat() == before
+    assert not list(destination.iterdir())
+
+
+def test_import_cleans_incomplete_stage(local_component, monkeypatch):
+    source, destination, tree = local_component
+    write = safeio.atomic_write_at
+
+    def fail_one(fd, name, data, **kwargs):
+        if name == "index.ts":
+            raise StateIOError("fixture write failure")
+        return write(fd, name, data, **kwargs)
+
+    monkeypatch.setattr(safeio, "atomic_write_at", fail_one)
+    with pytest.raises(StateIOError, match="fixture write failure"):
+        import_object(tree, source, destination)
+    assert not destination.exists()
+    assert not list(destination.parent.iterdir())
+
+
+def test_bundled_pi_recipe_exposes_only_unqualified_candidate():
+    catalog = load_catalog("pi-lite")
+    recipe = catalog.recipe("pi-lite", "1")
+    assert recipe.allowed_modes == ("manual",)
+    assert recipe.ui_policy.display.path == "pi-footer.ts"
+    assert catalog.candidates[0].host_version == "1.10.0"
+    assert catalog.candidates[0].components == (("@gotgenes/pi-permission-system", "53.0.0"),)
+    assert not catalog.qualifications
+    if recipe.ui_policy.display.digest is None:
+        with pytest.raises(HostUnavailableError):
+            display_path(recipe)
+    else:
+        assert _digest(display_path(recipe).read_bytes()) == recipe.ui_policy.display.digest
+
+
+def test_catalog_resource_name_cannot_escape():
+    with pytest.raises(InvalidInputError):
+        load_catalog("../private")
