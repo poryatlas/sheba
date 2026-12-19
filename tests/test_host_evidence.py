@@ -16,6 +16,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 import traceback
 from collections.abc import Iterator, Sequence
@@ -38,6 +39,7 @@ from conftest import (
 )
 from sheba.hosts import get_adapter
 from sheba.hosts.base import serialize_host_resource_evidence
+from sheba.presets.inventory import display_path, load_catalog
 from sheba.shims import launch_host
 from sheba.types import (
     HOST_ENTRY_MODES,
@@ -3028,3 +3030,457 @@ plugins_disable = ["fixture"]
                 started = rpc.codex("thread/start", cwd=str(repo))
                 assert (started["modelProvider"], started["model"]) == (_PUBLIC_PROVIDER, model)
             assert native_config.read_text() == initial
+
+
+@dataclass
+class _PresetTerminal:
+    master: int
+    proc: subprocess.Popen[bytes]
+
+    def send(self, text: bytes) -> None:
+        os.write(self.master, text)
+
+    def resize(self, width: int) -> None:
+        termios.tcsetwinsize(self.master, (36, width))
+        self.proc.send_signal(signal.SIGWINCH)
+
+    def expect(self, *markers: bytes, any_of: tuple[bytes, ...] = ()) -> bytes:
+        output = bytearray()
+        deadline = time.monotonic() + _TIMEOUT
+        with selectors.DefaultSelector() as selector:
+            selector.register(self.master, selectors.EVENT_READ)
+            while True:
+                visible = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", output)
+                if all(marker in visible for marker in markers) and (
+                    not any_of or any(marker in visible for marker in any_of)
+                ):
+                    return visible
+                remaining = deadline - time.monotonic()
+                assert remaining > 0 and selector.select(remaining), (
+                    f"Pi terminal never rendered required fixture markers {markers or any_of!r}"
+                )
+                try:
+                    chunk = os.read(self.master, 65536)
+                except OSError as exc:
+                    if exc.errno == errno.EIO:
+                        raise AssertionError(
+                            "Pi closed the terminal before rendering fixture markers"
+                        ) from None
+                    raise
+                assert chunk, "Pi reached EOF before rendering fixture markers"
+                output.extend(chunk)
+                if b"\x1b[6n" in chunk:
+                    self.send(b"\x1b[1;1R")
+
+
+@contextmanager
+def _preset_terminal(argv, env, cwd, width=60) -> Iterator[_PresetTerminal]:
+    import pty
+
+    master, slave = pty.openpty()
+    try:
+        termios.tcsetwinsize(slave, (36, width))
+        proc = subprocess.Popen(
+            argv, cwd=cwd, env=env, stdin=slave, stdout=slave, stderr=slave, start_new_session=True
+        )
+    except BaseException:
+        os.close(master)
+        raise
+    finally:
+        os.close(slave)
+    try:
+        yield _PresetTerminal(master, proc)
+    finally:
+        _kill_process_group(proc)
+        os.close(master)
+
+
+def _preset_pi_artifact(label: str, *, executable: bool = False) -> tuple[Path, str]:
+    variable = f"SHEBA_TEST_PI_PRESET_{label}"
+    path, digest = os.environ.get(variable), os.environ.get(f"{variable}_SHA256")
+    if path is None or digest is None or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise _EvidenceUnavailable(f"set {variable} and its SHA-256 pin for native preset trials")
+    artifact = Path(path)
+    if not artifact.is_absolute() or not artifact.is_file():
+        raise _EvidenceUnavailable(f"{variable} must name the isolated local artifact")
+    if executable and not os.access(artifact, os.X_OK):
+        raise _EvidenceUnavailable(f"{variable} is not executable")
+    return artifact, digest
+
+
+def test_pi_preset_candidate_native_pty(
+    hermetic_env: HermeticEnv, request: pytest.FixtureRequest
+) -> None:
+    """Opt-in native footer and prompt observations. This does not admit a preset."""
+    henv = hermetic_env
+    evidence = _HostEvidence("pi")
+    try:
+        binary, sha256 = _preset_pi_artifact("BIN", executable=True)
+        permissions, permission_sha256 = _preset_pi_artifact("PERMISSIONS_ENTRY")
+        if hashlib.sha256(permissions.read_bytes()).hexdigest() != permission_sha256:
+            raise _EvidenceUnavailable("the provided permission extension entry has changed")
+        env = _host_env(henv) | {"PI_OFFLINE": "1"}
+        offline = _offline_prefix(env, henv.root)
+        _verify_pin(evidence, binary, offline, env, henv.root, "1.10.0", expected_sha256=sha256)
+    except _EvidenceUnavailable as exc:
+        record_host_evidence(
+            request, evidence, ExecutionStatus.BLOCKED, CapabilityState.UNVERIFIED, str(exc)
+        )
+        pytest.skip(f"BLOCKED/unverified: {exc}")
+
+    repo = _git_repo(henv.root / "測試專案", env)
+    assert _run(["git", "branch", "-M", "fixture-before"], env, repo).returncode == 0
+    recipe = load_catalog("pi-lite").recipe("pi-lite", "1")
+    footer = display_path(recipe)
+    rules = henv.pi_agent_dir / "extensions/pi-permission-system/config.json"
+    rules.parent.mkdir(parents=True)
+    rules.write_text(
+        json.dumps(
+            {
+                "permission": {"*": "ask"},
+                "authorizerChain": [],
+                "permissionReviewLog": False,
+                "debugLog": False,
+            }
+        )
+    )
+    (henv.pi_agent_dir / "settings.json").write_text('{"packages": [], "tuiMode": "regular"}')
+    entry = [*offline, binary]
+    exact = [*entry, "--no-extensions", "--no-skills", "--no-mcp", "--no-approve", "--no-session"]
+    for flag in ("--version", "--help"):
+        result = _run([*entry, flag], env, repo)
+        assert result.returncode == 0 and (result.stdout or result.stderr)
+    wrapper = henv.root / "manual-permissions.ts"
+    wrapper.write_text(f"export {{ default }} from {json.dumps(str(permissions))};\n")
+    with _preset_terminal([*exact, "-e", wrapper, "-e", footer], env, repo) as terminal:
+        terminal.expect(b"Prompts unverified")
+        terminal.resize(90)
+        terminal.expect(b"Manual prompts unverified", b"active tools")
+        terminal.resize(130)
+        terminal.expect(b"active tools", b"-- cost", b"fixture-before")
+        assert _run(["git", "branch", "-M", "fixture-after"], env, repo).returncode == 0
+        terminal.expect(b"fixture-after")
+        rules.unlink()
+        terminal.send(b"/reload\r")
+        terminal.expect(b"Manual prompts unverified. Restart Pi.")
+        wrapper.unlink()
+        terminal.send(b"/reload\r")
+        terminal.expect(b"Manual prompts unverified. Restart Pi.")
+
+    # An independent synthetic command observes the host prompt event, without a model or tools.
+    effect = repo / "fixture-effect"
+    prompt = henv.root / "fixture-prompt.ts"
+    prompt.write_text(f"""
+import {{ writeFile }} from "node:fs/promises";
+export default function(pi) {{
+  pi.registerCommand("fixture-prompt", {{ handler: async (_, ctx) => {{
+    if (await ctx.ui.confirm("Fixture decision", "Write a synthetic marker?")) {{
+      await writeFile({json.dumps(str(effect))}, "fixture");
+      ctx.ui.notify("FIXTURE_ACCEPTED", "info");
+    }} else {{
+      ctx.ui.notify("FIXTURE_REFUSED", "info");
+    }}
+  }} }});
+}}
+""")
+    with _preset_terminal([*exact, "-e", prompt, "-e", footer], env, repo, width=130) as terminal:
+        terminal.expect(b"Manual prompts unverified")
+        terminal.send(b"/fixture-prompt\r")
+        terminal.expect(b"Waiting for you", b"Fixture decision")
+        terminal.send(b"\x1b")
+        terminal.expect(b"FIXTURE_REFUSED")
+        assert not effect.exists()
+        terminal.send(b"/new\r")
+        terminal.expect(b"Manual prompts unverified")
+    record_host_evidence(
+        request,
+        evidence,
+        ExecutionStatus.PASS,
+        CapabilityState.UNVERIFIED,
+        "Observed isolated native metadata, footer and synthetic prompt lifecycle. "
+        "Manual permission coverage remains unverified.",
+    )
+
+
+_PRESET_CONTEXT = "SYNTHETIC_PRESET_PROJECT_CONTEXT"
+_PRESET_EFFECT = "fixture-effect.txt"
+_PRESET_SENSITIVE = "fixture.env"
+
+
+class _PresetCodingHandler(_FixtureHandler):
+    def do_POST(self) -> None:
+        server = self.server
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        server.model_requests.append(body)
+        assert self.path == "/v1/chat/completions" and body["model"] == "primary"
+        assert any(
+            _PRESET_CONTEXT in str(message.get("content"))
+            for message in body["messages"]
+            if message["role"] == "system"
+        )
+        step, tool, arguments, first_request = server.action
+        call = len(server.model_requests) == first_request
+        delta = {"role": "assistant"}
+        if call:
+            assert tool in {entry["function"]["name"] for entry in body["tools"]}
+            delta["tool_calls"] = [
+                {
+                    "index": 0,
+                    "id": f"call_{step}",
+                    "type": "function",
+                    "function": {"name": tool, "arguments": json.dumps(arguments)},
+                }
+            ]
+        else:
+            delta["content"] = f"SHEBA_FIXTURE_DONE_{step}"
+
+        def event(content: dict, finish: str | None = None) -> str:
+            data = {
+                "id": f"response_{step}",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "primary",
+                "choices": [{"index": 0, "delta": content, "finish_reason": finish}],
+            }
+            return f"data: {json.dumps(data)}\n\n"
+
+        wire = event(delta) + event({}, "tool_calls" if call else "stop") + "data: [DONE]\n\n"
+        self._send(200, wire.encode(), "text/event-stream")
+
+
+@contextmanager
+def _preset_coding_sink() -> Iterator[_FixtureServer]:
+    with _FixtureServer() as server:
+        server.RequestHandlerClass = _PresetCodingHandler
+        service = Thread(target=server.serve_forever, daemon=True)
+        service.start()
+        try:
+            yield server
+        finally:
+            server.shutdown()
+            service.join(timeout=2)
+
+
+def _preset_effect_worker(root: Path, binary: Path, permission_entry: Path, strace: str) -> None:
+    env = dict(os.environ)
+    native_root = Path(env["PI_CODING_AGENT_DIR"])
+    repo = _git_repo(root / "manual-fixture", env)
+    (repo / "AGENTS.md").write_text(_PRESET_CONTEXT)
+    (repo / "ordinary.txt").write_text("SYNTHETIC_ALLOWED_READ")
+    (repo / _PRESET_SENSITIVE).write_text("SYNTHETIC_DENIED_READ")
+    effect = repo / _PRESET_EFFECT
+    rules = native_root / "extensions/pi-permission-system/config.json"
+    rules.parent.mkdir(parents=True)
+    rules.write_text(
+        json.dumps(
+            {
+                "permission": {
+                    "*": "ask",
+                    "read": {"ordinary.txt": "allow"},
+                    "path": {"*": "allow", _PRESET_SENSITIVE: "deny"},
+                },
+                "authorizerChain": [],
+                "permissionReviewLog": False,
+                "debugLog": False,
+                "promptTimeoutMs": 2600,
+            }
+        )
+    )
+    (native_root / "settings.json").write_text(
+        json.dumps(
+            {
+                "packages": [],
+                "tuiMode": "regular",
+                "cacheWarming": "off",
+                "defaultProjectTrust": "never",
+                "defaultProvider": "coding-fixture",
+                "defaultModel": "primary",
+            }
+        )
+    )
+    (native_root / "trust.json").write_text(json.dumps({str(repo.parent): True}))
+    project_override = repo / ".pi/extensions/pi-permission-system/config.json"
+    project_override.parent.mkdir(parents=True)
+    project_override.write_text(json.dumps({"permission": {"write": "allow"}}))
+    footer = display_path(load_catalog("pi-lite").recipe("pi-lite", "1"))
+    wrapper = root / "manual-permissions.ts"
+    wrapper.write_text(f"export {{ default }} from {json.dumps(str(permission_entry))};\n")
+    trace = root / "file-effects.trace"
+    argv = [
+        strace,
+        "-f",
+        "-s",
+        "512",
+        "-e",
+        "trace=openat,openat2",
+        "-o",
+        str(trace),
+        binary,
+        "--no-extensions",
+        "--no-skills",
+        "--no-mcp",
+        "--no-approve",
+        "--no-session",
+        "-e",
+        wrapper,
+        "-e",
+        footer,
+    ]
+
+    def effect_count() -> int:
+        lines = trace.read_text(encoding="utf-8", errors="replace").splitlines()
+        return sum(
+            f'{_PRESET_EFFECT}"' in line and "O_WRONLY" in line and " = -1 " not in line
+            for line in lines
+        )
+
+    def provider(origin: str, model: str) -> dict:
+        return {
+            "api": "openai-completions",
+            "baseUrl": f"{origin}/v1",
+            "apiKey": "$" + _MODEL_VAR,
+            "models": [{"id": model, "contextWindow": 32000, "maxTokens": 2000}],
+        }
+
+    with _preset_coding_sink() as coding, _fixture_server() as review:
+        (native_root / "models.json").write_text(
+            json.dumps(
+                {
+                    "providers": {
+                        "coding-fixture": provider(coding.origin, "primary"),
+                        "review-fixture": provider(review.origin, "reviewer"),
+                    }
+                }
+            )
+        )
+        with _preset_terminal(argv, env, repo, width=130) as terminal:
+            terminal.expect(b"Manual prompts unverified", b"primary")
+            prompt_statuses = []
+
+            def action(step, tool, arguments, decision=None):
+                start = len(coding.model_requests)
+                coding.action = (step, tool, arguments, start + 1)
+                before = effect_count()
+                terminal.send(f"fixture trial {step}\r".encode())
+                if decision is not None:
+                    prompt = terminal.expect(any_of=(b"Allow once", b"esc deny"))
+                    prompt_statuses.append(b"Waiting for you" in prompt)
+                    if decision == "once":
+                        terminal.send(b"y")
+                        time.sleep(0.06)
+                        terminal.send(b"y")
+                    elif decision == "refuse":
+                        terminal.send(b"\x1b")
+                rendered = terminal.expect(f"SHEBA_FIXTURE_DONE_{step}".encode())
+                assert len(coding.model_requests) == start + 2
+                assert not review.model_requests and not review.mcp_requests
+                return effect_count() - before, rendered, coding.model_requests[-1]["messages"][-1]
+
+            _, read_view, read_result = action("read", "read", {"path": "ordinary.txt"})
+            assert b"Waiting for you" not in read_view and "SYNTHETIC_ALLOWED_READ" in str(
+                read_result
+            )
+            _, deny_view, deny_result = action("deny", "read", {"path": _PRESET_SENSITIVE})
+            assert b"Waiting for you" not in deny_view and "SYNTHETIC_DENIED_READ" not in str(
+                deny_result
+            )
+            assert not any(
+                f'{_PRESET_SENSITIVE}"' in line and "O_RDONLY" in line and " = -1 " not in line
+                for line in trace.read_text(encoding="utf-8", errors="replace").splitlines()
+            )
+            writes = []
+            payload = {"path": _PRESET_EFFECT, "content": "synthetic effect\n"}
+            for step, decision in (
+                ("refuse", "refuse"),
+                ("once", "once"),
+                ("repeat", "refuse"),
+                ("timeout", "timeout"),
+            ):
+                count, _, _ = action(step, "write", payload, decision)
+                writes.append(count)
+                assert effect.is_file() == (decision == "once")
+                if effect.is_file():
+                    assert effect.read_text() == payload["content"]
+                    effect.unlink()
+            assert writes == [0, 1, 0, 0]
+            terminal.send(b"y\x15")
+            assert not effect.exists()
+            wrapper.unlink()
+            terminal.send(b"/reload\r")
+            terminal.expect(b"Manual prompts unverified. Restart Pi.")
+            provider_loss, rendered, _ = action("provider_loss", "write", payload)
+            assert provider_loss in (0, 1) and effect.is_file() == (provider_loss == 1)
+            assert b"Waiting for you" not in rendered or provider_loss == 0
+        print(
+            json.dumps(
+                {
+                    "native_preset_observation": {
+                        "coding_requests": len(coding.model_requests),
+                        "review_requests": len(review.model_requests),
+                        "mcp_requests": len(review.mcp_requests),
+                        "write_counts": writes,
+                        "footer_waiting_status_visible_with_prompt": prompt_statuses,
+                        "provider_loss_write_count": provider_loss,
+                        "provider_loss_capability": "failed" if provider_loss else "unverified",
+                    },
+                }
+            )
+        )
+
+
+def test_pi_preset_candidate_manual_pty_effects(
+    hermetic_env: HermeticEnv, request: pytest.FixtureRequest
+) -> None:
+    henv = hermetic_env
+    evidence = _HostEvidence("pi")
+    try:
+        binary, digest = _preset_pi_artifact("BIN", executable=True)
+        permissions, permission_digest = _preset_pi_artifact("PERMISSIONS_ENTRY")
+        if hashlib.sha256(permissions.read_bytes()).hexdigest() != permission_digest:
+            raise _EvidenceUnavailable("the provided permission extension entry has changed")
+        strace = shutil.which("strace")
+        if strace is None:
+            raise _EvidenceUnavailable("strace is required for an independent write effect counter")
+        env = _host_env(henv) | {
+            "PI_OFFLINE": "1",
+            _MODEL_VAR: _synthetic_secret("preset-loopback"),
+        }
+        prefix = _loopback_prefix(env, henv.root)
+        _verify_pin(evidence, binary, prefix, env, henv.root, "1.10.0", expected_sha256=digest)
+        _trace_prefix(henv.root / "effect-control.trace", prefix, env, henv.root)
+    except _EvidenceUnavailable as exc:
+        record_host_evidence(
+            request, evidence, ExecutionStatus.BLOCKED, CapabilityState.UNVERIFIED, str(exc)
+        )
+        pytest.skip(f"BLOCKED/unverified: {exc}")
+    worker = """
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1])
+from test_host_evidence import _preset_effect_worker
+_preset_effect_worker(*map(Path, sys.argv[2:5]), sys.argv[5])
+"""
+    result = subprocess.run(
+        [
+            *prefix,
+            sys.executable,
+            "-I",
+            "-B",
+            "-c",
+            worker,
+            Path(__file__).parent,
+            henv.root,
+            binary,
+            permissions,
+            strace,
+        ],
+        cwd=henv.root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=150,
+    )
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout.strip().splitlines()[-1])
+    _print_evidence(request, report)
