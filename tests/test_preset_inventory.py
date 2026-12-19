@@ -360,6 +360,9 @@ def test_manifest_accepts_declared_smart_limits_and_rejects_invalid_limits(relea
     for key, value in (
         ("allowed_actions", []),
         ("fields", ["paths", "paths"]),
+        ("fields", ["history"]),
+        ("fields", ["review_comments"]),
+        ("fields", ["session"]),
         ("deadline", float("inf")),
         ("deadline", 10**400),
         ("deadline", 0),

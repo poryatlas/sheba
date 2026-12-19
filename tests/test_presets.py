@@ -1045,3 +1045,42 @@ def test_public_recovery_preserves_private_coding_blocker(demo, monkeypatch):
     assert code == 0 and report["status"] == "recovered"
     assert report["preset"]["activation"] == "active"
     assert report["blockers"] and report["preset"]["launch"] == "blocked"
+
+
+def test_preset_concurrent_worktree_launch_and_withdrawal(smart_demo, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from sheba import shims
+    from sheba.types import LockBusyError
+
+    demo = smart_demo
+    entered, finish = Event(), Event()
+    calls = []
+
+    def stop_at_exec(args, env, cwd):
+        calls.append((cwd.path, args.count("-e")))
+        if len(calls) == 1:
+            entered.set()
+            assert finish.wait(15)
+
+    monkeypatch.setattr(shims.os, "isatty", lambda _: True)
+    monkeypatch.setattr(shims, "_exec_host", stop_at_exec)
+    linked = str(demo.lab.worktrees.linked)
+    with demo.lab.request_sinks() as sinks, ThreadPoolExecutor(max_workers=1) as worker:
+        assert demo.run(**demo.smart_args)[1] == 0
+        launch = worker.submit(demo.launch, "work")
+        try:
+            assert entered.wait(15)
+            with pytest.raises(LockBusyError):
+                demo.launch("--cwd", linked, "other")
+            report, code = demo.run(approval="manual")
+            assert code == 4 and report["status"] == "blocked"
+        finally:
+            finish.set()
+            launch.result(timeout=10)
+        demo.launch("--cwd", linked, "other")
+        assert demo.run(approval="manual")[1] == 0
+        demo.launch("work")
+        assert calls == [(demo.cwd, 3), (linked, 2), (demo.cwd, 2)]
+        assert not sinks.review.requests and not sinks.coding.requests

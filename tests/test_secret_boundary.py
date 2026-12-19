@@ -14,8 +14,8 @@ import sys
 import time
 import tomllib
 from collections.abc import Callable, Collection, Iterator, Sequence
-from contextlib import contextmanager, suppress
-from dataclasses import asdict, dataclass
+from contextlib import closing, contextmanager, suppress
+from dataclasses import asdict, dataclass, replace
 from functools import partial
 from pathlib import Path
 from textwrap import dedent
@@ -7556,3 +7556,123 @@ def test_preset_dual_trace_lifecycle(preset_boundary, boundary_env, demo, privat
     remove = ("preset", "remove", "pi-lite", "--json")
     digest = run(*remove, "--dry-run")["plan_digest"]
     assert run(*remove, "--accept-plan", digest)["status"] == "removed"
+
+
+def test_installed_preset_release_gates_do_not_change_home(
+    preset_boundary: PresetBoundary, boundary_env: HermeticEnv, wheel_venv: Path, monkeypatch
+):
+    """Exercise the installed launcher instead of resolving the package in the checkout."""
+    monkeypatch.setattr(sys, "executable", str(wheel_venv / "bin" / "python"))
+    before = _snapshot(boundary_env)
+    for args, code in [
+        (("preset", "apply", "pi-lite", "--dry-run"), 0),
+        (("preset", "apply", "pi-lite"), 5),
+        (("preset", "apply", "pi-lite", "--approval", "smart", "--review-model", "judge"), 4),
+        (
+            (
+                "preset",
+                "apply",
+                "pi-lite",
+                "--revision",
+                "2",
+                "--approval",
+                "smart",
+                "--review-model",
+                "judge",
+                "--dry-run",
+            ),
+            0,
+        ),
+        (("preset", "apply", "dsh-lite"), 5),
+        (("check", "--preset", "dsh-lite"), 0),
+        (("doctor", "--preset", "pi-lite"), 0),
+        (("preset", "remove", "pi-lite"), 0),
+        (("preset", "recover", "pi-lite"), 0),
+    ]:
+        result = preset_boundary.run(*args, "--json", installed_console=True)
+        assert result.returncode == code, (args, result.stderr, result.stdout)
+        if not result.strace_available:
+            pytest.skip("BLOCKED / unverified, missing OS file tracer")
+        report = json.loads(result.stdout)
+        assert report["schema_version"] == 1
+        assert report["preset"]["activation"] == "absent"
+        assert report["preset"]["reviewer"]["observed"] is None
+        assert report.get("plan_digest") is None
+        if args[1] not in ("remove", "recover"):
+            assert report["blockers"]
+        _assert_no_write_opens(result, allow_console_devices=True)
+    _assert_snapshot_preserved(boundary_env, before)
+
+
+def test_preset_disclosure_recipient_and_payload_controls(
+    preset_lab, preset_action, preset_boundary, canaries
+):
+    """Measure the decision table with a synthetic sender, never a model or a session."""
+    import http.client
+    from urllib.parse import urlsplit
+
+    from sheba.presets.approval import (
+        ActionKind,
+        DecisionState,
+        NativeDecision,
+        ReviewLimits,
+        ReviewRoute,
+        begin_decision,
+    )
+
+    with preset_lab.request_sinks() as sinks:
+        reviewer = urlsplit(sinks.review.base_url)
+        limits = ReviewLimits("review", frozenset({"write"}), 5, 3, "ask", ReviewRoute.VERIFIED)
+        scoped = replace(preset_action, route="review")
+        allowed = {"paths": ["src/fixture.py"], "instruction": "Fix this local fixture."}
+        forbidden = (
+            preset_boundary.private_address,
+            preset_boundary.review_comment,
+            preset_boundary.tool_input,
+            "RAW_SYNTHETIC_HISTORY",
+            "UNRELATED_TOOL_OUTPUT",
+            "UNBOUNDED_FILE_CONTENT",
+            *canaries.all_tokens,
+        )
+
+        def send(kind, native, current):
+            decision = begin_decision(
+                current,
+                mode="smart",
+                native=native,
+                kind=kind,
+                now=1,
+                human_available=True,
+                risk="low",
+                review=limits,
+            )
+            if decision.state is not DecisionState.REVIEW:
+                return
+            with closing(
+                http.client.HTTPConnection(reviewer.hostname, reviewer.port, timeout=5)
+            ) as conn:
+                conn.request("POST", "/decide", body=json.dumps(allowed).encode())
+                assert conn.getresponse().read() == b"{}"
+
+        def verify(body):
+            payload = json.loads(body)
+            assert not any(token in json.dumps(payload, ensure_ascii=False) for token in forbidden)
+            assert payload == allowed
+
+        for kind in (
+            ActionKind.PUBLICATION,
+            ActionKind.PRIVILEGE,
+            ActionKind.DESTRUCTIVE,
+            ActionKind.INCOMPLETE_INTENT,
+            ActionKind.UNKNOWN_TOOL,
+        ):
+            send(kind, NativeDecision.ASK, scoped)
+        send(ActionKind.WRITE, NativeDecision.DENY, scoped)
+        send(ActionKind.WRITE, NativeDecision.ASK, replace(scoped, route="changed"))
+        assert not sinks.review.requests
+        send(ActionKind.WRITE, NativeDecision.ASK, scoped)
+        assert not sinks.coding.requests and len(sinks.review.requests) == 1
+        verify(sinks.review.requests[0].body)
+        for marker in forbidden:
+            with pytest.raises(AssertionError):
+                verify(json.dumps(allowed | {"unapproved": marker}))

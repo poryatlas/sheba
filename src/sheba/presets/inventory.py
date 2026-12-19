@@ -440,6 +440,7 @@ class ReviewLimits:
         _require(
             bool(actions)
             and bool(fields)
+            and set(fields) <= {"instruction", "arguments", "paths", "guidance"}
             and type(deadline) in (int, float)
             and 0 < deadline <= float_info.max
             and type(limit) is int
