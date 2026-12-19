@@ -232,7 +232,7 @@ Paths are repository-relative. Use Python 3.12+ and the existing standard librar
 - [X] T095 [P] Align `README.md` and `README.zh-CN.md` with the qualified commands and examples. Explain separate login, offline setup, approval limits, stale consent, older processes and recovery. Label planned, experimental and unavailable combinations accurately.
 - [X] T096 [P] Reconcile the evidence matrix in `docs/daily-presets.md` against `docs/DESIGN.md` and `ROADMAP.md`. Record dated, redacted results by stable artifact and tier, including blockers, historical failures and distinct native write status. Check all six constitutional principles without changing milestone commitments.
 - [X] T097 Run the applicable scenarios in `specs/004-v03-daily-presets/quickstart.md` from a clean installed wheel and rerun `tests/test_secret_boundary.py` with both positive controls for each new path. Inspect wheel contents, CLI exits, zero side effects, redaction, missing prerequisites and any new disclosures separately.
-- [ ] T098 Run the frozen offline Ruff format, lint and pytest commands from `specs/004-v03-daily-presets/quickstart.md`. Inspect skips, run `git diff --check` and apply the locked `.github/scripts/verify_repo.py` checks per `.github/workflows/ci.yml`. Record the merge and per-entry release verdicts separately.
+- [X] T098 Run the frozen offline Ruff format, lint and pytest commands from `specs/004-v03-daily-presets/quickstart.md`. Inspect skips, run `git diff --check` and apply the locked `.github/scripts/verify_repo.py` checks per `.github/workflows/ci.yml`. Record the merge and per-entry release verdicts separately.
 
 ## Dependencies & Execution Order
 
@@ -330,3 +330,10 @@ Use `PASS`, `FAIL`, `BLOCKED` or `NOT RUN` for test execution and `passed`, `fai
 | T076, T078–T081 | BLOCKED | unverified | A verified native stable DSH release and matching terminal are required before exercising workspace policy, pending approvals, OFF, cancellation and resume. |
 | T084, T089–T090 | BLOCKED | unverified | AGY authentication and actual T3 entry-specific prompts, approval counts, effects and recovery. Terminal evidence is separate. |
 | T091 | NOT RUN for real workload | unverified | Require the same 12 tasks with three runs in each of three conditions, measured with actual invocation and matching sources. No implicit redistribution or activation. |
+
+### Merge checks and release verdicts
+
+- T098 · Linux x86_64, Python 3.12.14. Frozen offline pytest ran in batches with isolated temporary roots. Compared node IDs against the final collection. **7,315 distinct tests, 7,261 passed, 54 skipped.** The original long-running serial invocation overlapped changes to the review fixtures and was interrupted. All 16 tests in the affected review groups passed again on the stable tree. The two static completion failures were corrected and all 193 resource tests passed on rerun. Repeated and opt-in runs are excluded from the totals.
+- Skips comprise 47 host cases (missing opt-in pins, unavailable or different host versions, wrapper or authentication), four Darwin-only cases and one each for Fish availability, Linux single-tracer handoff and Rex display attachment. The separate pinned native observations above do not turn skipped checks into passes.
+- **Local merge checks PASS with the listed skips.** Frozen offline Ruff format and lint, static completion regeneration check, Git whitespace checks and the locked repository path, secret and Markdown checks passed. No remote CI result is claimed.
+- **Entry release BLOCKED.** Neither Pi revision, DSH mode, full feedback nor any new orchestrated preset is admitted. The verified native Codex and AGY observations have the limited scope described above. No existing native write capability changed.
