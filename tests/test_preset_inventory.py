@@ -5,7 +5,7 @@ import socket
 import stat
 import subprocess
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import asdict, replace
 
 import pytest
 
@@ -417,11 +417,24 @@ def test_import_is_offline_and_reuses_verified_bytes(local_component, monkeypatc
     assert stat.S_IMODE(destination.stat().st_mode) == 0o700
 
 
+@pytest.mark.parametrize("invalid", [{"byte_count": True}, {"executable": 0}])
+def test_verify_object_checks_direct_member_types_even_with_matching_digest(tmp_path, invalid):
+    (tmp_path / "fixture").write_bytes(b"x")
+    tree = ComponentObject.parse(_raw(_tree([_file("fixture", b"x")])))
+    verify_object(tree, tmp_path)
+
+    member = replace(tree.members[0], **invalid)
+    checksum = _tree([asdict(member)])["tree_digest"]
+    with pytest.raises(InvalidInputError, match="member metadata"):
+        verify_object(ComponentObject((member,), checksum), tmp_path)
+
+
 @pytest.mark.parametrize(
     "change", ["missing-notice", "bytes", "mode", "extra-dir", "symlink", "hardlink"]
 )
 def test_invalid_source_leaves_destination_untouched(local_component, change):
     source, destination, tree = local_component
+    verify_object(tree, source)
     notice = source / _PACKAGE / "LICENSE"
     if change == "missing-notice":
         notice.unlink()
@@ -438,6 +451,8 @@ def test_invalid_source_leaves_destination_untouched(local_component, change):
             notice.symlink_to(target)
         else:
             os.link(target, notice)
+    with pytest.raises(ShebaError):
+        verify_object(tree, source)
     with pytest.raises(ShebaError):
         import_object(tree, source, destination)
     assert not destination.parent.exists()

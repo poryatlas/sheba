@@ -135,16 +135,23 @@ def _unique[T](values: tuple[T, ...]) -> tuple[T, ...]:
     return values
 
 
-def _path(value: object) -> str:
+def _path(value: object, checked_segments: set[str] | None = None) -> str:
     if not isinstance(value, str) or len(value) > 4096:
         _require(False, "relative path")
+    if type(value) is not str:
+        checked_segments = None
     for segment in value.split("/"):
+        if checked_segments is not None and segment in checked_segments:
+            continue
         _require(
             bool(_SEGMENT.fullmatch(segment))
             and not safeio.is_protected_segment(segment)
             and (segment == "node_modules" or segment.casefold() != "node_modules"),
             "relative path",
         )
+        if checked_segments is not None:
+            checked_segments.add(segment)
+    # Credential patterns can span segments and must be checked against the full path.
     _require(not safeio.has_secret_path_component(value), "relative path")
     return value
 
@@ -239,14 +246,16 @@ class InventoryMember:
     digest: str | None
 
     @classmethod
-    def _parse(cls, value: object, *, host: bool = False) -> InventoryMember:
+    def _parse(
+        cls, value: object, *, host: bool = False, checked_segments: set[str] | None = None
+    ) -> InventoryMember:
         data = _closed(value, "path type byte_count executable digest")
         path = data["path"]
         if host and isinstance(path, str) and path.endswith("/.gitignore"):
             # The standalone distribution includes these files in example projects.
-            _path(path.removesuffix("/.gitignore"))
+            _path(path.removesuffix("/.gitignore"), checked_segments)
         else:
-            path = _path(path)
+            path = _path(path, checked_segments)
         kind = _enum(data["type"], ("file", "directory"))
         size, executable = data["byte_count"], data["executable"]
         limit = 256 * 1024 * 1024 if host and path == "pi" else safeio.MAX_DATA_FILE_BYTES
@@ -261,10 +270,34 @@ class InventoryMember:
         return cls(path, kind, 0, False, None)
 
 
+def _member_record(member: InventoryMember) -> dict:
+    if (
+        type(member) is InventoryMember
+        and type(member.path) is str
+        and type(member.type) is str
+        and type(member.byte_count) is int
+        and type(member.executable) is bool
+        and (member.digest is None or type(member.digest) is str)
+    ):
+        return {
+            "path": member.path,
+            "type": member.type,
+            "byte_count": member.byte_count,
+            "executable": member.executable,
+            "digest": member.digest,
+        }
+    # Preserve closed-schema validation for values from directly constructed dataclasses.
+    return asdict(member)
+
+
 def _members(data: dict, *, host: bool) -> tuple[InventoryMember, ...]:
+    checked_segments: set[str] = set()
     members = tuple(
         sorted(
-            _sequence(data["members"], lambda m: InventoryMember._parse(m, host=host)),
+            _sequence(
+                data["members"],
+                lambda m: InventoryMember._parse(m, host=host, checked_segments=checked_segments),
+            ),
             key=lambda m: m.path,
         )
     )
@@ -284,7 +317,8 @@ def _members(data: dict, *, host: bool) -> tuple[InventoryMember, ...]:
         )
     checksum = _digest(data["tree_digest"])
     _require(
-        checksum == fingerprint([asdict(member) for member in members]), "component tree digest"
+        checksum == fingerprint([_member_record(member) for member in members]),
+        "component tree digest",
     )
     return members
 
@@ -797,7 +831,7 @@ def _children(tree: ComponentObject) -> dict[str, dict[str, InventoryMember]]:
     # Protect filesystem operations even if a caller constructed the dataclass directly.
     return _child_map(
         _members(
-            dict(tree_digest=tree.tree_digest, members=[asdict(m) for m in tree.members]),
+            dict(tree_digest=tree.tree_digest, members=[_member_record(m) for m in tree.members]),
             host=False,
         )
     )
@@ -965,7 +999,7 @@ def verify_distribution(
             schema_version=1,
             archive_digest=distribution.archive_digest,
             tree_digest=distribution.tree_digest,
-            members=[asdict(m) for m in distribution.members],
+            members=[_member_record(m) for m in distribution.members],
         ),
         target.artifact_digest,
     )
