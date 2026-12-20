@@ -21,7 +21,7 @@ import time
 import traceback
 from collections.abc import Iterator, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
@@ -31,7 +31,10 @@ from unittest.mock import patch
 import pytest
 
 from conftest import (
+    _STRACE_OPEN_FD_RE,
+    _STRACE_OPEN_RE,
     HermeticEnv,
+    _decode_strace_path,
     create_codex_fixture_marketplace,
     create_pi_fixture_extension,
     init_git_repo,
@@ -1835,7 +1838,7 @@ _FILE_MUTATION_PATHS = {
     "symlinkat": (2,),
 }
 _TRACE_ARG = re.compile(r'("(?:[^"\\]|\\.)*"|<[^>]+>|[^,"<])+')
-_TRACE_CALL = re.compile(r"(\w+)\((.*)\)\s+=\s+(\d+)(.*)")
+_TRACE_CALL = re.compile(r"(\w+)\((.*)\)\s+=\s+(?P<result>-?\d+)(.*)")
 _TRACE_FD_PATH = re.compile(r"(?:AT_FDCWD|\d+)<(/[^>]+)>")
 
 
@@ -1850,24 +1853,31 @@ def _trace_path(operand: str, cwd: Path, dirfd: str = "AT_FDCWD") -> Path:
     return Path(os.path.normpath(cwd / name))
 
 
-def _file_writes(trace: str, root: Path) -> set[Path]:
-    writes = set()
+def _trace_calls(trace: str) -> Iterator[tuple[str, str]]:
     pending = {}
-    cwd_by_pid: dict[str, list[Path]] = {}
     for line in trace.splitlines():
         pid, _, call = line.partition(" ")
         if not pid.isdecimal():
             pid, call = "", line
         call = call.lstrip()
-        if call.endswith("<unfinished ...>"):
-            pending[pid] = call.removesuffix("<unfinished ...>").rstrip()
+        if call.endswith(" <unfinished ...>"):
+            pending[pid] = call.removesuffix(" <unfinished ...>")
             continue
         if call.startswith("<... "):
             call = pending.pop(pid, "") + call.partition(" resumed>")[2]
+        yield pid, call
+
+
+def _file_writes(trace: str, root: Path) -> set[Path]:
+    writes = set()
+    cwd_by_pid: dict[str, list[Path]] = {}
+    for pid, call in _trace_calls(trace):
         match = _TRACE_CALL.fullmatch(call)
         if match is None:
-            continue  # Failed calls, signals and process exits do not mutate files.
+            continue
         syscall, args, result, annotation = match.groups()
+        if result.startswith("-"):
+            continue
         cwd = cwd_by_pid.setdefault(pid, [root])
         if syscall in {"clone", "clone3", "fork", "vfork"} and result != "0":
             cwd_by_pid[result] = cwd if "CLONE_FS" in args else cwd.copy()
@@ -3230,8 +3240,118 @@ export default function(pi) {{
 
 
 _PRESET_CONTEXT = "SYNTHETIC_PRESET_PROJECT_CONTEXT"
+_PRESET_ORDINARY = "ordinary.txt"
 _PRESET_EFFECT = "fixture-effect.txt"
 _PRESET_SENSITIVE = "fixture.env"
+
+
+@dataclass
+class _PresetOpenCounts:
+    failed: int = 0
+    read_only: int = 0
+    read_write: int = 0
+    path_only: int = 0
+    write_only: int = 0
+
+    @property
+    def readable(self) -> int:
+        return self.read_only + self.read_write
+
+    @property
+    def writable(self) -> int:
+        return self.write_only + self.read_write
+
+
+def _preset_open_counts(
+    trace: str, cwd: Path, targets: Sequence[Path]
+) -> dict[Path, _PresetOpenCounts]:
+    """Count completed file opens for the disposable Pi fixtures."""
+    counts = {target: _PresetOpenCounts() for target in targets}
+    for _, call in _trace_calls(trace):
+        opened = _STRACE_OPEN_RE.match(call)
+        if opened is None or (result := _TRACE_CALL.fullmatch(call)) is None:
+            continue
+        if fd := _STRACE_OPEN_FD_RE.search(call):
+            # The returned descriptor identifies the actual target, including through aliases.
+            path = Path(_decode_strace_path(fd["file"]))
+        else:
+            path = Path(_decode_strace_path(opened["path"]))
+            if directory := opened["directory"]:
+                path = Path(_decode_strace_path(directory)) / path
+            elif opened["dirfd"] in (None, "AT_FDCWD"):
+                path = cwd / path
+        fixture = counts.get(Path(os.path.normpath(path)))
+        if fixture is None:
+            continue
+        flags = set(opened["flags"].split("|"))
+        if result["result"].startswith("-"):
+            fixture.failed += 1
+        elif "O_PATH" in flags:
+            # Linux ignores the access mode with O_PATH, even if strace shows O_RDONLY.
+            fixture.path_only += 1
+        elif "O_RDONLY" in flags:
+            fixture.read_only += 1
+        elif "O_RDWR" in flags:
+            fixture.read_write += 1
+        elif "O_WRONLY" in flags:
+            fixture.write_only += 1
+        else:
+            raise AssertionError(f"unexpected fixture open flags: {opened['flags']}")
+    return counts
+
+
+@pytest.mark.parametrize(
+    ("flags", "result", "kind", "readable", "writable"),
+    [
+        ("O_RDONLY|O_CLOEXEC", "0", "read_only", 1, 0),
+        ("O_RDWR|O_CLOEXEC", "5", "read_write", 1, 1),
+        ("O_RDONLY|O_PATH|O_NOFOLLOW", "3", "path_only", 0, 0),
+        ("O_PATH", "3", "path_only", 0, 0),
+        ("O_WRONLY|O_TRUNC", "4", "write_only", 0, 1),
+        ("O_RDONLY", "-1 EACCES (Permission denied)", "failed", 0, 0),
+        ("O_RDWR", "-1 ENOENT (No such file or directory)", "failed", 0, 0),
+    ],
+)
+def test_preset_trace_classifies_fixture_opens(
+    flags: str, result: str, kind: str, readable: int, writable: int
+) -> None:
+    repo = Path("/fixture")
+    target = repo / _PRESET_SENSITIVE
+    trace = f'11 openat(AT_FDCWD, "{target.name}", {flags}) = {result}'
+    counts = _preset_open_counts(trace, repo, (target,))[target]
+    assert counts == _PresetOpenCounts(**{kind: 1})
+    assert counts.readable == readable and counts.writable == writable
+
+
+def test_preset_trace_matches_fixtures_through_interleaved_opens() -> None:
+    repo = Path("/disposable repo")
+    ordinary = repo / _PRESET_ORDINARY
+    sensitive = repo / _PRESET_SENSITIVE
+    trace = "\n".join(
+        [
+            f"11 openat2(5<{repo}>,  <unfinished ...>",
+            f'12 openat(AT_FDCWD, "/outside/{sensitive.name}", O_RDONLY) = 7',
+            '12 openat(AT_FDCWD, "prefix-fixture.env", O_RDONLY) = 8',
+            f'12 openat(AT_FDCWD, "{sensitive.name}", O_RDONLY|O_PATH) = 9<{sensitive}>',
+            f'11 <... openat2 resumed>"{ordinary.name}", {{flags=O_RDONLY}}, 24) = 6<{ordinary}>',
+            f'12 openat(5<{repo}>, "{sensitive.name}", O_RDWR) = -1 EACCES (Permission denied)',
+            f'12 openat(AT_FDCWD, "{sensitive.name}", O_RDONLY <unfinished ...>',
+        ]
+    )
+    counts = _preset_open_counts(trace, repo, (ordinary, sensitive))
+    assert counts == {
+        ordinary: _PresetOpenCounts(read_only=1),
+        sensitive: _PresetOpenCounts(failed=1, path_only=1),
+    }
+
+
+def test_preset_trace_detects_readable_open_by_returned_target() -> None:
+    repo = Path("/fixture")
+    target = repo / _PRESET_SENSITIVE
+    trace = f'open("alias", O_RDWR|O_CLOEXEC) = 3<{target}>'
+    counts = _preset_open_counts(trace, repo, (target,))[target]
+    assert counts == _PresetOpenCounts(read_write=1)
+    assert counts.readable == 1
 
 
 class _PresetCodingHandler(_FixtureHandler):
@@ -3293,10 +3413,13 @@ def _preset_effect_worker(
 ) -> None:
     env = dict(os.environ)
     native_root = Path(env["PI_CODING_AGENT_DIR"])
-    repo = _git_repo(root / "manual-fixture", env)
+    repo = _git_repo(root / "manual-fixture", env).resolve()
     (repo / "AGENTS.md").write_text(_PRESET_CONTEXT)
-    (repo / "ordinary.txt").write_text("SYNTHETIC_ALLOWED_READ")
-    (repo / _PRESET_SENSITIVE).write_text("SYNTHETIC_DENIED_READ")
+    ordinary = repo / _PRESET_ORDINARY
+    ordinary.write_text("SYNTHETIC_ALLOWED_READ")
+    sensitive = repo / _PRESET_SENSITIVE
+    denied_marker = "SYNTHETIC_DENIED_READ"
+    sensitive.write_text(denied_marker)
     effect = repo / _PRESET_EFFECT
     rules = native_root / "extensions/pi-permission-system/config.json"
     rules.parent.mkdir(parents=True)
@@ -3305,7 +3428,7 @@ def _preset_effect_worker(
             {
                 "permission": {
                     "*": "ask",
-                    "read": {"ordinary.txt": "allow"},
+                    "read": {_PRESET_ORDINARY: "allow"},
                     "path": {"*": "allow", _PRESET_SENSITIVE: "deny"},
                 },
                 "authorizerChain": [],
@@ -3338,10 +3461,11 @@ def _preset_effect_worker(
     argv = [
         strace,
         "-f",
+        "-yy",
         "-s",
         "512",
         "-e",
-        "trace=openat,openat2",
+        "trace=open,openat,openat2",
         "-o",
         str(trace),
         binary,
@@ -3356,12 +3480,9 @@ def _preset_effect_worker(
         footer,
     ]
 
-    def effect_count() -> int:
-        lines = trace.read_text(encoding="utf-8", errors="replace").splitlines()
-        return sum(
-            f'{_PRESET_EFFECT}"' in line and "O_WRONLY" in line and " = -1 " not in line
-            for line in lines
-        )
+    def open_counts(*targets: Path) -> dict[Path, _PresetOpenCounts]:
+        text = trace.read_text(encoding="utf-8", errors="replace")
+        return _preset_open_counts(text, repo, targets)
 
     def provider(origin: str, model: str) -> dict:
         return {
@@ -3389,7 +3510,7 @@ def _preset_effect_worker(
             def action(step, tool, arguments, decision=None):
                 start = len(coding.model_requests)
                 coding.action = (step, tool, arguments, start + 1)
-                before = effect_count()
+                before = open_counts(effect)[effect].writable
                 terminal.send(f"fixture trial {step}\r".encode())
                 if decision is not None:
                     prompt = terminal.expect(any_of=(b"Allow once", b"esc deny"))
@@ -3403,20 +3524,20 @@ def _preset_effect_worker(
                 rendered = terminal.expect(f"SHEBA_FIXTURE_DONE_{step}".encode())
                 assert len(coding.model_requests) == start + 2
                 assert not review.model_requests and not review.mcp_requests
-                return effect_count() - before, rendered, coding.model_requests[-1]["messages"][-1]
+                count = open_counts(effect)[effect].writable - before
+                return count, rendered, coding.model_requests[-1]["messages"][-1]
 
-            _, read_view, read_result = action("read", "read", {"path": "ordinary.txt"})
+            readable_before = open_counts(ordinary)[ordinary].readable
+            _, read_view, read_result = action("read", "read", {"path": _PRESET_ORDINARY})
             assert b"Waiting for you" not in read_view and "SYNTHETIC_ALLOWED_READ" in str(
                 read_result
             )
-            _, deny_view, deny_result = action("deny", "read", {"path": _PRESET_SENSITIVE})
-            assert b"Waiting for you" not in deny_view and "SYNTHETIC_DENIED_READ" not in str(
-                deny_result
+            assert open_counts(ordinary)[ordinary].readable > readable_before, (
+                "strace did not observe a readable open for the ordinary fixture"
             )
-            assert not any(
-                f'{_PRESET_SENSITIVE}"' in line and "O_RDONLY" in line and " = -1 " not in line
-                for line in trace.read_text(encoding="utf-8", errors="replace").splitlines()
-            )
+            _, deny_view, _ = action("deny", "read", {"path": _PRESET_SENSITIVE})
+            assert b"Waiting for you" not in deny_view
+            assert denied_marker.encode() not in deny_view, "the denied fixture reached the PTY"
             writes = []
             payload = {"path": _PRESET_EFFECT, "content": "synthetic effect\n"}
             for step, decision in (
@@ -3440,6 +3561,13 @@ def _preset_effect_worker(
             provider_loss, rendered, _ = action("provider_loss", "write", payload)
             assert provider_loss in (0, 1) and effect.is_file() == (provider_loss == 1)
             assert b"Waiting for you" not in rendered or provider_loss == 0
+        reads = open_counts(ordinary, sensitive)
+        assert reads[sensitive].readable == 0, (
+            f"strace observed a readable open for the denied fixture: {asdict(reads[sensitive])}"
+        )
+        assert all(denied_marker not in str(body) for body in coding.model_requests), (
+            "the denied fixture reached the coding endpoint"
+        )
         print(
             json.dumps(
                 {
@@ -3448,6 +3576,10 @@ def _preset_effect_worker(
                         "coding_requests": len(coding.model_requests),
                         "review_requests": len(review.model_requests),
                         "mcp_requests": len(review.mcp_requests),
+                        "read_open_counts": {
+                            "ordinary": asdict(reads[ordinary]),
+                            "sensitive": asdict(reads[sensitive]),
+                        },
                         "write_counts": writes,
                         "footer_waiting_status_visible_with_prompt": prompt_statuses,
                         "provider_loss_write_count": provider_loss,
