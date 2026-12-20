@@ -3369,7 +3369,9 @@ class _PresetCodingHandler(_FixtureHandler):
         call = len(server.model_requests) == first_request
         delta = {"role": "assistant"}
         if call:
-            assert tool in {entry["function"]["name"] for entry in body["tools"]}
+            offered = {entry["function"]["name"] for entry in body.get("tools", [])}
+            # Negative controls explicitly ask for an absent tool and verify its effects.
+            assert (tool in offered) != getattr(server, "expect_absent", False)
             delta["tool_calls"] = [
                 {
                     "index": 0,
