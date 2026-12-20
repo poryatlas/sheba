@@ -26,11 +26,53 @@ Review capability records and any skips or missing prerequisites independently o
 ## Implemented checks
 
 ```bash
-uv run --frozen --offline pytest -q -rs tests/test_preset*.py tests/test_host_evidence.py
+uv run --frozen --offline pytest -q -rs tests/test_preset*.py tests/test_pi_distribution.py tests/test_host_evidence.py
 uv run --frozen --offline pytest -q tests/test_secret_boundary.py -k preset
 ```
 
 On a disposable Linux x86_64 test machine, the native opt-ins take absolute paths to verified public artifacts. Set `SHEBA_TEST_CODEX_PUBLIC_ROOTS_BIN` for the client-owned roots experiment and `SHEBA_TEST_AGY_161_BIN` for unauthenticated AGY controls. For the Pi experiments supply `SHEBA_TEST_PI_PRESET_BIN` and `SHEBA_TEST_PI_PRESET_PERMISSIONS_ENTRY` (the package's `src/index.ts`) and a matching `_SHA256` companion for each. Verify the entire isolated dependency tree before enabling the opt-ins. The entry hashes alone cannot identify transitive imports. See the [evidence limits](../../docs/daily-presets.md#observations-on-2026-12-20). A skipped opt-in supplies no runtime evidence.
+
+## Offline Pi rehearsal
+
+Use a disposable Linux x86_64 account with the checkout's prepared virtual environment. The [source-only verifier](../../scripts/prepare_pi_offline.py) pins the [official Pi 1.10.0 release](https://github.com/earendil-works/pi/releases/tag/v1.10.0) and eight npm archives. Supply the following files in a local directory named by `ARCHIVES`. Keep the original compressed bytes.
+
+```text
+pi-linux-x64.tar.gz
+pi-permission-system-53.0.0.tgz
+jsonc-parser-3.3.1.tgz
+node-addon-api-8.7.0.tgz
+node-gyp-build-4.8.4.tgz
+tree-sitter-bash-0.25.1.tgz
+web-tree-sitter-0.26.9.tgz
+yaml-2.9.0.tgz
+zod-4.6.7.tgz
+```
+
+The permission package is [@gotgenes/pi-permission-system](https://registry.npmjs.org/@gotgenes/pi-permission-system/53.0.0). Set `PI_DIR` to the separately unpacked, user-owned `pi` directory containing the executable and its siblings. Verify the archive against the official digest before unpacking. Keep all inputs and the output in separate directories outside Git, host state and user instances.
+
+```bash
+: "${ARCHIVES:?absolute archive directory}" "${PI_DIR:?absolute standalone directory}"
+LAB="$(mktemp -d)"
+verify_pi_candidate() {
+  .venv/bin/python -IB scripts/prepare_pi_offline.py \
+    --archives "$ARCHIVES" --host-dir "$PI_DIR" "$@"
+}
+verify_pi_candidate
+verify_pi_candidate --output "$LAB/source"
+verify_pi_candidate --output "$LAB/source"
+```
+
+The first call only checks inputs. The next two publish and verify the same `--source` directory under a private parent (mode 0700). A changed destination blocks reuse and stays intact. The verifier checks each digest before parsing, runs no package manager or install hooks and never starts Pi. Expect 234 host entries and 1,369 extension files totaling 16,108,037 bytes. Both reported digests must match the [observations](../../docs/daily-presets.md#pi-standalone-follow-up-on-2026-12-20). All three reports keep `qualified=false`.
+
+The following opt-in also requires Linux network namespaces, a PTY and `strace`. Run inside a disposable offline environment. The [launcher rehearsal](../../tests/test_pi_distribution.py) generates a temporary test console and catalog with synthetic rules. It exercises preparation, repeated apply, all four exact probes, two launches in the same instance and removal. Each launch checks descriptor handoff, extension order, project context and the first footer. Production accepts no such catalog override. Use the independent PTY probes above for tool effects.
+
+```bash
+SHEBA_TEST_PI_PRESET_ARCHIVES="$ARCHIVES" \
+SHEBA_TEST_PI_PRESET_BIN="$PI_DIR/pi" \
+SHEBA_TEST_PI_PRESET_BIN_SHA256=751cbf0ae60a3783a90c9490798cfdd79fa2e49fda1125ea8a87658af6a1b4f2 \
+  .venv/bin/python -IB -m pytest -q -rs -p no:cacheprovider \
+  tests/test_pi_distribution.py -k offline_standalone_launcher
+```
 
 ## Prepare isolated trials
 

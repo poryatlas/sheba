@@ -321,11 +321,15 @@ Use `PASS`, `FAIL`, `BLOCKED` or `NOT RUN` for test execution and `passed`, `fai
 
 - T073, T093, T095, T096 · Published the bounded host evidence in [daily presets](../../docs/daily-presets.md#observations-on-2026-12-20). The three README commands plus a smart preview and recovery preview exited 0 in a clean synthetic home with zero new files. Readiness stayed blocked. Codex human-readable output now distinguishes native terminal guidance and resumed history from the next action. The JSON contract is unchanged.
 
+- T035–T037, T048 · [Standalone rehearsal](../../docs/daily-presets.md#pi-standalone-follow-up-on-2026-12-20) PASS on Linux x86_64. Verified nine pinned archives, 234 host members including the embedded runtime and loader in the Pi executable, and a reproducible 1,369-file plugin tree. Repeated the four probes and two terminal starts with a test catalog in the checkout and an isolated wheel install. Repeated use after a task required accepting Pi's matching changelog marker. A separate wheel trial confirmed the 0/1/0 write sequence on two PATHs. One machine and a synthetic catalog cannot establish release readiness. The session grant and provider-loss failures stand.
+
+- T038 · Exploratory timing PASS with four groups of 12 matched warm starts and four excluded traced controls. The managed fixture took 7.26 s median to first input and 7.49 s to first read result on a shared machine. No reviewer or MCP traffic. Repeat with the final release inputs.
+
 ### Outstanding qualification work
 
 | Tasks | Test execution | Capability | Remaining evidence |
 | --- | --- | --- | --- |
-| T035–T038, T048, T068–T069 | BLOCKED after partial L2 observations | unverified, continuous enforcement failed | Final offline tree and independently pinned loader, session permission limits, exact handoff and all cancellation and change cases, two native machines and 12 matched warm runs per condition. |
+| T035–T038, T048, T068–T069 | BLOCKED after partial L2 observations | unverified, continuous enforcement failed | Final reviewed release catalog, helper resolution, session permission limits, cancellation and change cases, two native machines and 12 matched warm starts per condition on the final wheel. |
 | T066, T070–T072 | NOT RUN | unverified | First qualify the same manual revision. Then verify runtime registration, routing and action binding before attempting the paired and separately consented live trials. |
 | T076, T078–T081 | BLOCKED | unverified | A verified native stable DSH release and matching terminal are required before exercising workspace policy, pending approvals, OFF, cancellation and resume. |
 | T084, T089–T090 | BLOCKED | unverified | AGY authentication and actual T3 entry-specific prompts, approval counts, effects and recovery. Terminal evidence is separate. |
@@ -333,6 +337,7 @@ Use `PASS`, `FAIL`, `BLOCKED` or `NOT RUN` for test execution and `passed`, `fai
 
 ### Merge checks and release verdicts
 
+- T098 standalone follow-up · The final collection contained **7,356 tests**. Frozen offline batches on Linux x86_64 and Python 3.12.14 recorded **7,301 passed, 55 skipped, zero failures**. The additional opt-in launcher rehearsal needs the nine pinned archives and the unpacked host. Its isolated checkout and installed-wheel passes and the four native observations are separate from these totals. The latter still record a provider-loss failure.
 - T098 · Linux x86_64, Python 3.12.14. Frozen offline pytest ran in batches with isolated temporary roots. Compared node IDs against the final collection. **7,315 distinct tests, 7,261 passed, 54 skipped.** The original long-running serial invocation overlapped changes to the review fixtures and was interrupted. All 16 tests in the affected review groups passed again on the stable tree. The two static completion failures were corrected and all 193 resource tests passed on rerun. Repeated and opt-in runs are excluded from the totals.
 - Skips comprise 47 host cases (missing opt-in pins, unavailable or different host versions, wrapper or authentication), four Darwin-only cases and one each for Fish availability, Linux single-tracer handoff and Rex display attachment. The separate pinned native observations above do not turn skipped checks into passes.
 - **Local merge checks PASS with the listed skips.** Frozen offline Ruff format and lint, static completion regeneration check, Git whitespace checks and the locked repository path, secret and Markdown checks passed. No remote CI result is claimed.

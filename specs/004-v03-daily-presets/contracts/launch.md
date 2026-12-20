@@ -27,6 +27,12 @@ Use the dedicated private verb so older versions reject it. Do not add options t
 
 ## Pi terminal acceptance
 
+The optional Machine-only `hosts.pi.preset_binary` selects the same absolute executable for preparation, recovery, exact probes and normal launch. Without it use ordinary trusted resolution. Never fall back after an explicit selection fails. Keep the standalone root separate from the dedicated instance, imports, state and exported launchers. Require the executable and the complete extracted tree to match one qualified manifest. Check every member again before handoff and execute the pinned descriptor. Refuse an in-place change since hashing or a platform without descriptor execution.
+
+For normal Pi preset launches, strip inherited `NODE_OPTIONS`, `NODE_PATH`, `PI_PACKAGE_DIR`, `JITI_*`, `BUN_*` and `BUNFIG_*` settings. Fix `PI_OFFLINE=1` and `JITI_FS_CACHE=0` before validating provider bindings. Exact probes keep the minimal environment above. The offline setting cannot isolate arbitrary extension code from the network.
+
+Repeat the launch with the same dedicated instance after a completed task. Native Pi may store `lastChangelogVersion` in its settings. Accept that marker only when it exactly matches the independently verified host version. Leave it on disk. It conveys no evidence of host identity or approval readiness.
+
 Test a dedicated instance whose settings select no automatic packages. The candidate uses `PI_CODING_AGENT_DIR`, `PI_OFFLINE=1`, `--no-extensions`, `--no-skills`, `--no-mcp`, `--no-approve` and explicit local `-e` paths. Confirm the exact arguments, actual loaded components and effective settings on the target release. Verify absence of extra packages, hooks, reviewers, skills and MCP. Leave native project context available. Check saved project and parent trust, session location and endpoint policy separately. Decline incompatible settings without changing them.
 
 | Combination | Ordered extensions | Evidence required |

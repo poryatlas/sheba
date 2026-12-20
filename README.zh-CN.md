@@ -158,6 +158,8 @@ sheba doctor --preset dsh-lite --json
 
 **当前没有通过验收的日常启动入口。** 请继续使用现有入口。Pi 的实验性状态栏与人工询问已在隔离终端实测，但重载时丢失审批扩展后，出现过未经确认的写入。Pi 和 DSH 的智能审批均未开放，DSH 还缺少已核验的原生稳定版。
 
+[Pi 离线演练](specs/004-v03-daily-presets/quickstart.md#offline-pi-rehearsal)会核验 Linux x86_64 完整发行目录，并从本地归档恢复已核验的扩展目录。可选的本机配置 `hosts.pi.preset_binary` 为预设单独指定可执行文件，普通 Pi 入口继续使用原有配置。准备文件不会启用入口。
+
 配方通过验收后，准备时需要已核验的离线组件和专用实例，可能需要单独登录。Sheba 不会自动安装依赖或修改 shell 启动文件。中断后可用 `sheba preset recover pi-lite --dry-run` 查看恢复计划。恢复只处理已记录的安装，移除入口会保留宿主数据。
 
 智能审批将按工作树单独征得同意。旧同意失效后会阻止启动，可以在对应工作树用 `--approval manual` 撤回。旧进程需要单独退出。Codex 撤下技能后，请新建任务，避免下一次请求再次发送历史内容。

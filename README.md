@@ -168,6 +168,8 @@ sheba doctor --preset dsh-lite --json
 
 **No daily launcher is qualified yet.** Keep using your existing entry. Pi's experimental terminal footer and manual prompts worked in isolated trials, but losing the extension during reload allowed an unconfirmed write. Both smart modes are blocked. DSH also needs an independently verified stable release.
 
+The [offline Pi rehearsal](specs/004-v03-daily-presets/quickstart.md#offline-pi-rehearsal) checks the complete Linux x86_64 distribution and restores a verified local extension tree. An optional Machine setting `hosts.pi.preset_binary` selects a separate executable for presets. Ordinary Pi launchers still use their existing binding. Preparing files never enables a launcher.
+
 For a qualified recipe, preparation will require a verified offline component tree and a dedicated instance that may need a separate login. Sheba does not install dependencies or edit shell startup files. An interrupted operation is inspected with `sheba preset recover pi-lite --dry-run`. Recovery applies only to the recorded installation. Removing an entry preserves host data.
 
 Smart approval will require separate consent in each worktree. Stale consent blocks launch. Select `--approval manual` on the affected worktree to withdraw it. Stop older processes separately. For Codex, start a new task after withdrawing a skill to exclude its previous content from the next request.

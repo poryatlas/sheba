@@ -124,6 +124,8 @@ Shipped under `skills/` and managed via Sheba's `skill` registry:
 
 The [daily presets proposal](daily-presets.md) defines reversible, machine-local preparation of flat profiles. Its proposed [Pi and DSH approval modes](daily-presets.md#4-smart-approval-for-pi-and-dsh) default to manual prompts. Model review requires separate consent for the verified worktree and review route. A clone grant alone cannot authorize disclosure. Sheba checks the launch. The host and approved extensions must enforce decisions during execution.
 
+Only the Machine layer can set `hosts.pi.preset_binary` to an absolute path. A Pi preset uses it for planning, exact probes and normal handoff. If omitted, ordinary binary resolution applies. If configured but unavailable, the preset stops. Ordinary shims, native writes and other hosts retain their existing selection. The [standalone contract](../specs/004-v03-daily-presets/contracts/launch.md#pi-terminal-acceptance) requires a separately qualified distribution and a descriptor-based handoff.
+
 ---
 
 ## 5. Multiplexer Bridge (`MuxAdapter`) & AI Diff Review Contract (`ReviewBridge`, `v0.3`)
