@@ -2,6 +2,7 @@
 
 import os
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -80,6 +81,17 @@ def resolve_launch(name: str, instance: str, args: list[str], env: dict[str, str
         effective_uid_fn=os.geteuid,
         preset_instance=instance,
     )
+    # Evaluate the same sanitized provider bindings for preflight and handoff.
+    final = {
+        k: v
+        for k, v in plan.final_env.items()
+        if k not in {"PI_CODING_AGENT_SESSION_DIR", "PI_PACKAGE_DIR", "NODE_OPTIONS", "NODE_PATH"}
+        and not k.startswith(("JITI_", "BUN_", "BUNFIG_"))
+    }
+    fixed = {"PI_OFFLINE": "1", "JITI_FS_CACHE": "0"}
+    plan = replace(
+        plan, final_env=final | fixed, injected_env_vars=plan.injected_env_vars.union(fixed)
+    )
     _verify_launch_environment(plan)
     providers = (
         plan.resolution.provider,
@@ -130,37 +142,76 @@ def release(name: str, revision: str, mode: str):
     return recipe, [(m, pins[m.id].evidence_ids) for m in matches]
 
 
-def artifact(binary: str, candidates):
-    """Admit only self-contained bundles. No script-controlled version probes."""
-    for manifest, ids in candidates:
-        target = manifest.target
-        with shim_state.open_digest_pinned_binary(binary, target.artifact_digest) as fd:
-            if fd is None:
-                continue
-            # Embedded loader bytes are covered by the artifact hash. A package tree
-            # with an external loader needs a separate verifier before it can qualify.
-            if target.loader.digest != target.artifact_digest:
-                continue
-            header = os.pread(fd, 256, 0)
-            if header.startswith(b"#!"):
-                interpreter = os.fsdecode(header.split(b"\n", 1)[0][2:].strip())
-                if not store.safe_path(interpreter) or any(c.isspace() for c in interpreter):
-                    continue
-                runtime = os.path.realpath(interpreter, strict=True)
-                if not store.safe_path(runtime):
-                    continue
-                with shim_state.open_digest_pinned_binary(
-                    runtime, target.runtime.digest
-                ) as runtime_fd:
-                    if runtime_fd is None:
-                        continue
-            elif target.runtime.digest != target.artifact_digest:
-                continue
-            return (
-                manifest,
-                ids,
-                store.file_identity(Path(binary), os.fstat(fd), target.artifact_digest),
+type PinBinary = Callable[[int, Callable[[int], None]], None]
+
+
+def host_identity(
+    binary: str, target: inventory.HostTarget, *, pin: PinBinary | None = None
+) -> dict | None:
+    """Verify one release-owned target without running the binary."""
+    if (target.platform, target.architecture) != (sys.platform, os.uname().machine):
+        return None
+    with shim_state.open_digest_pinned_artifact(binary, target.artifact_digest) as artifact:
+        if artifact is None:
+            return None
+        fd, hashed = artifact
+        # Embedded loader bytes are covered by the artifact hash. A package tree
+        # with an external loader needs a separate verifier before it can qualify.
+        if target.loader.digest != target.artifact_digest:
+            return None
+        identity = store.file_identity(Path(binary), hashed, target.artifact_digest)
+        header = os.pread(fd, 256, 0)
+        if header.startswith(b"#!"):
+            if target.distribution is not None:
+                return None
+            interpreter = os.fsdecode(header.split(b"\n", 1)[0][2:].strip())
+            if not store.safe_path(interpreter) or any(c.isspace() for c in interpreter):
+                return None
+            runtime = os.path.realpath(interpreter, strict=True)
+            if not store.safe_path(runtime):
+                return None
+            with shim_state.open_digest_pinned_binary(runtime, target.runtime.digest) as runtime_fd:
+                if runtime_fd is None:
+                    return None
+        elif target.runtime.digest != target.artifact_digest or not target.distribution:
+            return None
+        else:
+            root = store.directory(Path(binary).parent)
+
+            def recheck(pinned_fd: int) -> None:
+                # An open descriptor pins the inode but does not freeze its contents.
+                inventory.verify_distribution(target, Path(binary), pinned_fd, hashed)
+                if store.directory(Path(binary).parent) != root:
+                    raise conflict()
+
+            recheck(fd)
+            identity["distribution"] = dict(
+                root=root,
+                archive_digest=target.distribution.archive_digest,
+                tree_digest=target.distribution.tree_digest,
             )
+            if pin:
+                pin(fd, recheck)
+        return identity
+
+
+def artifact(binary: str, candidates, *, pin=None):
+    """Only the release catalog decides which verified inputs may launch."""
+    mismatch = None
+    for manifest, ids in candidates:
+        try:
+            identity = host_identity(binary, manifest.target, pin=pin)
+        except HostUnavailableError as exc:
+            if exc.code != "preset_host_mismatch":
+                raise
+            mismatch = exc
+            continue
+        if identity is not None:
+            if manifest.target.distribution and os.execve not in os.supports_fd:
+                raise unqualified()
+            return manifest, ids, identity
+    if mismatch is not None:
+        raise mismatch
     raise unqualified()
 
 
@@ -237,6 +288,7 @@ class Setup:
             instance=self.value["instance_id"],
             revision=self.value["revision"],
             host_version=m.target.host_version,
+            host_tree=m.target.distribution.tree_digest if m.target.distribution else None,
             platform=f"{m.target.platform}/{m.target.architecture}",
             model=resolution.model.id if resolution and resolution.model else None,
             remote_model=(
@@ -267,6 +319,7 @@ def prepare(
     args: list[str] | None = None,
     mode="manual",
     activating=False,
+    pin: PinBinary | None = None,
 ) -> Setup:
     name = target.path.name
     recipe, candidates = release(name, revision, mode)
@@ -289,11 +342,17 @@ def prepare(
         from sheba.shims import _resolve_native_binary
 
         binary = _resolve_native_binary(
-            HostId.PI, "pi", cwd, env, config.machine_config, shim_dir=str(target.path.parent)
+            HostId.PI,
+            "pi",
+            cwd,
+            env,
+            config.machine_config,
+            shim_dir=str(target.path.parent),
+            preset=True,
         )
         launch = None
         blocker = exc.code.partition(":")[0]
-    manifest, ids, binary_id = artifact(binary, candidates)
+    manifest, ids, binary_id = artifact(binary, candidates, pin=pin)
     root = store.directory(inst.root_dir)
     path = Path(root["path"])
     if path != Path(inst.root_dir):
@@ -311,9 +370,15 @@ def prepare(
     )
     excluded = (target.path.parent, target.state, path, *other_roots)
     store.guard_roots([target.path.parent, target.state, path, destination.parent], other_roots)
+    if manifest.target.distribution:
+        host_dir = Path(binary).parent
+        store.guard_roots([host_dir], (*excluded, destination.parent))
+        excluded = (*excluded, host_dir)
     from sheba.hosts.pi import verify_preset_instance
 
-    verify_preset_instance(path, cwd, manifest.rule_digest)
+    verify_preset_instance(
+        path, cwd, manifest.rule_digest, host_version=manifest.target.host_version
+    )
     policy_path, policy = store.operator_policy(target.state, inst.id, root)
     old_key = target.entry.get("binding")
     if policy is None and (

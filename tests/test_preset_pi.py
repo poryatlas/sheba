@@ -49,6 +49,29 @@ def test_dedicated_instance_preserves_project_context_and_negative_trust(pi_inst
     assert context.read_text() == "synthetic project instructions"
 
 
+def test_only_the_expected_native_changelog_marker_is_inert(pi_instance):
+    root, cwd, digest = pi_instance
+    settings = root / "settings.json"
+    marker = {"packages": [], "lastChangelogVersion": "1.10.0"}
+    original = _write_json(settings, marker)
+    before = settings.stat().st_mtime_ns
+    verify_preset_instance(root, str(cwd), digest, host_version="1.10.0")
+    assert settings.stat().st_mtime_ns == before
+    assert hashlib.sha256(settings.read_bytes()).hexdigest() == original
+    with pytest.raises(ShebaError):
+        verify_preset_instance(root, str(cwd), digest)
+    for change in (
+        {"lastChangelogVersion": "1.10.1"},
+        {"lastChangelogVersion": None},
+        {"lastChangelogVersion": ["1.10.0"]},
+        {"packages": ["npm:example"]},
+        {"unknown": True},
+    ):
+        _write_json(settings, marker | change)
+        with pytest.raises(ShebaError):
+            verify_preset_instance(root, str(cwd), digest, host_version="1.10.0")
+
+
 @pytest.mark.parametrize(
     "change",
     [

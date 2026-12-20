@@ -466,7 +466,9 @@ def _check_preset_permission_rules(rules: dict) -> None:
             raise _preset_instance_error("contains an unapproved permission exception")
 
 
-def verify_preset_instance(root: Path, cwd: str, rule_digest: str) -> None:
+def verify_preset_instance(
+    root: Path, cwd: str, rule_digest: str, *, host_version: str | None = None
+) -> None:
     """Check the separate Pi terminal instance without loading its auth or session data."""
     project = Path(resolve_existing_dir(cwd))
     if (
@@ -491,6 +493,9 @@ def verify_preset_instance(root: Path, cwd: str, rule_digest: str) -> None:
         rules = _preset_instance_json(root, _PRESET_RULES, digest=rule_digest)
     except FileNotFoundError:
         raise _preset_instance_error("is missing its settings or permission rules") from None
+    # Native Pi records this marker on first use. It cannot select a version.
+    if host_version and settings.get("lastChangelogVersion") == host_version:
+        del settings["lastChangelogVersion"]
     if (
         settings.keys() - (_PRESET_RESOURCE_LISTS | {"defaultProjectTrust", "sessionDir"})
         or any(settings.get(key, []) != [] for key in _PRESET_RESOURCE_LISTS)

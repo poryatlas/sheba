@@ -396,6 +396,8 @@ def _remedy(code, name):
         return f"Run sheba preset recover {name} --dry-run."
     if code == "preset_manifest_unqualified":
         return "Keep using the native entry until a qualified release is available."
+    if code == "preset_host_mismatch":
+        return "Restore the complete verified Pi distribution and check hosts.pi.preset_binary."
     if code == "preset_launcher_conflict":
         return "Restore the original launcher and its v1 row, or reconcile both before removal."
     if code == "preset_source_required":

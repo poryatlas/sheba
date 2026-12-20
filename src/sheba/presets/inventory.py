@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import stat
@@ -238,22 +239,54 @@ class InventoryMember:
     digest: str | None
 
     @classmethod
-    def _parse(cls, value: object) -> InventoryMember:
+    def _parse(cls, value: object, *, host: bool = False) -> InventoryMember:
         data = _closed(value, "path type byte_count executable digest")
-        path = _path(data["path"])
+        path = data["path"]
+        if host and isinstance(path, str) and path.endswith("/.gitignore"):
+            # The standalone distribution includes these files in example projects.
+            _path(path.removesuffix("/.gitignore"))
+        else:
+            path = _path(path)
         kind = _enum(data["type"], ("file", "directory"))
         size, executable = data["byte_count"], data["executable"]
+        limit = 256 * 1024 * 1024 if host and path == "pi" else safeio.MAX_DATA_FILE_BYTES
         _require(
-            type(size) is int
-            and 0 <= size <= safeio.MAX_DATA_FILE_BYTES
-            and type(executable) is bool,
+            type(size) is int and 0 <= size <= limit and type(executable) is bool,
             "member metadata",
         )
         if kind == "file":
-            _require(_NATIVE.search(path) is None, "native dependency")
+            _require(host or _NATIVE.search(path) is None, "native dependency")
             return cls(path, kind, size, executable, _digest(data["digest"]))
         _require(size == 0 and not executable and data["digest"] is None, "directory metadata")
         return cls(path, kind, 0, False, None)
+
+
+def _members(data: dict, *, host: bool) -> tuple[InventoryMember, ...]:
+    members = tuple(
+        sorted(
+            _sequence(data["members"], lambda m: InventoryMember._parse(m, host=host)),
+            key=lambda m: m.path,
+        )
+    )
+    paths = _unique(tuple(member.path.casefold() for member in members))
+    _require(bool(paths), "empty component inventory")
+    _require(
+        sum(member.byte_count for member in members if not host or member.path != "pi")
+        <= _MAX_OBJECT_BYTES,
+        "tree size",
+    )
+    directories = {member.path for member in members if member.type == "directory"}
+    for member in members:
+        parent, _, _ = member.path.rpartition("/")
+        _require(
+            member.path.count("/") < _MAX_OBJECT_DEPTH and (not parent or parent in directories),
+            "inventory parent directory",
+        )
+    checksum = _digest(data["tree_digest"])
+    _require(
+        checksum == fingerprint([asdict(member) for member in members]), "component tree digest"
+    )
+    return members
 
 
 @dataclass(frozen=True)
@@ -268,25 +301,30 @@ class ComponentObject:
     @classmethod
     def _parse(cls, value: object) -> ComponentObject:
         data = _closed(value, "members tree_digest", record=True)
-        members = tuple(
-            sorted(_sequence(data["members"], InventoryMember._parse), key=lambda m: m.path)
-        )
-        paths = _unique(tuple(member.path.casefold() for member in members))
-        _require(bool(paths), "empty component inventory")
-        _require(sum(member.byte_count for member in members) <= _MAX_OBJECT_BYTES, "tree size")
-        directories = {member.path for member in members if member.type == "directory"}
-        for member in members:
-            parent, _, _ = member.path.rpartition("/")
-            _require(
-                member.path.count("/") < _MAX_OBJECT_DEPTH
-                and (not parent or parent in directories),
-                "inventory parent directory",
-            )
-        checksum = _digest(data["tree_digest"])
+        return cls(_members(data, host=False), data["tree_digest"])
+
+
+@dataclass(frozen=True)
+class HostDistribution:
+    """Release-owned inventory. Never accepted as an extension object."""
+
+    archive_digest: str
+    tree_digest: str
+    members: tuple[InventoryMember, ...]
+
+    @classmethod
+    def parse(cls, value: object, artifact_digest: str) -> HostDistribution:
+        data = _closed(value, "archive_digest tree_digest members", record=True)
+        members = _members(data, host=True)
+        files = {m.path: m for m in members if m.type == "file"}
         _require(
-            checksum == fingerprint([asdict(member) for member in members]), "component tree digest"
+            "pi" in files
+            and files["pi"].executable
+            and files["pi"].digest == _digest(artifact_digest)
+            and "package.json" in files,
+            "standalone Pi distribution",
         )
-        return cls(members, checksum)
+        return cls(_digest(data["archive_digest"]), data["tree_digest"], members)
 
 
 @dataclass(frozen=True)
@@ -311,6 +349,7 @@ class HostTarget:
     runtime: RuntimeIdentity
     loader: RuntimeIdentity
     peers: tuple[tuple[str, str], ...] = ()
+    distribution: HostDistribution | None = None
 
 
 @dataclass(frozen=True)
@@ -477,10 +516,12 @@ class ComponentManifest:
 
     @classmethod
     def _parse(cls, value: object) -> ComponentManifest:
+        standalone = isinstance(value, dict) and "distribution" in value
         data = _closed(
             value,
             "id host host_version artifact_digest platform architecture runtime loader "
-            "entry_points dependency_tree peers allowed_modes notices rule_digest object review",
+            "entry_points dependency_tree peers allowed_modes notices rule_digest object review"
+            + (" distribution" if standalone else ""),
             record=True,
         )
         peers = _sequence(data["peers"], _versioned_name)
@@ -495,7 +536,15 @@ class ComponentManifest:
             RuntimeIdentity._parse(data["runtime"]),
             RuntimeIdentity._parse(data["loader"]),
             tuple(sorted(peers)),
+            HostDistribution.parse(data["distribution"], data["artifact_digest"])
+            if standalone
+            else None,
         )
+        if standalone:
+            _require(
+                target.runtime.digest == target.loader.digest == target.artifact_digest,
+                "embedded loader and runtime",
+            )
         modes = _unique(_sequence(data["allowed_modes"], _mode))
         entries = _sequence(data["entry_points"], ComponentEntry._parse)
         _require(
@@ -612,7 +661,18 @@ class Catalog:
                 and pin.mode in manifest.allowed_modes,
                 "release qualification reference",
             )
-            key = (pin.name, pin.revision, pin.mode, manifest.target)
+            target = manifest.target
+            # Only observed artifact bytes can distinguish standalone releases.
+            key = (
+                pin.name,
+                pin.revision,
+                pin.mode,
+                target.host,
+                target.platform,
+                target.architecture,
+                target.artifact_digest,
+                target.distribution.tree_digest if target.distribution else target,
+            )
             _require(key not in seen, "ambiguous release qualification")
             seen.add(key)
         _unique(tuple(evidence for pin in qualifications for evidence in pin.evidence_ids))
@@ -723,22 +783,24 @@ def _object_check(condition: bool) -> None:
         )
 
 
-def _children(tree: ComponentObject) -> dict[str, dict[str, InventoryMember]]:
-    # Protect filesystem operations even if a caller constructed the dataclass directly.
-    validated = ComponentObject._parse(
-        {
-            "schema_version": 1,
-            "tree_digest": tree.tree_digest,
-            "members": [asdict(member) for member in tree.members],
-        }
-    )
+def _child_map(members: tuple[InventoryMember, ...]) -> dict[str, dict[str, InventoryMember]]:
     result: dict[str, dict[str, InventoryMember]] = {"": {}}
-    for member in validated.members:
+    for member in members:
         parent, _, name = member.path.rpartition("/")
         result[parent][name] = member
         if member.type == "directory":
             result[member.path] = {}
     return result
+
+
+def _children(tree: ComponentObject) -> dict[str, dict[str, InventoryMember]]:
+    # Protect filesystem operations even if a caller constructed the dataclass directly.
+    return _child_map(
+        _members(
+            dict(tree_digest=tree.tree_digest, members=[asdict(m) for m in tree.members]),
+            host=False,
+        )
+    )
 
 
 def _object_mode(executable: bool) -> int:
@@ -786,7 +848,9 @@ def _is_native(raw: bytes) -> bool:
     return False
 
 
-def _read_object_file(fd: int, basename: str, member: InventoryMember, *, private: bool) -> bytes:
+def _read_object_file(
+    fd: int, basename: str, member: InventoryMember, *, private: bool, host: bool = False
+) -> bytes:
     initial = os.lstat(basename, dir_fd=fd)
     mode = _object_mode(member.executable)
     _object_check(
@@ -809,7 +873,7 @@ def _read_object_file(fd: int, basename: str, member: InventoryMember, *, privat
         and _object_metadata(os.lstat(basename, dir_fd=fd)) == identity
         and len(raw) == member.byte_count
         and safeio.sha256_bytes(raw) == member.digest
-        and not _is_native(raw)
+        and (host or not _is_native(raw))
     )
     return raw
 
@@ -821,6 +885,7 @@ def _walk_object(
     private: bool,
     contents: dict[str, bytes] | None = None,
     path: str = "",
+    host_fd: int | None = None,
 ) -> None:
     expected = children[path]
     seen = set()
@@ -832,11 +897,29 @@ def _walk_object(
             if member.type == "directory":
                 with _object_dir_at(fd, entry.name, private=private) as inner_fd:
                     _walk_object(
-                        inner_fd, children, private=private, contents=contents, path=member.path
+                        inner_fd,
+                        children,
+                        private=private,
+                        contents=contents,
+                        path=member.path,
+                        host_fd=host_fd,
                     )
+            elif host_fd is not None and member.path == "pi":
+                # Its bytes were already streamed and verified on this exact descriptor.
+                info = os.lstat(entry.name, dir_fd=fd)
+                _object_check(
+                    _object_metadata(info) == _object_metadata(os.fstat(host_fd))
+                    and stat.S_ISREG(info.st_mode)
+                    and info.st_nlink == 1
+                    and info.st_size == member.byte_count
+                    and info.st_mode & 0o111
+                    and _safe_member_mode(info, 0, False)
+                )
             else:
-                raw = _read_object_file(fd, entry.name, member, private=private)
-                if contents is not None:
+                raw = _read_object_file(
+                    fd, entry.name, member, private=private, host=host_fd is not None
+                )
+                if contents is not None and (host_fd is None or member.path == "package.json"):
                     contents[member.path] = raw
     _object_check(seen == expected.keys())
 
@@ -858,15 +941,55 @@ def _read_object(
     *,
     private: bool,
     contents: dict[str, bytes] | None = None,
+    host_fd: int | None = None,
 ) -> None:
     with safeio.open_pinned_directory(path) as (pinned, fd):
         info = os.fstat(fd)
         _object_check(_safe_member_mode(info, 0o700, private))
-        _walk_object(fd, children, private=private, contents=contents)
+        _walk_object(fd, children, private=private, contents=contents, host_fd=host_fd)
         _object_check(_object_metadata(os.fstat(fd)) == _object_metadata(info))
         _object_check(
             safeio.pin_authorized_directory(path) == (pinned.path, pinned.dev, pinned.ino)
         )
+
+
+def verify_distribution(
+    target: HostTarget, binary: Path, host_fd: int, hashed: os.stat_result
+) -> None:
+    """Check every sibling against release metadata while the verified binary is pinned."""
+    distribution = target.distribution
+    _require(distribution is not None and binary.name == "pi", "standalone executable")
+    guard_roots([binary.parent])
+    verified = HostDistribution.parse(
+        dict(
+            schema_version=1,
+            archive_digest=distribution.archive_digest,
+            tree_digest=distribution.tree_digest,
+            members=[asdict(m) for m in distribution.members],
+        ),
+        target.artifact_digest,
+    )
+    contents = {}
+    try:
+        with _object_io():
+            _read_object(
+                binary.parent,
+                _child_map(verified.members),
+                private=False,
+                contents=contents,
+                host_fd=host_fd,
+            )
+        package = json.loads(contents["package.json"].decode("utf-8"))
+        _object_check(
+            _object_metadata(os.fstat(host_fd)) == _object_metadata(hashed)
+            and type(package) is dict
+            and package.get("name") == "@earendil-works/pi-coding-agent"
+            and package.get("version") == target.host_version
+        )
+    except (ConflictOrDeniedError, ValueError, RecursionError):
+        raise HostUnavailableError(
+            "Pi distribution is missing or changed", code="preset_host_mismatch"
+        ) from None
 
 
 def verify_object(
@@ -968,16 +1091,48 @@ def import_object(
     contents: dict[str, bytes] = {}
     with _object_io():
         _read_object(source, children, private=False, contents=contents)
-        safeio.ensure_private_dir(destination.parent)
-        with safeio.open_publish_dir(destination.parent, require_exact_mode=0o700) as parent_fd:
-            try:
-                os.lstat(destination.name, dir_fd=parent_fd)
-            except FileNotFoundError:
-                _publish_object(parent_fd, destination, children, contents)
-            else:
-                with _object_dir_at(parent_fd, destination.name, private=True) as existing_fd:
-                    _walk_object(existing_fd, children, private=True)
-            _verify_object_parent(parent_fd, destination.parent)
+        _install_contents(destination, children, contents)
+
+
+def publish_source(
+    tree: ComponentObject,
+    contents: dict[str, bytes],
+    destination: Path,
+    *,
+    excluded: Iterable[Path] = (),
+) -> None:
+    """Stage a verified archive set for --source, separate from the private digest cache."""
+    guard_roots([destination], excluded)
+    children = _children(tree)
+    files = {m.path: m for m in tree.members if m.type == "file"}
+    data = dict(contents)
+    _object_check(data.keys() == files.keys())
+    for path, raw in data.items():
+        _object_check(
+            type(raw) is bytes
+            and len(raw) == files[path].byte_count
+            and safeio.sha256_bytes(raw) == files[path].digest
+            and not _is_native(raw)
+        )
+    with _object_io():
+        _install_contents(destination, children, data)
+
+
+def _install_contents(
+    destination: Path,
+    children: Mapping[str, Mapping[str, InventoryMember]],
+    contents: Mapping[str, bytes],
+) -> None:
+    safeio.ensure_private_dir(destination.parent)
+    with safeio.open_publish_dir(destination.parent, require_exact_mode=0o700) as parent_fd:
+        try:
+            os.lstat(destination.name, dir_fd=parent_fd)
+        except FileNotFoundError:
+            _publish_object(parent_fd, destination, children, contents)
+        else:
+            with _object_dir_at(parent_fd, destination.name, private=True) as existing_fd:
+                _walk_object(existing_fd, children, private=True)
+        _verify_object_parent(parent_fd, destination.parent)
 
 
 type SkillCopy = tuple[Path, str]

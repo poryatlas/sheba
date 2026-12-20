@@ -886,9 +886,15 @@ def _resolve_native_binary(
     *,
     shim_dir: str | None = None,
     authorized_instance: HostInstance | None = None,
+    preset: bool = False,
 ) -> str:
     from sheba.shim_state import resolve_trusted_host_binary
 
+    if preset and host is HostId.PI and machine:
+        settings = machine.hosts.get(host)
+        if settings and settings.preset_binary:
+            selected = replace(settings, binary=settings.preset_binary)
+            machine = replace(machine, hosts=machine.hosts | {host: selected})
     return resolve_trusted_host_binary(
         host,
         binary_name,
@@ -1245,7 +1251,13 @@ def _plan_launch(
     machine, _ = load_machine_host_settings(env)
     try:
         real_binary = _resolve_native_binary(
-            adapter.host_id, adapter.binary_name, initial_cwd, env, machine, shim_dir=shim_dir
+            adapter.host_id,
+            adapter.binary_name,
+            initial_cwd,
+            env,
+            machine,
+            shim_dir=shim_dir,
+            preset=preset_instance is not None,
         )
     except ConflictOrDeniedError as exc:
         if exc.code != "private_instance_denied":
@@ -1309,6 +1321,7 @@ def _plan_launch(
             machine,
             shim_dir=shim_dir,
             authorized_instance=resolution.instance,
+            preset=preset_instance is not None,
         )
     active = (*resolution.skills_enabled, *resolution.mcps_enabled, *resolution.rules_enabled)
     if preset_instance is not None and (active or resolution.plugins_enabled or public_only):
@@ -1693,7 +1706,7 @@ def launch_preset(
         target.require_current(env, installation_id)
         return target, store.binding(target.state, name, target.entry["binding"])
 
-    def ordinary():
+    def ordinary(*, pin=None):
         target, binding = active()
         setup = planning.prepare(
             target,
@@ -1703,6 +1716,7 @@ def launch_preset(
             binding["instance_id"],
             args=host_args,
             activating=True,
+            pin=pin,
         )
         if binding != setup.value:
             raise conflict()
@@ -1711,17 +1725,36 @@ def launch_preset(
         return enrollment.for_launch(setup, env)
 
     with ExitStack() as locks:
+        # For native distributions, execute the same inode inspected by the final
+        # verifier. Never reopen an executable by path after releasing its descriptor.
+        pinned_binary = None
+
+        def retain_binary(fd: int, recheck: Callable[[int], None]) -> None:
+            nonlocal pinned_binary
+            if os.execve not in os.supports_fd:
+                raise planning.unqualified()
+            binary_fd = os.dup(fd)
+            locks.callback(os.close, binary_fd)
+            pinned_binary = (binary_fd, recheck)
+
+        def handoff(argv, final, directory):
+            if pinned_binary is None:
+                return _exec_host(argv, final, directory)
+            binary_fd, recheck = pinned_binary
+            recheck(binary_fd)
+            return _exec_host(argv, final, directory, binary_fd=binary_fd)
+
         locks.enter_context(acquire_state_lock(resolve_state_dir(env)))
         if len(host_args) == 1 and host_args[0] in _PROBES:
             target, binding = active()
-            machine, _ = load_machine_probe_settings(env, HostId.PI)
+            machine, _ = load_machine_probe_settings(env, HostId.PI, preset=True)
             binary = _resolve_native_binary(
                 HostId.PI, "pi", initial, env, machine, shim_dir=str(target.path.parent)
             )
             _, choices = planning.release(name, binding["revision"], "manual")
-            if planning.artifact(binary, choices)[2] != binding["binary"]:
+            if planning.artifact(binary, choices, pin=retain_binary)[2] != binding["binary"]:
                 raise conflict()
-            return _exec_host([binary, *host_args], _probe_env(env), initial)
+            return handoff([binary, *host_args], _probe_env(env), initial)
 
         if not (os.isatty(0) and os.isatty(1)):
             raise ConflictOrDeniedError(
@@ -1730,7 +1763,7 @@ def launch_preset(
         first, first_proof = ordinary()
         if first.dependent:
             locks.enter_context(machine_guard(resolve_machine_config_path(env).parent))
-        current, current_proof = ordinary()
+        current, current_proof = ordinary(pin=retain_binary)
         if (
             first_proof != current_proof
             or first.context != current.context
@@ -1744,10 +1777,7 @@ def launch_preset(
         for path in current.extensions:
             args.extend(("-e", str(path)))
         args.extend(plan.argv[1:])
-        final = plan.final_env | {"PI_OFFLINE": "1"}
-        for key in ("PI_CODING_AGENT_SESSION_DIR", "NODE_OPTIONS", "NODE_PATH", "PI_PACKAGE_DIR"):
-            final.pop(key, None)
         with open_pinned_directory(plan.native.effective_cwd) as (pinned, _):
             if store.directory(pinned) != current.cwd:
                 raise conflict()
-            return _exec_host(args, final, pinned)
+            return handoff(args, plan.final_env, pinned)

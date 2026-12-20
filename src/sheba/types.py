@@ -874,6 +874,7 @@ class HostHostConfig:
     root_dir: str | None = None
     public_root_dir: str | None = None
     shared_resources: dict[str, SharedResourceSelection] = field(default_factory=dict)
+    preset_binary: str | None = None
 
 
 @dataclass(frozen=True)

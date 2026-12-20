@@ -982,13 +982,13 @@ def _same_codex_root(public_home: str, private_home: str) -> bool:
         raise PathError("cannot inspect Codex directory identity") from None
 
 
-def _host_binary(table: TomlTable) -> str | None:
-    if "binary" not in table:
+def _host_binary(table: TomlTable, field: str = "binary") -> str | None:
+    if field not in table:
         return None
-    path = table["binary"]
+    path = table[field]
     if not isinstance(path, str) or not path.startswith("/") or path.startswith("//"):
         raise InvalidInputError("host binary must be an absolute path", code="invalid_host_binary")
-    return _path(path, "binary")
+    return _path(path, field)
 
 
 def _machine_hosts(data: TomlTable) -> dict[HostId, HostHostConfig]:
@@ -996,7 +996,7 @@ def _machine_hosts(data: TomlTable) -> dict[HostId, HostHostConfig]:
 
     hosts = {}
     host_fields = {
-        HostId.PI: {"agent_dir", "offline"},
+        HostId.PI: {"agent_dir", "offline", "preset_binary"},
         HostId.CODEX: {"codex_home", "public"},
         HostId.DSH: {"root_dir", "public"},
         HostId.AGY: {"root_dir", "public"},
@@ -1057,6 +1057,7 @@ def _machine_hosts(data: TomlTable) -> dict[HostId, HostHostConfig]:
             shared[target] = selected
         hosts[host] = HostHostConfig(
             binary=binary,
+            preset_binary=_host_binary(table, "preset_binary"),
             agent_dir=_optional_path(table, "agent_dir"),
             offline=_boolean(table.get("offline", True), "offline"),
             codex_home=codex_home,
@@ -1599,7 +1600,7 @@ def load_machine_host_settings(env: Mapping[str, str]) -> tuple[MachineConfig | 
 
 
 def load_machine_probe_settings(
-    env: Mapping[str, str], host: HostId
+    env: Mapping[str, str], host: HostId, *, preset: bool = False
 ) -> tuple[MachineConfig | None, Path | None]:
     """Read trusted binary settings and best-effort private roots for a standalone probe."""
     data, path = _read_machine_config(env)
@@ -1612,7 +1613,12 @@ def load_machine_probe_settings(
         host_settings = hosts.get(host_id.value) if isinstance(hosts, dict) else None
         if not isinstance(host_settings, dict):
             continue
-        binary = _host_binary(host_settings) if host_id is host else None
+        key = (
+            "preset_binary"
+            if preset and host_id is HostId.PI and "preset_binary" in host_settings
+            else "binary"
+        )
+        binary = _host_binary(host_settings, key) if host_id is host else None
         instances: dict[str, HostInstance] = {}
         raw_instances = host_settings.get("instances")
         if isinstance(raw_instances, dict):

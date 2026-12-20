@@ -524,6 +524,15 @@ def read_host_package_version(
 @contextmanager
 def open_digest_pinned_binary(binary: str, expected_sha256: str | None) -> Iterator[int | None]:
     """Pin the file descriptor used for inspection of a known native binary."""
+    with open_digest_pinned_artifact(binary, expected_sha256) as artifact:
+        yield artifact[0] if artifact else None
+
+
+@contextmanager
+def open_digest_pinned_artifact(
+    binary: str, expected_sha256: str | None
+) -> Iterator[tuple[int, os.stat_result] | None]:
+    """Return the descriptor with the exact file state checked while hashing it."""
     from hashlib import file_digest
 
     if expected_sha256 is None:
@@ -545,7 +554,7 @@ def open_digest_pinned_binary(binary: str, expected_sha256: str | None) -> Itera
             observed.st_mtime_ns,
             observed.st_ctime_ns,
         )
-        yield fd if stable and digest == expected_sha256 else None
+        yield (fd, observed) if stable and digest == expected_sha256 else None
 
 
 def resolve_trusted_host_binary(

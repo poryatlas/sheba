@@ -297,6 +297,130 @@ def test_preset_two_machines_prepare_and_launch(demo, monkeypatch):
         assert capture["env"]["PI_OFFLINE"] == "1"
 
 
+@pytest.mark.parametrize(
+    ("layer", "host", "configured", "reason"),
+    [
+        ("global", "pi", None, "unknown key in global config"),
+        ("project", "pi", None, "unknown key in project host selection"),
+        ("machine", "codex", None, "unknown key in machine host"),
+        ("machine", "dsh", None, "unknown key in machine host"),
+        ("machine", "agy", None, "unknown key in machine host"),
+        ("machine", "pi", "tools/pi", "host binary must be an absolute path"),
+        ("machine", "pi", "//fixture/pi", "host binary must be an absolute path"),
+    ],
+)
+def test_preset_binary_rejects_untrusted_configuration(preset_lab, layer, host, configured, reason):
+    import json
+
+    from sheba.config import load_config
+    from sheba.types import InvalidInputError
+
+    h = preset_lab.laptop
+    repo = preset_lab.worktrees.main
+    path = configured or str(preset_lab.laptop_observations.hosts[host].binary)
+    config = f"schema_version=1\n[hosts.{host}]\npreset_binary={json.dumps(path)}\n"
+    if layer == "global":
+        h.write_global_config(config)
+    elif layer == "project":
+        (repo / "sheba.toml").write_text(config)
+    else:
+        h.write_host_toml(config)
+
+    with pytest.raises(InvalidInputError, match=reason):
+        load_config(repo, h.env)
+
+
+def test_preset_binary_selects_one_artifact_for_terminal_and_probes(demo, monkeypatch):
+    import json
+    import shutil
+
+    from sheba import shims
+    from sheba.types import HostUnavailableError
+
+    h = demo.lab.laptop
+    demo.prepare(h)
+    native = demo.obs.hosts["pi"].binary
+    preset = native.with_name("preset-pi")
+    machine = h.sheba_config_dir / "host.toml"
+    selection = f"preset_binary={json.dumps(str(preset))}"
+    h.write_host_toml(machine.read_text().replace("[hosts.pi]\n", f"[hosts.pi]\n{selection}\n", 1))
+    report, code = demo.run(source=demo.source, dry_run=True)
+    assert code == 0 and report["blockers"] == ["missing_host_binary"]
+    assert not report["can_apply"] and not demo.entry.exists()
+
+    shutil.copy2(native, preset)
+    report, code = demo.run(source=demo.source)
+    assert code == 0 and report["status"] == "applied", report
+
+    calls = []
+    monkeypatch.setattr(shims.os, "isatty", lambda fd: True)
+    monkeypatch.setattr(shims, "_exec_host", lambda argv, env, cwd: calls.append(argv))
+    demo.launch("fixture prompt")
+    assert calls[-1][0] == str(preset) and calls[-1][-1] == "fixture prompt"
+    demo.launch("--version")
+    assert calls[-1] == [str(preset), "--version"]
+
+    shims.launch_host("pi", None, ["fixture prompt"], h.env, demo.cwd)
+    assert calls[-1][0] == str(native) and calls[-1][-1] == "fixture prompt"
+    shims.launch_host("pi", None, ["--version"], h.env, demo.cwd)
+    assert calls[-1] == [str(native), "--version"]
+
+    preset.unlink()
+    for arg in ("fixture prompt", "--version"):
+        with pytest.raises(HostUnavailableError) as failed:
+            demo.launch(arg)
+        assert failed.value.code == "missing_host_binary"
+    assert len(calls) == 4
+    shims.launch_host("pi", None, ["fixture prompt"], h.env, demo.cwd)
+    assert len(calls) == 5 and calls[-1][0] == str(native)
+
+
+def test_preset_launch_scrubs_loader_environment_before_handoff(demo, monkeypatch):
+    from sheba import shims
+    from sheba.presets.planning import resolve_launch
+
+    h = demo.lab.laptop
+    demo.prepare(h)
+    overrides = {
+        "JITI_ALIAS": '{"fixture":"./inherited"}',
+        "JITI_NATIVE_MODULES": '["fixture"]',
+        "BUN_INSTALL": str(h.root / "bun"),
+        "BUNFIG_PATH": str(h.root / "bunfig.toml"),
+        "NODE_OPTIONS": "--require ./fixture.cjs",
+        "NODE_PATH": str(h.root / "node_modules"),
+        "PI_PACKAGE_DIR": str(h.root / "pi-package"),
+    }
+    h.env.update(
+        overrides
+        | {
+            "JITI_FS_CACHE": "1",
+            "PI_OFFLINE": "0",
+            "SHEBA_FIXTURE_KEEP": "ordinary launch value",
+            "TERM": "xterm",
+        }
+    )
+    report, code = demo.run(source=demo.source)
+    assert code == 0 and report["status"] == "applied", report
+    assert report["preset"]["launch"] == "ready"
+
+    planned = resolve_launch("pi-lite", "personal", ["fixture prompt"], h.env, demo.cwd)
+    calls = []
+    monkeypatch.setattr(shims.os, "isatty", lambda fd: True)
+    monkeypatch.setattr(shims, "_exec_host", lambda argv, env, cwd: calls.append((argv, env)))
+    demo.launch("fixture prompt")
+    _, final = calls[-1]
+    assert final == planned.final_env
+    assert final.keys().isdisjoint(overrides)
+    assert final["JITI_FS_CACHE"] == "0" and final["PI_OFFLINE"] == "1"
+    assert final["SHEBA_FIXTURE_KEEP"] == h.env["SHEBA_FIXTURE_KEEP"]
+
+    demo.launch("--version")
+    argv, probe = calls[-1]
+    assert argv == [str(demo.obs.hosts["pi"].binary), "--version"]
+    expected = {key: h.env[key] for key in ("PATH", "HOME", "TERM", "TMPDIR")}
+    assert probe == expected | {"LC_ALL": "C"}
+
+
 def test_preset_retire_and_reinstall(demo):
     import json
 

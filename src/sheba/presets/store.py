@@ -190,10 +190,16 @@ POLICY = {
     "requirement": lambda x: x in ("mandatory", "assistance-ok"),
 }
 
+DISTRIBUTION = {
+    "root": lambda r: matches(r, DIRECTORY),
+    "archive_digest": digest,
+    "tree_digest": digest,
+}
+DISTRIBUTION_BINARY = {**FILE, "distribution": lambda d: matches(d, DISTRIBUTION)}
 BINDING = {
     "revision": valid_id,
     "host": lambda x: x == "pi",
-    "binary": lambda x: matches(x, FILE),
+    "binary": lambda x: matches(x, FILE) or matches(x, DISTRIBUTION_BINARY),
     "instance_id": valid_id,
     "root": lambda x: matches(x, DIRECTORY),
     "model": lambda x: x is None or valid_id(x),
