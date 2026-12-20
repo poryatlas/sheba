@@ -290,6 +290,29 @@ These Linux x86_64 observations cover disposable homes only. A successful measur
 
 **Constitution check.** I keeps unmodified hosts, the v1 ownership row and a separate activation decision. II preserves three-layer selection, grants and final-directory checks. III preserves the bounded I/O and secret-open tests. IV leaves every native write window unchanged, including earlier versions' evidence. V keeps orchestration and review clients thin. VI records test status separately from observed capabilities. This supplement does not change the v0.2 or v0.3 milestone verdicts.
 
+### Pi standalone follow-up on 2026-12-20
+
+**Keep `pi-lite` unqualified.** Target Linux x86_64, revision 1, manual first. Use the [official Pi 1.10.0 standalone archive](https://github.com/earendil-works/pi/releases/tag/v1.10.0) for the next trial. It loaded the two display revisions and gotgenes in separate runs with no external Node or Jiti. The earlier npm measurement covered a 160-byte launcher. Neither result qualifies an installation.
+
+**Offline inputs.** Verify two inventories independently.
+
+1. **Host distribution.** Pin the release archive (SHA-256 `9d3ab63c88f9974b74526b206592f50b2ef6e5858a5016d174a0234b28a6bd82`), extracted executable (`751cbf0ae60a3783a90c9490798cfdd79fa2e49fda1125ea8a87658af6a1b4f2`) and complete extracted tree. The same executable reported `1.10.0` in the distribution and `0.0.0` alone. Both probes exited 0 and attempted to read adjacent [package metadata](https://github.com/earendil-works/pi/blob/v1.10.0/packages/coding-agent/src/config.ts#L590-L611). Check metadata, themes, WASM and platform helpers before probes and handoff. Keep the native host separate from the extension import limits and the ordinary Pi binding.
+2. **Extension tree.** Preserve the eight-package hierarchy, both parser WASMs and all eight licenses with the exclusions above. The [object importer](../src/sheba/presets/inventory.py) restored the same 1,369 files (16,108,037 bytes) into two empty roots on one machine. Reimport preserved timestamps. The observed tree digest was `57881e16e7f410fd373d915e6a81716e775c0358e5d982a190ee5124cf9a7a72`. A locally generated inventory tests restoration only. Release inputs still require independent verification against upstream artifacts and review of the omissions.
+
+With `JITI_FS_CACHE=0`, direct loading from a restored object and a refused synthetic Bash command, the trace included both parser WASMs, Pi, `fd` and `rg`. No external model was used. Before release, constrain inherited [loader settings](https://github.com/unjs/jiti/blob/v2.7.0/src/options.ts), check actual helper resolution and test missing or changed files, cold starts and cache independence through the managed launcher on two machines. Bind the reviewed host tree and extension manifest to the same preview, activation, recovery and launch decision. Ship only approved metadata and first-party assets in the wheel.
+
+**Approval results.** The unmodified [PTY probe](../tests/test_host_evidence.py) failed on both standalone runs. Its substring check counted Linux [`O_PATH`](https://man7.org/linux/man-pages/man2/open.2.html) handles as readable. A temporary diagnostic counted successful path-only and read-capable opens separately. Ordinary and denied fixtures each had three path-only opens, with two and zero readable opens respectively. Preserve the original failures. Require a readable positive control and report path access separately before using the probe for qualification.
+
+| Isolated control on each display revision | Actual write counts | Decision |
+| --- | --- | --- |
+| Deny, allow once, deny, timeout with the direct provider | 0 / 1 / 0 / 0 | PASS for this sequence only. Zero reviewer requests. |
+| Explicitly grant the session, then repeat the same write | 1 / 1 with no fresh prompt on repeat | FAIL for [FR-013](../specs/004-v03-daily-presets/spec.md). The operator granted session access. The recipe requires a fresh decision every time. |
+| Remove the forwarding extension, reload and request a write | 1 without confirmation | FAIL for continuous enforcement. This separate probe used a removable wrapper. |
+
+**Next approval decision.** First require a supported one-shot policy from the provider. Test session grants, saving rules, auto-approval and restored decisions through every exposed control. A changed hotkey or an empty model chain cannot enforce this. Recheck the final action after [Pi tool hooks](https://github.com/earendil-works/pi/blob/v1.10.0/packages/coding-agent/docs/extensions.md#tool_call) and invalidate pending decisions on cancellation, timeout, changed input, policy or session. Require zero effects until fresh confirmation. Keep smart evaluation blocked until the same revision passes manual checks.
+
+For continuous enforcement, require the host to retain a verified provider or disable the affected tools throughout reload and session replacement. Exercise disappearance, initialization failure and queued actions with independent effect counts. A launch check or footer cannot perform this job after handoff. Preserve the local policy block and the original Pi entry. Never silently substitute a display-only launcher.
+
 ### Native guidance and pending gates
 
 **Codex continuity.** The base [renderer](../src/sheba/hosts/codex.py) can place persistent state in a per-launch resource directory. Isolated 0.178.0 observations motivate four tests on the new candidate. Sheba blocked both launch types with and without a skill on 0.178.0. No 0.179.0 runtime claim follows from these observations.
