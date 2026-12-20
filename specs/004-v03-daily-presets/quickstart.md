@@ -74,6 +74,19 @@ SHEBA_TEST_PI_PRESET_BIN_SHA256=751cbf0ae60a3783a90c9490798cfdd79fa2e49fda1125ea
   tests/test_pi_distribution.py -k offline_standalone_launcher
 ```
 
+### Lightweight manual approval experiment
+
+Use the verified Linux x86_64 standalone and its original `pi-linux-x64.tar.gz` in an isolated test account. The extension archives are optional here. The [terminal tests](../../tests/test_pi_light.py) require `strace`, Linux network namespaces, `ip`, `setpriv` and a PTY. The [late-decision tests](../../tests/fixtures/pi-manual.test.mjs) use Node's test runner. Missing prerequisites give no positive evidence. No command here installs a plugin or enables a preset.
+
+```bash
+SHEBA_TEST_PI_PRESET_ARCHIVES="$ARCHIVES" \
+SHEBA_TEST_PI_PRESET_BIN="$PI_DIR/pi" \
+SHEBA_TEST_PI_PRESET_BIN_SHA256=751cbf0ae60a3783a90c9490798cfdd79fa2e49fda1125ea8a87658af6a1b4f2 \
+  .venv/bin/python -IB -m pytest -s -q -rs -p no:cacheprovider tests/test_pi_light.py
+```
+
+The test creates two exact tool lists in disposable directories. It exercises a fixed local shell command only in the second variant. The model is a scripted loopback server. Compare the printed writable opens, successful shell starts and actual bytes with the [observations](../../docs/daily-presets.md#lightweight-manual-approval-experiment). A passing observation can record a failed host capability. The controls deliberately remove extensions and issue a cancelled shell operation in the disposable process. Keep the fixtures out of regular Pi instances.
+
 ## Prepare isolated trials
 
 Use disposable, network-isolated Linux or macOS test accounts. Prepare offline inputs outside the repository. Supply a tested wheel installed into a disposable environment, matched host binaries on a controlled PATH, two empty user homes and only synthetic models, data and preferences. Never copy native login, trust or session files. Real reviewer trials require separate opt-in and must run outside the offline suite.

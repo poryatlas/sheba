@@ -342,11 +342,61 @@ The corrected observer reproduced those counts with the rebuilt tree. All four n
 
 For continuous enforcement, require the host to retain a verified provider or disable the affected tools throughout reload and session replacement. Exercise disappearance, initialization failure and queued actions with independent effect counts. A launch check or footer cannot perform this job after handoff. Preserve the local policy block and the original Pi entry. Never silently substitute a display-only launcher.
 
-**Alternative for a separate experiment, NOT RUN / unverified.** [Permission Groups](https://github.com/brglng/pi-permission-groups/blob/v0.20.1/extensions/permission.ts#L1652-L1685) demonstrates distinct tool names and native factories. Its session grants still conflict with per-action consent. First try an exact allowlist of independently named read, write and edit tools with no built-in fallback or MCP. Confirm once inside the operation with denial as the default. Recheck the final target, content, policy, session and absolute deadline before I/O. Include preview rendering in the sensitive-read count.
+### Lightweight manual approval experiment
 
-Run a second variant with a separately named Bash tool to preserve builds and tests. Confirm the final command and working directory at [Pi's Bash execution interface](https://github.com/earendil-works/pi/blob/v1.10.0/packages/coding-agent/src/core/tools/bash.ts#L380-L442). Count actual starts for refusal, single approval, refusal and expiry. Require 0/1/0/0, zero effects from stale decisions or missing tools and no fallback to native names. One approved shell invocation can trigger many file operations. [Independent OS isolation](https://github.com/earendil-works/pi/blob/v1.10.0/packages/coding-agent/docs/security.md) is still needed for sensitive-path guarantees. Neither variant changes the current recipe or authorizes an approval model.
+**Proceed with file-tool research only. Keep the daily launcher blocked.** The [source-only fixture](../tests/fixtures/pi-manual.mjs) uses distinct tool names and Pi's native factories, an approach also demonstrated by [Permission Groups](https://github.com/brglng/pi-permission-groups/blob/v0.20.1/extensions/permission.ts#L1652-L1685). It adds no external approval dependency. The release catalog and real Pi instances are unchanged.
+
+The [offline PTY experiment](../tests/test_pi_light.py) used the pinned Linux x86_64 Pi 1.10.0 distribution, an exact tool list, no MCP, a synthetic project and a loopback coding model. Only fixed fixture files and one fixed Bash command were eligible. Each mutation had its own final operation, a deny-first selector and a 2.5 s monotonic deadline. Native edit could read an eligible input to compute the proposed content before asking to write. The isolated [reproduction instructions](../specs/004-v03-daily-presets/quickstart.md#lightweight-manual-approval-experiment) require no gotgenes installation.
+
+| Observation | Result and limit |
+| --- | --- |
+| Deny by default, allow once, cancel, move the selection and wait for expiry | Write and edit each produced 0/1/0/0 writable opens in both variants. Bash in the second variant produced 0/1/0/0 starts with matching file effects. Neither variant contacted a reviewer or MCP. |
+| Change the file while the prompt is open | The original confirmation left the intervening change intact. A separate Node test used a simulated UI that still approved after cancellation, expiry, replacement and session changes. All 16 synthetic cases passed. Real session switching remains unverified. |
+| Remove the tool provider and reload | No tools advertised. Explicit requests for missing aliases and built-in write, edit and Bash produced no mutations or shell starts. The footer alone could report uncertain readiness. This does not cover the user's direct shell or arbitrary plugins. |
+| Ask for an unavailable native edit | Pi's [preview renderer](https://github.com/earendil-works/pi/blob/v1.10.0/packages/coding-agent/src/core/tools/renderers/edit.ts) could read a denied file independently of the tool. With a display-only override, loss of that component produced one readable open. Giving each component a renderer with no file access reduced reads to zero with either or both present. Losing both still produced one read. **Continuous protection FAIL / failed.** |
+| Cancel before Bash actually starts | [Pi's local backend](https://github.com/earendil-works/pi/blob/v1.10.0/packages/coding-agent/src/core/tools/bash.ts#L116-L179) awaits directory access after its initial cancellation check. A pre-cancelled call produced zero starts. Cancelling immediately after invoking the backend returned an abort error but recorded one successful Bash start and zero bytes written in this run. An uncancelled control started once and wrote one byte. **Strict cancellation FAIL / failed.** |
+
+Keep confirmations inside the operation and retain both preview controls for further experiments. Model changes and tree navigation invalidate the fixture until another session start. Before promotion require native handling of missing-tool previews, tests on real session changes, a reviewed workspace policy and independent evidence for everyday operations. Require cancellation at the final spawn boundary before considering Bash again. [OS isolation](https://github.com/earendil-works/pi/blob/v1.10.0/packages/coding-agent/docs/security.md) remains necessary to constrain what a shell command can do internally.
 
 For smart mode, preserve the [shared manual rule digest](../src/sheba/presets/enrollment.py). Require a separately verified per-process reviewer chain so concurrent manual processes retain an empty chain. Prove the actual route and eligible fields before sending, then require explicit low risk and one-time consumption at execution. Until these interfaces exist, keep the classifier out of the manual process and reject smart activation.
+
+#### Startup measurements
+
+The [inventory parser](../src/sheba/presets/inventory.py) reuses validated plain string segments within one member list. It still checks each full path and reconstructs the same five fields for the tree digest. Filesystem checks, byte verification and the final handoff checks run on every launch. [Regression cases](../tests/test_preset_inventory.py) cover malformed member types and changes after a successful verification.
+
+Twenty alternating pairs on the same 1,369-file extension tree and 234-member host distribution measured the following medians in milliseconds. Each sample performed the named operation twice to represent the two planning passes. These are isolated measurements and should not be added to estimate startup savings.
+
+| Operation | Before | After |
+| --- | ---: | ---: |
+| Parse test catalog | 301.70 | 255.87 |
+| Rebuild extension child maps | 268.80 | 210.17 |
+| Reconstruct host distribution | 31.18 | 23.16 |
+
+Two exploratory runs used the warm-start method above. Each rotated six conditions over 12 rounds after six excluded traced starts. The read used the same ordinary file and required the marker in the second loopback request. The direct lightweight condition used the file tools and the fixed Bash tool with the footer. Its narrower coverage limits comparisons with gotgenes. Both managed conditions used gotgenes 53.0.0, the same test catalog, dedicated instance and temporary console. The console recorded the loaded Sheba source and the time it reached host handoff.
+
+Each run made 156 loopback coding requests including warm-ups, zero reviewer requests and zero MCP requests. Traces showed `fd` and `rg` across conditions and no persistent launcher process. Offline restoration and first apply took 2.33 s and 1.72 s in the first run, then 3.95 s and 3.12 s in the second. The first run used the display-only preview override. Its median input times were 1.23 s for the lightweight condition, 3.67 s for direct gotgenes, 5.37 s for the earlier managed launcher and 5.30 s after optimization.
+
+The second run used both preview overrides. Times are seconds from launch. With 12 samples the nearest-rank p95 is the slowest observation.
+
+| Invocation | Warm starts | Input median | Input p95 | Read result median | Read result p95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Native Pi | 12 | 1.22 | 1.84 | 1.34 | 2.07 |
+| Native Pi with footer | 12 | 1.63 | 2.83 | 1.77 | 3.06 |
+| Native Pi with lightweight tools and footer | 12 | 1.48 | 1.98 | 1.65 | 2.22 |
+| Native Pi with gotgenes and footer | 12 | 5.42 | 7.01 | 5.67 | 7.38 |
+| Managed gotgenes with footer before optimization | 12 | 6.68 | 9.22 | 6.95 | 9.43 |
+| Managed gotgenes with footer after optimization | 12 | 7.35 | 9.65 | 7.51 | 9.86 |
+
+The managed median moved in opposite directions across the two runs. Median elapsed time to the handoff function moved from 2.04 s to 1.65 s in the first run and from 1.63 s to 2.35 s in the second. These observations on a shared machine do not establish an end-to-end speedup. The lightweight condition had lower input latency than direct gotgenes in both runs. Retest with equivalent capabilities before using that gap to choose a daily configuration.
+
+**Separate handoff control.** Two read-only mounts of the same source differed only in `presets/inventory.py`. After one excluded warm-up per variant, 20 pairs alternated which variant started first. Each used a new test console process and stopped upon reaching the handoff function, before executing Pi. No model or MCP request occurred.
+
+| Time to handoff | Earlier median | Current median | Median saving within pairs | Faster pairs |
+| --- | ---: | ---: | ---: | ---: |
+| Elapsed from launcher start | 1,856 ms | 1,672 ms | 184 ms | 14/20 |
+| Python process CPU time | 1,410 ms | 1,364 ms | 85 ms | 13/20 |
+
+Pairwise savings use the difference within each pair before taking the median. Keep the parser change and repeat the full terminal trial on a quiet machine with the final wheel.
 
 ### Native guidance and pending gates
 
