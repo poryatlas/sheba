@@ -5,15 +5,21 @@ Applies at runtime only to a qualified combination. See [consent records](../dat
 ## Admission and consent
 
 - Both modes require a matching, current `assistance-ok` decision for that host instance. Unknown, invalid or mandatory policy blocks use. For each host, revision, component set and terminal entry, pass the applicable manual baseline before testing its smart variant. Never transfer results between hosts or revisions.
-- Manual is the initial mode. No classifier, reviewer registration, automatic permission, broad remembered approval or extra payload logging. Preserve native prohibitions. Outside Git or without a selection, apply ordinary manual checks. A recorded stale selection blocks the affected launch.
+- Manual is the initial mode. No classifier, reviewer registration or extra payload logging. Preserve native prohibitions. Outside Git or without a selection, apply ordinary manual checks. A recorded stale selection blocks the affected launch.
 - An explicit smart request selects exactly one local model binding and verified route. Reject raw endpoints, implicit use of the coding model, project overrides and silent substitutions. Show both routes by safe ID, worktree, recipient, eligible actions, data categories, log policy, per-action deadline, per-turn ceiling, possible costs and fallback before separate interactive consent. No requests during preparation, diagnostics, discovery, startup or probes.
 - Consent is effective from the next launch until withdrawn or invalidated. Check the committed scope at handoff. Check the action against that snapshot again before each send, including after project, session, instructions, model or policy changes. No automatic renewal. If a live change exceeds scope, stop the affected path before sending.
 - Limit disclosure to the approved subset of the current instruction, eligible argument fields, paths and guidance excerpts. Exclude credentials, private addresses, human diff comments, unbounded file reads, raw history and unrelated output. If safe extraction cannot be proven, withhold that action. If none qualify, keep smart mode unavailable.
 - Returning to manual retires the worktree reference before cleanup. New processes must have zero approval-model calls and no reviewer registration. Preserve siblings, coding model and native permissions. Explain that earlier processes retain their old scope until stopped. Cancel pending work, exit and relaunch. A file change or reload cannot certify live withdrawal.
 
+## Pi Lite revision 1
+
+`manual` selects an adaptive footer and [Guardrails 0.24.2](https://registry.npmjs.org/@aliou/pi-guardrails/0.24.2) on the pinned Linux x86_64 Pi 1.10.0 standalone. Use the built-in defaults and ordered local entrypoints in the [launch contract](launch.md#pi-terminal-acceptance). Ordinary coding proceeds without per-write approval. Selected existing sensitive files are denied for covered tools. Recognized risky shell commands can be refused, allowed once or allowed for the current session. Without a UI, commands requiring confirmation are blocked. Count effects independently of prompts.
+
+An identical command can reuse an explicit session allowance. Reloading configuration can clear that allowance, and extension reload can remove protection. Disclose both before activation. Clear stale footer status on observed lifecycle changes and advise restarting when readiness is unknown. Shell extraction, symlink resolution, helper availability and Pi's native previews limit coverage. Mandatory policy blocks activation, recovery into use and ordinary launch.
+
 ## Decision order
 
-Evaluate before disclosing any data. A mandatory denial always wins. A human-only action never enters a classifier. The native baseline must be capable of expressing every required prohibition or human-only rule in scope.
+This decision order applies to smart candidates and their independent manual baselines. Evaluate before disclosing any data. A mandatory denial always wins. A human-only action never enters a classifier. The native baseline must be capable of expressing every required prohibition or human-only rule in scope.
 
 | Condition | Reviewer calls | Outcome |
 | --- | --- | --- |
@@ -32,7 +38,7 @@ Immediately before execution match the request ID, session, tool, exact argument
 
 ## Host constraints
 
-**Pi** — Test gotgenes with no authorizer chain in manual mode. Allow only declared ordinary reads without prompting, refuse sensitive targets and require a fresh decision for covered writes, edits, commands and unfamiliar tools. Verify actual coverage. Missing components before launch block startup. Exercise rule loss, handler loss and both mechanisms losing readiness separately. On uncertain readiness clear the previous indicator and display “Manual prompts unverified. Restart Pi.” If a reliable warning cannot be provided, keep the combination experimental.
+**Pi revision 2** — The smart candidate requires a separate manual baseline. The historical gotgenes trials remain experimental and documented in the [observations](../../../docs/daily-presets.md#pi-standalone-follow-up-on-2026-12-20).
 
 For a smart candidate, evaluate `pi-permission-classifier` in `llm` mode with a single explicit registration. Do not route all `ask` cases through it. Require separation of human-only requests before classification. Test clipped, missing, revoked and queued instructions, inherited routes, live model changes, duplicate handler registration, project overrides and later argument changes. A subsequent manual launch must exclude the classifier and both registered name variants. No automatic-approval shortcut.
 

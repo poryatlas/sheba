@@ -19,35 +19,28 @@ EXECUTABLE = "751cbf0ae60a3783a90c9490798cfdd79fa2e49fda1125ea8a87658af6a1b4f2"
 # Public release archive checksums, verified against upstream npm integrity metadata.
 # No package resolution, package manager invocation or install scripts.
 PACKAGES = {
-    "@gotgenes/pi-permission-system": (
-        "53.0.0",
-        "2c9250dc4b816ef7d34761fdd8cefb9347e172cdc0509f7227fbf2a81491e864",
+    "@aliou/pi-guardrails": (
+        "0.24.2",
+        "998b26773673e7c981426b44a8b2ea8b3573b7a59d917ebd097e82181f69a352",
     ),
-    "jsonc-parser": ("3.3.1", "4a0315b8671e7463bae7af7c142cdf19e9aa7ba39eb36dc2df383b8648e3cbc9"),
-    "node-addon-api": ("8.7.0", "06cdc368599c65b996003ac5d71fe594a78d3d94fc51600b2085d5a325a3d930"),
-    "node-gyp-build": ("4.8.4", "940450fb4158bddc23ae156432a67338a4d7ab6a585b639c61b3b0a14d2bac24"),
-    "tree-sitter-bash": (
-        "0.25.1",
-        "d4b2819508ea97cb8953fff7e304a610d443007bd395c8f03a15de9a8ae4a6f9",
+    "@aliou/pi-utils-settings": (
+        "0.24.3",
+        "756109a7f752797e26d3d5cfff0119aa15083ce74ba7fd828f1cc60fcec8a6c4",
     ),
-    "web-tree-sitter": (
-        "0.26.9",
-        "aacd8ab6058fc132e531526d7253476abc56b0c64637e2037b0209205c14691b",
+    "@aliou/pi-utils-ui": (
+        "0.6.1",
+        "5cfa5e056244d27834f044033b5a19c8920c0f8388ef0e9ba3b6714f208903ed",
     ),
-    "yaml": ("2.9.0", "008fa204cb1ba700e0272ba045abbf09a6ffe63456e8146ba97cac6c2ad1ef91"),
-    "zod": ("4.6.7", "84efd155bed93270286e793fc951be270b536cbd5b0eeb111f0fa3967201d698"),
+    "@aliou/sh": (
+        "0.4.1",
+        "789af7840a0f76393d29d151481f667512e840357736cdaa2f59765b2050e416",
+    ),
 }
-OBJECT = "57881e16e7f410fd373d915e6a81716e775c0358e5d982a190ee5124cf9a7a72"
-OMITTED = {"src/parser.c"} | {
-    f"prebuilds/{platform}/tree-sitter-bash.node"
-    for platform in (
-        "darwin-arm64",
-        "darwin-x64",
-        "linux-arm64",
-        "linux-x64",
-        "win32-arm64",
-        "win32-x64",
-    )
+OBJECT = "1f7c494a52cbf30d2138cc4d628af5249ee2fdbecc3f3fff5e92c726c6215b68"
+PROVENANCE_NOTICES = {
+    ("@aliou/pi-guardrails", "0.24.2"),
+    ("@aliou/pi-utils-settings", "0.24.3"),
+    ("@aliou/pi-utils-ui", "0.6.1"),
 }
 
 
@@ -120,8 +113,6 @@ def component(fd: int) -> tuple[inventory.ComponentObject, dict[str, bytes]]:
             for item in bundle:
                 require(item.isfile() and item.name.startswith("package/"), "extension_layout")
                 rel = item.name.removeprefix("package/")
-                if package == "tree-sitter-bash" and rel in OMITTED:
-                    continue
                 path = f"{root}/{rel}"
                 require(
                     item.size <= safeio.MAX_DATA_FILE_BYTES and path not in members,
@@ -140,10 +131,25 @@ def component(fd: int) -> tuple[inventory.ComponentObject, dict[str, bytes]]:
         require(
             metadata["name"] == package
             and metadata["version"] == version
-            and metadata.get("dependencies", {}).keys() <= PACKAGES.keys()
-            and any(contents.get(f"{root}/{notice}") for notice in ("LICENSE", "LICENSE.md")),
+            and metadata.get("dependencies", {}).keys() <= PACKAGES.keys(),
             "package_metadata",
         )
+        if (package, version) in PROVENANCE_NOTICES:
+            path = f"{root}/NOTICE"
+            require(path not in contents and metadata.get("license") == "MIT", "package_notice")
+            raw = (
+                "Sheba provenance record (generated locally)\n"
+                f"Package: {package}\n"
+                f"Version: {version}\n"
+                f"Declared license (package.json): {metadata['license']}\n"
+                f"Upstream source: {metadata['repository']['url']}\n"
+                f"Published archive: https://registry.npmjs.org/{package}/-/{filename}\n"
+                f"Archive SHA-256: {checksum}\n"
+            ).encode()
+            contents[path] = raw
+            members[path] = member(path, len(raw), digest=safeio.sha256_bytes(raw))
+        else:
+            require(bool(contents.get(f"{root}/LICENSE")), "package_notice")
     tree = inventory.ComponentObject.parse(
         store.canonical(dict(schema_version=1, tree_digest=OBJECT, members=list(members.values())))
     )

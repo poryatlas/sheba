@@ -27,6 +27,8 @@ Use the dedicated private verb so older versions reject it. Do not add options t
 
 ## Pi terminal acceptance
 
+Pi Lite revision 1 qualification is pinned to the Linux x86_64 Pi 1.10.0 standalone with Guardrails 0.24.2.
+
 The optional Machine-only `hosts.pi.preset_binary` selects the same absolute executable for preparation, recovery, exact probes and normal launch. Without it use ordinary trusted resolution. Never fall back after an explicit selection fails. Keep the standalone root separate from the dedicated instance, imports, state and exported launchers. Require the executable and the complete extracted tree to match one qualified manifest. Check every member again before handoff and execute the pinned descriptor. Refuse an in-place change since hashing or a platform without descriptor execution.
 
 For normal Pi preset launches, strip inherited `NODE_OPTIONS`, `NODE_PATH`, `PI_PACKAGE_DIR`, `JITI_*`, `BUN_*` and `BUNFIG_*` settings. Fix `PI_OFFLINE=1` and `JITI_FS_CACHE=0` before validating provider bindings. Exact probes keep the minimal environment above. The offline setting cannot isolate arbitrary extension code from the network.
@@ -37,9 +39,12 @@ Test a dedicated instance whose settings select no automatic packages. The candi
 
 | Combination | Ordered extensions | Evidence required |
 | --- | --- | --- |
-| Pi manual | Approved permission framework, first-party display | Exactly these two local entries. No reviewer or automatic grant. |
+| Pi Lite r1 manual | `extensions/guardrails/index.ts`, `extensions/permission-gate/index.ts`, `pi-footer.ts` | Pass these three local entries in order. The first two share one permissions component. Verify built-in defaults, zero reviewer requests and the assistance limits. |
+| Pi Lite r2 manual candidate | Approved permission framework, first-party display | Establish the separate revision 2 baseline before smart trials. |
 | Pi smart candidate | Approved classifier, framework, display | One registration before the framework, verified route and no overlapping handlers. |
 | DSH | Separate native adapter | No Pi flags. Require the DSH baseline in the [approval contract](approval.md). |
+
+Use the pinned Guardrails defaults for r1. Accept an absent or empty dedicated extension configuration directory and reject unexpected Guardrails global, project or parent overrides. Report the mismatch and preserve local files. `--no-approve` controls Pi project trust. The Guardrails shell prompt is separate.
 
 The first-party footer uses Pi's public `setFooter` API. Use themed text, terminal cell widths and public counters and branch events. No patched fonts, Git subprocesses, model requests, polling or transcript reads. Dispose subscriptions on replacement and reload. Do not interfere with prompt input or approval dialogs.
 

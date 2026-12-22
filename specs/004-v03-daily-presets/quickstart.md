@@ -30,25 +30,21 @@ uv run --frozen --offline pytest -q -rs tests/test_preset*.py tests/test_pi_dist
 uv run --frozen --offline pytest -q tests/test_secret_boundary.py -k preset
 ```
 
-On a disposable Linux x86_64 test machine, the native opt-ins take absolute paths to verified public artifacts. Set `SHEBA_TEST_CODEX_PUBLIC_ROOTS_BIN` for the client-owned roots experiment and `SHEBA_TEST_AGY_161_BIN` for unauthenticated AGY controls. For the Pi experiments supply `SHEBA_TEST_PI_PRESET_BIN` and `SHEBA_TEST_PI_PRESET_PERMISSIONS_ENTRY` (the package's `src/index.ts`) and a matching `_SHA256` companion for each. Verify the entire isolated dependency tree before enabling the opt-ins. The entry hashes alone cannot identify transitive imports. See the [evidence limits](../../docs/daily-presets.md#observations-on-2026-12-20). A skipped opt-in supplies no runtime evidence.
+On a disposable Linux x86_64 test machine, the native opt-ins take absolute paths to verified public artifacts. Set `SHEBA_TEST_CODEX_PUBLIC_ROOTS_BIN` for the client-owned roots experiment and `SHEBA_TEST_AGY_161_BIN` for unauthenticated AGY controls. For the historical gotgenes Pi experiments supply `SHEBA_TEST_PI_PRESET_BIN` and `SHEBA_TEST_PI_PRESET_PERMISSIONS_ENTRY` (the package's `src/index.ts`) and a matching `_SHA256` companion for each. Verify the entire isolated dependency tree before enabling the opt-ins. The entry hashes alone cannot identify transitive imports. See the [evidence limits](../../docs/daily-presets.md#observations-on-2026-12-20). A skipped opt-in supplies no runtime evidence.
 
 ## Offline Pi rehearsal
 
-Use a disposable Linux x86_64 account with the checkout's prepared virtual environment. The [source-only verifier](../../scripts/prepare_pi_offline.py) pins the [official Pi 1.10.0 release](https://github.com/earendil-works/pi/releases/tag/v1.10.0) and eight npm archives. Supply the following files in a local directory named by `ARCHIVES`. Keep the original compressed bytes.
+Use a disposable Linux x86_64 account with the checkout's prepared virtual environment. The [source-only verifier](../../scripts/prepare_pi_offline.py) pins the [official Pi 1.10.0 release](https://github.com/earendil-works/pi/releases/tag/v1.10.0) and four npm archives. Supply the following files in a local directory named by `ARCHIVES`. Keep the original compressed bytes.
 
 ```text
 pi-linux-x64.tar.gz
-pi-permission-system-53.0.0.tgz
-jsonc-parser-3.3.1.tgz
-node-addon-api-8.7.0.tgz
-node-gyp-build-4.8.4.tgz
-tree-sitter-bash-0.25.1.tgz
-web-tree-sitter-0.26.9.tgz
-yaml-2.9.0.tgz
-zod-4.6.7.tgz
+pi-guardrails-0.24.2.tgz
+pi-utils-settings-0.24.3.tgz
+pi-utils-ui-0.6.1.tgz
+sh-0.4.1.tgz
 ```
 
-The permission package is [@gotgenes/pi-permission-system](https://registry.npmjs.org/@gotgenes/pi-permission-system/53.0.0). Set `PI_DIR` to the separately unpacked, user-owned `pi` directory containing the executable and its siblings. Verify the archive against the official digest before unpacking. Keep all inputs and the output in separate directories outside Git, host state and user instances.
+The permission component is [@aliou/pi-guardrails 0.24.2](https://registry.npmjs.org/@aliou/pi-guardrails/0.24.2). Set `PI_DIR` to the separately unpacked, user-owned `pi` directory containing the executable and its siblings. Verify the archive against the official digest before unpacking. Keep all inputs and the output in separate directories outside Git, host state and user instances.
 
 ```bash
 : "${ARCHIVES:?absolute archive directory}" "${PI_DIR:?absolute standalone directory}"
@@ -62,16 +58,16 @@ verify_pi_candidate --output "$LAB/source"
 verify_pi_candidate --output "$LAB/source"
 ```
 
-The first call only checks inputs. The next two publish and verify the same `--source` directory under a private parent (mode 0700). A changed destination blocks reuse and stays intact. The verifier checks each digest before parsing, runs no package manager or install hooks and never starts Pi. Expect 234 host entries and 1,369 extension files totaling 16,108,037 bytes. Both reported digests must match the [observations](../../docs/daily-presets.md#pi-standalone-follow-up-on-2026-12-20). All three reports keep `qualified=false`.
+The first call only checks inputs. The next two publish and verify the same `--source` directory under a private parent (mode 0700). A changed destination blocks reuse and stays intact. The verifier checks each digest before parsing, runs no package manager or install hooks and never starts Pi. Expect 234 host members and 283 extension files totaling 1,147,370 bytes. The extension tree includes 334 members and has SHA-256 `1f7c494a52cbf30d2138cc4d628af5249ee2fdbecc3f3fff5e92c726c6215b68`. It preserves `@aliou/sh/LICENSE` and adds three deterministic local provenance NOTICEs. All three reports keep `qualified=false`.
 
-The following opt-in also requires Linux network namespaces, a PTY and `strace`. Run inside a disposable offline environment. The [launcher rehearsal](../../tests/test_pi_distribution.py) generates a temporary test console and catalog with synthetic rules. It exercises preparation, repeated apply, all four exact probes, two launches in the same instance and removal. Each launch checks descriptor handoff, extension order, project context and the first footer. Production accepts no such catalog override. Use the independent PTY probes above for tool effects.
+The [archive opt-in](../../tests/test_pi_distribution.py) checks the exact distribution and component manifest in a disposable fixture. It performs no Pi handoff. The historical gotgenes launcher rehearsal remains reproducible from commit `eaff372` with its original archives and test. The real Guardrails launcher and PTY trials belong to subsequent milestones.
 
 ```bash
 SHEBA_TEST_PI_PRESET_ARCHIVES="$ARCHIVES" \
 SHEBA_TEST_PI_PRESET_BIN="$PI_DIR/pi" \
 SHEBA_TEST_PI_PRESET_BIN_SHA256=751cbf0ae60a3783a90c9490798cfdd79fa2e49fda1125ea8a87658af6a1b4f2 \
   .venv/bin/python -IB -m pytest -q -rs -p no:cacheprovider \
-  tests/test_pi_distribution.py -k offline_standalone_launcher
+  tests/test_pi_distribution.py -k offline_standalone_archives
 ```
 
 ### Lightweight manual approval experiment
@@ -155,9 +151,11 @@ sheba doctor --preset pi-lite --cwd "$LAB/project" --json
 "$ENTRY"
 ```
 
-Use an isolated real terminal and synthetic coding responder. Compare every supported single-argument probe against the trusted binary with the minimal environment, including the two shown. Verify the expected model, project instruction marker, exactly two extensions and zero reviewer requests. Decline, approve once and decline the same inert write. An independent effect counter must record `0 / 1 / 0`. File existence alone is insufficient.
+Use an isolated real terminal and synthetic coding responder. Compare every supported single-argument probe against the trusted binary with the minimal environment, including the two shown. Verify the expected model and project instruction marker, then the ordered local entries `extensions/guardrails/index.ts`, `extensions/permission-gate/index.ts` and `pi-footer.ts`. Use the package defaults with no global or project overrides and count zero reviewer requests.
 
-Exercise 60, 69, 70, 90, 119, 120 and 130 columns with CJK text and branch changes. Expect `1 / 1 / 2 / 2 / 2 / 3 / 3` rows. No split characters, repeated updates after reload, extra Git processes or polling. With working prompts, cancel, delay answers and change input, policy and session. Require zero effects until a fresh confirmation. Separately remove the rules and the extension in disposable copies and reload. Require a cleared ready indicator and restart guidance on uncertainty. Keep the known continuous-enforcement failure visible. Test missing components on cold launch and mandatory machine policy as blockers.
+Run ordinary read, write, edit and harmless shell actions without per-write prompts. Use synthetic existing `.env` and `.env.local` files to check denied results and unchanged contents. Count any edit preview reads separately. Under a controlled PATH, use an inert command that matches the shell gate. Wait through the 1,000 ms quiet period and refuse, allow once and refuse again. Independently count process starts and effects as `0 / 1 / 0`. Exercise explicit session allowance, a fresh process, reload, no UI and helper availability. Treat Guardrails as assistance only.
+
+Exercise 60, 69, 70, 90, 119, 120 and 130 columns with CJK text and branch changes. Expect `1 / 1 / 2 / 2 / 2 / 3 / 3` rows, wide characters intact and no duplicate listeners after reload. Require launch refusal for missing components, overrides and mandatory or missing machine policy.
 
 Verify public and private handoffs using Python audit and the platform OS tracer with independent positive controls, bounded through successful exec. Require zero credential/session opens for reading and no unauthorized environment values. Compare 12 or more paired warm runs each of native, footer-only, identical components and the managed entry. Report sample counts, median and p95 for first input and first result separately from cold preparation. Attribute each extra request and process.
 

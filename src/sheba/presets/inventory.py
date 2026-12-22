@@ -33,6 +33,14 @@ from sheba.types import (
 type Mode = Literal["manual", "smart"]
 
 _ROLES = {"manual": ("permissions", "display"), "smart": ("classifier", "permissions", "display")}
+_GUARDRAILS = "node_modules/@aliou/pi-guardrails"
+_GUARDRAILS_SETTINGS = "node_modules/@aliou/pi-utils-settings"
+_GUARDRAILS_UI = "node_modules/@aliou/pi-utils-ui"
+_GUARDRAILS_SH = "node_modules/@aliou/sh"
+_GUARDRAILS_ENTRYPOINTS = (
+    "extensions/guardrails/index.ts",
+    "extensions/permission-gate/index.ts",
+)
 _RESTRICTIONS = {"offline", "no-resource-projection", "explicit-extensions"}
 _PI_PEERS = frozenset(
     f"@{scope}/pi-{name}"
@@ -497,6 +505,39 @@ def _validate_dependencies(
     _require(reachable == packages.keys(), "unreachable package")
 
 
+def _validate_guardrails(
+    dependencies: tuple[PackageDependency, ...], entries: tuple[ComponentEntry, ...]
+) -> None:
+    packages = {dep.path: dep for dep in dependencies}
+    expected = {
+        _GUARDRAILS: ("0.24.2", {_GUARDRAILS_SETTINGS, _GUARDRAILS_UI, _GUARDRAILS_SH}),
+        # Settings imports UI at runtime despite declaring it only as a dev dependency.
+        _GUARDRAILS_SETTINGS: ("0.24.3", {_GUARDRAILS_UI}),
+        _GUARDRAILS_UI: ("0.6.1", set()),
+        _GUARDRAILS_SH: ("0.4.1", set()),
+    }
+    _require(
+        {path: (dep.version, set(dep.dependencies)) for path, dep in packages.items()} == expected,
+        "Guardrails release dependency closure",
+    )
+    for path, dep in packages.items():
+        license_id, notice = (
+            ("MIT AND BSD-3-Clause", "LICENSE") if path == _GUARDRAILS_SH else ("MIT", "NOTICE")
+        )
+        _require(
+            dep.license == license_id and dep.notices == (f"{path}/{notice}",),
+            "Guardrails release notices",
+        )
+    _require(
+        tuple((entry.role, entry.package, entry.path) for entry in entries)
+        == tuple(
+            ("permissions", _GUARDRAILS, f"{_GUARDRAILS}/{path}")
+            for path in _GUARDRAILS_ENTRYPOINTS
+        ),
+        "Guardrails release entry point order",
+    )
+
+
 @dataclass(frozen=True)
 class ReviewLimits:
     allowed_actions: tuple[str, ...]
@@ -581,12 +622,22 @@ class ComponentManifest:
             )
         modes = _unique(_sequence(data["allowed_modes"], _mode))
         entries = _sequence(data["entry_points"], ComponentEntry._parse)
-        _require(
-            len(modes) == 1 and tuple(entry.role for entry in entries) == _ROLES[modes[0]][:-1],
-            "release entry point order",
-        )
-        _unique(tuple(entry.path for entry in entries))
         dependencies = _sequence(data["dependency_tree"], PackageDependency._parse)
+        if any(dep.name == "@aliou/pi-guardrails" for dep in dependencies):
+            _require(
+                modes == ("manual",)
+                and target.host_version == "1.10.0"
+                and target.distribution is not None
+                and (target.platform, target.architecture) == ("linux", "x86_64"),
+                "Guardrails release target",
+            )
+            _validate_guardrails(dependencies, entries)
+        else:
+            _require(
+                len(modes) == 1 and tuple(entry.role for entry in entries) == _ROLES[modes[0]][:-1],
+                "release entry point order",
+            )
+        _unique(tuple(entry.path for entry in entries))
         tree = ComponentObject._parse(data["object"])
         notices = _unique(_sequence(data["notices"], _path))
         _validate_dependencies(tree, dependencies, entries, notices)
@@ -683,6 +734,11 @@ class Catalog:
                     and set(manifest.allowed_modes) <= set(recipe.allowed_modes),
                     "recipe manifest reference",
                 )
+                if "@aliou/pi-guardrails" in manifest.names:
+                    _require(
+                        (recipe.name, recipe.revision) == ("pi-lite", "1"),
+                        "Guardrails recipe reference",
+                    )
         seen = set()
         for pin in qualifications:
             recipe = by_recipe.get((pin.name, pin.revision))

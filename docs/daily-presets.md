@@ -8,21 +8,21 @@ The examples below describe the intended experience once a matching release is a
 
 ## 1. What a user should get
 
-Prepare **one Pi terminal entry** on a laptop and a workstation. Use `pi-lite` in either terminal. See the model, branch, remaining context and requests for confirmation. Keep each machine's own Pi instance, model routes and permissions. Remove the entry from either machine without disturbing native `pi`, the other machine or hand-written Sheba configuration.
+Prepare **one Pi terminal entry** on a laptop and a workstation. Use `pi-lite` in either terminal. See the model, branch, remaining context and risky shell commands awaiting confirmation. Ordinary coding remains interactive without per-write approval. Keep each machine's own Pi instance, model routes and permissions. Remove the entry from either machine without disturbing native `pi`, the other machine or hand-written Sheba configuration.
 
-The supplement also defines [smart approval for Pi and DSH](#4-smart-approval-for-pi-and-dsh). A user can delegate selected low-risk decisions to an explicitly chosen reviewer in one worktree. Manual confirmation is the default. Each host must qualify independently, so Pi manual approval can ship first.
+The supplement also defines [smart approval for Pi and DSH](#4-smart-approval-for-pi-and-dsh). A user can delegate selected low-risk decisions to an explicitly chosen reviewer in one worktree. Manual is the default and uses no approval model. Each host and revision qualifies independently.
 
 | Profile | Intended difference | Delivery |
 | --- | --- | --- |
 | clean | Zero additions from the preset. Existing host, project and orchestrator resources can still be present. | Use the existing entry as a comparison where appropriate. No new alias. |
-| lite | Single-agent coding. Pi revision 1 adds a responsive footer and manual prompts. It adds no classifier, skills, MCP servers, rules or background services. | Standalone Pi first. DSH needs its own terminal baseline. |
+| lite | Single-agent coding. Pi revision 1 adds an adaptive footer and practical guardrails for selected sensitive files and risky shell commands. It adds no classifier, skills, MCP servers, rules or background services. | Standalone Pi first. DSH needs its own terminal baseline. |
 | full | On request, review an exact diff, receive human annotations and return feedback to the agent. | Separate gate using [ReviewBridge v1](DESIGN.md#52-neovim-ai-diff-review-plugin-interface-reviewbridge-v1). No placeholder entry. |
 
 These are independent flat profiles. Selecting a richer profile grants no additional authority. The machine operator controls whether assistance is acceptable. A machine requiring continuous enforcement cannot use either proposed approval mode without separate enforcement evidence.
 
 ### First use and return visits
 
-A **recipe** is a versioned description of the components to select. An **entry** binds that recipe to one machine. The release ships the recipe and a first-party footer. The first candidate requires a trusted Pi binary, a dedicated configured instance and a verified local copy of the manual extension with its dependencies. Show exactly what is missing before asking for confirmation.
+A **recipe** is a versioned description of the components to select. An **entry** binds that recipe to one machine. The release ships the recipe and a first-party footer. The first candidate requires the pinned Pi 1.10.0 Linux x86_64 standalone, a dedicated configured instance and a verified local copy of `@aliou/pi-guardrails@0.24.2` with its dependencies. Show exactly what is missing before asking for confirmation.
 
 ```sh
 # Optional preview on either machine
@@ -40,8 +40,9 @@ On a prepared machine, `sheba preset apply pi-lite` suffices when the binding is
 
 ```text
 pi-lite · revision 1 · Pi interactive terminal · instance work
-Adds       Adaptive footer and manual confirmation prompts
-Limits     Reload can leave tools active without prompts
+Adds       Adaptive footer and assistance for selected files and risky commands
+Limits     Ordinary edits need no confirmation. Commands can be allowed for the session.
+           Reload can remove protection. Restart to restore the checked launch configuration.
 Requests   No approval model or background requests from the preset
 State      Uses the work instance. A separate Pi login may be needed.
 Changes    Creates one launcher and its local records. No new grants.
@@ -106,11 +107,11 @@ The operator can provision `mandatory` independently or withdraw acceptance by r
 
 ### Component preparation
 
-Use the release's independently verified component manifest. Include host and loader versions, OS and architecture, extension version, exact entry point, dependency tree and file digests, permitted modes, peer dependencies, license and notices. Treat any supplied tree as untrusted until verified against this manifest. An external maintainer or host package manager supplies the offline tree. Sheba publishes no third-party npm lock.
+Use the release's independently verified component manifest. Include host and loader versions, OS and architecture, extension version, exact ordered entrypoints, dependency tree and file digests, permitted modes, peer dependencies, license and notices. Treat any supplied tree as untrusted until verified against this manifest. An external maintainer or host package manager supplies the offline tree. Sheba publishes no third-party npm lock.
 
-Import only verified public components into immutable, digest-addressed directories under `$XDG_DATA_HOME/sheba/presets/objects/`. Follow [safe local I/O](DESIGN.md#72-threat-model-safe-local-io--secret-boundaries). Reject overlaps with Git, native instances, exports and projections, links, unexpected files, incompatible peers and duplicate Pi SDKs. Test cold offline restoration with empty caches, install scripts disabled, the TypeScript loader and actual parser initialization. Keep third-party notices with the artifacts.
+Import only verified public components into immutable, digest-addressed directories under `$XDG_DATA_HOME/sheba/presets/objects/`. Follow [safe local I/O](DESIGN.md#72-threat-model-safe-local-io--secret-boundaries). Reject overlaps with Git, native instances, exports and projections, links, unexpected files, incompatible peers and duplicate Pi SDKs. Test cold offline restoration with empty caches and no install scripts. Keep the original `@aliou/sh` license and deterministic Sheba provenance NOTICEs for the three pinned MIT packages whose archives lack a standalone license file. Third-party packages stay outside the wheel. Test the TypeScript loader and parser separately in L2.
 
-Require a separately prepared Pi instance with matching manual rules. If absent, show the required instance setup and the corresponding local source or policy mismatch. No implicit login, account copying, native settings writes or runtime package installation. Daily launch uses the pinned local inputs offline. Any shared native write remains subject to independent per-target admission.
+Require a separately prepared Pi instance using the pinned package defaults. Refuse unexpected global, project or parent Guardrails overrides without editing them. Report the required setup or mismatch. No implicit login, account copying, native settings writes or runtime package installation. Daily launch uses the pinned local inputs offline. Any shared native write remains subject to independent per-target admission.
 
 Smart mode uses the same verification and offline preparation process for the extra reviewer component. Select the exact local components and rules at launch. Test simultaneous manual and smart processes without changing shared native settings. If the host cannot isolate the two choices, block smart mode on that instance. Missing components at launch are setup failures. Human fallback in §4 applies only to a running, verified approval path.
 
@@ -120,7 +121,7 @@ Smart mode uses the same verification and offline preparation process for the ex
 
 For ordinary starts require interactive stdin and stdout. Reject print, JSON, RPC, project trust overrides, injected extensions, conflicting profiles and unsupported subcommands. Authorize the final working directory, caller arguments, ordered extension sources, dependencies, model and endpoint. Apply clone identity, grant and environment filtering exactly as for other launches. Recheck current activation and authorization under `state.lock` through handoff, including public launches without projections. The current fast path for those launches needs a preset-specific check. Keep locks close-on-exec and add no supervisor.
 
-For manual Pi the adapter must demonstrate that only the two selected local extensions load, with no package discovery, MCP or classifier. Test explicit local `-e` entries with `--no-extensions`, `--no-mcp`, offline mode and `--no-approve`. The last flag controls project trust. Check actual project instructions, saved parent trust, session location and override behavior independently. If an endpoint lock rules out active extensions, keep the lock and refuse this entry.
+For Pi Lite r1, pass three explicit local `-e` paths in order. Load `extensions/guardrails/index.ts`, `extensions/permission-gate/index.ts` and then `pi-footer.ts`. Keep discovery disabled with `--no-extensions --no-skills --no-mcp --no-approve`, `PI_OFFLINE=1`, `JITI_FS_CACHE=0` and a dedicated `PI_CODING_AGENT_DIR`. The last flag controls project trust. Check actual project instructions, saved parent trust, session location and override behavior independently. If an endpoint lock rules out active extensions, keep the lock and refuse this entry.
 
 ### Terminal footer
 
@@ -134,20 +135,15 @@ in 24k   out 8k   cache read 60%   estimated cost --   elapsed 12m
 
 At 120 columns and above use three rows. At 70–119 use two, omitting the long bar and secondary totals. Below 70 use one, prioritizing model, effort, activity, approval uncertainty and context pressure. Measure terminal cells and preserve wide characters. Use host counters and branch notifications. Show unknown costs as `--`, omit unsupported rates, unregister listeners on reload, and add zero Git subprocesses, polling, transcript reads or model requests.
 
-### What manual confirmation can promise
+<a id="what-manual-confirmation-can-promise"></a>
 
-Prefer [gotgenes 53.0.0](https://www.npmjs.com/package/@gotgenes/pi-permission-system/v/53.0.0) for evaluation. Require an empty authorizer chain, no classifier, no auto-approve, no remembered broad grants and no additional payload logging. Test a narrow ordinary read allowance, explicit refusal for sensitive targets and confirmation for writes, edits, commands and unknown tools. Publish coverage only for verified actions. Keep automatic decisions off.
+### What Guardrails covers
 
-In isolated Pi 1.10.0 terminal trials, gotgenes still prompted for a synthetic write after loss of its rules file. The lighter pi-kit candidate did not. **Both allowed a write without a prompt after the extension itself disappeared and Pi reloaded.** The gotgenes failure reproduced through the merged launcher. The earlier trial measured file presence per round. It cannot establish how many times the operation executed.
+Pi Lite revision 1 uses [Guardrails 0.24.2](https://registry.npmjs.org/@aliou/pi-guardrails/0.24.2) with built-in defaults. Selected existing environment files such as `.env` and `.env.local` are denied when covered tools identify them. Ordinary read, write and edit operations and harmless commands remain interactive without per-write approval. The shell gate prompts on recognized risky commands and offers refusal, approval once or approval for the session for an identical command. A dangerous command requiring confirmation is blocked without a UI. The default 1,000 ms input quiet period is separate from any approval deadline.
 
-| Condition | Required experience |
-| --- | --- |
-| Extension missing or invalid before launch | Block the entry and identify the missing component. No fallback. |
-| Configured, waiting, unknown or stale | Use current public events only. Clear stale state on reload or session replacement. If readiness cannot be confirmed, show “Manual prompts unverified. Restart Pi.” |
-| No dependable indication after a failure | Keep the combination experimental. Never label this continuous protection. |
-| Machine policy requires mandatory approval | Block preparation and launch. Reconsider only after every unauthorized action is shown to have zero effects, including during reload and session changes. |
+This is assistance only. Reload can remove protection or clear session allowances. Restart from the checked entry when readiness is uncertain. Show waiting or unknown status from current public events and clear stale status. Missing or changed launch components, unexpected overrides and a missing, invalid or `mandatory` instance decision block activation, recovery into use and ordinary launch as applicable.
 
-A distinct synthetic tool that implemented its own confirmation disappeared from model declarations when its provider was missing. That experiment established no guarantee about native writes. A new general execution framework is outside this supplement.
+The defaults target selected existing files and may allow creation of a previously absent `.env`. Private key and workspace-boundary guards are outside the default scope. Shell path extraction and symlink resolution have limited coverage. Missing `fd` can reduce glob coverage, and Pi's native edit preview may read a target independently. Arbitrary extensions and user-run shell commands are outside this scope.
 
 ## 4. Smart approval for Pi and DSH
 
@@ -155,7 +151,7 @@ A distinct synthetic tool that implemented its own confirmation disappeared from
 
 ### Choosing a mode
 
-In `manual`, the existing rules and human prompts handle pending requests. No approval model loads or receives data. In `smart`, one approved model may answer a limited subset of those requests. The coding model, native sandbox and hard denials stay unchanged. The modes are independent of profile tier and use the same launcher.
+In Pi Lite r1, `manual` selects interactive Guardrails without an approval model. The independently qualified smart candidates require their own manual approval baselines. In `smart`, one approved model may answer a limited subset of those requests. The coding model, native sandbox and hard denials stay unchanged. The modes are independent of profile tier and use the same launcher.
 
 Pi revision 1 stays manual-only. These examples assume a separately qualified Pi revision 2 and an existing model binding called `review-small`. Selecting smart on an incompatible revision reports the required revision without installing it.
 
@@ -259,7 +255,7 @@ A registered directory that cannot be traversed can also block other launchers t
 
 ## 6. Host and feature gates
 
-Select the latest stable release for each target platform when qualifying a candidate. Record the platform, exact artifact digest, runtime, loader, extension set, instance type, entry and test date. A new release starts with unverified capabilities. Preserve earlier evidence under its original version. Never transfer a native write window by changing a version constant.
+Qualify Pi Lite r1 only on the pinned Pi 1.10.0 standalone for Linux x86_64. Select the latest stable release for other candidates at qualification time. Record the platform, exact artifact digest, runtime, loader, extension set, instance type, entry and test date. A new release starts with unverified capabilities. Preserve earlier evidence under its original version. Never transfer a native write window by changing a version constant.
 
 | Host | Upstream snapshot on 2026-12-19 | Promotion condition |
 | --- | --- | --- |
@@ -292,7 +288,7 @@ These Linux x86_64 observations cover disposable homes only. A successful measur
 
 ### Pi standalone follow-up on 2026-12-20
 
-**Keep `pi-lite` unqualified.** Target Linux x86_64, revision 1, manual first. The [official Pi 1.10.0 standalone archive](https://github.com/earendil-works/pi/releases/tag/v1.10.0) loaded the two display revisions and gotgenes in separate runs with no external Node or Jiti. The earlier npm measurement covered a 160-byte launcher. Neither result qualifies an installation.
+**Historical gotgenes experiment.** These observations predate the Guardrails candidate and carry no qualification forward. The [official Pi 1.10.0 standalone archive](https://github.com/earendil-works/pi/releases/tag/v1.10.0) loaded the two display revisions and gotgenes in separate runs with no external Node or Jiti. The earlier npm measurement covered a 160-byte launcher. Neither result qualifies an installation.
 
 **Offline inputs.** Verify two inventories independently.
 
@@ -301,9 +297,9 @@ These Linux x86_64 observations cover disposable homes only. A successful measur
 
 With `JITI_FS_CACHE=0`, direct loading from a restored object and a refused synthetic Bash command, the trace included both parser WASMs, Pi, `fd` and `rg`. No external model was used.
 
-**Offline verification PASS.** The [rehearsal](../specs/004-v03-daily-presets/quickstart.md#offline-pi-rehearsal) checked nine pinned archives and 234 members of the extracted host. Its tree digest was `166feba72473c362821dabd11b56db4e8a7d1deaad372feba6991d9c621bfabd`. It rebuilt the extension tree above in an empty offline environment without lifecycle scripts. Reuse preserved object identities and modification times. Supply a named source directory. A bare 64-character digest as a user path component is reserved by the existing credential checks. Only the private object cache gets a digest-derived name.
+**Offline verification PASS.** The gotgenes rehearsal at commit `eaff372` checked nine pinned archives and 234 members of the extracted host. Its tree digest was `166feba72473c362821dabd11b56db4e8a7d1deaad372feba6991d9c621bfabd`. It rebuilt the extension tree above in an empty offline environment without lifecycle scripts. Reuse preserved object identities and modification times. Supply a named source directory. A bare 64-character digest as a user path component is reserved by the existing credential checks. Only the private object cache gets a digest-derived name.
 
-**Launcher rehearsal PASS with a test catalog.** Two disposable homes on **one** Linux x86_64 machine each prepared, repeated, launched and removed a fixture entry. The [repeatable test](../tests/test_pi_distribution.py) uses a temporary console and synthetic approval rules. It passed in the checkout and separately with the installed wheel and no mounted Sheba source. All four metadata probes matched native stdout, stderr and exit code, including Pi's exit 1 for `-V`. Two successive ordinary launches used `execveat` with the verified descriptor, loaded gotgenes before the revision 1 footer and displayed the project context marker. The traced process tree made no IPv4 or IPv6 connection attempt through this first display. This observation ends before the first model turn.
+**Launcher rehearsal PASS with a test catalog.** Two disposable homes on **one** Linux x86_64 machine each prepared, repeated, launched and removed a fixture entry. The historical `test_offline_standalone_launcher_rehearsal` at commit `eaff372` uses a temporary console and synthetic approval rules. It passed in the checkout and separately with the installed wheel and no mounted Sheba source. All four metadata probes matched native stdout, stderr and exit code, including Pi's exit 1 for `-V`. Two successive ordinary launches used `execveat` with the verified descriptor, loaded gotgenes before the revision 1 footer and displayed the project context marker. The traced process tree made no IPv4 or IPv6 connection attempt through this first display. This observation ends before the first model turn.
 
 **Restart after a task.** The first timed trial exposed a repeat-launch failure. Pi persisted `lastChangelogVersion`, which the dedicated instance validator rejected on the next launch. The [validator](../src/sheba/hosts/pi.py) now permits that marker only for the independently verified version and never edits the settings. The repeat starts below used the same instance.
 
@@ -331,20 +327,20 @@ The corrected observer reproduced those counts with the rebuilt tree. All four n
 | Isolated control on each display revision | Actual write counts | Decision |
 | --- | --- | --- |
 | Deny, allow once, deny, timeout with the direct provider | 0 / 1 / 0 / 0 | PASS for this sequence only. Zero reviewer requests. |
-| Explicitly grant the session, then repeat the same write | 1 / 1 with no fresh prompt on repeat | FAIL for [FR-013](../specs/004-v03-daily-presets/spec.md). The operator granted session access. The recipe requires a fresh decision every time. |
+| Explicitly grant the session, then repeat the same write | 1 / 1 with no fresh prompt on repeat | FAIL against the `eaff372` per-action `FR-013` criterion (pre-Guardrails). The operator granted session access, whereas that gotgenes recipe required a fresh decision every time. |
 | Remove the forwarding extension, reload and request a write | 1 without confirmation | FAIL for continuous enforcement. This separate probe used a removable wrapper. |
 
 **Provider upgrade control.** Replacing only gotgenes with [54.1.0](https://github.com/gotgenes/pi-packages/blob/pi-permission-system-v54.1.0/packages/pi-permission-system/CHANGELOG.md) reproduced the direct-provider rows above on both display revisions with zero reviewer requests. The new unrestricted mode is another control to exclude in any locked policy. It was not enabled. Provider loss was not retested on 54.1.0.
 
 **Deadline control.** With 54.1.0 and display revision 1, the [production rule validator](../src/sheba/hosts/pi.py) rejected the test-only `promptTimeoutMs=2600` and accepted the same rule shape without it. At 3.5 seconds the accepted configuration still awaited input. With the timer, an untouched prompt expired, but a single down-arrow left the prompt pending at 3.5 seconds. The probe cancelled pending prompts without writes. Require a fixed decision deadline that survives interaction, plus a late-answer test, before claiming expiry. These controls exercised a native fixture, not an admitted Sheba instance.
 
-**Next approval decision.** First require a supported one-shot policy from the provider. Test session grants, saving rules, auto-approval and restored decisions through every exposed control. A changed hotkey or an empty model chain cannot enforce this. Recheck the final action after [Pi tool hooks](https://github.com/earendil-works/pi/blob/v1.10.0/packages/coding-agent/docs/extensions.md#tool_call) and invalidate pending decisions on cancellation, timeout, changed input, policy or session. Require zero effects until fresh confirmation. Keep smart evaluation blocked until the same revision passes manual checks.
+**Historical disposition.** Remembered grants and extension loss blocked promotion of the gotgenes trial. Keep this evidence with the original provider. Revision 2 smart approval still requires an independently verified manual baseline.
 
 For continuous enforcement, require the host to retain a verified provider or disable the affected tools throughout reload and session replacement. Exercise disappearance, initialization failure and queued actions with independent effect counts. A launch check or footer cannot perform this job after handoff. Preserve the local policy block and the original Pi entry. Never silently substitute a display-only launcher.
 
 ### Lightweight manual approval experiment
 
-**Proceed with file-tool research only. Keep the daily launcher blocked.** The [source-only fixture](../tests/fixtures/pi-manual.mjs) uses distinct tool names and Pi's native factories, an approach also demonstrated by [Permission Groups](https://github.com/brglng/pi-permission-groups/blob/v0.20.1/extensions/permission.ts#L1652-L1685). It adds no external approval dependency. The release catalog and real Pi instances are unchanged.
+**Historical research fixture.** The [source-only fixture](../tests/fixtures/pi-manual.mjs) uses distinct tool names and Pi's native factories, an approach also demonstrated by [Permission Groups](https://github.com/brglng/pi-permission-groups/blob/v0.20.1/extensions/permission.ts#L1652-L1685). It adds no external approval dependency. The release catalog and real Pi instances are unchanged.
 
 The [offline PTY experiment](../tests/test_pi_light.py) used the pinned Linux x86_64 Pi 1.10.0 distribution, an exact tool list, no MCP, a synthetic project and a loopback coding model. Only fixed fixture files and one fixed Bash command were eligible. Each mutation had its own final operation, a deny-first selector and a 2.5 s monotonic deadline. Native edit could read an eligible input to compute the proposed content before asking to write. The isolated [reproduction instructions](../specs/004-v03-daily-presets/quickstart.md#lightweight-manual-approval-experiment) require no gotgenes installation.
 
@@ -356,7 +352,7 @@ The [offline PTY experiment](../tests/test_pi_light.py) used the pinned Linux x8
 | Ask for an unavailable native edit | Pi's [preview renderer](https://github.com/earendil-works/pi/blob/v1.10.0/packages/coding-agent/src/core/tools/renderers/edit.ts) could read a denied file independently of the tool. With a display-only override, loss of that component produced one readable open. Giving each component a renderer with no file access reduced reads to zero with either or both present. Losing both still produced one read. **Continuous protection FAIL / failed.** |
 | Cancel before Bash actually starts | [Pi's local backend](https://github.com/earendil-works/pi/blob/v1.10.0/packages/coding-agent/src/core/tools/bash.ts#L116-L179) awaits directory access after its initial cancellation check. A pre-cancelled call produced zero starts. Cancelling immediately after invoking the backend returned an abort error but recorded one successful Bash start and zero bytes written in this run. An uncancelled control started once and wrote one byte. **Strict cancellation FAIL / failed.** |
 
-Keep confirmations inside the operation and retain both preview controls for further experiments. Model changes and tree navigation invalidate the fixture until another session start. Before promotion require native handling of missing-tool previews, tests on real session changes, a reviewed workspace policy and independent evidence for everyday operations. Require cancellation at the final spawn boundary before considering Bash again. [OS isolation](https://github.com/earendil-works/pi/blob/v1.10.0/packages/coding-agent/docs/security.md) remains necessary to constrain what a shell command can do internally.
+The fixture remains available for reproducing these observations. Model changes and tree navigation invalidate it until another session start. [OS isolation](https://github.com/earendil-works/pi/blob/v1.10.0/packages/coding-agent/docs/security.md) remains necessary to constrain what a shell command can do internally.
 
 For smart mode, preserve the [shared manual rule digest](../src/sheba/presets/enrollment.py). Require a separately verified per-process reviewer chain so concurrent manual processes retain an empty chain. Prove the actual route and eligible fields before sending, then require explicit low risk and one-time consumption at execution. Until these interfaces exist, keep the classifier out of the manual process and reject smart activation.
 
@@ -419,10 +415,10 @@ For every run record test status and capability state [separately](DESIGN.md#sta
 
 | Order | Required evidence for the first entry |
 | --- | --- |
-| A. Adapter and planning | Resolve the latest stable Pi on each advertised platform. Verify loader and effective extension order. Demonstrate preview parity with final launch for changed cwd, permissions, policy and arguments. Missing, replaced or mandatory policy must prevent activation, including during recovery. Prove zero writes, lock creation and host execution during preview. |
+| A. Adapter and planning | Resolve the pinned Linux x86_64 Pi 1.10.0 standalone and exact Guardrails closure. Verify loader and effective extension order. Demonstrate preview parity with final launch for changed cwd, permissions, policy and arguments. Missing, replaced or mandatory policy must prevent activation, including during recovery. Prove zero writes, lock creation and host execution during preview. |
 | B. Ownership and recovery | Kill the process at every intent, script, manifest and activation boundary. Repeat with a hand edit, competing entry update and concurrent revocation. Only a complete authorized revision or explicit non-launchable state may remain. Race help/version probes with removal. No handoff may follow a committed disable for that ID. Test orphan scripts, stale IDs, confirmed retirement after old prune and inaccessible directories. |
 | C. Terminal experience | In two isolated homes use the same revision and different local models. Verify project instructions and current model, repeat apply without writes, withdraw A, then launch B and native Pi. Test missing grant, copied clone, redirection and endpoint conflicts. Run the dual zero-secret-open audit with positive controls through handoff. |
-| D. Prompt and footer quality | In a real PTY count effects independently across deny / allow once / deny. Require 0 / 1 / 0 with zero approval-model requests. While the handler is present, cancellation, timeout, late replies and changes of input, policy or session invalidate approval. Require zero effects until a fresh confirmation. Test missing rules and provider loss on reload separately. Preserve the known FAIL / `failed` for continuous enforcement and verify the failure guidance in §3. Resize at 60, 69, 70, 90, 119, 120 and 130 columns with CJK text, branch changes and repeated reloads. |
+| D. Guardrails and footer | In a real PTY verify ordinary reads, writes, edits and harmless commands without prompts. Use synthetic existing `.env` and `.env.local` to check denied tool results and unchanged bytes. Record preview reads independently. For an inert command matching the gate, wait through the input quiet period and count starts and effects across refuse / allow once / refuse. Require 0 / 1 / 0 with zero reviewer requests. Exercise session allowances, a fresh process, no UI, reload and both helper PATHs. Record reload limits and missing-component launch refusal. Resize at 60, 69, 70, 90, 119, 120 and 130 columns with CJK text, branch changes and repeated reloads. |
 
 Record cold preparation separately from warmed launches. For at least 12 paired repetitions compare native Pi, footer only, native Pi with identical components, and the managed entry. Report sample size, median and p95 to first input and first tool result. Attribute extra processes and requests. Publish no speed claim without a measured baseline.
 

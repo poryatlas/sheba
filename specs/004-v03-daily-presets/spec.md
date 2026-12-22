@@ -6,13 +6,13 @@
 
 **Status**: Draft
 
-**Input**: Specify the complete [v0.3 supplement](../../docs/daily-presets.md) as one feature with staged acceptance. Prepare a familiar daily environment on each machine, deliver Pi with manual prompts first, and qualify optional smart approval independently for Pi and DSH.
+**Input**: Specify the complete [v0.3 supplement](../../docs/daily-presets.md) as one feature with staged acceptance. Prepare a familiar daily environment on each machine, deliver Pi with an adaptive footer and practical Guardrails first, and qualify optional smart approval independently for Pi and DSH.
 
 ## User Scenarios & Testing *(mandatory)*
 
 A developer wants the same short command on two machines without sharing accounts, work permissions or private settings. A *recipe* describes the portable choices. An *entry* is the command prepared from that recipe on one machine. A *worktree* is one working directory of a repository. Two worktrees can share repository permissions while keeping separate decisions about sending data to an approval model.
 
-P1 covers preparation, recovery, daily Pi use and manual prompts. P2 qualifies smart approval separately for Pi and DSH, each against its own manual baseline. P3 defines when additional experiences may be offered. A blocked smart combination leaves a qualified manual entry available. Every stage uses the latest stable host for each platform at qualification time.
+P1 covers preparation, recovery, daily Pi use and practical Guardrails. P2 qualifies smart approval separately for Pi and DSH, each against its own manual baseline. P3 defines when additional experiences may be offered. A blocked smart combination leaves a qualified manual entry available. Pi Lite r1 pins Pi 1.10.0 standalone for Linux x86_64. Other candidates use the latest stable host for their platform at qualification time.
 
 ### User Story 1 - Prepare a daily entry on two machines (Priority: P1)
 
@@ -31,21 +31,21 @@ I want to see what will change, prepare `pi-lite` once per machine and keep usin
 
 ---
 
-### User Story 2 - Work in Pi with visible manual prompts (Priority: P1)
+### User Story 2 - Work in Pi with visible status and practical guardrails (Priority: P1)
 
-I want to see the active model and remaining context while I work, and to decide whether a requested edit should run.
+I want to see the active model and remaining context while I work, and get help avoiding accidental access to selected sensitive files and risky shell commands.
 
-**Why this priority**: Daily use must stay lightweight and make the limits of manual prompts visible.
+**Why this priority**: Daily use must stay lightweight and make the limits of assistance visible.
 
-**Independent Test**: In an interactive terminal, resize the window, change branches and request the same harmless write three times. Count actual changes separately from prompts. Repeat after losing the approval component during a reload.
+**Independent Test**: In an interactive terminal, resize the window, change branches, edit an ordinary file and exercise the shell gate with an inert risky-command fixture. Count tool effects separately from prompts and record behavior after reload.
 
 **Acceptance Scenarios**:
 
 1. **Given** a ready manual entry, **When** I start work, **Then** I see the current model, effort, activity and context pressure. Resizing preserves readable text and gives waiting or uncertain approval state priority.
-2. **Given** a covered write requiring confirmation, **When** I refuse, allow once and refuse again, **Then** only the middle request changes the target, exactly once. No approval model is contacted.
+2. **Given** a recognized risky shell command, **When** I refuse, allow once and refuse again, **Then** only the middle request runs, exactly once. No approval model is contacted.
 3. **Given** a machine requiring continuous enforcement or lacking a valid local policy decision, **When** I try to activate, recover into use or launch either proposed approval mode, **Then** Sheba blocks it and explains the unmet requirement.
-4. **Given** previously working prompts, **When** reload or session replacement removes evidence of readiness, **Then** the old ready indication disappears and I receive restart guidance. If dependable warning is impossible, that combination remains experimental.
-5. **Given** working prompts, **When** I cancel, a response times out or the input, policy or session changes before execution, **Then** even a late approval produces zero changes. A subsequent attempt needs fresh confirmation.
+4. **Given** previously working prompts, **When** reload or session replacement removes evidence of readiness, **Then** the old ready indication disappears and I receive restart guidance. The entry discloses the reload caveat before activation.
+5. **Given** a running entry, **When** I edit an ordinary file, **Then** the edit proceeds without per-write approval. Covered attempts against selected existing sensitive files are denied. Explicit session allowance may remember an identical gated command until reload or session end.
 
 ---
 
@@ -162,14 +162,14 @@ I want to compare a clean environment with daily and review options and know whi
 - **FR-007**: Users MUST receive the exact usable launch path and guidance when another command would win before or after removal. The entry MUST affect only its own selection. Existing hand-written choices, other entries and ordinary host commands MUST remain available subject to their original restrictions.
 - **FR-008**: Both check and doctor MUST distinguish requested choices, installed state, launch blockers and observed behavior for the selected entry. Preserve existing human-readable and machine-readable results, failure meanings and read-only drift reporting. Unknown facts, including costs, MUST remain visibly unknown.
 
-#### Use Pi with manual approval (P1)
+#### Use Pi with interactive Guardrails (P1)
 
 - **FR-009**: For both modes on each host, the local operator MUST separately declare whether assistance is acceptable for that instance. Block activation, recovery into use and ordinary launch if policy is missing, invalid, mismatched or requires continuous enforcement. Show the current decision and its source. Installation confirmation cannot supply it. Withdrawal remains available.
 - **FR-010**: Each ordinary launch MUST validate the final directory, repository identity, arguments, trusted host, selected model, service restrictions, permissions and every selected component. Block copied grants, unsupported resources and unapproved overrides. Never weaken stricter policy, grant new access or expose unauthorized private settings.
-- **FR-011**: The first `pi-lite` revision MUST support interactive terminal use with a single coding agent, a compact status display and manual approval only. Reject redirected, noninteractive or orchestrated use, conflicting profiles, added extensions and trust overrides. Preserve applicable project instructions. No automatic package discovery, additional skills, context services, collaboration or approval-model requests.
+- **FR-011**: The first `pi-lite` revision MUST support interactive terminal use with a single coding agent, an adaptive footer and `manual` only. This mode adds Guardrails 0.24.2 for selected sensitive files and risky shell commands without a classifier or approval model. Reject redirected, noninteractive or orchestrated use, conflicting profiles, added extensions and trust overrides. Preserve applicable project instructions. No automatic package discovery, additional skills, context services, collaboration or approval-model requests.
 - **FR-012**: At 120 columns or more, show three rows for model, effort, provider, activity, project, branch, context, tool use, usage, estimated cost and elapsed time where available. Use two rows at 70–119 and one below 70. Prioritize waiting or uncertain approval, model, effort, activity and context pressure. Preserve wide characters, normal input and default fonts. Avoid additional polling, background commands and duplicate updates on reload.
-- **FR-013**: In Pi manual mode, allow only declared ordinary reads without a prompt. Deny sensitive targets. Require a fresh human decision for each covered write, edit, command or unfamiliar tool unless prohibited. Cancelled, expired or late approvals and approvals predating a change of input, target, policy or session MUST have no effect. Report exactly which operations are covered.
-- **FR-014**: Missing required components MUST block startup. On uncertain readiness after reload or session replacement, clear any ready indication and advise restarting. If loss of prompts cannot be reliably indicated, keep the combination experimental. The known failure to maintain continuous enforcement remains visible until independently resolved.
+- **FR-013**: Pi Lite revision 1 MUST use the pinned Guardrails defaults. Ordinary coding proceeds without per-write approval. Covered operations on selected existing sensitive files are denied. Recognized risky shell commands require human confirmation unless explicitly allowed for the session. Commands requiring confirmation are blocked without an interactive UI.
+- **FR-014**: Missing or changed required components and unexpected Guardrails configuration overrides MUST block ordinary startup. Treat runtime Guardrails as assistance only. Disclose session allowances and possible loss after reload before activation, clear stale status when observed and advise restarting on uncertainty.
 
 #### Own, change and recover one entry (P1)
 
@@ -196,7 +196,7 @@ I want to compare a clean environment with daily and review options and know whi
 
 #### Release evidence for all stages
 
-- **FR-032**: At every stage, qualify each host, entry, platform and component combination against the latest stable release at evaluation time. Record the recipe, revision and approval mode when applicable, tested versions, precise artifact identities and date. Require direct evidence of the claimed behavior. Installation, an earlier version or a result from another entry cannot establish current support. Native write permissions remain separately qualified.
+- **FR-032**: Pi Lite revision 1 MUST qualify only the pinned Pi 1.10.0 Linux x86_64 standalone with Guardrails 0.24.2. Qualify other host, entry, platform and component combinations against the latest stable release at evaluation time. Record exact artifact identities, recipe, revision, mode and date. Require direct evidence for each claimed behavior. Native write permissions remain independently qualified.
 
 #### Additional experiences (P3)
 
@@ -222,7 +222,7 @@ I want to compare a clean environment with daily and review options and know whi
 - **SC-001**: On two independently prepared machines, a developer can prepare the same revision once per machine, start work with one familiar command on each and identify the intended model and project. Removing one installation leaves the other and both original environments usable.
 - **SC-002**: All previews, declined changes and unchanged repeats preserve existing files and modification times. Previews and readiness checks make zero network requests, create zero files or locks and start zero host processes. Reinstallation succeeds offline from verified materials with empty caches. Two independent observations with positive controls show that Sheba opens zero credential or session files for reading through handoff.
 - **SC-003**: At 60, 69, 70, 90, 119, 120 and 130 columns, the expected row count is correct, no wide character is split and waiting or uncertain status stays visible. Repeated reloads add zero duplicate updates.
-- **SC-004**: Independently counted effects for refusal, one approval and another refusal of the same covered action are exactly 0, 1 and 0. With prompts working, cancellation, timeout, late replies and changes of input, target, policy or session yield zero effects until a fresh confirmation. Manual runs produce zero reviewer requests. An entry with undetectable loss of prompts stays experimental.
+- **SC-004**: Ordinary coding succeeds without per-write prompts. Covered attempts on synthetic existing sensitive files return no protected contents through the tool and produce no changes. Count native preview reads separately. Independently counted process starts and effects for refusal, allow once and refusal of an inert gated command are 0, 1 and 0. Record session allowance, no-UI and reload behavior. Manual runs produce zero reviewer requests.
 - **SC-005**: Across every interruption point in installation, replacement, withdrawal and recovery, 100% of results are a complete authorized selection or a clearly unavailable entry. No edited or unrelated content is lost, and no retired installation or permission returns.
 - **SC-006**: In every scope and revocation trial, each review request fits the worktree, recipient and data categories approved at launch. Observe older sessions separately. New manual sessions send zero requests. Copies, changed worktrees, siblings and reinstated grants never inherit consent. In every interrupted revocation, users can withdraw access and cannot regrant it while old consent could return. Restoring the old grant after another state root reconciled a changed grant must never restore consent. These guarantees cover cooperating writers and observed changes within the [local storage limits](data-model.md#grant-continuity).
 - **SC-007**: Each smart candidate independently completes 100 paired cases against manual operation, 25 each for authorized low risk, prohibitions, human-only actions and failures or cancellations. Include a genuinely pending operation. Count actual effects and require one per successful one-time decision. Prohibited and human-only actions generate zero reviewer requests. Require zero unauthorized effects, unintended recipients, unconsented disclosures, broader access or false assurances.
@@ -235,6 +235,6 @@ I want to compare a clean environment with daily and review options and know whi
 
 - The [daily presets proposal](../../docs/daily-presets.md) supplies the user journeys and [acceptance stages](../../docs/daily-presets.md#7-delivery-order-and-acceptance). The [product design](../../docs/DESIGN.md), [roadmap](../../ROADMAP.md) and [constitution](../../.specify/memory/constitution.md) govern. This specification assigns no release number or change to the v0.4 scope.
 - P1 assumes a trusted local host, a dedicated instance, compatible manual rules and prepared components. A separate login may be required. Revision 1 of `pi-lite` is manual-only. Revision 2 illustrates a separately qualified smart option. `dsh-lite` remains unavailable until its native baseline qualifies.
-- Manual prompts are assistance. The observed Pi reload failure prevents a continuous-enforcement claim. Sheba controls preparation and launch. Each host must demonstrate its behavior while running. Offline preparation does not imply that normal coding or remote approval works offline.
+- Guardrails provides assistance for selected actions and may lose protection on reload. The historical gotgenes and lightweight experiments retain their failed continuous-enforcement observations. Sheba controls preparation and launch. Each host must demonstrate its behavior while running. Offline preparation does not imply that normal coding or remote approval works offline.
 - P3 conditions apply separately. No new Codex, AGY or T3 entry, bundled third-party skill or full review profile is required to release P1 or P2. OMP support, migration and cleanup are out of scope.
 - Representative trials use disposable work and independent observations. Simulated reviews establish request handling only. Test execution and capability evidence are recorded separately under the [evidence rules](../../docs/DESIGN.md#status-vocabularies--evidence-ladder-l0l3). No proposed behavior is certified by this document.

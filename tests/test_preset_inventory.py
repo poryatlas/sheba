@@ -500,13 +500,99 @@ def test_import_cleans_incomplete_stage(local_component, monkeypatch):
     assert not list(destination.parent.iterdir())
 
 
+@pytest.fixture
+def guardrails_catalog(release_catalog):
+    manifest = release_catalog["manifests"][0]
+    binary = _file("pi", b"synthetic Pi") | {"executable": True}
+    manifest["artifact_digest"] = binary["digest"]
+    for key in ("runtime", "loader"):
+        manifest[key]["digest"] = binary["digest"]
+    manifest["distribution"] = _tree([binary, _file("package.json", b"{}")]) | {
+        "archive_digest": _digest(b"synthetic standalone archive")
+    }
+    root = "node_modules/@aliou"
+    guardrails = f"{root}/pi-guardrails"
+    paths = [
+        f"{guardrails}/extensions/{entry}/index.ts" for entry in ("guardrails", "permission-gate")
+    ]
+    package_specs = [
+        ("pi-guardrails", "0.24.2", ["pi-utils-settings", "pi-utils-ui", "sh"]),
+        ("pi-utils-settings", "0.24.3", ["pi-utils-ui"]),
+        ("pi-utils-ui", "0.6.1", []),
+        ("sh", "0.4.1", []),
+    ]
+    members = [_dir("node_modules"), _dir(root), _dir(f"{guardrails}/extensions")]
+    for path in paths:
+        members.extend([_dir(path.rsplit("/", 1)[0]), _file(path, b"synthetic extension")])
+    tree = []
+    for name, version, deps in package_specs:
+        package = f"{root}/{name}"
+        license_id, filename = (
+            ("MIT AND BSD-3-Clause", "LICENSE") if name == "sh" else ("MIT", "NOTICE")
+        )
+        notice = f"{package}/{filename}"
+        members.extend(
+            [_dir(package), _file(f"{package}/package.json", b"{}"), _file(notice, b"fixture")]
+        )
+        tree.append(
+            dict(
+                path=package,
+                name=f"@aliou/{name}",
+                version=version,
+                license=license_id,
+                notices=[notice],
+                dependencies=[f"{root}/{dep}" for dep in deps],
+            )
+        )
+    manifest.update(
+        entry_points=[dict(role="permissions", package=guardrails, path=path) for path in paths],
+        dependency_tree=tree,
+        notices=[dep["notices"][0] for dep in tree],
+        object=_tree(members),
+    )
+    release_catalog["qualifications"] = []
+    return release_catalog
+
+
+def test_guardrails_release_has_two_ordered_permissions_entrypoints(guardrails_catalog):
+    catalog = Catalog.parse(_raw(guardrails_catalog))
+    recipe = catalog.recipe("pi-lite", "1")
+    manifest = catalog.manifests[0]
+    suffixes = [entry.path.removeprefix(f"{entry.package}/") for entry in manifest.entry_points]
+    assert suffixes == ["extensions/guardrails/index.ts", "extensions/permission-gate/index.ts"]
+    assert recipe.required_roles["manual"] == ("permissions", "display")
+    assert not catalog.qualifications
+
+
+@pytest.mark.parametrize("change", ["missing", "duplicate", "reordered", "extra", "wrong"])
+def test_guardrails_rejects_other_entrypoint_sequences(guardrails_catalog, change):
+    manifest = guardrails_catalog["manifests"][0]
+    first, second = manifest["entry_points"]
+    unrelated = first | {"path": f"{first['package']}/package.json"}
+    manifest["entry_points"] = {
+        "missing": [first],
+        "duplicate": [first, first],
+        "reordered": [second, first],
+        "extra": [first, second, unrelated],
+        "wrong": [first, unrelated],
+    }[change]
+    with pytest.raises(InvalidInputError):
+        Catalog.parse(_raw(guardrails_catalog))
+
+
+def test_guardrails_rejects_omitting_settings_runtime_edge(guardrails_catalog):
+    guardrails_catalog["manifests"][0]["dependency_tree"][1]["dependencies"] = []
+    with pytest.raises(InvalidInputError):
+        Catalog.parse(_raw(guardrails_catalog))
+
+
 def test_bundled_pi_recipe_exposes_only_unqualified_candidate():
     catalog = load_catalog("pi-lite")
     recipe = catalog.recipe("pi-lite", "1")
     assert recipe.allowed_modes == ("manual",)
     assert recipe.ui_policy.display.path == "pi-footer.ts"
     assert catalog.candidates[0].host_version == "1.10.0"
-    assert catalog.candidates[0].components == (("@gotgenes/pi-permission-system", "53.0.0"),)
+    assert catalog.candidates[0].components == (("@aliou/pi-guardrails", "0.24.2"),)
     assert not catalog.qualifications
     if recipe.ui_policy.display.digest is None:
         with pytest.raises(HostUnavailableError):

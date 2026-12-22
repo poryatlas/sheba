@@ -4,7 +4,6 @@ import hashlib
 import io
 import json
 import os
-import shlex
 import subprocess
 import sys
 import tarfile
@@ -268,33 +267,71 @@ def kit(tmp_path, monkeypatch):
         },
         ["pi", "pi/native"],
     )
-    files = {
-        "package/package.json": b'{"name":"example","version":"1.0.0"}',
-        "package/LICENSE": b"synthetic license",
-        "package/index.ts": b"example",
-    }
-    digest = _archive(archives / "example-1.0.0.tgz", files)
-    members = [_dir("node_modules"), _dir("node_modules/example")]
-    members.extend(
-        _file("node_modules/example/" + k.removeprefix("package/"), v) for k, v in files.items()
-    )
+    packages = {}
+    members = [_dir("node_modules"), _dir("node_modules/@aliou")]
+    for name, (version, _) in tool.PACKAGES.items():
+        short = name.split("/")[-1]
+        license_id = "MIT AND BSD-3-Clause" if short == "sh" else "MIT"
+        upstream = f"https://github.com/aliou/{short}"
+        archive_name = f"{short}-{version}.tgz"
+        files = {
+            "package.json": json.dumps(
+                dict(
+                    name=name,
+                    version=version,
+                    license=license_id,
+                    repository={"url": upstream},
+                    scripts={"install": "must never run"},
+                )
+            ).encode(),
+            "index.ts": b"example",
+        }
+        if short == "sh":
+            files["LICENSE"] = b"synthetic upstream license"
+        digest = _archive(archives / archive_name, {f"package/{k}": v for k, v in files.items()})
+        packages[name] = (version, digest)
+        if short != "sh":
+            files["NOTICE"] = (
+                "Sheba provenance record (generated locally)\n"
+                f"Package: {name}\nVersion: {version}\nDeclared license (package.json): MIT\n"
+                f"Upstream source: {upstream}\n"
+                f"Published archive: https://registry.npmjs.org/{name}/-/{archive_name}\n"
+                f"Archive SHA-256: {digest}\n"
+            ).encode()
+        root = f"node_modules/{name}"
+        members.append(_dir(root))
+        members.extend(_file(f"{root}/{k}", v) for k, v in files.items())
     monkeypatch.setattr(tool, "ARCHIVE", host_digest)
     monkeypatch.setattr(tool, "EXECUTABLE", _sha(BINARY))
-    monkeypatch.setattr(tool, "PACKAGES", {"example": ("1.0.0", digest)})
+    monkeypatch.setattr(tool, "PACKAGES", packages)
     monkeypatch.setattr(tool, "OBJECT", _tree(members)["tree_digest"])
     monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(os, "uname", lambda: type("Machine", (), {"machine": "x86_64"}))
     return tool, archives, host, tmp_path / "objects"
 
 
-def test_restore_from_pinned_archives_only(kit):
+def test_restore_from_pinned_archives_only(kit, monkeypatch):
     tool, archives, host, objects = kit
+    import socket
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("offline preparation attempted to start a process or open a socket")
+
+    monkeypatch.setattr(subprocess, "Popen", unexpected)
+    monkeypatch.setattr(os, "system", unexpected)
+    monkeypatch.setattr(socket, "socket", unexpected)
     preview = tool.prepare(archives, host, None)
     assert not preview["qualified"] and not preview["restored"] and not objects.exists()
     result = tool.prepare(archives, host, objects)
     assert result == preview | {"restored": True}
-    path = objects / "node_modules/example/LICENSE"
-    assert path.read_bytes() == b"synthetic license"
+    assert preview["files"] == 12
+    assert (
+        objects / "node_modules/@aliou/sh/LICENSE"
+    ).read_bytes() == b"synthetic upstream license"
+    notices = sorted(objects.glob("node_modules/@aliou/*/NOTICE"))
+    assert len(notices) == 3
+    path = notices[0]
+    assert b"Declared license (package.json): MIT" in path.read_bytes()
     assert path.stat().st_mode & 0o777 == 0o400
     before = {p: p.stat().st_mtime_ns for p in objects.rglob("*")}
     assert result == tool.prepare(archives, host, objects)
@@ -304,14 +341,30 @@ def test_restore_from_pinned_archives_only(kit):
     cached = host.parent / "cache" / tool.OBJECT
     inventory.import_object(tree, objects, cached)
     inventory.verify_object(tree, cached, private=True)
+    original_notice = path.read_bytes()
+    tampered_same_len = (b"X" if original_notice[:1] != b"X" else b"Y") + original_notice[1:]
+    path.chmod(0o600)
+    path.write_bytes(tampered_same_len)
+    path.chmod(0o400)
+    with pytest.raises(ShebaError):
+        tool.prepare(archives, host, objects)
+    assert path.read_bytes() == tampered_same_len
     path.chmod(0o600)
     path.write_bytes(b"custom")
     with pytest.raises(ShebaError):
         tool.prepare(archives, host, objects)
     assert path.read_bytes() == b"custom"
+    missing = host.parent / "missing"
+    tool.prepare(archives, host, missing)
+    notice = missing / path.relative_to(objects)
+    notice.parent.chmod(0o700)
+    notice.unlink()
+    with pytest.raises(ShebaError):
+        tool.prepare(archives, host, missing)
+    assert not notice.exists()
 
 
-@pytest.mark.parametrize("name", ["pi-linux-x64.tar.gz", "example-1.0.0.tgz"])
+@pytest.mark.parametrize("name", ["pi-linux-x64.tar.gz", "pi-guardrails-0.24.2.tgz"])
 def test_reject_archive_drift_before_parsing_or_writing(kit, name):
     tool, archives, host, objects = kit
     (archives / name).write_bytes(b"not a tar archive")
@@ -341,12 +394,13 @@ def test_archive_publish_does_not_weaken_component_rules(tmp_path, data):
 
 
 def _standalone_fixture_catalog(tool, archives, demo, display):
-    """Rehearse the manifest schema with the exact archive bytes and synthetic rules."""
+    """Rehearse the manifest schema with the exact archive bytes and defaults."""
     with safeio.open_pinned_directory(archives) as (_, fd):
         target = tool.host_target(fd)
         tree, contents = tool.component(fd)
     data = json.loads(demo.catalog_bytes)
     data["recipes"][0]["ui_policy"]["display"] = asdict(display)
+    data["qualifications"] = []
     manifest = data["manifests"][0]
     manifest.update(asdict(target))
     manifest["distribution"]["schema_version"] = 1
@@ -355,7 +409,10 @@ def _standalone_fixture_catalog(tool, archives, demo, display):
     for name, (version, _) in tool.PACKAGES.items():
         root = f"node_modules/{name}"
         meta = json.loads(contents[f"{root}/package.json"])
-        notice = next(p for p in (f"{root}/LICENSE", f"{root}/LICENSE.md") if p in contents)
+        notice = next(p for p in (f"{root}/LICENSE", f"{root}/NOTICE") if p in contents)
+        dependencies = list(meta.get("dependencies", {}))
+        if name == "@aliou/pi-utils-settings":
+            dependencies.append("@aliou/pi-utils-ui")
         deps.append(
             dict(
                 path=root,
@@ -363,131 +420,61 @@ def _standalone_fixture_catalog(tool, archives, demo, display):
                 version=version,
                 license=meta["license"],
                 notices=[notice],
-                dependencies=[f"node_modules/{n}" for n in meta.get("dependencies", {})],
+                dependencies=[f"node_modules/{n}" for n in dependencies],
             )
         )
         notices.append(notice)
-    package = "node_modules/@gotgenes/pi-permission-system"
+    package = "node_modules/@aliou/pi-guardrails"
     manifest.update(
+        rule_digest=_sha(contents[f"{package}/src/shared/config/defaults.ts"]),
         dependency_tree=deps,
         notices=notices,
         peers=[
             dict(name=f"@earendil-works/pi-{n}", version=target.host_version)
             for n in ("coding-agent", "tui")
         ],
-        entry_points=[dict(role="permissions", package=package, path=f"{package}/src/index.ts")],
+        entry_points=[
+            dict(role="permissions", package=package, path=f"{package}/extensions/{name}/index.ts")
+            for name in ("guardrails", "permission-gate")
+        ],
     )
-    raw = json.dumps(data).encode()
-    inventory.Catalog.parse(raw)
-    return raw
+    return json.dumps(data).encode()
 
 
 @pytest.mark.skipif(
     not os.environ.get("SHEBA_TEST_PI_PRESET_ARCHIVES"),
-    reason="BLOCKED/unverified: supply the pinned standalone and nine public archives",
+    reason="BLOCKED/unverified: supply the pinned standalone and four public npm archives",
 )
-def test_offline_standalone_launcher_rehearsal(demo, monkeypatch):
-    """Opt-in Linux test. Only the disposable test console can see the fixture catalog."""
-    from sheba.presets import store
-    from test_host_evidence import (
-        _EvidenceUnavailable,
-        _offline_prefix,
-        _preset_pi_artifact,
-        _preset_terminal,
-        _trace_prefix,
-    )
+def test_offline_standalone_archives(demo, tmp_path, monkeypatch):
+    """Verify the exact candidate without starting Pi or publishing release eligibility."""
+    from test_host_evidence import _EvidenceUnavailable, _preset_pi_artifact
 
     monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "scripts"))
     import prepare_pi_offline as tool
 
-    h = demo.lab.laptop
-    archives = Path(os.environ["SHEBA_TEST_PI_PRESET_ARCHIVES"])
     try:
         binary, pin = _preset_pi_artifact("BIN", executable=True)
-        offline = _offline_prefix(h.env, h.root)
-        trace = h.root / "terminal.trace"
-        tracer = _trace_prefix(trace, offline, h.env, h.root)
     except _EvidenceUnavailable as exc:
         pytest.skip(f"BLOCKED/unverified: {exc}")
     assert binary.name == "pi" and pin == tool.EXECUTABLE
-    source = h.root / "offline" / "source"
-    assert not tool.prepare(archives, binary.parent, source)["qualified"]
+    archives = Path(os.environ["SHEBA_TEST_PI_PRESET_ARCHIVES"])
+    source = tmp_path / "offline" / "source"
+    result = tool.prepare(archives, binary.parent, source)
+    assert (result["host_members"], result["files"], result["bytes"]) == (234, 283, 1_147_370)
+    assert result["object_digest"] == tool.OBJECT
+    assert result["restored"] and not result["qualified"]
+    before = {path: path.stat().st_mtime_ns for path in [source, *source.rglob("*")]}
+    assert tool.prepare(archives, binary.parent, source) == result
+    assert {path: path.stat().st_mtime_ns for path in [source, *source.rglob("*")]} == before
     display = inventory.load_catalog("pi-lite").recipe("pi-lite", "1").ui_policy.display
-    demo.prepare(h)
-    config = h.sheba_config_dir / "host.toml"
-    selection = f"[hosts.pi]\npreset_binary={json.dumps(str(binary))}"
-    h.write_host_toml(
-        config.read_text().replace("[hosts.pi]", selection).replace("laptop-model", "gpt-5.2")
+    demo.prepare(demo.lab.laptop)
+    catalog = inventory.Catalog.parse(_standalone_fixture_catalog(tool, archives, demo, display))
+    manifest = catalog.manifests[0]
+    assert not catalog.qualifications
+    assert len(manifest.object.members) == 334
+    assert (
+        manifest.rule_digest == "8a89cb1f3de418a90f1ea46d4d1b77f7b9d4f8ce080e35d5787e819a45bc290c"
     )
-    store.operator_policy(
-        h.sheba_state_dir,
-        "personal",
-        store.directory(h.root / "dedicated"),
-        create_id=store.new_id(),
-    )
-    fixture = h.root / "test-catalog.json"
-    fixture.write_bytes(_standalone_fixture_catalog(tool, archives, demo, display))
-    console = h.root / "sheba"
-    bootstrap = f"""import sys
-from pathlib import Path
-from sheba.cli import main
-from sheba.presets import inventory
-sys.argv[0] = {str(console)!r}
-inventory.load_catalog = lambda name: inventory.Catalog.parse(Path({str(fixture)!r}).read_bytes())
-sys.exit(main())
-"""
-    console.write_text(
-        f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -IB -c {shlex.quote(bootstrap)} "$@"\n'
-    )
-    console.chmod(0o700)
-    env = h.env | {"TERM": "xterm-256color", "PATH": h.env["PATH"] + ":" + os.defpath}
-
-    def run(*argv, child_env=env):
-        return subprocess.run(
-            [*offline, *argv],
-            env=child_env,
-            cwd=demo.cwd,
-            timeout=30,
-            input=b"",
-            capture_output=True,
-            check=False,
-        )
-
-    def operation(*args):
-        result = run(console, "preset", *args, "--json")
-        assert result.returncode == 0, (result.stdout, result.stderr)
-        return json.loads(result.stdout)
-
-    apply = ("apply", "pi-lite", "--source", source)
-    (Path(demo.cwd) / "AGENTS.md").write_text("Synthetic project context")
-    digest = operation(*apply, "--dry-run")["plan_digest"]
-    assert digest
-    result = operation(*apply, "--accept-plan", digest)
-    assert not result["blockers"] and result["status"] == "applied"
-    assert operation(*apply)["status"] == "unchanged"
-    for flag in sorted(shims._PROBES):
-        direct = run(binary, flag, child_env=shims._probe_env(env))
-        managed = run(demo.launcher, flag)
-        assert direct.stdout or direct.stderr
-        assert (direct.returncode, direct.stdout, direct.stderr) == (
-            managed.returncode,
-            managed.stdout,
-            managed.stderr,
-        )
-    # Include Bun worker threads and helper processes in the connection check.
-    launch = [*tracer, "-f", *offline, demo.launcher, "--no-session"]
-    # Reuse the same dedicated instance, including any native first-run settings.
-    for _ in range(2):
-        with _preset_terminal(launch, env, demo.cwd) as terminal:
-            terminal.expect(b"Prompts unverified", b"AGENTS.md")
-        events = trace.read_text(errors="replace").splitlines()
-        launched = [line for line in events if "execveat(" in line and str(binary) in line]
-        assert len(launched) == 1 and launched[0].count('"-e"') == 2
-        assert launched[0].index("pi-permission-system/src/index.ts") < launched[0].index(
-            display.path
-        )
-        assert not any("connect(" in line and "AF_INET" in line for line in events)
-    remove = ("remove", "pi-lite")
-    digest = operation(*remove, "--dry-run")["plan_digest"]
-    assert operation(*remove, "--accept-plan", digest)["status"] == "removed"
-    assert not demo.launcher.exists()
+    assert dict(zip(manifest.names, manifest.versions, strict=True)) == {
+        name: version for name, (version, _) in tool.PACKAGES.items()
+    }
