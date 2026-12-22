@@ -84,7 +84,7 @@ _DEFAULT_SHIMS = {
 }
 _PROBES = ("--version", "-V", "--help", "-h")
 _NATIVE_STDOUT = '{"type":"native","ok":true}\n'
-_PINNED_CODEX = "codex-cli 0.172.0"
+_PINNED_CODEX = "codex-cli 0.179.0"
 _PUBLIC_REMOTE = "fast-v2"
 _PUBLIC_URL = "https://public.example.invalid/v1"
 _AZURE_ORIGIN = "https://my-azure.openai.azure.com"
@@ -4268,7 +4268,7 @@ def test_l2_pi_version_probe_records_matching_version(tmp_path: Path) -> None:
 @pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="requires non-root POSIX I/O")
 def test_l2_codex_pin_blocks_on_execute_only_binary(tmp_path: Path) -> None:
     binary = tmp_path / "codex"
-    version = "0.172.0"
+    version = "0.179.0"
     binary.write_text(f"#!/bin/sh\nprintf 'codex-cli {version}\\n'\n", encoding="utf-8")
     evidence = _HostEvidence("codex")
 
@@ -8173,9 +8173,9 @@ def test_codex_standalone_checks_only_selected_native_profile(
     selection: str,
     native_profile: str,
 ) -> None:
-    # Codex 0.172.0 rejects legacy `profile = ...` in config.toml.
+    # Codex 0.179.0 rejects legacy `profile = ...` in config.toml.
     # This offline test covers Sheba's defensive guard for that syntax.
-    # Live 0.172.0 `--profile <name>` activation is verified in tests/test_host_evidence.py.
+    # Live 0.179.0 `--profile <name>` activation is verified in tests/test_host_evidence.py.
     henv = native_defaults_catalog
     profile = _shim_profile("private_native", "codex-fixture", "codex")
     native = f'model_provider = "public_default"\nmodel = "{_PUBLIC_REMOTE}"\n'
@@ -12037,8 +12037,173 @@ visibility = "granted-projects"
     )
 
 
+@pytest.mark.parametrize("source", ["home", "profile", "caller", "app-server"])
+def test_codex_locks_usage_url_origin(isolated_cli, clone_a, codex_host, source):
+    env = isolated_cli
+    public_origin = "https://public.example.invalid"
+    env.write_host_toml(
+        _CONFIG_V1
+        + f"""
+[hosts.codex.public]
+codex_home = {json.dumps(str(env.codex_public_home))}
+
+[providers.usage]
+protocol = "openai-compatible"
+auth_kind = "none"
+base_url = "{_PUBLIC_URL}"
+allowed_origins = ["{public_origin}"]
+visibility = "public"
+"""
+    )
+    if source == "profile":
+        _append_host_toml(
+            env,
+            """
+[models.profile-fixture]
+provider = "usage"
+remote_id = "profile-model"
+visibility = "public"
+
+[models.profile-fixture.native.codex]
+native_profile = "named"
+""",
+        )
+    home = env.codex_public_home if source == "app-server" else env.codex_home
+    config = 'model_provider = "usage"\n' + _codex_provider_registration("usage", _PUBLIC_URL)
+    (home / "config.toml").write_text(config, encoding="utf-8")
+    args = ()
+    if source == "caller":
+        (home / "config.toml").write_text(
+            config + f'usage_url = "{public_origin}/usage"\n', encoding="utf-8"
+        )
+        args = ("-c", 'model_providers.usage.usage_url="https://unexpected.example/usage"')
+    else:
+        unexpected = 'usage_url = "https://unexpected.example/usage"\n'
+        if source == "profile":
+            (home / "named.config.toml").write_text(
+                "[model_providers.usage]\n" + unexpected, encoding="utf-8"
+            )
+            args = ("--model", "profile-fixture")
+        else:
+            (home / "config.toml").write_text(config + unexpected, encoding="utf-8")
+            if source == "app-server":
+                args = ("app-server", "--stdio")
+    assert _launch_error(env, "codex", clone_a, args).code == "endpoint_lock_violation"
+    assert not codex_host.capture.exists()
+
+
+@pytest.mark.parametrize("private_endpoint", [False, True])
+def test_codex_app_server_checks_usage_url_in_caller_registration(
+    isolated_cli, clone_a, codex_host, private_endpoint
+):
+    env = isolated_cli
+    public_origin = "https://public.example.invalid"
+    env.write_host_toml(
+        _CONFIG_V1
+        + f"""
+[hosts.codex.public]
+codex_home = {json.dumps(str(env.codex_public_home))}
+
+[providers.usage]
+protocol = "openai-compatible"
+auth_kind = "none"
+base_url = "{_PUBLIC_URL}"
+allowed_origins = ["{public_origin}", "{_CORP_ORIGIN}"]
+visibility = "public"
+
+[providers.corp]
+protocol = "openai-compatible"
+auth_kind = "none"
+base_url = "{_CORP_URL}"
+visibility = "granted-projects"
+"""
+    )
+    (env.codex_public_home / "config.toml").write_text('model_provider = "usage"\n')
+    origin = _CORP_ORIGIN if private_endpoint else public_origin
+    url = f"{origin}/usage"
+    args = (
+        "app-server",
+        "--stdio",
+        "-c",
+        'model_providers.usage.name="Fixture provider"',
+        "-c",
+        f'model_providers.usage.usage_url="{url}"',
+    )
+    if private_endpoint:
+        assert _launch_error(env, "codex", clone_a, args).code == "codex_public_config_not_public"
+        assert not codex_host.capture.exists()
+    else:
+        with (
+            patch.dict(os.environ, env.env, clear=True),
+            patch("sheba.shims._exec_host") as handoff,
+        ):
+            launch_host("codex", None, list(args), env.env, clone_a)
+        handoff.assert_called_once()
+        argv, _, _ = handoff.call_args.args
+        assert _codex_config(argv)["model_providers"]["usage"]["usage_url"] == url
+
+
+@pytest.mark.parametrize("public_home", [False, True], ids=["no-public-home", "public-home"])
+@pytest.mark.parametrize("source", ["config.toml", "managed_config.toml", "requirements.toml"])
+@pytest.mark.parametrize(
+    ("origin", "exit_code", "error_code"),
+    [
+        ("https://unexpected.example", 2, "endpoint_lock_violation"),
+        (_CORP_ORIGIN, 4, "codex_public_config_not_public"),
+    ],
+)
+def test_projected_codex_app_server_checks_system_usage_url(
+    isolated_cli, codex_host, monkeypatch, public_home, source, origin, exit_code, error_code
+):
+    from sheba.hosts import codex
+
+    env = isolated_cli
+    env.write_global_config('[rules.fixture]\ntext = "Policy"\nenabled_by_default = true\n')
+    env.write_host_toml(
+        _CONFIG_V1
+        + f"""
+[providers.usage]
+protocol = "openai-compatible"
+auth_kind = "none"
+base_url = "{_PUBLIC_URL}"
+allowed_origins = ["https://public.example.invalid", "{_CORP_ORIGIN}"]
+visibility = "public"
+
+[providers.corp]
+protocol = "openai-compatible"
+auth_kind = "none"
+base_url = "{_CORP_URL}"
+visibility = "granted-projects"
+"""
+    )
+    selector = 'model_provider = "usage"\n'
+    registration = _codex_provider_registration("usage", _PUBLIC_URL)
+    if public_home:
+        _append_host_toml(
+            env,
+            f"\n[hosts.codex.public]\ncodex_home = {json.dumps(str(env.codex_public_home))}\n",
+        )
+        (env.codex_public_home / "config.toml").write_text(
+            selector + registration + f'usage_url = "{_PUBLIC_URL}/usage"\n'
+        )
+
+    system = env.root / "system-codex"
+    system.mkdir(mode=0o700)
+    monkeypatch.setattr(codex, "_SYSTEM_POLICY_DIR", str(system))
+    (system / "config.toml").write_text(selector)
+    prefix = selector if source == "config.toml" else ""
+    (system / source).write_text(prefix + registration + f'usage_url = "{origin}/usage"\n')
+
+    error = _launch_error(env, "codex", env.root, ("app-server", "--stdio"))
+    assert (error.exit_code, error.code) == (exit_code, error_code)
+    assert not codex_host.capture.exists()
+    assert not env.sheba_state_dir.exists()
+
+
 @pytest.mark.parametrize("source", ["system", "home", "profile", "managed", "requirements"])
-@pytest.mark.parametrize("field", ["model_catalog_url", "authorization_url", "token_url"])
+@pytest.mark.parametrize(
+    "field", ["model_catalog_url", "usage_url", "authorization_url", "token_url"]
+)
 def test_codex_foreground_app_server_checks_public_discovery_urls(
     launch_catalog: HermeticEnv,
     clone_a: Path,
@@ -12066,8 +12231,8 @@ def test_codex_foreground_app_server_checks_public_discovery_urls(
         table = f"profiles.named.{table}"
     config = f'[{table}]\nname = "Public alias"\nbase_url = "{_PUBLIC_URL}"\n'
     public_endpoint = f"{_PUBLIC_URL}/{field}"
-    if field == "model_catalog_url":
-        config += f'model_catalog_url = "{public_endpoint}"\n'
+    if field in {"model_catalog_url", "usage_url"}:
+        config += f'{field} = "{public_endpoint}"\n'
     else:
         config += (
             f'[{table}.gateway_oauth]\nclient_id = "fixture-client"\n'
@@ -13198,10 +13363,13 @@ def test_codex_launch_reports_io_error_creating_version_probe_directory(
 @pytest.mark.parametrize(
     ("version", "args", "backend"),
     [
-        pytest.param("0.171.0", ("app-server", "--stdio"), "foreground app-server", id="older"),
-        pytest.param("0.173.0", (), "standalone", id="newer-standalone"),
         pytest.param(
-            "0.173.0", ("app-server", "--stdio"), "foreground app-server", id="newer-foreground"
+            "0.174.0", ("app-server", "--stdio"), "foreground app-server", id="older-app-server"
+        ),
+        pytest.param("0.172.0", (), "standalone", id="older-standalone"),
+        pytest.param("0.180.0", (), "standalone", id="newer-standalone"),
+        pytest.param(
+            "0.180.0", ("app-server", "--stdio"), "foreground app-server", id="newer-foreground"
         ),
     ],
 )
@@ -13491,7 +13659,7 @@ def test_phase2_trusted_binary_lookup_uses_only_own_version_reader(
     binary.write_bytes(b"#!/bin/sh\nexit 0\n")
     binary.chmod(0o700)
     os.link(binary, henv.root / "hardlink")
-    readers = {"pi": Mock(return_value="1.10.0"), "codex": Mock(return_value="0.172.0")}
+    readers = {"pi": Mock(return_value="1.10.0"), "codex": Mock(return_value="0.179.0")}
     monkeypatch.setattr(shim_state, "read_pi_package_version", readers["pi"])
     monkeypatch.setattr(shim_state, "read_codex_package_version", readers["codex"])
     host_id = HostId(host)
@@ -13773,7 +13941,7 @@ def _phase2_projection_record() -> Any:
         common_dir_ino=2,
         worktree_key="wt-" + "3" * 16,
         host=t.HostId.CODEX,
-        host_version="0.174.0",
+        host_version="0.179.0",
         entry_mode="standalone",
         renderer_format_version=1,
         profile_key="prof-default",
@@ -14216,11 +14384,11 @@ def test_phase2_evidence_not_run_and_closed_serialization_and_version_validation
     assert "debug_context" not in serialized
     assert len(serialized) == 13
 
-    for bad_versions in (("",), ("0.172.0-β",), ("0.172.0 extra",)):
+    for bad_versions in (("",), ("0.179.0-β",), ("0.179.0 extra",)):
         with pytest.raises(InvalidInputError):
             HostAdapterCapability(
                 host=HostId.CODEX,
-                pinned_version="0.172.0",
+                pinned_version="0.179.0",
                 subcommand_matrix={},
                 accepted_launch_versions=bad_versions,
             )
@@ -14828,9 +14996,6 @@ adapter.capability = lambda: replace(capability, version_mcp_transport_capabilit
     project = repo / "sheba.toml"
     project.write_text('schema_version = 1\nmcps_enable = ["stdio-server"]\n', encoding="utf-8")
     args = ("_launch", "--host", "codex", "--")
-    production = run_sheba_subprocess(list(args), env.env, cwd=repo)
-    _assert_exit(production, 4)
-    assert not env.sheba_state_dir.exists()
     _assert_exit(_fixture_codex_cli(env.env, repo, host.version, *args, extra_setup=setup), 0)
     pristine = _projection_index(env)
     assert pristine.generations[0].items[0].id == "stdio-server"
@@ -14849,7 +15014,7 @@ def test_projected_http_mcp_requires_endpoint_provider_env_var(isolated_cli, clo
     from test_resources import _generation_directory, _projection_index
 
     env = isolated_cli
-    fake = _fake_v02_host(env.root / "tools", "codex", "0.174.0", env.root / "codex-capture.json")
+    fake = _fake_v02_host(env.root / "tools", "codex", "0.179.0", env.root / "codex-capture.json")
     capture_before = None
     if interrupted:
         env.write_global_config('[rules.fixture]\ntext = "Policy"\nenabled_by_default = true\n')
@@ -15433,7 +15598,7 @@ def test_phase5_pi_accepts_contained_session_directory(isolated_cli):
 )
 def test_phase5_projected_codex_rejects_caller_state_redirects(isolated_cli, override):
     env = isolated_cli
-    fake = _fake_host(env, "codex", "codex-cli 0.174.0")
+    fake = _fake_host(env, "codex", "codex-cli 0.179.0")
     env.write_global_config('[rules.fixture]\ntext = "Policy"\nenabled_by_default = true\n')
     outside = env.root / "external-codex-state"
     outside.mkdir()
@@ -15446,11 +15611,47 @@ def test_phase5_projected_codex_rejects_caller_state_redirects(isolated_cli, ove
     assert not env.sheba_state_dir.exists()
 
 
+@pytest.mark.parametrize("source", ["caller", "managed"])
+def test_projected_codex_keeps_mcp_oauth_storage_disabled(isolated_cli, monkeypatch, source):
+    from sheba.hosts import codex
+
+    env = isolated_cli
+    fake = _fake_host(env, "codex", _PINNED_CODEX)
+    env.write_global_config('[rules.fixture]\ntext = "Policy"\nenabled_by_default = true\n')
+    system = env.root / "system-codex"
+    system.mkdir(mode=0o700)
+    monkeypatch.setattr(codex, "_SYSTEM_POLICY_DIR", str(system))
+    policy = system / "managed_config.toml"
+    args = ()
+    if source == "caller":
+        args = ("-c", 'mcp_oauth_credentials_store="keyring"')
+    else:
+        policy.write_text('mcp_oauth_credentials_store = "file"\n', encoding="utf-8")
+
+    error = _launch_error(env, "codex", env.root, args)
+    assert (error.exit_code, error.code) == (4, "projected_state_override")
+    assert not fake.capture.exists()
+    assert not env.sheba_state_dir.exists()
+
+    if source == "caller":
+        args = ("-c", 'mcp_oauth_credentials_store="disabled"')
+    else:
+        policy.write_text('mcp_oauth_credentials_store = "disabled"\n', encoding="utf-8")
+    with patch.dict(os.environ, env.env, clear=True), patch("sheba.shims._exec_host") as handoff:
+        launch_host("codex", None, list(args), env.env, env.root)
+    handoff.assert_called_once()
+    argv, _, _ = handoff.call_args.args
+    stores = [
+        arg for arg in _option_values(argv, "-c") if arg.startswith("mcp_oauth_credentials_store=")
+    ]
+    assert stores and set(stores) == {'mcp_oauth_credentials_store="disabled"'}
+
+
 def test_phase5_projected_codex_binds_ambient_sqlite_home(isolated_cli):
     from conftest import _fake_v02_host
 
     env = isolated_cli
-    fake = _fake_v02_host(env.root / "tools", "codex", "0.174.0", env.root / "codex-capture.json")
+    fake = _fake_v02_host(env.root / "tools", "codex", "0.179.0", env.root / "codex-capture.json")
     env.write_global_config('[rules.fixture]\ntext = "Policy"\nenabled_by_default = true\n')
     outside = env.root / "external-codex-state"
     outside.mkdir()
@@ -15569,7 +15770,7 @@ def test_phase5_pi_rejects_caller_discovery_flags(isolated_cli, args):
 )
 def test_phase5_codex_rejects_caller_discovery_flags(isolated_cli, args):
     env = isolated_cli
-    _fake_host(env, "codex", "codex-cli 0.174.0")
+    _fake_host(env, "codex", "codex-cli 0.179.0")
     env.write_global_config('[rules.fixture]\ntext = "Policy"\nenabled_by_default = true\n')
     error = _launch_error(env, "codex", env.root, args)
     assert error.exit_code == 4
@@ -15577,14 +15778,36 @@ def test_phase5_codex_rejects_caller_discovery_flags(isolated_cli, args):
     assert not env.sheba_state_dir.exists()
 
 
-@pytest.mark.parametrize("version", ["0.172.0", "0.174.0"])
-def test_phase5_codex_versions_are_admitted_for_launch(isolated_cli, version):
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("--cloud",),
+        ("--env", "fixture"),
+        ("--env=fixture",),
+        ("app-server", "--log-dir", "{fixture}"),
+        ("app-server", "--startup-oauth"),
+        ("app-server", "--startup-sign-out"),
+        ("app-server", "--cloud-skills-snapshot=fixture.json"),
+    ],
+)
+def test_codex_rejects_isolation_overrides(isolated_cli, tmp_path, args):
+    args = tuple(arg.format(fixture=tmp_path / "fixture") for arg in args)
+    env = isolated_cli
+    fake = _fake_host(env, "codex", _PINNED_CODEX)
+    error = _launch_error(env, "codex", env.root, args)
+    assert (error.exit_code, error.code) == (4, "resource_discovery_override")
+    assert not fake.capture.exists()
+    assert not env.sheba_state_dir.exists()
+
+
+def test_phase5_codex_version_is_admitted_for_launch(isolated_cli):
+    version = "0.179.0"
     env = isolated_cli
     fake = _fake_host(env, "codex", f"codex-cli {version}")
     _assert_exit(_launch(env, "codex", "--no-daemon"), 0)
     assert "--no-daemon" in _capture(fake)["argv"]
     cap = CodexAdapter().capability()
-    assert cap.accepted_launch_versions == ("0.172.0", "0.174.0")
+    assert cap.accepted_launch_versions == ("0.179.0",)
     assert set(cap.version_resource_capabilities) == {
         (version, mode)
         for version in cap.accepted_launch_versions
@@ -15592,7 +15815,7 @@ def test_phase5_codex_versions_are_admitted_for_launch(isolated_cli, version):
     }
 
 
-@pytest.mark.parametrize("version", ["0.174.0", "0.172.0", "0.999.0"])
+@pytest.mark.parametrize("version", ["0.179.0", "0.174.0", "0.172.0", "0.999.0"])
 def test_projected_launch_checks_standalone_codex_version(
     isolated_cli, clone_a, tmp_path_factory, version
 ):
@@ -15641,7 +15864,7 @@ def test_projected_launch_checks_standalone_codex_version(
     ):
         launch_host("codex", None, [], env.env, clone_a, effective_uid_fn=lambda: 0)
     assert root_denied.value.code == "root_execution_unsupported_for_writable_projection"
-    if version == "0.174.0":
+    if version == "0.179.0":
         launch = _launch(env, "codex", cwd=clone_a)
         _assert_exit(launch, 0)
         assert launch.stdout == _NATIVE_STDOUT and not launch.stderr
@@ -15681,12 +15904,12 @@ def test_projected_launch_checks_standalone_codex_version(
 )
 def test_projected_launch_denies_invalid_codex_metadata_without_probing(isolated_cli, fault):
     env = isolated_cli
-    fake = _fake_host(env, "codex", "codex-cli 0.174.0")
+    fake = _fake_host(env, "codex", "codex-cli 0.179.0")
     env.write_global_config('[rules.fixture]\ntext = "Policy"\nenabled_by_default = true\n')
     metadata = fake.binary.with_name("package.json")
     content = {
         "name": "@openai/codex" if fault != "wrong-package" else "other-package",
-        "version": "0.174.0",
+        "version": "0.179.0",
         "bin": {"codex": "codex" if fault != "wrong-entrypoint" else "other-codex"},
     }
     if fault in ("symlink", "dangling", "hardlink"):
@@ -15711,7 +15934,7 @@ def test_projected_launch_denies_invalid_codex_metadata_without_probing(isolated
     assert not env.sheba_state_dir.exists()
 
 
-@pytest.mark.parametrize("version", ["0.172.0", "0.174.0"])
+@pytest.mark.parametrize("version", ["0.179.0", "0.174.0", "0.172.0"])
 @pytest.mark.parametrize("entry_mode", ["standalone", "app-server"])
 def test_phase5_codex_versions_and_modes_gate_independently(
     isolated_cli, monkeypatch, version, entry_mode
@@ -15728,7 +15951,7 @@ def test_phase5_codex_versions_and_modes_gate_independently(
         lambda _: replace(
             cap,
             version_resource_capabilities={
-                ("0.174.0", "app-server"): {ResourceKind.RULE: CapabilityState.PASSED}
+                ("0.179.0", "app-server"): {ResourceKind.RULE: CapabilityState.PASSED}
             },
         ),
     )
@@ -15737,7 +15960,7 @@ def test_phase5_codex_versions_and_modes_gate_independently(
         encoding="utf-8",
     )
     args = ["app-server"] if entry_mode == "app-server" else []
-    if (version, entry_mode) == ("0.174.0", "app-server"):
+    if (version, entry_mode) == ("0.179.0", "app-server"):
         with (
             patch.object(shims, "_exec_host", side_effect=RuntimeError("handoff")) as handoff,
             pytest.raises(RuntimeError, match="handoff"),

@@ -58,7 +58,7 @@ from sheba.types import (
 )
 
 _TIMEOUT = 20
-_CODEX_VERSION = "0.172.0"
+_CODEX_VERSION = "0.179.0"
 _PUBLIC_PROVIDER = "public_default"
 _MODEL = "fast-v2"
 _PUBLIC_URL = "https://public.example.invalid/v1"
@@ -87,6 +87,7 @@ class _HostEvidence:
     binary_sha256: str | None = None
     target: str | None = None
     selection: str | None = None
+    entry_mode: str = "standalone"
 
 
 def record_host_evidence(
@@ -108,7 +109,7 @@ def record_host_evidence(
         record["target"] = evidence.target
     if evidence.selection is not None:
         record["selection"] = evidence.selection
-        record["entry_mode"] = "standalone"
+        record["entry_mode"] = evidence.entry_mode
     _print_evidence(request, record)
 
 
@@ -134,8 +135,9 @@ def _host_evidence(
     *,
     target: str | None = None,
     selection: str | None = None,
+    entry_mode: str = "standalone",
 ) -> Iterator[_HostEvidence]:
-    evidence = _HostEvidence(host, target=target, selection=selection)
+    evidence = _HostEvidence(host, target=target, selection=selection, entry_mode=entry_mode)
     try:
         yield evidence
     except _EvidenceUnavailable as exc:
@@ -166,16 +168,12 @@ def _host_evidence(
         )
 
 
-def _host_binary(host: str, *, v01: bool = False) -> Path:
-    suffix = "_V01" if v01 else ""
-    variable = f"SHEBA_TEST_{host.upper()}{suffix}_BIN"
+def _host_binary(host: str) -> Path:
+    variable = f"SHEBA_TEST_{host.upper()}_BIN"
     configured = os.environ.get(variable)
-    candidate = configured or (shutil.which(host) if not v01 else None)
+    candidate = configured or shutil.which(host)
     if candidate is None:
-        reason = f"{variable} is unset"
-        if not v01:
-            reason += f" and {host} was not found on PATH"
-        raise _EvidenceUnavailable(reason)
+        raise _EvidenceUnavailable(f"{variable} is unset and {host} was not found on PATH")
     path = Path(candidate).absolute()
     try:
         is_exec = path.is_file() and os.access(path, os.X_OK)
@@ -1327,11 +1325,12 @@ def _assert_codex_native_profile_forwarding(
     assert not _native_exec_lines(trace_file.read_text(encoding="utf-8"), binary)
 
 
-def test_codex_v01_launch(hermetic_env: HermeticEnv, request: pytest.FixtureRequest) -> None:
+def test_codex_launch_and_same_daemon_workspace_isolation(
+    hermetic_env: HermeticEnv, request: pytest.FixtureRequest
+) -> None:
     henv = hermetic_env
     with _host_evidence(request, "codex") as evidence:
-        binary = _host_binary("codex", v01=True)
-        expected_version = os.environ.get("SHEBA_TEST_CODEX_V01_EXPECTED_VERSION")
+        binary = _host_binary("codex")
         private_home = henv.root / "c"  # The managed daemon uses a pathname Unix socket here.
         private_home.mkdir(mode=0o700)
         env = _host_env(henv) | {"CODEX_HOME": str(private_home)}
@@ -1343,8 +1342,8 @@ def test_codex_v01_launch(hermetic_env: HermeticEnv, request: pytest.FixtureRequ
             offline,
             env,
             henv.root,
-            _CODEX_VERSION if expected_version is None else expected_version,
-            expected_sha256=os.environ.get("SHEBA_TEST_CODEX_V01_EXPECTED_SHA256"),
+            _CODEX_VERSION,
+            expected_sha256=os.environ.get("SHEBA_TEST_CODEX_EXPECTED_SHA256"),
         )
         capability = _verified_adapter_capability(evidence)
         assert capability.launch_projection_state is CapabilityState.PASSED
@@ -1498,7 +1497,7 @@ trust_level = "trusted"
         _assert_codex_native_profile_forwarding(binary, offline, env, clone_b, henv)
 
 
-_RESOURCE_PINS = {"pi": "1.10.0", "codex": "0.174.0", "agy": "1.5.25"}
+_RESOURCE_PINS = {"pi": "1.10.0", "codex": _CODEX_VERSION, "agy": "1.5.25"}
 _RESOURCE_NAME = "sheba-evidence"
 _RESOURCE_MARKER = "sheba-resource-body-5a6cd2"
 _MODEL_MARKER = "sheba-native-response-3dc24b"
@@ -3000,7 +2999,96 @@ plugins_disable = ["fixture"]
                 assert (command in commands) is enabled
 
 
-def test_codex_v02_model_profile_and_plugin_launch(
+def test_codex_inline_config_overrides(
+    hermetic_env: HermeticEnv, request: pytest.FixtureRequest
+) -> None:
+    henv = hermetic_env
+    with _host_evidence(
+        request, "codex", selection="inline config overrides", entry_mode="app-server"
+    ) as evidence:
+        binary = _host_binary("codex")
+        env = _host_env(henv)
+        offline = _offline_prefix(env, henv.root)
+        _verify_pin(
+            evidence,
+            binary,
+            offline,
+            env,
+            henv.root,
+            _CODEX_VERSION,
+            expected_sha256=os.environ.get("SHEBA_TEST_CODEX_EXPECTED_SHA256"),
+        )
+        home = Path(env["CODEX_HOME"])
+        home.mkdir(parents=True, exist_ok=True)
+        repo = _git_repo(henv.root / "repo", env).resolve()
+        fixture = create_codex_fixture_marketplace(home)
+        script = henv.root / "plugin_mcp.py"
+        script.write_text(
+            "import json, sys\n"
+            f"_FIXTURE_TOOL = {_FIXTURE_TOOL!r}\n_MCP_NONCE = {_MCP_NONCE!r}\n"
+            + inspect.getsource(_fixture_mcp_result)
+            + "\nfor line in sys.stdin:\n"
+            "    result = _fixture_mcp_result(json.loads(line), credential_matches=True)\n"
+            "    if result is not None:\n"
+            "        print(json.dumps(result), flush=True)\n",
+            encoding="utf-8",
+        )
+        manifest = {
+            name: {"command": sys.executable, "args": [str(script)], "enabled": enabled}
+            for name, enabled in (("bundled-on", True), ("bundled-off", False))
+        }
+        (fixture["plugin_dir"] / ".mcp.json").write_text(json.dumps(manifest), encoding="utf-8")
+        (home / "config.toml").write_text(_codex_native_config(_PUBLIC_PROVIDER), encoding="utf-8")
+        _install_codex_fixture([*offline, binary], fixture, env, repo)
+        native_config = home / "config.toml"
+        plugin_ref = fixture["plugin_ref"]
+        # New schema fields can be read from TOML even if legacy -c rejects them.
+        with native_config.open("a", encoding="utf-8") as config:
+            config.write('\n[skills]\ncatalog_layout = "descriptions_and_names"\n')
+        args = [
+            *offline,
+            binary,
+            "-c",
+            'model="fixture-model"',
+            "-c",
+            'model_reasoning_effort="high"',
+            "-c",
+            'developer_instructions="Fixture developer instructions."',
+            "-c",
+            'mcp_oauth_credentials_store="disabled"',
+        ]
+        for overlays, expected in (
+            ('bundled-on={disabled_tools=["blocked"]},bundled-off={}', "bundled-on"),
+            ("bundled-on={enabled=false},bundled-off={enabled=true}", "bundled-off"),
+        ):
+            override = f'plugins={{"{plugin_ref}"={{enabled=true,mcp_servers={{{overlays}}}}}}}'
+            with _codex_rpc([*args, "-c", override], env, repo, home) as rpc:
+                config, _, _ = _observe_codex_plugin(rpc, repo, fixture, enabled=True)
+                assert config["model"] == "fixture-model"
+                assert config["model_reasoning_effort"] == "high"
+                assert config["developer_instructions"] == "Fixture developer instructions."
+                assert config["mcp_oauth_credentials_store"] == "disabled"
+                assert config["skills"]["catalog_layout"] == "descriptions_and_names"
+                thread = rpc.codex("thread/start", cwd=str(repo))["thread"]["id"]
+                listing = rpc.codex("mcpServerStatus/list", threadId=thread)["data"]
+                active = [
+                    server["name"]
+                    for server in listing
+                    if server["name"].endswith(tuple(manifest))
+                    and _FIXTURE_TOOL["name"] in server["tools"]
+                ]
+                assert len(active) == 1 and active[0].endswith(expected), listing
+                result = rpc.codex(
+                    "mcpServer/tool/call",
+                    threadId=thread,
+                    server=active[0],
+                    tool=_FIXTURE_TOOL["name"],
+                    arguments={},
+                )
+                assert _MCP_NONCE in json.dumps(result)
+
+
+def test_codex_model_profile_and_plugin_launch(
     hermetic_env: HermeticEnv, request: pytest.FixtureRequest
 ) -> None:
     henv = hermetic_env

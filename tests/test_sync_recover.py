@@ -6343,7 +6343,7 @@ def test_projection_pristine_state_uses_no_lock(tmp_path: Path) -> None:
 
 
 _PROJECTION_CLONE = "0123456789abcdef0123456789abcdef"
-_PROJECTION_VERSION = "0.174.0"
+_PROJECTION_VERSION = "0.179.0"
 _PROJECTION_LIMIT = 4_194_304
 
 
@@ -6502,7 +6502,7 @@ def test_projection_canonical_golden_index(tmp_path: Path) -> None:
         gen.renderer_format_version,
         gen.host_writable_native,
     ) == (
-        "0.174.0",
+        "0.179.0",
         "standalone",
         1,
         True,
@@ -8516,7 +8516,7 @@ def test_projection_retained_skill_rechecks_tree_digest_and_exec_bits(
 
 
 class _WritableCodex(codex_host.CodexAdapter):
-    def __init__(self, version: str = "0.172.0"):
+    def __init__(self, version: str = "0.179.0"):
         self.version = version
         self.windows: list[str] = []
 
@@ -8526,7 +8526,7 @@ class _WritableCodex(codex_host.CodexAdapter):
         return replace(
             cap,
             pinned_version=self.version,
-            accepted_launch_versions=(self.version, "0.174.0"),
+            accepted_launch_versions=(self.version,),
             write_targets={
                 target: WriteTargetAdmission(
                     target,
@@ -9192,7 +9192,7 @@ def test_shared_target_fence_runs_before_mcp_preview_and_credentials(
     classification,
 ):
     env, repo, _, adapter, target, global_config = grouped_codex
-    adapter.version = "0.174.0"  # The fake binary remains at the legacy version.
+    adapter.version = "0.174.0"  # The fake binary remains at the supported version.
     host_file = env.sheba_config_dir / "host.toml"
     if classification in {"git-synced-public", "untrusted"}:
         root = (
@@ -9398,7 +9398,7 @@ register_adapter(_TestPiAdapter())
         work.target.write_bytes(_json_bytes(_settings()))
     launcher = conftest.install_fixture_sheba_launcher(
         env.root / "bootstrap-launcher",
-        codex_version="0.172.0",
+        codex_version="0.179.0",
         extra_setup=setup,
     )
     result = subprocess.run(
@@ -9416,7 +9416,7 @@ register_adapter(_TestPiAdapter())
     assert stat.S_IMODE((state_dir / "v1").stat().st_mode) == 0o700
     assert not list((state_dir / "v1").iterdir())
     _assert_exit(
-        _fixture_codex_cli(env.env, repo, "0.172.0", "sync", "--host", "dsh", "--json"),
+        _fixture_codex_cli(env.env, repo, "0.179.0", "sync", "--host", "dsh", "--json"),
         0,
     )
 

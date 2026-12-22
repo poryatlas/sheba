@@ -1556,7 +1556,7 @@ def safe_read_text(
 
 
 def parse_native_toml(text: str) -> dict[str, object]:
-    """Read native TOML, including syntax used by Codex 0.172.0."""
+    """Read native TOML, including syntax used by Codex."""
     text = text.removeprefix("\ufeff")
     try:
         try:

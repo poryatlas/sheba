@@ -22,7 +22,7 @@
 
 ---
 
-> **Status.** The `v0.1` Launch Release Gate passed for Pi `0.85.1` and Codex `0.172.0`. The `v0.2` commands and four host adapters are implemented. The `v0.2` Release Gate is **BLOCKED** pending AGY runtime selection and pinned standalone `dsh` evidence.
+> **Status.** The `v0.1` Launch Release Gate passed. The current Pi and Codex pins are `1.10.0` and `0.179.0`. The `v0.2` commands and four host adapters are implemented. The `v0.2` Release Gate is **BLOCKED** pending AGY runtime selection and pinned standalone `dsh` evidence.
 >
 > `v0.3` is implemented and verified on Linux for `MuxAdapter` with `rex` CLI and server `1.0.1` (`api_revision: 31`) and `tmux` `3.5a`, `ReviewBridge v1` with host-local Neovim `0.11.2`, the updated `ai-diff-review` skill, and static `completion`. The reserved `zellij` slot exits `5`. Live `zellij` and `herdr-core` evaluation, Darwin `posix_spawn` / `LOCAL_PEERCRED`, and Linux unprivileged forked-child `os_strace` remain **BLOCKED** / `unverified`.
 
@@ -126,13 +126,13 @@ uv pip install --offline --no-build --link-mode copy dist/sheba-*.whl
 | Host | Pinned version | Resource evidence |
 | --- | --- | --- |
 | Pi | `1.10.0` | Skills and rules are `PASS` / `passed` in standalone and RPC. Managed stdio and streamable HTTP MCP projection remains `unverified`. An enabled Pi MCP request exits `4`. |
-| Codex | `0.174.0` | All eight resource probes are `PASS` / `passed` across standalone and `app-server`, including both MCP transports. |
+| Codex | `0.179.0` | All eight resource probes are `PASS` / `passed` across standalone and `app-server`, including both MCP transports. |
 | AGY | `1.5.25` | `BLOCKED` / `unverified` in ACP and standalone. Isolated runtime selection requires native authentication. |
 | `dsh` | — | `BLOCKED` / `unverified`. An unmodified standalone binary is required. |
 
 Ordinary Pi sessions require Pi `1.10.0`. The shim admits the pinned Linux x86_64 standalone distribution and the recognized npm launcher layout at that version.
 
-Shared native writes are admitted per host version and target. Pi `1.10.0` `.pi/settings.json` is admitted. Native lock contention and stale-lock reclaim, followed by claim, sync, and RPC reload, passed on the pinned Linux x86_64 standalone distribution. Pi `.pi/models.json`, Codex `0.174.0` `config.toml`, AGY `1.5.25` `user_mcp_config` and `user_plugins`, and `dsh` are unadmitted. [Phase 8 gate evidence](specs/002-v02-resources-hosts/tasks.md#final-gate-evidence-summary).
+Shared native writes are admitted per host version and target. Pi `1.10.0` `.pi/settings.json` is admitted. Native lock contention and stale-lock reclaim, followed by claim, sync, and RPC reload, passed on the pinned Linux x86_64 standalone distribution. Pi `.pi/models.json`, Codex `0.179.0` `config.toml`, AGY `1.5.25` `user_mcp_config` and `user_plugins`, and `dsh` are unadmitted. [Phase 8 gate evidence](specs/002-v02-resources-hosts/tasks.md#final-gate-evidence-summary).
 
 ## v0.3 Multiplexer Bridge and AI Diff Review
 

@@ -84,7 +84,7 @@ from sheba.types import (
 from test_presets import demo as demo
 
 _CONFIG_V1 = "schema_version = 1\n"
-_HOST_VERSIONS = {"pi": "pi 1.10.0", "codex": "codex-cli 0.172.0"}
+_HOST_VERSIONS = {"pi": "pi 1.10.0", "codex": "codex-cli 0.179.0"}
 _BOUNDARY_ORIGIN = "https://boundary.example.invalid"
 _DEFAULT_SHIM_NAMES = {"sheba-pi", "sheba-codex", "sheba-dsh", "sheba-agy"}
 _SHIM_NAMES = _DEFAULT_SHIM_NAMES | {"sheba-pi-boundary"}
@@ -753,7 +753,7 @@ def test_diagnostics_redact_host_version_with_dual_audit(
     marker: str,
 ) -> None:
     henv = boundary_env
-    pinned = "1.10.0" if host == "pi" else "0.172.0"
+    pinned = "1.10.0" if host == "pi" else "0.179.0"
     expected_version = "<redacted>" if marker else pinned
     expected_status = "unverified" if host == "pi" and marker else "available"
     expected_blockers = ["unsupported_codex_backend"] if host == "codex" and marker else []
@@ -798,7 +798,7 @@ def test_diagnostics_redact_host_version_with_dual_audit(
     ("host", "entrypoint", "package_name", "version"),
     [
         ("pi", "pi", "@earendil-works/pi-coding-agent", "1.10.0"),
-        ("codex", "bin/codex.js", "@openai/codex", "0.172.0"),
+        ("codex", "bin/codex.js", "@openai/codex", "0.179.0"),
     ],
     ids=["pi", "codex"],
 )
@@ -4092,7 +4092,7 @@ def test_public_profile_never_opens_the_private_binary_root(
                     "layoutVersion": 1,
                     "variant": "codex",
                     "entrypoint": "bin/codex",
-                    "version": "0.172.0",
+                    "version": "0.179.0",
                 }
             ),
             encoding="utf-8",
@@ -4165,7 +4165,7 @@ instance_id = "private"
         )
         assert allowed_check.returncode == 0, allowed_check.stderr
         host_binary = json.loads(allowed_check.stdout)["readiness"]["host_binary"]
-        assert host_binary == {"status": "available", "version": "0.172.0"}
+        assert host_binary == {"status": "available", "version": "0.179.0"}
         assert any(event.resolved_path == str(manifest) for event in allowed_check.audit_events)
         if allowed_check.strace_available:
             assert str(manifest) in allowed_check.strace_opens

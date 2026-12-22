@@ -859,7 +859,7 @@ endpoint_ref = "endpoint"
 enabled_by_default = true
 """)
     adapter = get_adapter("codex")
-    version = "0.174.0"
+    version = "0.179.0"
     cap = replace(
         adapter.capability(),
         version_resource_capabilities={},

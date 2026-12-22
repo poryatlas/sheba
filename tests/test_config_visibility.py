@@ -201,7 +201,7 @@ def test_phase2_mcp_kind_derives_from_exact_transport_caps(
     from sheba import types as t
     from sheba.hosts.base import validate_host_adapter_capability
 
-    key = ("0.174.0", "standalone")
+    key = ("0.179.0", "standalone")
     cap = validate_host_adapter_capability(
         t.HostAdapterCapability(
             t.HostId.CODEX,
@@ -658,7 +658,7 @@ def test_codex_diagnostics_verify_standalone_manifest_without_executing_binary(
         "layoutVersion": 1,
         "variant": "codex",
         "entrypoint": "bin/codex",
-        "version": "0.172.0",
+        "version": "0.179.0",
     }
     manifest = root / "codex-package.json"
     if field == "symlink":
@@ -674,7 +674,7 @@ def test_codex_diagnostics_verify_standalone_manifest_without_executing_binary(
     for command in ("check", "doctor"):
         report = _report(_diagnose(henv, repo, command, "--host", "codex"))
         assert report["readiness"]["host_binary"] == (
-            {"status": "available", "version": "0.173.0" if field == "version" else "0.172.0"}
+            {"status": "available", "version": "0.173.0" if field == "version" else "0.179.0"}
             if field in (None, "version")
             else {"status": "unverified", "version": None}
         )
@@ -689,8 +689,8 @@ def test_codex_diagnostics_verify_standalone_manifest_without_executing_binary(
     ("encoding", "package_json", "expected_version"),
     [
         pytest.param("utf-16", None, None, id="utf16-standalone-manifest"),
-        pytest.param("utf-8", '{"type": "module"}', "0.172.0", id="unrelated-package-json"),
-        pytest.param("utf-8", "{", "0.172.0", id="malformed-package-json"),
+        pytest.param("utf-8", '{"type": "module"}', "0.179.0", id="unrelated-package-json"),
+        pytest.param("utf-8", "{", "0.179.0", id="malformed-package-json"),
     ],
 )
 def test_codex_diagnostics_read_standalone_release_metadata(
@@ -709,7 +709,7 @@ def test_codex_diagnostics_read_standalone_release_metadata(
         "layoutVersion": 1,
         "variant": "codex",
         "entrypoint": "bin/codex",
-        "version": "0.172.0",
+        "version": "0.179.0",
     }
     (release / "codex-package.json").write_text(json.dumps(metadata), encoding=encoding)
     if package_json is not None:
@@ -1465,7 +1465,7 @@ def test_diagnostics_and_zero_layer_launch_validate_nested_codex_managed_policy(
     if base_config:
         _write_private_text(hermetic_env.codex_home / "config.toml", base_config)
     binary = make_fake_host_binary(
-        hermetic_env.root / "bin", "codex", version_text="codex-cli 0.172.0"
+        hermetic_env.root / "bin", "codex", version_text="codex-cli 0.179.0"
     )
 
     with patch.dict(os.environ, hermetic_env.env, clear=True):
@@ -1533,7 +1533,7 @@ def test_codex_policy_rejects_split_enterprise_mcp_across_system_and_user_config
     )
     _write_private_text(system_policy / filename, policy_content)
     binary = make_fake_host_binary(
-        hermetic_env.root / "bin", "codex", version_text="codex-cli 0.172.0"
+        hermetic_env.root / "bin", "codex", version_text="codex-cli 0.179.0"
     )
 
     with patch.dict(os.environ, hermetic_env.env, clear=True):
@@ -1601,7 +1601,7 @@ def test_codex_diagnostics_check_enterprise_mcp_without_managed_policy(
     monkeypatch.setattr(codex, "_SYSTEM_POLICY_DIR", str(system))
     _write_private_text(system / "config.toml", system_config)
     _write_private_text(henv.codex_home / "config.toml", user_config)
-    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.179.0")
 
     for command in ("check", "doctor"):
         with patch.dict(os.environ, henv.env, clear=True):
@@ -1672,14 +1672,14 @@ def _install_codex_package(henv: HermeticEnv, *, standalone: bool) -> tuple[Path
             "layoutVersion": 1,
             "variant": "codex",
             "entrypoint": "bin/codex",
-            "version": "0.172.0",
+            "version": "0.179.0",
         }
     else:
         manifest = package / "package.json"
         metadata = {
             "name": "@openai/codex",
             "bin": {"codex": "bin/codex"},
-            "version": "0.172.0",
+            "version": "0.179.0",
         }
     _write_private_text(manifest, json.dumps(metadata))
     henv.env["PATH"] = os.pathsep.join((str(binary.parent), henv.env["PATH"]))
@@ -1688,7 +1688,7 @@ def _install_codex_package(henv: HermeticEnv, *, standalone: bool) -> tuple[Path
 
 @pytest.mark.parametrize(
     ("host", "package_name", "pinned"),
-    [("pi", "@earendil-works/pi-coding-agent", "1.10.0"), ("codex", "@openai/codex", "0.172.0")],
+    [("pi", "@earendil-works/pi-coding-agent", "1.10.0"), ("codex", "@openai/codex", "0.179.0")],
 )
 @pytest.mark.parametrize(
     ("separator", "marker"),
@@ -1745,7 +1745,7 @@ def test_diagnostics_render_host_versions_from_package_metadata(
 @pytest.mark.parametrize("diagnostic", ["check", "doctor"])
 @pytest.mark.parametrize(
     ("host", "package_name", "version"),
-    [("pi", "@earendil-works/pi-coding-agent", "1.10.0"), ("codex", "@openai/codex", "0.172.0")],
+    [("pi", "@earendil-works/pi-coding-agent", "1.10.0"), ("codex", "@openai/codex", "0.179.0")],
 )
 @pytest.mark.parametrize(
     ("encoding", "status"),
@@ -1869,7 +1869,7 @@ def test_codex_diagnostics_read_release_metadata_above_bin_package_json(
 
     report = _report(_diagnose(henv, repo, diagnostic, "--host", "codex"))
     assert report["readiness"]["host_binary"] == (
-        {"status": "available", "version": "0.172.0"}
+        {"status": "available", "version": "0.179.0"}
         if root_suffix is None
         else {"status": "unverified", "version": None}
     )
@@ -1902,7 +1902,7 @@ def test_check_reports_pinned_pi_readiness(
 
 
 @pytest.mark.parametrize("diagnostic", ["check", "doctor"])
-@pytest.mark.parametrize(("host", "version"), [("pi", "1.10.0"), ("codex", "0.172.0")])
+@pytest.mark.parametrize(("host", "version"), [("pi", "1.10.0"), ("codex", "0.179.0")])
 @pytest.mark.parametrize(
     ("binary_kind", "status"),
     [
@@ -2917,14 +2917,14 @@ def test_codex_diagnostics_use_configured_home_for_interpreter(
 
     args = (diagnostic, "--host", "codex")
     available = _report(_diagnose(henv, repo, *args))
-    assert available["readiness"]["host_binary"] == {"status": "available", "version": "0.172.0"}
+    assert available["readiness"]["host_binary"] == {"status": "available", "version": "0.179.0"}
     assert available["blockers"] == []
 
     caller_shell = henv.codex_home / "bin" / "sh"
     caller_shell.parent.mkdir(mode=0o700)
     configured_shell.rename(caller_shell)
     unverified = _report(_diagnose(henv, repo, *args))
-    assert unverified["readiness"]["host_binary"] == {"status": "unverified", "version": "0.172.0"}
+    assert unverified["readiness"]["host_binary"] == {"status": "unverified", "version": "0.179.0"}
     assert "missing_host_interpreter" in unverified["blockers"]
 
 
@@ -3100,7 +3100,7 @@ def test_diagnostics_resolve_npm_wrapper_node_interpreter(
     else:
         package = henv.root / "codex-package"
         binary = package / "bin" / "codex.js"
-        version = "0.172.0"
+        version = "0.179.0"
         _write_private_text(
             package / "package.json",
             json.dumps(
@@ -3143,7 +3143,7 @@ def test_diagnostics_resolve_npm_wrapper_node_interpreter(
 @pytest.mark.parametrize("diagnostic", ["check", "doctor"])
 @pytest.mark.parametrize(
     ("host", "package_name", "version"),
-    [("pi", "@earendil-works/pi-coding-agent", "1.10.0"), ("codex", "@openai/codex", "0.172.0")],
+    [("pi", "@earendil-works/pi-coding-agent", "1.10.0"), ("codex", "@openai/codex", "0.179.0")],
 )
 @pytest.mark.parametrize(
     "node_shebang",
@@ -3183,7 +3183,7 @@ def test_diagnostics_reject_unusable_node_interpreter_chain(
 @pytest.mark.parametrize("diagnostic", ["check", "doctor"])
 @pytest.mark.parametrize(
     ("host", "package_name", "version"),
-    [("pi", "@earendil-works/pi-coding-agent", "1.10.0"), ("codex", "@openai/codex", "0.172.0")],
+    [("pi", "@earendil-works/pi-coding-agent", "1.10.0"), ("codex", "@openai/codex", "0.179.0")],
 )
 def test_diagnostics_reject_execute_only_node_and_empty_shebang(
     hermetic_env: HermeticEnv,
@@ -4144,11 +4144,11 @@ def test_config_schema_examples_support_both_hosts(
     )
     pi_binary = _install_pi_package(henv)
     codex_binary = make_fake_host_binary(
-        henv.root / "bin", "codex", version_text="codex-cli 0.172.0"
+        henv.root / "bin", "codex", version_text="codex-cli 0.179.0"
     )
     _write_private_text(
         codex_binary.with_name("package.json"),
-        json.dumps({"name": "@openai/codex", "bin": {"codex": "./codex"}, "version": "0.172.0"}),
+        json.dumps({"name": "@openai/codex", "bin": {"codex": "./codex"}, "version": "0.179.0"}),
     )
     paths = {
         ".config/sheba/global": henv.sheba_global_dir,
@@ -4170,7 +4170,7 @@ def test_config_schema_examples_support_both_hosts(
 
     reports = {}
     with patch.dict(os.environ, henv.env, clear=True):
-        for host, version in (("pi", "1.10.0"), ("codex", "0.172.0")):
+        for host, version in (("pi", "1.10.0"), ("codex", "0.179.0")):
             status = main(["check", "--host", host, "--cwd", str(repo), "--json"])
             output = capsys.readouterr()
             assert status == 0, output.err
@@ -5342,7 +5342,7 @@ def test_codex_diagnostics_verify_native_toml_boundary_values(
 ) -> None:
     henv = hermetic_env
     _write_private_text(henv.codex_home / "config.toml", f'model = "gpt-5.4"\nfixture = {value}\n')
-    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.179.0")
 
     for command in ("check", "doctor"):
         result = _diagnose(henv, repo, command, "--host", "codex")
@@ -5485,7 +5485,7 @@ def test_codex_diagnostics_verify_native_provider_definitions(
         f'model_provider = "{active_provider}"\n'
         f'[model_providers.{provider}]\nbase_url = "{endpoint}"\n{options}',
     )
-    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.179.0")
 
     for command in ("check", "doctor"):
         result = _diagnose(henv, repo, command, "--host", "codex")
@@ -5543,7 +5543,7 @@ base_url = "https://api.openai.com/v1"
         henv.codex_home / "config.toml",
         f'openai_base_url = "{api_origin}/v1"\n[model_providers.openai]\n{options}\n',
     )
-    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.179.0")
 
     for command in ("check", "doctor"):
         report = _report(_diagnose(henv, repo, command, "--host", "codex"))
@@ -5601,7 +5601,7 @@ def test_codex_trusted_project_cannot_open_unrelated_startup_files(
     absolute: bool,
 ) -> None:
     henv = hermetic_env
-    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.179.0")
     _write_private_text(
         henv.codex_home / "config.toml",
         f'model = "home-model"\n[projects.{json.dumps(str(repo))}]\ntrust_level = "trusted"\n',
@@ -5663,7 +5663,7 @@ def test_codex_diagnostics_validate_native_startup_settings(
         _write_private_text(catalog, _CODEX_MODEL_CATALOG)
         settings = f"model_catalog_json = {json.dumps(str(catalog))}\n" + settings
     _write_private_text(henv.codex_home / "config.toml", 'model = "gpt-5.4"\n' + settings)
-    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.179.0")
 
     for command in ("check", "doctor"):
         result = _diagnose(henv, repo, command, "--host", "codex")
@@ -5700,7 +5700,7 @@ def test_codex_diagnostics_validate_root_model_selector(
     _write_private_text(henv.codex_home / "config.toml", settings)
     if inactive_profile:
         _write_private_text(henv.codex_home / "inactive.config.toml", 'model = ""\n')
-    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.179.0")
 
     for command in ("check", "doctor"):
         report = _report(_diagnose(henv, repo, command, "--host", "codex"))
@@ -5746,7 +5746,7 @@ def test_codex_diagnostics_validate_model_selector_after_v2_profile(
         'model_providers.public_default.name = "Public default"\n',
     )
     _write_codex_v2_profile(henv, f"model = {json.dumps(profile_model)}\n")
-    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.179.0")
 
     native_overrides = codex._native_default_overrides
 
@@ -5781,7 +5781,7 @@ def codex_startup_layer(
     _write_private_text(
         config, 'model = "gpt-5.4"\nmodel_providers.public_default.name = "Public default"\n'
     )
-    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.179.0")
     return config if request.param == "root" else _write_codex_v2_profile(henv, "")
 
 
@@ -6015,7 +6015,7 @@ def test_codex_diagnostics_validate_startup_settings_after_v2_profile_overrides(
     hermetic_env: HermeticEnv, repo: Path, public_catalog: None
 ) -> None:
     henv = hermetic_env
-    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.179.0")
     _write_private_text(
         henv.codex_home / "config.toml",
         'model = "gpt-5.4"\n'
@@ -6060,7 +6060,7 @@ def test_codex_diagnostics_validate_startup_file_permissions(
     valid: bool,
 ) -> None:
     henv = hermetic_env
-    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.179.0")
     _write_private_text(
         henv.codex_home / "config.toml",
         f'model = "gpt-5.4"\n{setting} = "startup-data"\n',
@@ -7671,12 +7671,12 @@ def test_codex_diagnostics_check_declared_provider_against_pinned_registry(
         # A matching entry in the default home cannot satisfy the effective CODEX_HOME.
         _write_private_text(henv.codex_home / "config.toml", provider_table)
 
-    binary = make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+    binary = make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.179.0")
     if registry != "unpackaged":
         _write_private_text(
             binary.with_name("package.json"),
             json.dumps(
-                {"name": "@openai/codex", "bin": {"codex": "./codex"}, "version": "0.172.0"}
+                {"name": "@openai/codex", "bin": {"codex": "./codex"}, "version": "0.179.0"}
             ),
         )
 
@@ -7690,7 +7690,7 @@ def test_codex_diagnostics_check_declared_provider_against_pinned_registry(
         assert report["readiness"]["host_binary"] == (
             {"status": "unverified", "version": None}
             if registry == "unpackaged"
-            else {"status": "available", "version": "0.172.0"}
+            else {"status": "available", "version": "0.179.0"}
         )
         assert report["blockers"] == expected_blockers
         if redacted:
@@ -8619,7 +8619,7 @@ def test_diagnostics_report_env_presence_with_native_whitespace_rules(
             'model_provider = "custom"\n[model_providers.custom]\nname = "Custom"\n'
             'base_url = "https://api.example.invalid/v1"\nenv_key = "OPENAI_API_KEY"\n',
         )
-        make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+        make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.179.0")
 
     for command in ("check", "doctor"):
         report = _report(_diagnose(henv, repo, command, "--host", host))
@@ -8665,7 +8665,7 @@ visibility = "{model_visibility}"
         _write_private_text(
             henv.codex_home / "config.toml", 'model_provider = "openai"\nmodel = "gpt-5.5"\n'
         )
-    version = "pi 1.10.0" if host == "pi" else "codex-cli 0.172.0"
+    version = "pi 1.10.0" if host == "pi" else "codex-cli 0.179.0"
     binary = make_fake_host_binary(
         henv.root / "bin", host, version_text=version, extra_stdout="native handoff\n"
     )
@@ -8770,7 +8770,7 @@ visibility = "public"
 """
     if scrubbed or shared_route:
         henv.write_host_toml(config)
-    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.179.0")
 
     present = bool(value and value.strip()) and not scrubbed
     for command in ("check", "doctor"):
@@ -8856,7 +8856,7 @@ name = "Inactive"
 X-P25-Demo = "INACTIVE_HEADER"
 """,
     )
-    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.179.0")
 
     present = env_state == "present"
     blockers = ["missing_env_var:PUBLIC_HEADER"] if shared_key and not present else []
@@ -8917,7 +8917,7 @@ X-Unrelated = "UNRELATED_HEADER"
 X-Private = "SCRUBBED_HEADER"
 """,
     )
-    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.179.0")
 
     for command in ("check", "doctor"):
         report = _report(_diagnose(henv, repo, command, "--host", "codex"))
@@ -8947,7 +8947,7 @@ def test_codex_diagnostics_redact_url_native_env_key(
         'model_provider = "custom"\n[model_providers.custom]\nname = "Custom"\n'
         f'base_url = "https://api.example.invalid/v1"\nenv_key = "{env_key}"\n',
     )
-    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.179.0")
 
     for command in ("check", "doctor"):
         args = (command, "--host", "codex")
@@ -8977,7 +8977,7 @@ def test_codex_diagnostics_reject_unusable_native_env_key(
         henv.codex_home / "config.toml",
         f'model_provider = "custom"\n[model_providers.custom]\nname = "Custom"\n{binding}\n',
     )
-    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.179.0")
 
     for command in ("check", "doctor"):
         result = _diagnose(henv, repo, command, "--host", "codex")
@@ -9839,7 +9839,7 @@ def test_diagnostics_verify_active_codex_profile_with_an_explicit_model(
         )
     _write_private_text(henv.codex_home / "config.toml", base_config)
     _write_private_text(henv.codex_home / "active.config.toml", profile_settings)
-    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.179.0")
 
     result = _diagnose(henv, repo, command, "--host", "codex", "--model", "public-fast")
 
@@ -9877,7 +9877,7 @@ def test_codex_validates_native_profile_names_in_config_and_readiness(
         'model_providers.public_default.env_key = "PROFILE_KEY"\n',
     )
     henv.env["PROFILE_KEY"] = "synthetic-profile-key"
-    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.179.0")
 
     loaded = load_config(repo, henv.env)
     resolution = resolve_effective(
@@ -9990,7 +9990,7 @@ def test_codex_diagnostics_verify_legacy_tables_for_selected_profile(
         '[model_providers.public_default]\nname = "Public default"\n'
         f"[profiles.{legacy_profile}]\n{legacy_selection}",
     )
-    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.179.0")
 
     for command in ("check", "doctor"):
         report = _report(
@@ -10053,7 +10053,7 @@ def test_codex_diagnostics_ignore_profile_selector_in_trusted_project(
     make_fake_host_binary(
         henv.root / "bin",
         "codex",
-        version_text="codex-cli 0.172.0",
+        version_text="codex-cli 0.179.0",
         extra_stdout="native handoff\n",
     )
 
@@ -10127,7 +10127,7 @@ visibility = "project-opt-in"
     else:
         model += new_thread
     _write_private_text(henv.codex_home / "config.toml", model)
-    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.179.0")
 
     for command in ("check", "doctor"):
         with patch.dict(os.environ, henv.env, clear=True):
@@ -10217,7 +10217,7 @@ allowed_origins = ["{origin}"]
         native += _GATEWAY_OAUTH.replace("https://fixture.example.invalid", origin)
         native += 'delivery = { kind = "header", name = "X-Catalog-Fixture" }\n'
     _write_private_text(henv.codex_home / "config.toml", native)
-    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.179.0")
 
     for command in ("check", "doctor"):
         with patch.dict(os.environ, henv.env, clear=True):
@@ -10419,7 +10419,7 @@ visibility = "granted-projects"
         'name = "Granted route"\nbase_url = "{endpoint}/v1"\n'
     )
     _write_private_text(native, config.format(endpoint=equivalent))
-    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.179.0")
     args = (command, "--host", "codex")
 
     denied = _report(_diagnose(henv, repo, *args))
@@ -14814,3 +14814,42 @@ root_dir="{h.root}/isolated-b"
     (repo / "sheba.toml").write_text('schema_version=1\n[hosts.pi]\nprofile="pi-lite"\n')
     with pytest.raises(ShebaError):
         resolve_launch("pi-lite", "a", args, h.env, str(h.root))
+
+
+@pytest.mark.parametrize(
+    ("content", "valid"),
+    [
+        ('skills = ["descriptions", {enabled=false}, true, 512, []]', True),
+        ('skills = [{enabled=false}, "descriptions"]', False),
+        ('plugins.fixture.mcp_servers.server = [true, {}, "approve", ["one"], ["two"], {}]', True),
+        ('plugins.fixture.mcp_servers.server = [true, "approve", ["one"], ["two"], {}]', False),
+    ],
+)
+def test_codex_native_startup_validates_positional_config(content, valid):
+    from sheba.hosts.codex import _valid_native_startup_settings
+
+    assert _valid_native_startup_settings((tomllib.loads(content),)) is valid
+
+
+@pytest.mark.parametrize(
+    ("content", "valid"),
+    [
+        ('otel.exporter = "gateway"', True),
+        ('otel.exporter = "invalid"', False),
+        ("features.multi_agent_v2.expose_spawn_agent_environment_ids = true", True),
+        ('features.multi_agent_v2.expose_spawn_agent_environment_ids = "true"', False),
+        ("features.multi_agent_v2.expose_spawn_agent_service_tier = true", True),
+        ('features.guardianv3.housekeeper.batch_limit = {mode="tokens", limit=500}', True),
+        ('features.guardianv3.housekeeper.batch_limit = {mode="tokens", limit=0}', False),
+        ("tui.max_conversation_width = 100", True),
+        ("tui.max_conversation_width = 19", False),
+    ],
+)
+def test_codex_0179_schema_validates_native_and_managed_config(content, valid):
+    from sheba.hosts.codex import _evaluate_policy_file, _valid_native_startup_settings
+
+    config = tomllib.loads(content)
+    assert _valid_native_startup_settings((config,)) is valid
+    assert _evaluate_policy_file("managed_config.toml", config) == (
+        "enforced" if valid else "unverified"
+    )

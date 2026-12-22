@@ -300,7 +300,7 @@ Serialized under `$XDG_STATE_HOME/sheba/state.lock`, alongside existing `v1/ledg
       "common_dir_ino": 12345678,
       "worktree_key": "wt-e7b56b237c1d6a9c",
       "host": "codex",
-      "host_version": "0.174.0",
+      "host_version": "0.179.0",
       "entry_mode": "standalone",
       "renderer_format_version": 1,
       "profile_key": "prof-8ba94df433282cb8",
@@ -387,7 +387,7 @@ Serialized under `$XDG_STATE_HOME/sheba/state.lock`, alongside existing `v1/ledg
   - `profile_name = "codex-work"` -> `profile_key = "prof-8ba94df433282cb8"`
   - `(clone_id="0123456789abcdef0123456789abcdef", common_dir_realpath="/home/user/repos/my-repo/.git", dev=2049, ino=12345678)` -> `namespace_dir = "g-abdbb2c07470ba2b"`
   - `selection_digest` = `038d5f2172a4f6a005c6a4a4c4b42f2f3e2c9044171dcd302acf202dc8fe5f17`
-- **Codex `0.174.0` Rendered `native/config.toml` (`renderer_format_version = 1` for `corp-tickets` above)**:
+- **Codex `0.179.0` Rendered `native/config.toml` (`renderer_format_version = 1` for `corp-tickets` above)**:
   - Exact raw UTF-8 bytes (113 bytes): `"[mcp_servers.corp-tickets]\nurl = \"https://mcp.corp.example.invalid/mcp\"\nbearer_token_env_var = \"CORP_JIRA_TOKEN\"\n"`
   - SHA-256: `395b0ee3ebfd1b415730573487bfa5b324116a4898493e43a3f1d98e667dde0d`
 - **`skill` (`SkillSnapshot.tree_sha256` for `corp-runbook` above — end-to-end reproducible raw UTF-8 fixture bytes, nested paths, non-ASCII UTF-8 `notes/résumé.md`, `LICENSE`, `SKILL.md` with `skill_index_bytes = 61` / `skill_body_bytes = 43`, mixed `exec_bits` `0` / `64` sorted by `relpath.encode("utf-8")`)**:

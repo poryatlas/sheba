@@ -443,6 +443,7 @@ def test_codex_native_client_owned_public_roots(
         for variable in (
             "HOME",
             "CODEX_HOME",
+            "CODEX_SQLITE_HOME",
             "XDG_CONFIG_HOME",
             "XDG_CACHE_HOME",
             "XDG_DATA_HOME",
