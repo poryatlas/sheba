@@ -2,9 +2,9 @@
 
 **v0.3 supplement · implementation snapshot 2026-12-20 · base `cb8c3b2`**
 
-**The CLI is available. No daily launcher has passed release qualification.** The first read-only checks are `sheba preset apply pi-lite --dry-run --json` and `sheba doctor --preset dsh-lite --json`. Inspect the blockers even on exit 0. Keep the existing native entry. A verified local source alone cannot unlock an unqualified combination.
+Pi Lite revision 1 is qualified for manual interactive terminals on the pinned Linux x86_64 Pi 1.10.0 standalone with Guardrails 0.24.2. Qualification uses isolated installed-wheel lifecycle trials in two independent homes on one physical machine and native L2 PTY evidence. A separate physical machine remains optional and unverified. Jiti filesystem caching is deliberately disabled with `JITI_FS_CACHE=0`. No private Jiti cache is planned.
 
-The examples below describe the intended experience once a matching release is admitted. See [observations](#observations-on-2026-12-20) and the [validation guide](../specs/004-v03-daily-presets/quickstart.md) for what was actually exercised. The [product contracts](DESIGN.md), [constitution](../.specify/memory/constitution.md) and [release gates](../ROADMAP.md) still govern. This work assigns no package version and leaves v0.4 for `sheba.nvim`.
+See [observations](#observations-on-2026-12-20) and the [validation guide](../specs/004-v03-daily-presets/quickstart.md) for what was actually exercised. The [product contracts](DESIGN.md), [constitution](../.specify/memory/constitution.md) and [release gates](../ROADMAP.md) still govern. This work assigns no package version and leaves v0.4 for `sheba.nvim`.
 
 ## 1. What a user should get
 
@@ -22,18 +22,19 @@ These are independent flat profiles. Selecting a richer profile grants no additi
 
 ### First use and return visits
 
-A **recipe** is a versioned description of the components to select. An **entry** binds that recipe to one machine. The release ships the recipe and a first-party footer. The first candidate requires the pinned Pi 1.10.0 Linux x86_64 standalone, a dedicated configured instance and a verified local copy of `@aliou/pi-guardrails@0.24.2` with its dependencies. Show exactly what is missing before asking for confirmation.
+A **recipe** is a versioned description of the components to select. An **entry** binds that recipe to one machine. The release ships the recipe and a first-party footer. This entry requires the pinned Pi 1.10.0 Linux x86_64 standalone, a dedicated configured instance and a verified local copy of `@aliou/pi-guardrails@0.24.2` with its dependencies. Set `SOURCE` to the absolute output directory from [offline preparation](../specs/004-v03-daily-presets/quickstart.md#offline-pi-rehearsal).
 
 ```sh
 # Optional preview on either machine
-sheba preset apply pi-lite --revision 1 --dry-run --json
+sheba preset apply pi-lite --revision 1 --instance personal --source "$SOURCE" --dry-run --json
 # On the laptop
-sheba preset apply pi-lite --revision 1 --instance personal
+sheba preset apply pi-lite --revision 1 --instance personal --source "$SOURCE"
 # On the workstation, using the same recipe
-sheba preset apply pi-lite --revision 1 --instance work
+sheba preset apply pi-lite --revision 1 --instance work --source "$SOURCE"
 # On subsequent days
 pi-lite
 sheba check --preset pi-lite --json
+sheba preset remove pi-lite
 ```
 
 On a prepared machine, `sheba preset apply pi-lite` suffices when the binding is unambiguous. Interactive apply includes its own preview. First establish whether optional prompts are acceptable on this instance (§2). A typical installation confirmation then reads as follows.
@@ -255,11 +256,11 @@ A registered directory that cannot be traversed can also block other launchers t
 
 ## 6. Host and feature gates
 
-Qualify Pi Lite r1 only on the pinned Pi 1.10.0 standalone for Linux x86_64. Select the latest stable release for other candidates at qualification time. Record the platform, exact artifact digest, runtime, loader, extension set, instance type, entry and test date. A new release starts with unverified capabilities. Preserve earlier evidence under its original version. Never transfer a native write window by changing a version constant.
+Pi Lite r1 manual terminal admission covers the pinned Pi 1.10.0 standalone for Linux x86_64. Pi r1 smart and both Pi r2 modes remain blocked. Other Pi versions (including 1.11.0), unpinned executables or distributions, other platforms or architectures, `mandatory` instances and non-interactive entries are outside that admission. Select the latest stable release for other candidates at qualification time. Record the platform, exact artifact digest, runtime, loader, extension set, instance type, entry and test date. A new release starts with unverified capabilities. Preserve earlier evidence under its original version. Never transfer a native write window by changing a version constant.
 
 | Host | Upstream snapshot on 2026-12-19 | Promotion condition |
 | --- | --- | --- |
-| Pi | [1.10.0](https://github.com/earendil-works/pi/releases/tag/v1.10.0) | First candidate. Recheck the [adapter](../src/sheba/hosts/pi.py) separately for terminal, RPC, projections and native writes. On the base commit ordinary RPC answered, adding a skill exited 4. Smart approval is NOT RUN / `unverified`. |
+| Pi | [1.10.0](https://github.com/earendil-works/pi/releases/tag/v1.10.0) | r1 manual terminal qualified on pinned Linux x86_64. Recheck the [adapter](../src/sheba/hosts/pi.py) separately for terminal, RPC, projections and native writes. On the base commit ordinary RPC answered, adding a skill exited 4. Smart approval is NOT RUN / `unverified`. |
 | Codex | [0.179.0](https://github.com/openai/codex/releases/tag/rust-v0.179.0) | Separate standalone and app-server qualification. Keep native status, permissions, diff and review guidance until there is a verified benefit to exporting an entry. |
 | AGY | [1.6.1 in the Linux amd64 manifest](https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json) | Verify terminal resource selection, directory ownership, approval interactions and duplicate skills. Recheck ACP arguments, authentication and selection independently. |
 | DSH | [0.3.0-rc.4](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.3.0-rc.4), prerelease | The [adapter](../src/sheba/hosts/dsh.py) needs a stable native artifact, verified isolation and a manual terminal baseline before smart trials. Native admission remains BLOCKED / `unverified`. Exclude wrappers. |
@@ -303,7 +304,7 @@ With `JITI_FS_CACHE=0`, direct loading from a restored object and a refused synt
 
 **Restart after a task.** The first timed trial exposed a repeat-launch failure. Pi persisted `lastChangelogVersion`, which the dedicated instance validator rejected on the next launch. The [validator](../src/sheba/hosts/pi.py) now permits that marker only for the independently verified version and never edits the settings. The repeat starts below used the same instance.
 
-Machine `hosts.pi.preset_binary` isolates this choice from the ordinary Pi executable. Preview, activation, recovery that enables an entry, and launch bind the complete inventory. The launcher constrains inherited [loader settings](https://github.com/unjs/jiti/blob/v2.7.0/src/options.ts) and checks the executable's file state again immediately before handoff. These checks end at handoff. The archive pins do not cover external `fd` or `rg`. Verify helper resolution, empty caches, actual prompts and native state on two machines with the final signed-off catalog and installed wheel before qualification. No host or third-party archive ships in the wheel.
+Machine `hosts.pi.preset_binary` isolates this choice from the ordinary Pi executable. Preview, activation, recovery that enables an entry, and launch bind the complete inventory. The launcher constrains inherited [loader settings](https://github.com/unjs/jiti/blob/v2.7.0/src/options.ts) and checks the executable's file state again immediately before handoff. These checks end at handoff. The archive pins do not cover external `fd` or `rg`. The earlier gotgenes release plan required two physical machines with the final catalog and installed wheel. That plan is historical. No host or third-party archive ships in the wheel.
 
 **Installed-wheel action control.** In a separate offline trial with the test catalog, a saved parent approval and a project extension directory each stopped launch before handoff (exit 4). With neither present, the same entry completed a five-action trial twice, once with the system PATH and once with only Git, Bash, sh, env and uname on PATH. Each trial saw two readable opens for the ordinary file and zero for the denied file. Refuse, allow once and refuse the same write produced 0/1/0 writable opens and matching file effects. Each trial used ten loopback coding requests, zero reviewer requests and zero MCP calls. Only the system PATH run started `fd` and `rg`. This covers ordinary reads and writes. It leaves search, arbitrary commands, session grants and reload safety unqualified.
 
@@ -408,7 +409,7 @@ The 2026-12-22 L2 trial used Linux x86_64, the pinned Pi 1.10.0 standalone distr
 | Footer | The PTY verified width-specific markers at 60 / 69 / 70 / 90 / 119 / 120 / 130 columns, the CJK project, the branch change and the waiting state at real prompts. The dedicated rendering and lifecycle harness in [tests/test_preset_pi.py](../tests/test_preset_pi.py) verified 1 / 1 / 2 / 2 / 2 / 3 / 3 rows at those widths and listener disposal on reload. |
 | Requests and helpers | Each of the two PTY cases made 38 loopback coding requests with zero reviewer, MCP or other unexpected requests. The system-call trace recorded one `fd` execution and one `rg` execution on the helper PATH and zero of each on the PATH without helpers. |
 
-The pinned suite passed five archive and runtime cases plus the interleaved `execve` regression. The installed-wheel trials used a private mount namespace that masked the checkout's `src` directory. The tests supplied the catalog from a disposable console and verified that Sheba loaded from the installed wheel. Both homes prepared, repeated apply without changes, matched native exit status and output for `--version`, `-V`, `--help` and `-h`, completed tasks after restart with `lastChangelogVersion=1.10.0`, removed the launcher, and ran the native control. The second home interrupted activation before publishing the launcher row and recovered the recorded intent. Its cold restoration took 2.02 s and its combined traced interruption and recovery took 9.47 s.
+The pre-freeze pinned suite passed five archive and runtime cases plus the interleaved `execve` regression. The installed-wheel trials used a private mount namespace that masked the checkout's `src` directory. The tests supplied the catalog from a disposable console and verified that Sheba loaded from the installed wheel. Both homes prepared, repeated apply without changes, matched native exit status and output for `--version`, `-V`, `--help` and `-h`, completed tasks after restart with `lastChangelogVersion=1.10.0`, removed the launcher, and ran the native control. The second home interrupted activation before publishing the launcher row and recovered the recorded intent. Its cold restoration took 2.02 s and its combined traced interruption and recovery took 9.47 s.
 
 Both installed-wheel homes refused saved project trust and saved parent-directory trust with exit 4, zero native handoffs and zero endpoint requests. The launcher replaced itself through descriptor execution with `execveat` and passed all three extension entries in order. Each traced managed lifecycle run validated the Python audit and checked it alongside the system-call trace. Both observed zero opens of the synthetic ambient auth and session canaries and the dedicated-instance session canary. Both detected a positive-control read of that same dedicated canary. The archive rehearsal also rejected a missing or modified managed component at the launcher boundary.
 
@@ -434,7 +435,18 @@ Each traced warm-up counted successful child process creation, excluding threads
 
 Using unrounded medians, direct Guardrails added 3.72 s to input echo and 3.67 s to the read result. Managed Guardrails added 5.58 s and 5.55 s, respectively. In the [earlier gotgenes experiment](#pi-standalone-follow-up-on-2026-12-20), direct gotgenes recorded 5.29 / 6.62 s to input echo and 5.54 / 6.86 s to read result (median / p95). The historical managed gotgenes launcher recorded 7.26 / 8.90 s and 7.49 / 9.27 s. The earlier run used a source-backed test console and different permission code. Treat the figures as historical observations across separate runs.
 
-Run the [isolated verification](../specs/004-v03-daily-presets/quickstart.md#offline-pi-rehearsal) for each physical machine. Two disposable homes on the same machine provide lifecycle coverage on one machine. Final review and a second physical machine are required before admitting the release tuple.
+#### Production qualification
+
+The catalog records four stable evidence IDs for the 2026-12-22 observations based on `ff4acda`.
+
+| Evidence ID | Recorded trial |
+| --- | --- |
+| `pi-r1-ff4acda-pty-with-helpers` | Native L2 `test_pi_guardrails_native_pty[with-helpers]`. |
+| `pi-r1-ff4acda-pty-without-helpers` | Native L2 `test_pi_guardrails_native_pty[without-helpers]`. |
+| `pi-r1-ff4acda-wheel-laptop` | Disposable-catalog `test_offline_standalone_archives_guardrails_wheel[laptop]`, including the four-way warm-start benchmark. |
+| `pi-r1-ff4acda-wheel-workstation` | Disposable-catalog `test_offline_standalone_archives_guardrails_wheel[workstation]`, including the interrupted activation and recovery. |
+
+The production wheel lifecycle passed in two isolated HOME/XDG sets on one physical Linux x86_64 machine. It masks the checkout's `src` and uses the installed `sheba` console and packaged catalog. It covers offline preparation, activation, unchanged repeats, diagnostics, native probe parity, PTY work, trust refusal, dual open audits, independent removal, reinstall with stale-script rejection and native operation after removal. The loopback sinks recorded 6 and 8 coding requests, including native controls, with zero reviewer, MCP or unexpected requests. The dual audits observed zero opens of the synthetic credential and session canaries in the lifecycle and detected the deliberate positive-control read in each home. A second physical machine is optional and remains NOT RUN / `unverified`. The [validation guide](../specs/004-v03-daily-presets/quickstart.md#offline-pi-rehearsal) gives the commands.
 
 ### Native guidance and pending gates
 
@@ -453,7 +465,7 @@ Run the [isolated verification](../specs/004-v03-daily-presets/quickstart.md#off
 
 ## 7. Delivery order and acceptance
 
-For every run record test status and capability state [separately](DESIGN.md#status-vocabularies--evidence-ladder-l0l3). The following tests are planned. The proposal carries no release certification.
+For every run record test status and capability state [separately](DESIGN.md#status-vocabularies--evidence-ladder-l0l3). The production qualification above applies to the pinned manual terminal combination. The following acceptance criteria also govern future entries.
 
 | Order | Required evidence for the first entry |
 | --- | --- |

@@ -586,19 +586,121 @@ def test_guardrails_rejects_omitting_settings_runtime_edge(guardrails_catalog):
         Catalog.parse(_raw(guardrails_catalog))
 
 
-def test_bundled_pi_recipe_exposes_only_unqualified_candidate():
+def test_bundled_pi_recipe_qualifies_only_pinned_manual_revision_one():
     catalog = load_catalog("pi-lite")
     recipe = catalog.recipe("pi-lite", "1")
-    assert recipe.allowed_modes == ("manual",)
+    [manifest] = catalog.manifests
+    [qualification] = catalog.qualifications
+    assert manifest.id == "pi-lite-r1-linux-x86_64-1.10.0-guardrails-0.24.2"
+    assert (
+        qualification.name,
+        qualification.revision,
+        qualification.mode,
+        qualification.manifest,
+    ) == ("pi-lite", "1", "manual", manifest.id)
+    assert qualification.evidence_ids == tuple(
+        "pi-r1-ff4acda-" + suffix
+        for suffix in (
+            "pty-with-helpers",
+            "pty-without-helpers",
+            "wheel-laptop",
+            "wheel-workstation",
+        )
+    )
+    assert recipe.compatible_manifests == (manifest.id,)
+    assert recipe.allowed_modes == manifest.allowed_modes == ("manual",)
+    assert catalog.qualified_manifest(recipe, manifest.target, "manual") == manifest
+    target = manifest.target
+    assert (target.host, target.host_version, target.platform, target.architecture) == (
+        "pi",
+        "1.10.0",
+        "linux",
+        "x86_64",
+    )
+    assert (
+        target.artifact_digest
+        == target.runtime.digest
+        == target.loader.digest
+        == ("751cbf0ae60a3783a90c9490798cfdd79fa2e49fda1125ea8a87658af6a1b4f2")
+    )
+    assert (target.runtime.name, target.runtime.version) == ("bun", "1.4.4")
+    assert (target.loader.name, target.loader.version) == ("jiti", "2.7.0")
+    assert (
+        target.distribution.archive_digest
+        == "9d3ab63c88f9974b74526b206592f50b2ef6e5858a5016d174a0234b28a6bd82"
+    )
+    assert (
+        target.distribution.tree_digest
+        == "166feba72473c362821dabd11b56db4e8a7d1deaad372feba6991d9c621bfabd"
+    )
+    assert (
+        manifest.object.tree_digest
+        == "1f7c494a52cbf30d2138cc4d628af5249ee2fdbecc3f3fff5e92c726c6215b68"
+    )
+    assert (
+        manifest.rule_digest == "8a89cb1f3de418a90f1ea46d4d1b77f7b9d4f8ce080e35d5787e819a45bc290c"
+    )
+    members = manifest.object.members
+    assert len(target.distribution.members) == 234 and len(members) == 334
+    assert sum(member.type == "file" for member in members) == 283
+    assert sum(member.byte_count for member in members) == 1_147_370
+    package = "node_modules/@aliou/pi-guardrails"
+    assert [(entry.role, entry.package, entry.path) for entry in manifest.entry_points] == [
+        ("permissions", package, f"{package}/extensions/{name}/index.ts")
+        for name in ("guardrails", "permission-gate")
+    ]
+    assert target.peers == (
+        ("@earendil-works/pi-coding-agent", "1.10.0"),
+        ("@earendil-works/pi-tui", "1.10.0"),
+    )
+    assert [(dep.name, dep.version, dep.dependencies) for dep in manifest.dependency_tree] == [
+        (f"@aliou/{name}", version, tuple(f"node_modules/@aliou/{edge}" for edge in edges))
+        for name, version, edges in (
+            ("pi-guardrails", "0.24.2", ("pi-utils-settings", "pi-utils-ui", "sh")),
+            ("pi-utils-settings", "0.24.3", ("pi-utils-ui",)),
+            ("pi-utils-ui", "0.6.1", ()),
+            ("sh", "0.4.1", ()),
+        )
+    ]
     assert recipe.ui_policy.display.path == "pi-footer.ts"
-    assert catalog.candidates[0].host_version == "1.10.0"
-    assert catalog.candidates[0].components == (("@aliou/pi-guardrails", "0.24.2"),)
-    assert not catalog.qualifications
-    if recipe.ui_policy.display.digest is None:
-        with pytest.raises(HostUnavailableError):
-            display_path(recipe)
-    else:
-        assert _digest(display_path(recipe).read_bytes()) == recipe.ui_policy.display.digest
+    assert (
+        _digest(display_path(recipe).read_bytes())
+        == recipe.ui_policy.display.digest
+        == ("f842b1a74b4cb51f869062f840c19be4bb2f5009417c64581a92c7ead0482981")
+    )
+    assert not catalog.recipe("pi-lite", "2").compatible_manifests
+    assert [(candidate.revision, candidate.mode) for candidate in catalog.candidates] == [
+        ("2", "manual"),
+        ("2", "smart"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"platform": "darwin"},
+        {"architecture": "aarch64"},
+        {"host_version": "1.11.0"},
+        {"artifact_digest": "0" * 64},
+        {"distribution": None},
+        {"loader": RuntimeIdentity("jiti", "2.7.1", "0" * 64)},
+    ],
+    ids=[
+        "darwin",
+        "aarch64",
+        "pi-1.11.0",
+        "wrong-executable",
+        "missing-distribution",
+        "loader-mismatch",
+    ],
+)
+def test_bundled_pi_qualification_rejects_host_mismatch(change):
+    catalog = load_catalog("pi-lite")
+    recipe = catalog.recipe("pi-lite", "1")
+    [manifest] = catalog.manifests
+    with pytest.raises(HostUnavailableError) as exc:
+        catalog.qualified_manifest(recipe, replace(manifest.target, **change), "manual")
+    assert exc.value.code == "preset_manifest_unqualified"
 
 
 def test_catalog_resource_name_cannot_escape():

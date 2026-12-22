@@ -7,17 +7,33 @@
       "revision": "1",
       "host": "pi",
       "entry_kind": "terminal",
-      "allowed_modes": ["manual"],
+      "allowed_modes": [
+        "manual"
+      ],
       "default_mode": "manual",
-      "required_roles": {"manual": ["permissions", "display"]},
-      "compatible_manifests": [],
-      "restrictions": ["offline", "no-resource-projection", "explicit-extensions"],
+      "required_roles": {
+        "manual": [
+          "permissions",
+          "display"
+        ]
+      },
+      "compatible_manifests": [
+        "pi-lite-r1-linux-x86_64-1.10.0-guardrails-0.24.2"
+      ],
+      "restrictions": [
+        "offline",
+        "no-resource-projection",
+        "explicit-extensions"
+      ],
       "ui_policy": {
         "display": {
           "path": "pi-footer.ts",
           "digest": "f842b1a74b4cb51f869062f840c19be4bb2f5009417c64581a92c7ead0482981"
         },
-        "width_breakpoints": [70, 120]
+        "width_breakpoints": [
+          70,
+          120
+        ]
       }
     },
     {
@@ -26,38 +42,4158 @@
       "revision": "2",
       "host": "pi",
       "entry_kind": "terminal",
-      "allowed_modes": ["manual", "smart"],
+      "allowed_modes": [
+        "manual",
+        "smart"
+      ],
       "default_mode": "manual",
-      "required_roles": {"manual": ["permissions", "display"], "smart": ["classifier", "permissions", "display"]},
+      "required_roles": {
+        "manual": [
+          "permissions",
+          "display"
+        ],
+        "smart": [
+          "classifier",
+          "permissions",
+          "display"
+        ]
+      },
       "compatible_manifests": [],
-      "restrictions": ["offline", "no-resource-projection", "explicit-extensions"],
+      "restrictions": [
+        "offline",
+        "no-resource-projection",
+        "explicit-extensions"
+      ],
       "ui_policy": {
         "display": {
           "path": "pi-footer-v2.ts",
           "digest": "ecb2952bac7fba11ccae86c8c63aa943f81a5a03234f4f5fd6d31d55ac05fefd"
         },
-        "width_breakpoints": [70, 120]
+        "width_breakpoints": [
+          70,
+          120
+        ]
       }
     }
   ],
-  "manifests": [],
-  "qualifications": [],
-  "candidates": [
+  "manifests": [
+    {
+      "schema_version": 1,
+      "id": "pi-lite-r1-linux-x86_64-1.10.0-guardrails-0.24.2",
+      "host": "pi",
+      "host_version": "1.10.0",
+      "artifact_digest": "751cbf0ae60a3783a90c9490798cfdd79fa2e49fda1125ea8a87658af6a1b4f2",
+      "platform": "linux",
+      "architecture": "x86_64",
+      "runtime": {
+        "name": "bun",
+        "version": "1.4.4",
+        "digest": "751cbf0ae60a3783a90c9490798cfdd79fa2e49fda1125ea8a87658af6a1b4f2"
+      },
+      "loader": {
+        "name": "jiti",
+        "version": "2.7.0",
+        "digest": "751cbf0ae60a3783a90c9490798cfdd79fa2e49fda1125ea8a87658af6a1b4f2"
+      },
+      "peers": [
+        {
+          "name": "@earendil-works/pi-coding-agent",
+          "version": "1.10.0"
+        },
+        {
+          "name": "@earendil-works/pi-tui",
+          "version": "1.10.0"
+        }
+      ],
+      "distribution": {
+        "archive_digest": "9d3ab63c88f9974b74526b206592f50b2ef6e5858a5016d174a0234b28a6bd82",
+        "tree_digest": "166feba72473c362821dabd11b56db4e8a7d1deaad372feba6991d9c621bfabd",
+        "members": [
+          {
+            "path": "CHANGELOG.md",
+            "type": "file",
+            "byte_count": 779308,
+            "executable": false,
+            "digest": "869707e598b066f8c6d195333582b29a2e73ef224c8f12cac998ab54c30a2570"
+          },
+          {
+            "path": "README.md",
+            "type": "file",
+            "byte_count": 4679,
+            "executable": false,
+            "digest": "6ed49faf3c8c67540adf2e841a50c7d094849ab3ff101255a47ee2e30a98587b"
+          },
+          {
+            "path": "assets",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "assets/clankolas.png",
+            "type": "file",
+            "byte_count": 539053,
+            "executable": false,
+            "digest": "169acd0dfe6fbb8d8742ed24a3fc654fd0b2e2d4223c733249c5493723f1b72d"
+          },
+          {
+            "path": "docs",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "docs/cli-integration.md",
+            "type": "file",
+            "byte_count": 6285,
+            "executable": false,
+            "digest": "edf8e723a70b4c3c40275db0391219e55d30597936212a9cfdef33963dd37f93"
+          },
+          {
+            "path": "docs/cli.md",
+            "type": "file",
+            "byte_count": 19643,
+            "executable": false,
+            "digest": "e5fdf380a7de0e2ff8e46c2b5704c02d1357f69665df3bfb871594244cf41f14"
+          },
+          {
+            "path": "docs/codemode.md",
+            "type": "file",
+            "byte_count": 17450,
+            "executable": false,
+            "digest": "ffd8b93467de58c3910fa7f72876ccce2216e3d909efb8e4c3d34fb4b022d1a1"
+          },
+          {
+            "path": "docs/compaction.md",
+            "type": "file",
+            "byte_count": 24093,
+            "executable": false,
+            "digest": "b5b23d10bb86d8ab32b67f80a7e57febd953222c6da6fd422ae91d232ef28faf"
+          },
+          {
+            "path": "docs/configuration.md",
+            "type": "file",
+            "byte_count": 3239,
+            "executable": false,
+            "digest": "fc48d1ce7d885c5253222415fb7a4b46d75f80e6431eb924174657ff775099eb"
+          },
+          {
+            "path": "docs/containerization.md",
+            "type": "file",
+            "byte_count": 7589,
+            "executable": false,
+            "digest": "e309fcb9a0a7592c0dba000ef8ee90f2d7ef1e01e6a1ac2f0cd9760dd63dee0c"
+          },
+          {
+            "path": "docs/custom-provider.md",
+            "type": "file",
+            "byte_count": 13800,
+            "executable": false,
+            "digest": "321181b1a08bde19b7f741caa957a2f6b4ff9d3b579c838094bcfa386e912a47"
+          },
+          {
+            "path": "docs/docs.json",
+            "type": "file",
+            "byte_count": 5228,
+            "executable": false,
+            "digest": "42514277d21b2355b8ba607c33f047bf8d3741d5c97c04e8ad01cb86b4844cf1"
+          },
+          {
+            "path": "docs/environment-variables.md",
+            "type": "file",
+            "byte_count": 6314,
+            "executable": false,
+            "digest": "f31a9c291a16894350eafb8e9fc963d3361d18adf91ae15593031f060ed94de0"
+          },
+          {
+            "path": "docs/extensions.md",
+            "type": "file",
+            "byte_count": 161810,
+            "executable": false,
+            "digest": "8ee9d399f56be92e53d249834e2d8f629f82f0a0291ac48d3513076d174aa9fa"
+          },
+          {
+            "path": "docs/how-pi-works.md",
+            "type": "file",
+            "byte_count": 3300,
+            "executable": false,
+            "digest": "7d43ab8e2b886cd1047dcee503588a1c828b92333dd4f177526b89e6db8aaa8b"
+          },
+          {
+            "path": "docs/images",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "docs/images/doom-extension.png",
+            "type": "file",
+            "byte_count": 171987,
+            "executable": false,
+            "digest": "c3b89b5e1fba711a5bcfa188e13d8695a84f7cdda12d9e127bb45b36d13cbb27"
+          },
+          {
+            "path": "docs/images/exy.png",
+            "type": "file",
+            "byte_count": 1510779,
+            "executable": false,
+            "digest": "a8f253347440aed01ff659f41f573d340bcfd6010d829726ae92fe18abf601de"
+          },
+          {
+            "path": "docs/images/interactive-mode.png",
+            "type": "file",
+            "byte_count": 519083,
+            "executable": false,
+            "digest": "4078001e39978151bd66b1d0a20123e7ca2ec2d1b572dfd70f552be5e88c0692"
+          },
+          {
+            "path": "docs/images/tree-view.png",
+            "type": "file",
+            "byte_count": 281981,
+            "executable": false,
+            "digest": "ca61e7bbf300dfb3840cc191dc66dc4e9f5166b2f1f4089e6fb13fd04a2c3c66"
+          },
+          {
+            "path": "docs/index.md",
+            "type": "file",
+            "byte_count": 2507,
+            "executable": false,
+            "digest": "c107426e88eac570e9ecbea325cb45c2a6b778a324fd6e424bd032380a65614d"
+          },
+          {
+            "path": "docs/json.md",
+            "type": "file",
+            "byte_count": 11106,
+            "executable": false,
+            "digest": "f103191816fdcf3627dfc98b89acad8a28eee737697130ddaeb2581131213543"
+          },
+          {
+            "path": "docs/keybindings.md",
+            "type": "file",
+            "byte_count": 10997,
+            "executable": false,
+            "digest": "36cdf6bd70b027cd3333fe8254c6ebfb35d81684c7ddfc7d5435ebc16aeb45d2"
+          },
+          {
+            "path": "docs/llama-cpp.md",
+            "type": "file",
+            "byte_count": 10334,
+            "executable": false,
+            "digest": "4f963e7257cb324cd22728052e7c4f36d812e31d6b254b9c3119516f7ede053d"
+          },
+          {
+            "path": "docs/mcp.md",
+            "type": "file",
+            "byte_count": 23657,
+            "executable": false,
+            "digest": "5c5c8b16c86712d7da73734e01b2c3de545ccda50424d4b860134c3f97eca748"
+          },
+          {
+            "path": "docs/message-types.md",
+            "type": "file",
+            "byte_count": 7655,
+            "executable": false,
+            "digest": "4dc1befb84d59716cfa561a52c3208cd7b9805409258ae296ecf507c3128e7c6"
+          },
+          {
+            "path": "docs/models-configuration.md",
+            "type": "file",
+            "byte_count": 23598,
+            "executable": false,
+            "digest": "cfc99eab9eb60002b1384443ec86cf48f48d1bda09f9811cfd35ca4f305c4cf0"
+          },
+          {
+            "path": "docs/models.md",
+            "type": "file",
+            "byte_count": 15919,
+            "executable": false,
+            "digest": "bfe85955c9364268098034d3817e62fb932b0524f98b5cc04cf980818b092e27"
+          },
+          {
+            "path": "docs/nvidia-rtx-llama-cpp.md",
+            "type": "file",
+            "byte_count": 4411,
+            "executable": false,
+            "digest": "ebb5e1c1441aa27295447f09d566f9a5266be1ac78f3afd4eafc4da96c249843"
+          },
+          {
+            "path": "docs/packages.md",
+            "type": "file",
+            "byte_count": 8171,
+            "executable": false,
+            "digest": "f03ce96224985c1b0daac643cb6edc97a58701c492243c8eda16a7d1633e9dac"
+          },
+          {
+            "path": "docs/prompt-templates.md",
+            "type": "file",
+            "byte_count": 2848,
+            "executable": false,
+            "digest": "3ca3033678cd7f762d8bf4fff40e52e6c7fce3e5c6f24716105fa7fcbca60267"
+          },
+          {
+            "path": "docs/providers.md",
+            "type": "file",
+            "byte_count": 10071,
+            "executable": false,
+            "digest": "078ce3e4de8b1e2295decdceef9a5ac39c36ed09f1fc52d02340f40e9b9c8b66"
+          },
+          {
+            "path": "docs/quickstart.md",
+            "type": "file",
+            "byte_count": 4860,
+            "executable": false,
+            "digest": "d3d2ca438dc2fff747bae69deccf2bb512027825fe1c9b3a7b7f478f3c889850"
+          },
+          {
+            "path": "docs/rpc-commands.md",
+            "type": "file",
+            "byte_count": 21688,
+            "executable": false,
+            "digest": "a9b930a96292138e3f06dc9d1346294814eb481b83d77ac705e5047ff7abc2b9"
+          },
+          {
+            "path": "docs/rpc-extension-ui.md",
+            "type": "file",
+            "byte_count": 6174,
+            "executable": false,
+            "digest": "3c6f2c6edfc8b1ace6642343727aef97a7e9234c85509850921b52d6ff09a48e"
+          },
+          {
+            "path": "docs/rpc.md",
+            "type": "file",
+            "byte_count": 9459,
+            "executable": false,
+            "digest": "54e29df00e080c962df4fbb516dc441a9ce6805287bea61d45f3c99f92078446"
+          },
+          {
+            "path": "docs/sdk.md",
+            "type": "file",
+            "byte_count": 10400,
+            "executable": false,
+            "digest": "30f78a074aee6ba2f60e534efcf1d1a7edd2a48b9e526662fd6aec82d13c5af1"
+          },
+          {
+            "path": "docs/security.md",
+            "type": "file",
+            "byte_count": 6542,
+            "executable": false,
+            "digest": "3b1e40a8d28b17c9eb7e496a7ba88fbe04665e3e6ae02873a58b943e325ad504"
+          },
+          {
+            "path": "docs/session-format.md",
+            "type": "file",
+            "byte_count": 15859,
+            "executable": false,
+            "digest": "c2e26cb0da0d72eab1f875ba19ac29d6c958314bc42302c0921d7c8afe4f8a0a"
+          },
+          {
+            "path": "docs/sessions.md",
+            "type": "file",
+            "byte_count": 6023,
+            "executable": false,
+            "digest": "9c2f3e11ec9ef40c404686f407aea4d7c60eb22848c3fa3ef26d6f79b2ee62cd"
+          },
+          {
+            "path": "docs/settings.md",
+            "type": "file",
+            "byte_count": 14656,
+            "executable": false,
+            "digest": "53a5508bc3fdf29d042fdc05eb89470d86242d01f3fa3fe227be6a420688f721"
+          },
+          {
+            "path": "docs/shell-aliases.md",
+            "type": "file",
+            "byte_count": 3234,
+            "executable": false,
+            "digest": "1c848606206e42fdc603d0d3f0bbba19919bd88b2ed5df4242b3c2ff562882e6"
+          },
+          {
+            "path": "docs/skills.md",
+            "type": "file",
+            "byte_count": 4820,
+            "executable": false,
+            "digest": "33ec6c9d030d08e738d94a5273bf0f2f0bee3f6d7cfb776b356a14c0dd04d89f"
+          },
+          {
+            "path": "docs/slash-commands.md",
+            "type": "file",
+            "byte_count": 2762,
+            "executable": false,
+            "digest": "8d44fc21253e7f0cdd468d0484e6a6ed50cc90f3e2b639d9e804a00f1ea93080"
+          },
+          {
+            "path": "docs/subscriptions.md",
+            "type": "file",
+            "byte_count": 7300,
+            "executable": false,
+            "digest": "c21f08937cd4bad43fc40aeffd10366254a970f1f58ec978c037b9d525c83b7b"
+          },
+          {
+            "path": "docs/terminal-setup.md",
+            "type": "file",
+            "byte_count": 13885,
+            "executable": false,
+            "digest": "0fd10e0260b49e0c04b508d4b0eb4e9e0b8982311a0e5129927402d510614e3a"
+          },
+          {
+            "path": "docs/termux.md",
+            "type": "file",
+            "byte_count": 3590,
+            "executable": false,
+            "digest": "1b0687157f2384385d07800ec23e6c225ef28fbf6648f55453cc7ce62f4c64ea"
+          },
+          {
+            "path": "docs/themes.md",
+            "type": "file",
+            "byte_count": 8069,
+            "executable": false,
+            "digest": "6f11eb43ca6dad4c71bcfa2fc72ac13c013e3cb9383688b88923e0139b2d097c"
+          },
+          {
+            "path": "docs/tmux.md",
+            "type": "file",
+            "byte_count": 2058,
+            "executable": false,
+            "digest": "cba8048064e0f3322d5b693b5e7b50a0d17c2e0af2aabc59285eb6024775b7d4"
+          },
+          {
+            "path": "docs/tui.md",
+            "type": "file",
+            "byte_count": 12894,
+            "executable": false,
+            "digest": "5fecd255d262bb2bb0746f0256c36aa6bdf686f8832bc2e7df180b78bb3f8181"
+          },
+          {
+            "path": "docs/usage.md",
+            "type": "file",
+            "byte_count": 5381,
+            "executable": false,
+            "digest": "6dfe7446c81d601d5ebef5769523115229f802da364fe90fcdf96e322ae9fbcd"
+          },
+          {
+            "path": "docs/virtual-models.md",
+            "type": "file",
+            "byte_count": 8177,
+            "executable": false,
+            "digest": "5ab04dee3b3712b317522bb0784e28a3fef2e6b7fe1aeb1c1ca27778685a38f7"
+          },
+          {
+            "path": "docs/windows.md",
+            "type": "file",
+            "byte_count": 6041,
+            "executable": false,
+            "digest": "65433b9fe5bb3186e8bd469c4e599d03cffdf4ec4f5534ad19cb972f5d4f3070"
+          },
+          {
+            "path": "examples",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "examples/README.md",
+            "type": "file",
+            "byte_count": 1282,
+            "executable": false,
+            "digest": "294836cfa47cd2cff1cab628533aefc5fe2d888621e43fe9f4101c09c2917a98"
+          },
+          {
+            "path": "examples/extensions",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "examples/extensions/README.md",
+            "type": "file",
+            "byte_count": 10211,
+            "executable": false,
+            "digest": "12a15e808b483c3d130fad851a1c75579a350e10e9fe405d2b21af2456dac3be"
+          },
+          {
+            "path": "examples/extensions/auto-commit-on-exit.ts",
+            "type": "file",
+            "byte_count": 1571,
+            "executable": false,
+            "digest": "b89b5cb4c6f1f07b0b4291ab85a3c5f025d7d31ebb285821716502452b46af62"
+          },
+          {
+            "path": "examples/extensions/bash-spawn-hook.ts",
+            "type": "file",
+            "byte_count": 696,
+            "executable": false,
+            "digest": "c79c87653e20ac6bd9f4813aa4bb01a483b3637700fa2edda220703958532662"
+          },
+          {
+            "path": "examples/extensions/bookmark.ts",
+            "type": "file",
+            "byte_count": 1555,
+            "executable": false,
+            "digest": "a71d9449d415ad75c9f3d0d13afde129b9bea2d695b889566db17ecfca256d79"
+          },
+          {
+            "path": "examples/extensions/border-status-editor.ts",
+            "type": "file",
+            "byte_count": 4444,
+            "executable": false,
+            "digest": "ccbbfddd4ff402432293b7adb21f58e869f37a5d12d4da81cea10cc5fc2311cd"
+          },
+          {
+            "path": "examples/extensions/built-in-tool-renderer.ts",
+            "type": "file",
+            "byte_count": 7455,
+            "executable": false,
+            "digest": "4bfd0953e3dbf96ee0cdb26989a60ec91d4850323852ef09eafe5c2efdf23c00"
+          },
+          {
+            "path": "examples/extensions/claude-rules.ts",
+            "type": "file",
+            "byte_count": 2488,
+            "executable": false,
+            "digest": "8a935f14f62c1c1a3e937f5c912c2215e25aa5fa591716e23c86224ce1dc34cd"
+          },
+          {
+            "path": "examples/extensions/commands.ts",
+            "type": "file",
+            "byte_count": 2594,
+            "executable": false,
+            "digest": "36716b53da169936c7e1360a4fde1e2fc0c3356a6505f177235f09c5538c6e4f"
+          },
+          {
+            "path": "examples/extensions/confirm-destructive.ts",
+            "type": "file",
+            "byte_count": 1680,
+            "executable": false,
+            "digest": "55502f82109df07e922ef3ec41af1b1a5ed33d4d6d56076654ab2bc88e2e0888"
+          },
+          {
+            "path": "examples/extensions/custom-compaction.ts",
+            "type": "file",
+            "byte_count": 3971,
+            "executable": false,
+            "digest": "ea797b3508fd8600526f381466e8b08bb84f3d234932a9d6ce512698527d0aa9"
+          },
+          {
+            "path": "examples/extensions/custom-footer.ts",
+            "type": "file",
+            "byte_count": 2149,
+            "executable": false,
+            "digest": "1e5f17bec95a48d407fbcc092faf7e1f6021c30cee4a66ec09bc120412292cb2"
+          },
+          {
+            "path": "examples/extensions/custom-header.ts",
+            "type": "file",
+            "byte_count": 2408,
+            "executable": false,
+            "digest": "5de09cf861d3965201991d6e837d6b68e8a2e80cb89279ee9177cc05d31f723d"
+          },
+          {
+            "path": "examples/extensions/custom-provider-anthropic",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "examples/extensions/custom-provider-anthropic/.gitignore",
+            "type": "file",
+            "byte_count": 14,
+            "executable": false,
+            "digest": "4d56952b0fb13bf8f9b6c13a6d4c34a075bac3af447636a1df4335d7576e2f97"
+          },
+          {
+            "path": "examples/extensions/custom-provider-anthropic/index.ts",
+            "type": "file",
+            "byte_count": 20094,
+            "executable": false,
+            "digest": "29ecf2cd22407868c024031465c9f4beaf0b6726249c5c20a0363091af664cb5"
+          },
+          {
+            "path": "examples/extensions/custom-provider-anthropic/package-lock.json",
+            "type": "file",
+            "byte_count": 651,
+            "executable": false,
+            "digest": "68021ab3b6d06008b96a45936f4128b0bdda4575196286535447d15852b3aba8"
+          },
+          {
+            "path": "examples/extensions/custom-provider-anthropic/package.json",
+            "type": "file",
+            "byte_count": 374,
+            "executable": false,
+            "digest": "283009c8f59db5a834c28a3cb4e2f504eadfbfe713f6ea31e44f007bd136c51d"
+          },
+          {
+            "path": "examples/extensions/custom-provider-gitlab-duo",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "examples/extensions/custom-provider-gitlab-duo/.gitignore",
+            "type": "file",
+            "byte_count": 14,
+            "executable": false,
+            "digest": "4d56952b0fb13bf8f9b6c13a6d4c34a075bac3af447636a1df4335d7576e2f97"
+          },
+          {
+            "path": "examples/extensions/custom-provider-gitlab-duo/index.ts",
+            "type": "file",
+            "byte_count": 12148,
+            "executable": false,
+            "digest": "0c4adac82eff25fef23223af77e11cd53535834fece9731009b125446e213158"
+          },
+          {
+            "path": "examples/extensions/custom-provider-gitlab-duo/package.json",
+            "type": "file",
+            "byte_count": 316,
+            "executable": false,
+            "digest": "59c394efce9062c0bf7312bc6a4acfe73b30c16ef8470761e39dd2874178ac48"
+          },
+          {
+            "path": "examples/extensions/custom-provider-gitlab-duo/test.ts",
+            "type": "file",
+            "byte_count": 2681,
+            "executable": false,
+            "digest": "58dfa6fdb63521ccad551b7463ff56d4aecf735074934a8e9fc34b71e7083d00"
+          },
+          {
+            "path": "examples/extensions/debug-provider.ts",
+            "type": "file",
+            "byte_count": 2736,
+            "executable": false,
+            "digest": "0de8958fdc86dc7d8bdd19aad5371ebf8bcec28cf333155d3c12dada8c8141b8"
+          },
+          {
+            "path": "examples/extensions/dirty-repo-guard.ts",
+            "type": "file",
+            "byte_count": 1479,
+            "executable": false,
+            "digest": "0037a69abdf4cf98181db799bef5bdee8981861315eb82ddab78126c2b0f13c4"
+          },
+          {
+            "path": "examples/extensions/doom-overlay",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "examples/extensions/doom-overlay/.gitignore",
+            "type": "file",
+            "byte_count": 41,
+            "executable": false,
+            "digest": "b26aa26693c610d46d9c8b387b28d20dc5196a73b979f5522e24dd689aab7bc8"
+          },
+          {
+            "path": "examples/extensions/doom-overlay/README.md",
+            "type": "file",
+            "byte_count": 1322,
+            "executable": false,
+            "digest": "e17bc73b76c7977ffeef99120c7896ff992cf5938a60c4d7427a7b19fc180d97"
+          },
+          {
+            "path": "examples/extensions/doom-overlay/doom",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "examples/extensions/doom-overlay/doom-component.ts",
+            "type": "file",
+            "byte_count": 3645,
+            "executable": false,
+            "digest": "d95dc47c92db0fdc5b0e0b56a277c67f277012d3f7296df745d8a93f64d5a42e"
+          },
+          {
+            "path": "examples/extensions/doom-overlay/doom-engine.ts",
+            "type": "file",
+            "byte_count": 4914,
+            "executable": false,
+            "digest": "706e43f70bd374b73928e5a44d196d1dd5c03d93979d08bdfc01d049b5083855"
+          },
+          {
+            "path": "examples/extensions/doom-overlay/doom-keys.ts",
+            "type": "file",
+            "byte_count": 3495,
+            "executable": false,
+            "digest": "e8bd99a4ce90dd44ad120c58f3b2ba7bc0b0c662bcdc4ed4994d059130be9fdd"
+          },
+          {
+            "path": "examples/extensions/doom-overlay/doom/build",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "examples/extensions/doom-overlay/doom/build.sh",
+            "type": "file",
+            "byte_count": 3366,
+            "executable": true,
+            "digest": "ab09c9b6dc98ea7c1fa8e74c13981ce69b698c01aec77309c5c7d40ad114d38c"
+          },
+          {
+            "path": "examples/extensions/doom-overlay/doom/build/doom.js",
+            "type": "file",
+            "byte_count": 64607,
+            "executable": false,
+            "digest": "c3147cf4881c88b4210c017c26828f52aff83f0c4db27d7dad3fe6cda9ade1fb"
+          },
+          {
+            "path": "examples/extensions/doom-overlay/doom/build/doom.wasm",
+            "type": "file",
+            "byte_count": 380169,
+            "executable": true,
+            "digest": "571d161956593508cf4ade732ae93753f00484bb526667a8676571cca14dec7d"
+          },
+          {
+            "path": "examples/extensions/doom-overlay/doom/doomgeneric_pi.c",
+            "type": "file",
+            "byte_count": 1709,
+            "executable": false,
+            "digest": "98210909e1e7dee71cbbdba64f1db4bebd88b504e861ee36ea42093c59b251a1"
+          },
+          {
+            "path": "examples/extensions/doom-overlay/index.ts",
+            "type": "file",
+            "byte_count": 2117,
+            "executable": false,
+            "digest": "f89818dd75c7d8970458b1dbb9c5e85fea9b86534fd740c898c1f6f9c9f9ceba"
+          },
+          {
+            "path": "examples/extensions/doom-overlay/wad-finder.ts",
+            "type": "file",
+            "byte_count": 1719,
+            "executable": false,
+            "digest": "20254888262081bf96932253bfd346971deefa48d8df011fd3baa7aa2d653b7d"
+          },
+          {
+            "path": "examples/extensions/dynamic-resources",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "examples/extensions/dynamic-resources/SKILL.md",
+            "type": "file",
+            "byte_count": 177,
+            "executable": false,
+            "digest": "f8f34b0d81aa791a2d56501756fe0ace21fb78ca2754025d093f41d3b0ccaf69"
+          },
+          {
+            "path": "examples/extensions/dynamic-resources/dynamic.json",
+            "type": "file",
+            "byte_count": 2007,
+            "executable": false,
+            "digest": "2bf0164779b4ea3c2572f33b1e979c427a4839193998fda19bfc5cba2a4692c5"
+          },
+          {
+            "path": "examples/extensions/dynamic-resources/dynamic.md",
+            "type": "file",
+            "byte_count": 160,
+            "executable": false,
+            "digest": "e61e2c971d02d628a58f7c36b9b37bd3e636e4ad60618a7f65e2b41410c38f35"
+          },
+          {
+            "path": "examples/extensions/dynamic-resources/index.ts",
+            "type": "file",
+            "byte_count": 457,
+            "executable": false,
+            "digest": "dfbc49418fe46ebc9696fa335709df2ed0d4c4703da8c1ad0eb317d11fce8433"
+          },
+          {
+            "path": "examples/extensions/dynamic-tools.ts",
+            "type": "file",
+            "byte_count": 2211,
+            "executable": false,
+            "digest": "4394098c11f98ffc26e2487acda2e09b9467ef9ff5867def7273cb0c82a2b6c0"
+          },
+          {
+            "path": "examples/extensions/entry-renderer.ts",
+            "type": "file",
+            "byte_count": 1288,
+            "executable": false,
+            "digest": "e4c01fcf382972d570ebf37d044e32065eae062fe70987b1b885d75d46aa0b11"
+          },
+          {
+            "path": "examples/extensions/event-bus.ts",
+            "type": "file",
+            "byte_count": 1348,
+            "executable": false,
+            "digest": "1185942b7afd83692d9e8da029e8594d702157398c693ec8b3ddb02b0780828a"
+          },
+          {
+            "path": "examples/extensions/file-trigger.ts",
+            "type": "file",
+            "byte_count": 1033,
+            "executable": false,
+            "digest": "6f5fc3dc8fa387d8ca6973786c521feb94da58838b0e171a881fb6b3a5243ac0"
+          },
+          {
+            "path": "examples/extensions/git-checkpoint.ts",
+            "type": "file",
+            "byte_count": 1485,
+            "executable": false,
+            "digest": "b60c85f797091a1f21ccb2a998027c6229fe995bdd62dbb1cdcc22946768f40b"
+          },
+          {
+            "path": "examples/extensions/git-merge-and-resolve.ts",
+            "type": "file",
+            "byte_count": 4108,
+            "executable": false,
+            "digest": "a3c077c87544122abe83b275f3d527f60c80c87f460ea2499d66bde9b4880133"
+          },
+          {
+            "path": "examples/extensions/github-issue-autocomplete.ts",
+            "type": "file",
+            "byte_count": 5282,
+            "executable": false,
+            "digest": "4646ef360e57aa98c787ba21ca2f2e8acb3db30c4db0503e64cdbea4a4c2ac65"
+          },
+          {
+            "path": "examples/extensions/gondolin",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "examples/extensions/gondolin/.gitignore",
+            "type": "file",
+            "byte_count": 14,
+            "executable": false,
+            "digest": "4d56952b0fb13bf8f9b6c13a6d4c34a075bac3af447636a1df4335d7576e2f97"
+          },
+          {
+            "path": "examples/extensions/gondolin/index.ts",
+            "type": "file",
+            "byte_count": 16726,
+            "executable": false,
+            "digest": "e183957b31a03da2ab6893c7361e65412e0eaa1aed810ecef6b34550fcfcfa3b"
+          },
+          {
+            "path": "examples/extensions/gondolin/package-lock.json",
+            "type": "file",
+            "byte_count": 5675,
+            "executable": false,
+            "digest": "0016b75610b835975091f7f9f8a4c24913369433c51d276b512aa90d3ca894ff"
+          },
+          {
+            "path": "examples/extensions/gondolin/package.json",
+            "type": "file",
+            "byte_count": 339,
+            "executable": false,
+            "digest": "1328b569cafdec00113c31ae744aadd565f88b7e10e61a9fce3c51b8a16e77d0"
+          },
+          {
+            "path": "examples/extensions/handoff.ts",
+            "type": "file",
+            "byte_count": 5973,
+            "executable": false,
+            "digest": "ea07b6f680357b677d0f43f0016961ee8cb1331d37ae113e9466a3acffb2e381"
+          },
+          {
+            "path": "examples/extensions/hello.ts",
+            "type": "file",
+            "byte_count": 640,
+            "executable": false,
+            "digest": "0aa4e9800c2526914d4c1edb00b2cfa9bd9dd6da5218289994cccd5f5bfa4934"
+          },
+          {
+            "path": "examples/extensions/hidden-thinking-label.ts",
+            "type": "file",
+            "byte_count": 1451,
+            "executable": false,
+            "digest": "179dc3704b5c563b49a7f4577222bf9bbaa5becf98b85c75e56ab26c001c5b22"
+          },
+          {
+            "path": "examples/extensions/inline-bash.ts",
+            "type": "file",
+            "byte_count": 2958,
+            "executable": false,
+            "digest": "69b9dfc34e7b1ada9afe10cda3384b0b1a6f3c3a47da5fb7d16f914399b023d4"
+          },
+          {
+            "path": "examples/extensions/input-transform-streaming.ts",
+            "type": "file",
+            "byte_count": 1213,
+            "executable": false,
+            "digest": "5c251ebda6163c8279e3c6d5f0aee56421ed150255dbb954f08ca7d2280b3ad2"
+          },
+          {
+            "path": "examples/extensions/input-transform.ts",
+            "type": "file",
+            "byte_count": 1444,
+            "executable": false,
+            "digest": "cf0f65d610631ca75d18aae1c8f1408139702f674cb2835f8c009b943776474b"
+          },
+          {
+            "path": "examples/extensions/interactive-shell.ts",
+            "type": "file",
+            "byte_count": 4788,
+            "executable": false,
+            "digest": "36a7efb5b132e666c643129ce09c3f83f56aed9924563e6b7269e0e126611ecc"
+          },
+          {
+            "path": "examples/extensions/jev-router.ts",
+            "type": "file",
+            "byte_count": 4800,
+            "executable": false,
+            "digest": "cf2c9ef4baf9233faa133e99255786b00518cb4977d068c811a11b3c96f0a2d6"
+          },
+          {
+            "path": "examples/extensions/mac-system-theme.ts",
+            "type": "file",
+            "byte_count": 1197,
+            "executable": false,
+            "digest": "d7349bae999a798c71b283165e06d0142d41b0264bfdad11ddcb1ec8b62f8710"
+          },
+          {
+            "path": "examples/extensions/message-renderer.ts",
+            "type": "file",
+            "byte_count": 1929,
+            "executable": false,
+            "digest": "bedc198df5215c0a758e0743224599003630741a4ff72d4327837ce309e5ec8c"
+          },
+          {
+            "path": "examples/extensions/minimal-mode.ts",
+            "type": "file",
+            "byte_count": 10806,
+            "executable": false,
+            "digest": "040cbc7619b2e903888c8626e2fa55ca5e3f820535dfd1aadcb2060e156a8770"
+          },
+          {
+            "path": "examples/extensions/modal-editor.ts",
+            "type": "file",
+            "byte_count": 2417,
+            "executable": false,
+            "digest": "4742283930949fad1920359540aa9d42c833d2d24eaa49564bfc08f90e328b0d"
+          },
+          {
+            "path": "examples/extensions/model-status.ts",
+            "type": "file",
+            "byte_count": 957,
+            "executable": false,
+            "digest": "b6c073c0bdf26ac17e2fed01d02b6447fd4e2763b7b6ca2f2b493574ced25247"
+          },
+          {
+            "path": "examples/extensions/notify.ts",
+            "type": "file",
+            "byte_count": 2073,
+            "executable": false,
+            "digest": "70e4333e09ce00d546c116fd2e918abf7616c70b5da6e88ba8ee21a326afd483"
+          },
+          {
+            "path": "examples/extensions/overlay-qa-tests.ts",
+            "type": "file",
+            "byte_count": 46572,
+            "executable": false,
+            "digest": "7b356cceff89bdce0027c0131f33cf820e024c1a9e58ec601fed5687a9319d91"
+          },
+          {
+            "path": "examples/extensions/overlay-test.ts",
+            "type": "file",
+            "byte_count": 5781,
+            "executable": false,
+            "digest": "79a442660a2f203e30a225e3c7bb571aa0b1b13214443d4c0b412846f42e5cad"
+          },
+          {
+            "path": "examples/extensions/permission-gate.ts",
+            "type": "file",
+            "byte_count": 1019,
+            "executable": false,
+            "digest": "e32086ba9dd9b4ba0fd308b65241d9affa0b5ecd3f90ef7ea1b9f2b30cab8cc1"
+          },
+          {
+            "path": "examples/extensions/pirate.ts",
+            "type": "file",
+            "byte_count": 1461,
+            "executable": false,
+            "digest": "dd6ce684bbe7630e4a749fe133ef8b8b875adbc7e31284b17fe0b8157d51e013"
+          },
+          {
+            "path": "examples/extensions/plan-mode",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "examples/extensions/plan-mode/README.md",
+            "type": "file",
+            "byte_count": 2009,
+            "executable": false,
+            "digest": "1ff8d611b8fbafef4ca1e3dbc72136fbcc166461b69f859b5e961b15147bff39"
+          },
+          {
+            "path": "examples/extensions/plan-mode/index.ts",
+            "type": "file",
+            "byte_count": 13203,
+            "executable": false,
+            "digest": "89d73196ee20a71c1e43fd4a75f1e2fc4c3e1a5942e3cd2853977d411545e190"
+          },
+          {
+            "path": "examples/extensions/plan-mode/utils.ts",
+            "type": "file",
+            "byte_count": 5549,
+            "executable": false,
+            "digest": "142458bf1fce6848b248987a183d2311096291bc0a8ea6141e31ff3ca050e48e"
+          },
+          {
+            "path": "examples/extensions/preset.ts",
+            "type": "file",
+            "byte_count": 14601,
+            "executable": false,
+            "digest": "ccb374df6efb6dc677774dc480018ab12006f7f346e603a9bc17ca6fed85e900"
+          },
+          {
+            "path": "examples/extensions/project-trust.ts",
+            "type": "file",
+            "byte_count": 2131,
+            "executable": false,
+            "digest": "78781c1f2a1613cf31c02a29ff6a6abd86b60bdf34343465e46cd85c01491578"
+          },
+          {
+            "path": "examples/extensions/prompt-customizer.ts",
+            "type": "file",
+            "byte_count": 1691,
+            "executable": false,
+            "digest": "429546f46795bccda4078deace5729b8230f6103807d424eaf71817c6e07da0a"
+          },
+          {
+            "path": "examples/extensions/protected-paths.ts",
+            "type": "file",
+            "byte_count": 808,
+            "executable": false,
+            "digest": "9ca66b1f3b1b9a61cc5ddc660f92cca2ea66c4264a1bdb6b00e0da5844399fe2"
+          },
+          {
+            "path": "examples/extensions/provider-payload.ts",
+            "type": "file",
+            "byte_count": 764,
+            "executable": false,
+            "digest": "e0016077798098f528b1129954c30a28809a1513924d9c2e0efda9328d503a49"
+          },
+          {
+            "path": "examples/extensions/qna.ts",
+            "type": "file",
+            "byte_count": 3501,
+            "executable": false,
+            "digest": "a639a65a486fd05a42afcf14aa59dc32e505e41ada43869167ddfd789a3c7da6"
+          },
+          {
+            "path": "examples/extensions/question.ts",
+            "type": "file",
+            "byte_count": 8494,
+            "executable": false,
+            "digest": "a1625d2c72a65d859154a7e66bef222d48ca9e3654a8bb910829ad350378a4c4"
+          },
+          {
+            "path": "examples/extensions/questionnaire.ts",
+            "type": "file",
+            "byte_count": 13565,
+            "executable": false,
+            "digest": "3f1f719d81152ff013f5d36a97cc3976388d43f2d89bff0f19827d3443d903e6"
+          },
+          {
+            "path": "examples/extensions/rainbow-editor.ts",
+            "type": "file",
+            "byte_count": 2386,
+            "executable": false,
+            "digest": "f95f17ba8a0376180bd23510c20151e83aadc74142e989f14227bf5c4196883f"
+          },
+          {
+            "path": "examples/extensions/reload-runtime.ts",
+            "type": "file",
+            "byte_count": 1645,
+            "executable": false,
+            "digest": "fcb575daf86cc0943215ce83b44f320eb257845b88e8b3d3b29798c7942f893f"
+          },
+          {
+            "path": "examples/extensions/rpc-demo.ts",
+            "type": "file",
+            "byte_count": 3632,
+            "executable": false,
+            "digest": "3d54a396eee12eb04ea12d0ea03716a6edd3e8743502b6a529e3b8d429ae640d"
+          },
+          {
+            "path": "examples/extensions/send-user-message.ts",
+            "type": "file",
+            "byte_count": 2832,
+            "executable": false,
+            "digest": "9261e433c782f354530105e1c9723a19798868f72fd1f5d68af3a4624ad7e446"
+          },
+          {
+            "path": "examples/extensions/session-name.ts",
+            "type": "file",
+            "byte_count": 785,
+            "executable": false,
+            "digest": "a0b9fd94e2cc827931150cc409238b473da635ab1a1cddce633cae5937a3ae24"
+          },
+          {
+            "path": "examples/extensions/shutdown-command.ts",
+            "type": "file",
+            "byte_count": 2045,
+            "executable": false,
+            "digest": "68dc7f9561aa9b1c0f39cae19c0f41d56171a99875972e5998de3caa75f96e09"
+          },
+          {
+            "path": "examples/extensions/snake.ts",
+            "type": "file",
+            "byte_count": 9421,
+            "executable": false,
+            "digest": "3ef506ab52927e866fad096f83b7cbfd0eb50e1504dcabf1b1eb28a06745c937"
+          },
+          {
+            "path": "examples/extensions/space-invaders.ts",
+            "type": "file",
+            "byte_count": 15174,
+            "executable": false,
+            "digest": "43281ae25bea645d44db01234f24df80e2f866771d02de0b416ab32fb3883a1f"
+          },
+          {
+            "path": "examples/extensions/ssh.ts",
+            "type": "file",
+            "byte_count": 7293,
+            "executable": false,
+            "digest": "c03bdef919457013e3798d10250f34255742fd3dc79885ac3d321b34f6a1149d"
+          },
+          {
+            "path": "examples/extensions/status-line.ts",
+            "type": "file",
+            "byte_count": 937,
+            "executable": false,
+            "digest": "26e27b1158e980551f63f46e55dad055ac613779c2b8c39df4cddc11be26103d"
+          },
+          {
+            "path": "examples/extensions/structured-output.ts",
+            "type": "file",
+            "byte_count": 2187,
+            "executable": false,
+            "digest": "72a3a665ce3de1419c837db6eb8a0e7a890310c6e02e4d59c454e5c9514c15ec"
+          },
+          {
+            "path": "examples/extensions/subagent",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "examples/extensions/subagent/README.md",
+            "type": "file",
+            "byte_count": 6901,
+            "executable": false,
+            "digest": "f911b3a0d74675f2c6daa44e00ad91d92ae0254ed3053fb82eccc637330e1283"
+          },
+          {
+            "path": "examples/extensions/subagent/agents",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "examples/extensions/subagent/agents.ts",
+            "type": "file",
+            "byte_count": 4562,
+            "executable": false,
+            "digest": "cc85ecd33b89aa575bea3d2a9a9da7654a6305da4de02e5041aa5342a1de29b4"
+          },
+          {
+            "path": "examples/extensions/subagent/agents/planner.md",
+            "type": "file",
+            "byte_count": 896,
+            "executable": false,
+            "digest": "452f21f65957753cec3b0772004209c108071be168e627fffd7191234c0ce64e"
+          },
+          {
+            "path": "examples/extensions/subagent/agents/reviewer.md",
+            "type": "file",
+            "byte_count": 933,
+            "executable": false,
+            "digest": "b5c3f13b67207e8e32de631f8cd52a373d9b956028e2f8c1fd8b737b5f239265"
+          },
+          {
+            "path": "examples/extensions/subagent/agents/scout.md",
+            "type": "file",
+            "byte_count": 1255,
+            "executable": false,
+            "digest": "3b84e8e01c6e05c8dfbff1c845c0c6371f4f16350735d4d1dbd02bfa98b1d4e6"
+          },
+          {
+            "path": "examples/extensions/subagent/agents/worker.md",
+            "type": "file",
+            "byte_count": 664,
+            "executable": false,
+            "digest": "ca2b2298fcbd8bfafcfe61977dc8075001a64b9c4d8c289c3b5eaa896efe6238"
+          },
+          {
+            "path": "examples/extensions/subagent/index.ts",
+            "type": "file",
+            "byte_count": 43441,
+            "executable": false,
+            "digest": "530aeb84f0d5de60716c50b267bbe53a3b28824fab9534964f339b19b74ecfa0"
+          },
+          {
+            "path": "examples/extensions/subagent/prompts",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "examples/extensions/subagent/prompts/implement-and-review.md",
+            "type": "file",
+            "byte_count": 494,
+            "executable": false,
+            "digest": "019ba4bf42d596ea03fc4564be5b2cc55a06227c95db19a4d5a5bb96697a75f9"
+          },
+          {
+            "path": "examples/extensions/subagent/prompts/implement.md",
+            "type": "file",
+            "byte_count": 579,
+            "executable": false,
+            "digest": "65462de33c97ac1372cfed270dad9af164605b05028c069dd4c013ff9792675b"
+          },
+          {
+            "path": "examples/extensions/subagent/prompts/scout-and-plan.md",
+            "type": "file",
+            "byte_count": 496,
+            "executable": false,
+            "digest": "9506399391e0d2c71826c45f26cc332175dd964465f99a8bb880e109f8ed89f4"
+          },
+          {
+            "path": "examples/extensions/summarize.ts",
+            "type": "file",
+            "byte_count": 5072,
+            "executable": false,
+            "digest": "9c75e838071773d5bacce27ac8c5305160c56958018884f960c3db96b3d09368"
+          },
+          {
+            "path": "examples/extensions/system-prompt-header.ts",
+            "type": "file",
+            "byte_count": 528,
+            "executable": false,
+            "digest": "aa97f1add4fe347b3fc37cd3709950a105b0db5d6cdaf19325b58a9fbfd05223"
+          },
+          {
+            "path": "examples/extensions/tic-tac-toe.ts",
+            "type": "file",
+            "byte_count": 35382,
+            "executable": false,
+            "digest": "479597f4e76ef1eae3dae71ec9d5c26978c5b9221f950e3e134078c5b532314b"
+          },
+          {
+            "path": "examples/extensions/timed-confirm.ts",
+            "type": "file",
+            "byte_count": 2238,
+            "executable": false,
+            "digest": "c35304599e6f07238ef5472efe9c3f2fef2a022f801750ed792ef9061c7de10f"
+          },
+          {
+            "path": "examples/extensions/titlebar-spinner.ts",
+            "type": "file",
+            "byte_count": 1623,
+            "executable": false,
+            "digest": "ec56e7edf954966b5991bcad63141be1a09d17753cdd0c59efca1b9e649dadf2"
+          },
+          {
+            "path": "examples/extensions/todo.ts",
+            "type": "file",
+            "byte_count": 9001,
+            "executable": false,
+            "digest": "b6e4d370c2b76daa1aab077dbb9437043bdb03666518354434623afc0db57166"
+          },
+          {
+            "path": "examples/extensions/tool-override.ts",
+            "type": "file",
+            "byte_count": 4821,
+            "executable": false,
+            "digest": "5d3cc796311a16132db810fcd9e437c16abd46978b723b9120734e57cc545726"
+          },
+          {
+            "path": "examples/extensions/tools.ts",
+            "type": "file",
+            "byte_count": 4023,
+            "executable": false,
+            "digest": "4dd3951d0673aeea540ea8f46635047ca1ea9c92be56dc747650bce20eb160c0"
+          },
+          {
+            "path": "examples/extensions/trigger-compact.ts",
+            "type": "file",
+            "byte_count": 1350,
+            "executable": false,
+            "digest": "92c3b831f9f7bf01a3e0a2df11f4e404f5ac5843000b94e8340a5d78f3cb3add"
+          },
+          {
+            "path": "examples/extensions/truncated-tool.ts",
+            "type": "file",
+            "byte_count": 6490,
+            "executable": false,
+            "digest": "4ed5fbeb6da53eab8d1e04721d77961b8d1b3bf5e11d1512a17fc5a3f58f9955"
+          },
+          {
+            "path": "examples/extensions/widget-placement.ts",
+            "type": "file",
+            "byte_count": 367,
+            "executable": false,
+            "digest": "ffabd33cf58efb908de2025aac4cb41daf13dbeee24b5ad8dcd0361b43eff6d7"
+          },
+          {
+            "path": "examples/extensions/with-deps",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "examples/extensions/with-deps/.gitignore",
+            "type": "file",
+            "byte_count": 14,
+            "executable": false,
+            "digest": "4d56952b0fb13bf8f9b6c13a6d4c34a075bac3af447636a1df4335d7576e2f97"
+          },
+          {
+            "path": "examples/extensions/with-deps/index.ts",
+            "type": "file",
+            "byte_count": 1012,
+            "executable": false,
+            "digest": "8d4dbc7028c891eac7f0386d25eecea3e9ac0de7fd841b5bb08137e2ec5ab443"
+          },
+          {
+            "path": "examples/extensions/with-deps/package-lock.json",
+            "type": "file",
+            "byte_count": 892,
+            "executable": false,
+            "digest": "66e3532857c9145a29d74021f13bfd515b464775e3f84096747189e46f1dfe97"
+          },
+          {
+            "path": "examples/extensions/with-deps/package.json",
+            "type": "file",
+            "byte_count": 395,
+            "executable": false,
+            "digest": "255941730277396b0546a152b64c9be8dc8616e9113202ff81ba617ad15e91c4"
+          },
+          {
+            "path": "examples/extensions/working-indicator.ts",
+            "type": "file",
+            "byte_count": 3426,
+            "executable": false,
+            "digest": "e88295d765b78fd6aac0e93db92b183ee9b7103dc21577e3c5a42665dfad032c"
+          },
+          {
+            "path": "examples/extensions/working-message-test.ts",
+            "type": "file",
+            "byte_count": 904,
+            "executable": false,
+            "digest": "91ee09378f13cce142a4314bec1bfe9784e10484c33463c4fe3139c391c117a0"
+          },
+          {
+            "path": "examples/rpc-client.ts",
+            "type": "file",
+            "byte_count": 1057,
+            "executable": false,
+            "digest": "b46b19c291fbcb59f8f9c539c2dbe12a43eae25e4d7528084844bbb79d27b6f7"
+          },
+          {
+            "path": "examples/rpc-extension-ui.ts",
+            "type": "file",
+            "byte_count": 17495,
+            "executable": false,
+            "digest": "c688ca9c9618296bc534a55d60a7412b2c430dc0431ce468c098c998ec41cc82"
+          },
+          {
+            "path": "examples/sdk",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "examples/sdk/01-minimal.ts",
+            "type": "file",
+            "byte_count": 689,
+            "executable": false,
+            "digest": "ffe5215e36f750f5ca7146cc7dfa5be36461292036d55b8db652b4d26331f351"
+          },
+          {
+            "path": "examples/sdk/02-custom-model.ts",
+            "type": "file",
+            "byte_count": 1378,
+            "executable": false,
+            "digest": "dccc8dbdb1742ea00beeed87d302b8a23ac7f7e36a0b6a4c43b283c21be0ee55"
+          },
+          {
+            "path": "examples/sdk/03-custom-prompt.ts",
+            "type": "file",
+            "byte_count": 1923,
+            "executable": false,
+            "digest": "d6db1f36a8e04466d9cbcc24ffb6fe0697858aa6c0e5013d5d90f12798314ef5"
+          },
+          {
+            "path": "examples/sdk/04-skills.ts",
+            "type": "file",
+            "byte_count": 1452,
+            "executable": false,
+            "digest": "4cbf189bf88d14155281349d4d39cc236066d98095aae2d184d4ba7267ab5e42"
+          },
+          {
+            "path": "examples/sdk/05-tools.ts",
+            "type": "file",
+            "byte_count": 1611,
+            "executable": false,
+            "digest": "5df5f9577b343d22d072d839341916536299c8191dc66c6c801a8bbddda23544"
+          },
+          {
+            "path": "examples/sdk/06-extensions.ts",
+            "type": "file",
+            "byte_count": 2673,
+            "executable": false,
+            "digest": "8e01ee409200b6516e9a6a0d9f3b3f61d2ad78aaaa18bd2ef9a8f77820d149b2"
+          },
+          {
+            "path": "examples/sdk/07-context-files.ts",
+            "type": "file",
+            "byte_count": 1175,
+            "executable": false,
+            "digest": "37bd18a284e961903d646e0cd1abdeda72cd968dbe4f40892e8d345a66916b36"
+          },
+          {
+            "path": "examples/sdk/08-prompt-templates.ts",
+            "type": "file",
+            "byte_count": 1374,
+            "executable": false,
+            "digest": "a1b314988f1f5b2e61c80c19c79b68630a2f3c443008a200376286710a2744ed"
+          },
+          {
+            "path": "examples/sdk/09-api-keys-and-oauth.ts",
+            "type": "file",
+            "byte_count": 1092,
+            "executable": false,
+            "digest": "d1d2b1bd4e57a3b2ab6f910068e8382759d12a94fbecf1332e96a9ebe4683eb4"
+          },
+          {
+            "path": "examples/sdk/10-settings.ts",
+            "type": "file",
+            "byte_count": 1705,
+            "executable": false,
+            "digest": "558f82b9d0655935e6a28ec09f6c35f0f9593f8b034f25d45400c02bc77a778a"
+          },
+          {
+            "path": "examples/sdk/11-sessions.ts",
+            "type": "file",
+            "byte_count": 1825,
+            "executable": false,
+            "digest": "538c7028bf6823c84be930eb6745731f2c87ba05a45df2d86d93e66f01674576"
+          },
+          {
+            "path": "examples/sdk/12-full-control.ts",
+            "type": "file",
+            "byte_count": 2031,
+            "executable": false,
+            "digest": "6082564bd9d3378f9ff032d929e3cd6a89491686a8a0dcbad3e02eea29a2dcfa"
+          },
+          {
+            "path": "examples/sdk/13-session-runtime.ts",
+            "type": "file",
+            "byte_count": 1889,
+            "executable": false,
+            "digest": "0e9f408720a561a62b2630eccb18ece49f9dba567dc65494757da0a91608827a"
+          },
+          {
+            "path": "examples/sdk/14-codemode-mcp.ts",
+            "type": "file",
+            "byte_count": 1991,
+            "executable": false,
+            "digest": "02ae7714e22753a76b0f44033366d43529185b325b92d47bb5d1d0eb5ae34f5e"
+          },
+          {
+            "path": "examples/sdk/README.md",
+            "type": "file",
+            "byte_count": 4790,
+            "executable": false,
+            "digest": "c1f9d8f58c300195d03a420222d2d5370d2884a18a4190a1d8c8ea9371c016ff"
+          },
+          {
+            "path": "examples/tsconfig.json",
+            "type": "file",
+            "byte_count": 6989,
+            "executable": false,
+            "digest": "064d0814155017a32ca9fc2c0ed5de7bff42b41f126befd7a0c1b9dd095d1500"
+          },
+          {
+            "path": "export-html",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "export-html/ansi-to-html.d.ts",
+            "type": "file",
+            "byte_count": 1064,
+            "executable": false,
+            "digest": "9cc243e9f5a24cb853fd74e1acd65a58959568d57e11e4f81f78081076332bd1"
+          },
+          {
+            "path": "export-html/ansi-to-html.d.ts.map",
+            "type": "file",
+            "byte_count": 368,
+            "executable": false,
+            "digest": "c55e3cc3b0ea3f6e0ef561ef98f4c3825f6f7f58ada31be1de3e86183b077cc7"
+          },
+          {
+            "path": "export-html/ansi-to-html.js",
+            "type": "file",
+            "byte_count": 9350,
+            "executable": false,
+            "digest": "6c6ebc04b69de3f1867eb85b7add23415527a60f5895693635c4f2ef3497dd5f"
+          },
+          {
+            "path": "export-html/ansi-to-html.js.map",
+            "type": "file",
+            "byte_count": 17725,
+            "executable": false,
+            "digest": "872ae4c9efdf8232ce227f2b115b6e7d76a140b91225603f833a4512d2b35ee3"
+          },
+          {
+            "path": "export-html/index.d.ts",
+            "type": "file",
+            "byte_count": 1541,
+            "executable": false,
+            "digest": "cd83b5d85e893b8ca18742b28038883dd7cf06c98a203e00d74040f78a6a656d"
+          },
+          {
+            "path": "export-html/index.d.ts.map",
+            "type": "file",
+            "byte_count": 1107,
+            "executable": false,
+            "digest": "d5e378470c4b59ee08077d60b57976dbe72990df82f28db61af00c458084d9c1"
+          },
+          {
+            "path": "export-html/index.js",
+            "type": "file",
+            "byte_count": 10208,
+            "executable": false,
+            "digest": "86f78311909f9a6b5580f0ab92dc1c6f37daaa564d26b80424ec07ea9ab10fb7"
+          },
+          {
+            "path": "export-html/index.js.map",
+            "type": "file",
+            "byte_count": 21710,
+            "executable": false,
+            "digest": "8b415ceb710a5444a8c438c9032430c4cc439de66353524091d8bbbb2c4b9f5c"
+          },
+          {
+            "path": "export-html/template.css",
+            "type": "file",
+            "byte_count": 23131,
+            "executable": false,
+            "digest": "c9d26cc314336192021d604c0f1a4a63115172b24d03500571379f9172c06fc9"
+          },
+          {
+            "path": "export-html/template.html",
+            "type": "file",
+            "byte_count": 2271,
+            "executable": false,
+            "digest": "47d208235b066c856dae69c60281a3b99d164b99be9b81153d880375c9327105"
+          },
+          {
+            "path": "export-html/template.js",
+            "type": "file",
+            "byte_count": 86941,
+            "executable": false,
+            "digest": "b529fa27c56936a8eed962bf0e666c7adf96eb133b309babcc7205b8b23b427e"
+          },
+          {
+            "path": "export-html/tool-renderer.d.ts",
+            "type": "file",
+            "byte_count": 1457,
+            "executable": false,
+            "digest": "ea982244e87c3568ad7bbb28427b83a19506136b5a498c7b496454338483ffd4"
+          },
+          {
+            "path": "export-html/tool-renderer.d.ts.map",
+            "type": "file",
+            "byte_count": 1017,
+            "executable": false,
+            "digest": "0d9dda79a647a25b62dbeca12f28b4dca1e924881ea445ad2801f38af5e3a1e1"
+          },
+          {
+            "path": "export-html/tool-renderer.js",
+            "type": "file",
+            "byte_count": 4692,
+            "executable": false,
+            "digest": "696f4987fec62b6721181832bef33cc9943bc95de727dbd4fd4589fc8e901c81"
+          },
+          {
+            "path": "export-html/tool-renderer.js.map",
+            "type": "file",
+            "byte_count": 9869,
+            "executable": false,
+            "digest": "7f28a51e9e1f9e408633363d8e7920e1caa266a5ec9ccde370c3aced6c169e32"
+          },
+          {
+            "path": "export-html/vendor",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "export-html/vendor/highlight.min.js",
+            "type": "file",
+            "byte_count": 121727,
+            "executable": false,
+            "digest": "837a6fa5b0c736b52bbde2b2b6190f305da3fc9ed41681db5321507057b5c846"
+          },
+          {
+            "path": "export-html/vendor/marked-cjk-friendly.min.js",
+            "type": "file",
+            "byte_count": 4754,
+            "executable": false,
+            "digest": "93d2c938754cb24eef5b9ffecc268a98ef6beeb75dad614b0e874176aeeba565"
+          },
+          {
+            "path": "export-html/vendor/marked.min.js",
+            "type": "file",
+            "byte_count": 44640,
+            "executable": false,
+            "digest": "438eedfcf932a414d0d0bfeea32dc365c063563b8ca713b4687fc8f8b501e5e4"
+          },
+          {
+            "path": "native",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "native/linux",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "native/linux/prebuilds",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "native/linux/prebuilds/linux-x64",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "native/linux/prebuilds/linux-x64/linux-platform-x11.node",
+            "type": "file",
+            "byte_count": 18008,
+            "executable": true,
+            "digest": "522d2550f7fa5d0d5bd204f45983f786ce2be9cf80f27f00179640d31d0689d6"
+          },
+          {
+            "path": "package.json",
+            "type": "file",
+            "byte_count": 4016,
+            "executable": false,
+            "digest": "ab92bd8e2927d7e19cae49ab1193430cf8482f924b08aa6f2b670f9d79bfdd7f"
+          },
+          {
+            "path": "photon_rs_bg.wasm",
+            "type": "file",
+            "byte_count": 1881634,
+            "executable": false,
+            "digest": "10468181565c56004c867f3a4af96f89a0ef5a63a72f2b5fb12c1f1992a3615c"
+          },
+          {
+            "path": "pi",
+            "type": "file",
+            "byte_count": 123631792,
+            "executable": true,
+            "digest": "751cbf0ae60a3783a90c9490798cfdd79fa2e49fda1125ea8a87658af6a1b4f2"
+          },
+          {
+            "path": "theme",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "theme/dark.json",
+            "type": "file",
+            "byte_count": 2250,
+            "executable": false,
+            "digest": "e1f96982f8cb7d2a48eca7db03c9cb282cb1e14a243680cd855638ecd6a251b6"
+          },
+          {
+            "path": "theme/light.json",
+            "type": "file",
+            "byte_count": 2248,
+            "executable": false,
+            "digest": "2dee6a4be7f765e7fd7728166b7ebf8c29e4ce313f8ec6b38ae50699e3abc2f3"
+          }
+        ],
+        "schema_version": 1
+      },
+      "allowed_modes": [
+        "manual"
+      ],
+      "review": null,
+      "object": {
+        "schema_version": 1,
+        "members": [
+          {
+            "path": "node_modules",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "node_modules/@aliou",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/CHANGELOG.md",
+            "type": "file",
+            "byte_count": 33106,
+            "executable": false,
+            "digest": "a4e648fe4bb0ea49b2db474cf09da393d8c7cd3ef1266447cd9f758c188b779b"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/NOTICE",
+            "type": "file",
+            "byte_count": 359,
+            "executable": false,
+            "digest": "11d83a4b0a512a01f675e29353911498f2dcd8875a73c7d41daee1c0f6a33b31"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/README.md",
+            "type": "file",
+            "byte_count": 7541,
+            "executable": false,
+            "digest": "fa918f940047c52be0e4b3e216f84df53114cfb80f391ce623ca959e4ba5d4c0"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/extensions",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/extensions/guardrails",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/extensions/guardrails/commands",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/extensions/guardrails/commands/examples",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/extensions/guardrails/commands/examples/index.ts",
+            "type": "file",
+            "byte_count": 15410,
+            "executable": false,
+            "digest": "18de695dce9c61adde5f5b04048ad3feb4064d598d158cfa929e61e8df25e010"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/extensions/guardrails/commands/onboarding",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/extensions/guardrails/commands/onboarding/config.ts",
+            "type": "file",
+            "byte_count": 1648,
+            "executable": false,
+            "digest": "2b00884ff6ae5126424a248c97e68dc15200f8da4f6493d0d51683134bcc96e4"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/extensions/guardrails/commands/onboarding/index.ts",
+            "type": "file",
+            "byte_count": 1529,
+            "executable": false,
+            "digest": "e65595a21059895aa696f1d3e91ad2b9ffd612f00025cfbd7fa71f29d21fecdd"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/extensions/guardrails/commands/settings",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/extensions/guardrails/commands/settings/add-rule-wizard.ts",
+            "type": "file",
+            "byte_count": 6704,
+            "executable": false,
+            "digest": "21fc519b6c5d086ca3955cfde87f1538b702af1366099e42ab6828363e4adc7b"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/extensions/guardrails/commands/settings/examples.ts",
+            "type": "file",
+            "byte_count": 11449,
+            "executable": false,
+            "digest": "aa4d0c0a8f654f0c3a5720d6b72e96b2172502155ecd7f9fb58a9b3cf26e54af"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/extensions/guardrails/commands/settings/index.ts",
+            "type": "file",
+            "byte_count": 23292,
+            "executable": false,
+            "digest": "cfa8b2002b7d4273e4fd53cb1718f9c4bee12cf2a32dc1f23518cf77bf8ee4b9"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/extensions/guardrails/commands/settings/path-list-editor.ts",
+            "type": "file",
+            "byte_count": 5846,
+            "executable": false,
+            "digest": "8b4dca6cbf11bc973df7a714e297b19f3a834ea94da262041c2b888dbc00c817"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/extensions/guardrails/commands/settings/scope-picker-submenu.ts",
+            "type": "file",
+            "byte_count": 1809,
+            "executable": false,
+            "digest": "96b60f3e0e477cb088c3f75719bcde3999ddf9f7ba718dfde7f28b521066d501"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/extensions/guardrails/commands/settings/utils.ts",
+            "type": "file",
+            "byte_count": 2679,
+            "executable": false,
+            "digest": "2741deb48cbaa8b2c5c712f5cc2f464b5b91471f01c8e8ec5d16098f0d097bab"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/extensions/guardrails/components",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/extensions/guardrails/components/onboarding-choice-step.ts",
+            "type": "file",
+            "byte_count": 4369,
+            "executable": false,
+            "digest": "786f33f29c02237748641182211da87387d8bf44388078018a393e1f9be8d370"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/extensions/guardrails/components/onboarding-finish-step.ts",
+            "type": "file",
+            "byte_count": 1854,
+            "executable": false,
+            "digest": "c0e21f5bb2e4946f93c0ce3ab016abc1301b5204877898c03788d96180ffcc72"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/extensions/guardrails/components/onboarding-intro-step.ts",
+            "type": "file",
+            "byte_count": 978,
+            "executable": false,
+            "digest": "9ae244d61f4a7e1102236aecb20155283edd025edf303d96f79ef6bfafd80e78"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/extensions/guardrails/components/onboarding-types.ts",
+            "type": "file",
+            "byte_count": 252,
+            "executable": false,
+            "digest": "f10c61a16a0bc1d4d37016d6aca19da774e9be9863dda7859e555df0a54dd9d1"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/extensions/guardrails/components/onboarding-wizard.ts",
+            "type": "file",
+            "byte_count": 3148,
+            "executable": false,
+            "digest": "e64ce8807b56d7fcc707b797fb2b65e894d9f106c8f9eae2147b2b35d9124c1f"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/extensions/guardrails/components/pattern-editor.ts",
+            "type": "file",
+            "byte_count": 9788,
+            "executable": false,
+            "digest": "7b5710e5de0c8fd6bdc7aa96c628dfa2975098607128a0199e41e11dc69c943b"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/extensions/guardrails/index.ts",
+            "type": "file",
+            "byte_count": 3582,
+            "executable": false,
+            "digest": "ecf756e82d34c20c435bed04a9588347f199f60a713c3fc99227a40274e5dec6"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/extensions/guardrails/rules.ts",
+            "type": "file",
+            "byte_count": 6020,
+            "executable": false,
+            "digest": "35d7c5ab04bc2c48a6744b5f20188df149b053b4891e4054a25c88f772cc26d1"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/extensions/guardrails/targets.ts",
+            "type": "file",
+            "byte_count": 4085,
+            "executable": false,
+            "digest": "5cde799db0f0367f522b37771be27c722362b86bf40dcd78a840a29d863f734a"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/extensions/herdr",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/extensions/herdr/index.ts",
+            "type": "file",
+            "byte_count": 1403,
+            "executable": false,
+            "digest": "5f653a91e7a9112182b3d761cd7d97358b8d9ae3a7288fc807de41ece9dde2f5"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/extensions/path-access",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/extensions/path-access/dynamic-resources.ts",
+            "type": "file",
+            "byte_count": 1919,
+            "executable": false,
+            "digest": "a83a7b83ae8687d727823ec51553351450d4ff003dcf3c86cd43880cf8bc212f"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/extensions/path-access/grants.ts",
+            "type": "file",
+            "byte_count": 2310,
+            "executable": false,
+            "digest": "6ac0833aa50f09ec386c803e0320ac31f58b5f5d906227911af536841ecbdc3a"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/extensions/path-access/index.ts",
+            "type": "file",
+            "byte_count": 10253,
+            "executable": false,
+            "digest": "c91476a4ba63faa4470c4c24be7579b23da28693df66f579c1ecce657d6c3a52"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/extensions/path-access/prompt.ts",
+            "type": "file",
+            "byte_count": 11460,
+            "executable": false,
+            "digest": "336e371ce118a618d458ad1c3c1700048cc036c371eed3c8613543f5edc78d9c"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/extensions/path-access/rules.ts",
+            "type": "file",
+            "byte_count": 1274,
+            "executable": false,
+            "digest": "6d69fa571573b978b4692bf2cd204c6deb9cb26535663486572cc92a332769af"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/extensions/path-access/targets.ts",
+            "type": "file",
+            "byte_count": 1117,
+            "executable": false,
+            "digest": "4844ac2d1f51fdbed0d650b5c82b1b2341cb81dc189931e78135db60026ebb2e"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/extensions/permission-gate",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/extensions/permission-gate/grants.ts",
+            "type": "file",
+            "byte_count": 869,
+            "executable": false,
+            "digest": "78d1ed1e0b5310f3edcb9a98910412d5eb94c539619139ee155ce662e1088286"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/extensions/permission-gate/index.ts",
+            "type": "file",
+            "byte_count": 6602,
+            "executable": false,
+            "digest": "9e0b0d5234362575e5c81b76886e439b63c2316cbf4092d2584fe2ab495abb30"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/extensions/permission-gate/prompt.ts",
+            "type": "file",
+            "byte_count": 6886,
+            "executable": false,
+            "digest": "1c84654e9ed8ed619adff4e293f2ad073fffe180812ec488b673fb96c9cd44ac"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/extensions/permission-gate/rules.ts",
+            "type": "file",
+            "byte_count": 2004,
+            "executable": false,
+            "digest": "58744b27a8f7855d6a80067897bdb19dd91b4f7de74fe7e872e469ad6007d45a"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/package.json",
+            "type": "file",
+            "byte_count": 2415,
+            "executable": false,
+            "digest": "000bb223c4bc42a2a2e5030baf8cfaf92d6b673ae82d4000a738243271536df1"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/schema.json",
+            "type": "file",
+            "byte_count": 13252,
+            "executable": false,
+            "digest": "b054e58dac87fc95d293daf5a44d6588fb9b269e8992e1f1d15493e3d8a1a561"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src/core",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src/core/check.ts",
+            "type": "file",
+            "byte_count": 929,
+            "executable": false,
+            "digest": "deb81bd1edec7cc189169f89119a3bac83a63b09a5fa071df60ab74f6b234cc6"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src/core/commands",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src/core/commands/dangerous.ts",
+            "type": "file",
+            "byte_count": 14733,
+            "executable": false,
+            "digest": "572063da89949d4b57f0881057c5b10d230eb187be4e672d109cad7d67647e85"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src/core/commands/index.ts",
+            "type": "file",
+            "byte_count": 338,
+            "executable": false,
+            "digest": "4d8a96edabcc8e2a38190a113f5ea7216fa5bbeb2596349e31cb37b3ee712665"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src/core/delegation.ts",
+            "type": "file",
+            "byte_count": 2907,
+            "executable": false,
+            "digest": "388294f302f738180a70c58efd7fb396731829467e9f9583e9f5c86fbcd77b71"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src/core/index.ts",
+            "type": "file",
+            "byte_count": 278,
+            "executable": false,
+            "digest": "d9881efeff0535c85438460357ecc32a4029039fb7cf7ddcc887f595f1f79470"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src/core/paths",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src/core/paths/access.ts",
+            "type": "file",
+            "byte_count": 2299,
+            "executable": false,
+            "digest": "e2f77745d12094b211ce12a13d16081a7005f42928b88333f5473cd7fc2eec85"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src/core/paths/index.ts",
+            "type": "file",
+            "byte_count": 319,
+            "executable": false,
+            "digest": "be467a8b091549accfa950a7cf0f15deb1a94ba9b1fb40c518cbc5ae144faa2e"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src/core/paths/path.ts",
+            "type": "file",
+            "byte_count": 4295,
+            "executable": false,
+            "digest": "7e0ac8d82488d249b515208fc35335f5d114cc4eacf9389ad965872de2da573f"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src/core/paths/plausibility.ts",
+            "type": "file",
+            "byte_count": 8146,
+            "executable": false,
+            "digest": "380fc14821ebc977f44e77fe637242992e64f84aefc0b378f80e2117e563ac5b"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src/core/shell",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src/core/shell/ast.ts",
+            "type": "file",
+            "byte_count": 12003,
+            "executable": false,
+            "digest": "347889575b91b6e96c5b012d3fbb99b699d65c14e8143116f288047fa14366dc"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src/core/shell/command-args.ts",
+            "type": "file",
+            "byte_count": 15314,
+            "executable": false,
+            "digest": "b0a3d71517a7735c16b5e6f4e7ae5a64e5835441b88b51a1441f82cf45af29a7"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src/core/shell/index.ts",
+            "type": "file",
+            "byte_count": 279,
+            "executable": false,
+            "digest": "0b33a3454a6aeb4936c944a1bd3d9c03fab3f92564dfa84f57246ee858b1297e"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src/core/types.ts",
+            "type": "file",
+            "byte_count": 1239,
+            "executable": false,
+            "digest": "4e7eb6ef64c18eda73122a921b47ed27a0755118375495e78a7723aa592bbb7f"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src/shared",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src/shared/config",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src/shared/config/defaults.ts",
+            "type": "file",
+            "byte_count": 4261,
+            "executable": false,
+            "digest": "8a89cb1f3de418a90f1ea46d4d1b77f7b9d4f8ce080e35d5787e819a45bc290c"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src/shared/config/index.ts",
+            "type": "file",
+            "byte_count": 360,
+            "executable": false,
+            "digest": "7f703697d9bf0dee1a1de20a1ceb56580e59f40e9b5c3b2127efd1ab035e6b88"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src/shared/config/loader.ts",
+            "type": "file",
+            "byte_count": 5277,
+            "executable": false,
+            "digest": "f6c0c1c2c9ad9749201fef227a957174388c272f1b075bb458ff0f94297abe79"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src/shared/config/migration",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src/shared/config/migration/001-v0-format-upgrade.ts",
+            "type": "file",
+            "byte_count": 3014,
+            "executable": false,
+            "digest": "28de4cc9df40814abf116298d422fc974f6b74838b480dc0f5b7b429e143e779"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src/shared/config/migration/002-strip-toolchain-fields.ts",
+            "type": "file",
+            "byte_count": 914,
+            "executable": false,
+            "digest": "f1f8922533e400db876719135273eda153af371bd696aaebba8f929b50d371c3"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src/shared/config/migration/003-strip-command-explainer-fields.ts",
+            "type": "file",
+            "byte_count": 956,
+            "executable": false,
+            "digest": "2534a1cd3aa5d39df03ed9682c35c59c1a5e5cd66413dfc2e67919a61744a485"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src/shared/config/migration/004-env-files-to-policies.ts",
+            "type": "file",
+            "byte_count": 3417,
+            "executable": false,
+            "digest": "626e8fc5e76adf4a1f7322f35d7a981b8f71a88cac7f6bbb87fabe99960e01e7"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src/shared/config/migration/005-normalize-allowed-paths.ts",
+            "type": "file",
+            "byte_count": 1588,
+            "executable": false,
+            "digest": "460b76fa93f8f1a5d6b19149b6d359676d74c5ac7e3d0ef41e8c9086fd5515a2"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src/shared/config/migration/006-apply-builtin-defaults.ts",
+            "type": "file",
+            "byte_count": 374,
+            "executable": false,
+            "digest": "5f7bfc6dd6965591d60255af00cccfb217ba5fdb9d9fbcee3b3ea62f67ee0c04"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src/shared/config/migration/007-mark-onboarding-done.ts",
+            "type": "file",
+            "byte_count": 685,
+            "executable": false,
+            "digest": "75371299b024a585e447004ede6260e7892c80def09a0f40ba106f5b86be1f43"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src/shared/config/migration/008-normalize-string-booleans.ts",
+            "type": "file",
+            "byte_count": 1365,
+            "executable": false,
+            "digest": "8941fe19f0c6d9b0a74833bbe565ff3fd536f6f9c571b8544aefd01ebc5d7e09"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src/shared/config/migration/009-allow-dev-null.ts",
+            "type": "file",
+            "byte_count": 1286,
+            "executable": false,
+            "digest": "3b53c11df6f9a51bbe8a623c01b085dbed26670d04fd763c8ef3923f482a4358"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src/shared/config/migration/010-allowed-paths-objects.ts",
+            "type": "file",
+            "byte_count": 2337,
+            "executable": false,
+            "digest": "01bbc5174a2225059cff7a8917c90021f3fbdb4d6f6212d04b40ff49dfa2f894"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src/shared/config/migration/011-normalize-version-stamp.ts",
+            "type": "file",
+            "byte_count": 291,
+            "executable": false,
+            "digest": "d70c42245358ef94f5d5fc15aa37746a50e32c3089fb636eaf19f28f63192524"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src/shared/config/migration/012-note-permission-gate-pattern-merge.ts",
+            "type": "file",
+            "byte_count": 1488,
+            "executable": false,
+            "digest": "ec02ad9f4d9f43121979f39767ed4b829d5dce535f375e20c6088a24af7d605a"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src/shared/config/migration/index.ts",
+            "type": "file",
+            "byte_count": 4519,
+            "executable": false,
+            "digest": "7100828edeffac1229d89d59536d26111e3396a7e08251a9601fbab8dd02228f"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src/shared/config/types.ts",
+            "type": "file",
+            "byte_count": 7328,
+            "executable": false,
+            "digest": "ff5e99260bc2b258c5cf37533868d7e3eda6d42bed30d5aee599ed34c2ba156e"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src/shared/delegation",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src/shared/delegation/board.ts",
+            "type": "file",
+            "byte_count": 2482,
+            "executable": false,
+            "digest": "a04e823d0a18fc53c61ff44d1ffa6eda1af0baf53021820495085b6ce4912d14"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src/shared/delegation/dispatch.ts",
+            "type": "file",
+            "byte_count": 5777,
+            "executable": false,
+            "digest": "ae390956ce510384076e6faa0f7c7947debca09868be908c57e122ba2d431ba0"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src/shared/delegation/entry.ts",
+            "type": "file",
+            "byte_count": 5721,
+            "executable": false,
+            "digest": "7d673a768d7120259dad22195c4c6951ba0377a65077dc2b0319e88d3a2c2559"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src/shared/delegation/index.ts",
+            "type": "file",
+            "byte_count": 859,
+            "executable": false,
+            "digest": "94d6e9651b5ada83a6fc06d4e083f7af097bf619c69f06db31b6de097eb1f728"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src/shared/delegation/progress.ts",
+            "type": "file",
+            "byte_count": 882,
+            "executable": false,
+            "digest": "b9ea6d29354642c98a0f892cd8db7a3c42dec782b535192c3fb6ceba3abd03c5"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src/shared/delegation/roster.ts",
+            "type": "file",
+            "byte_count": 2042,
+            "executable": false,
+            "digest": "ac7f6384a8b8b054ce6cdce7bf8c27ecabc3a3cb2dcee66a91903af70748b7bb"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src/shared/delegation/types.ts",
+            "type": "file",
+            "byte_count": 1427,
+            "executable": false,
+            "digest": "09608113abb823931a171c7c4c65e285fe13c2b57d646116dba0e1f01294cf45"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src/shared/events.ts",
+            "type": "file",
+            "byte_count": 5463,
+            "executable": false,
+            "digest": "54b4d81a973d40ba91260a8264ba4725edec62768229fc717d3148687563dfa8"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src/shared/glob.ts",
+            "type": "file",
+            "byte_count": 3074,
+            "executable": false,
+            "digest": "13dd77473daf25ad94100657eaa2b84e65a393a4d823a4d562d0e56dfbf72bc7"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src/shared/index.ts",
+            "type": "file",
+            "byte_count": 190,
+            "executable": false,
+            "digest": "6f388f9ecc65fc70f31230640c82284b3130092b8e5c088c065f24562ce17a67"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src/shared/input-guard.ts",
+            "type": "file",
+            "byte_count": 650,
+            "executable": false,
+            "digest": "f874b5456f57ab5ec7c6f19e96467a64dc8d506bc8b217461f64b777715c4537"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src/shared/matching.ts",
+            "type": "file",
+            "byte_count": 3377,
+            "executable": false,
+            "digest": "3844ad67a45e9b38ff4d9ee869e58c0b1ed9740b5ef95e9d1eebd3da91badfac"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src/shared/paths",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src/shared/paths/bash-paths.ts",
+            "type": "file",
+            "byte_count": 10569,
+            "executable": false,
+            "digest": "a8feff257f8a37b975d04cc6482ff049cfb59265d728b27b0f51963fee0836cf"
+          },
+          {
+            "path": "node_modules/@aliou/pi-guardrails/src/shared/paths/index.ts",
+            "type": "file",
+            "byte_count": 58,
+            "executable": false,
+            "digest": "afddc1c4fdc1c9879d1cc7c45383b9d1bd8cd62aaf86e32f2b3e0d0b3c47ab87"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-settings",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-settings/CHANGELOG.md",
+            "type": "file",
+            "byte_count": 17505,
+            "executable": false,
+            "digest": "9c534e3c8a59abab57c145f37a2c1e1b5d8521854e3f674daf2f99abc9a588a7"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-settings/NOTICE",
+            "type": "file",
+            "byte_count": 375,
+            "executable": false,
+            "digest": "9abaac770fc5c70bd94140e5282c4f279e485c51e11f4f06b1b9aaf55cd60a77"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-settings/README.md",
+            "type": "file",
+            "byte_count": 26468,
+            "executable": false,
+            "digest": "a9000b8b5e902f6a54e52bb5ebba4a16bc85b2c53b588df858c471cee37e597f"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-settings/bin",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-settings/bin/pi-settings-schema.mjs",
+            "type": "file",
+            "byte_count": 3744,
+            "executable": true,
+            "digest": "0c5288e49e7a8a9960c8b81e8dbe99b3762a6264f06f60c1193b836c070a65c0"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-settings/package.json",
+            "type": "file",
+            "byte_count": 1640,
+            "executable": false,
+            "digest": "081d2e4ccd135585f8012c5594aa1e975a15c8f1c372d360f2efb1bd898068a5"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-settings/skills",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-settings/skills/pi-utils-settings",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-settings/skills/pi-utils-settings/SKILL.md",
+            "type": "file",
+            "byte_count": 25064,
+            "executable": false,
+            "digest": "f23e322c4efdbb90e87dd9c4d34fb66865403e72c3f349d7ca6c4c653adac48c"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-settings/skills/pi-utils-settings/references",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-settings/skills/pi-utils-settings/references/example-extension",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-settings/skills/pi-utils-settings/references/example-extension/commands",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-settings/skills/pi-utils-settings/references/example-extension/commands/settings.ts",
+            "type": "file",
+            "byte_count": 30685,
+            "executable": false,
+            "digest": "ae7a2450a66a7620f581b29837daa77b588f783dec59b54f750af1519a242d28"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-settings/skills/pi-utils-settings/references/example-extension/commands/setup.ts",
+            "type": "file",
+            "byte_count": 7665,
+            "executable": false,
+            "digest": "1935255a3581b0690da830a87a76c4c9645b5e25be777ce8ddb827dfd5a6630c"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-settings/skills/pi-utils-settings/references/example-extension/config.ts",
+            "type": "file",
+            "byte_count": 4438,
+            "executable": false,
+            "digest": "0d5d049e33e266ba0d3b3c03bb88ead9cecad0c3d1b7d07ce6196684c1ba79af"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-settings/skills/pi-utils-settings/references/example-extension/index.ts",
+            "type": "file",
+            "byte_count": 1459,
+            "executable": false,
+            "digest": "25b95a2f490891f1ab123a3d6427767098052f0bf508d51d0f97b7ef20305b99"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-settings/skills/pi-utils-settings/references/example-extension/schema.json",
+            "type": "file",
+            "byte_count": 3017,
+            "executable": false,
+            "digest": "152b46823859297c2ec818853da7d52a4b463a8cefa07ebcb19e036087365c29"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-settings/skills/pi-utils-settings/references/json-schema.md",
+            "type": "file",
+            "byte_count": 5347,
+            "executable": false,
+            "digest": "19c3bf2a074f89a5ee684662980acf10e07d6633e456e48ea5583818a307ba2d"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-settings/src",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-settings/src/components",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-settings/src/components/array-editor.ts",
+            "type": "file",
+            "byte_count": 7166,
+            "executable": false,
+            "digest": "6a8b0a5f54ad397107c950cd1fa642f206cc171cbeba0efa933f965071466b84"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-settings/src/components/fuzzy-multi-selector.ts",
+            "type": "file",
+            "byte_count": 13995,
+            "executable": false,
+            "digest": "33ce7dbae8cae63bfdb2d688c04652dccf9f041980d0528d6b51256c0674d809"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-settings/src/components/fuzzy-selector.ts",
+            "type": "file",
+            "byte_count": 6400,
+            "executable": false,
+            "digest": "24bd75d506127bca645614029c0993957cc253f45bef7457c4fc8ed3791db7ca"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-settings/src/components/path-array-editor.ts",
+            "type": "file",
+            "byte_count": 14283,
+            "executable": false,
+            "digest": "81440967f20988f906b27156bebec79b9164e6646e81056ffd5d6d433c6fd5e1"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-settings/src/components/sectioned-settings.ts",
+            "type": "file",
+            "byte_count": 18865,
+            "executable": false,
+            "digest": "81ffa9cb67394d21939fce6ae32a24c80c285d814a2345efd4713995ca5f9da1"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-settings/src/components/settings-detail-editor.ts",
+            "type": "file",
+            "byte_count": 23151,
+            "executable": false,
+            "digest": "237ad6198db87fc17cb8f53d663b3912d19ef2781808632c13b38f0215f3c59b"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-settings/src/components/settings-panel.ts",
+            "type": "file",
+            "byte_count": 15811,
+            "executable": false,
+            "digest": "c61d06bd9dee973cfa6523e89975a90f0b1731b0ca70e3971eef7babe0181593"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-settings/src/components/wizard.ts",
+            "type": "file",
+            "byte_count": 6793,
+            "executable": false,
+            "digest": "cc29abcb29ae2ec6280121a1928d9c97289a69e6c9ecdb932ef946dba0448588"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-settings/src/config",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-settings/src/config/loader.ts",
+            "type": "file",
+            "byte_count": 21010,
+            "executable": false,
+            "digest": "8e0bbf39927b3b6664c808e0cea358282ea4c93b0da03cb65300f603bb303c3c"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-settings/src/config/schema-gen.d.mts",
+            "type": "file",
+            "byte_count": 1464,
+            "executable": false,
+            "digest": "eb10941dd202d70cee0d515bc660c3db2ab72733e55afdfe186b27c5b17c6d5c"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-settings/src/config/schema-gen.mjs",
+            "type": "file",
+            "byte_count": 3365,
+            "executable": false,
+            "digest": "72b7de9dca9724c76a29d01254da2942e60fd12ffc9f3fc53c54d87c2262b45d"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-settings/src/config/schema.ts",
+            "type": "file",
+            "byte_count": 2269,
+            "executable": false,
+            "digest": "ca7de40a2c513dc07af8da44821c176c32947620769e3cece0a795056fbcdc95"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-settings/src/config/version.ts",
+            "type": "file",
+            "byte_count": 3115,
+            "executable": false,
+            "digest": "34e7ea5e883b8ee41eed9666400df157cfe4a7fdf8c470f761d7b83f458f5798"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-settings/src/helpers.ts",
+            "type": "file",
+            "byte_count": 1209,
+            "executable": false,
+            "digest": "37a5f44f221713b3fb723315f6c79dece8102afe4cc5b856b953ab4a2f3007ac"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-settings/src/index.ts",
+            "type": "file",
+            "byte_count": 2626,
+            "executable": false,
+            "digest": "c6875e0454f74cd250a8c1d3ff1213b7f7d4512e93812cebac4f21f6b0e8a54b"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-settings/src/settings-command.ts",
+            "type": "file",
+            "byte_count": 7704,
+            "executable": false,
+            "digest": "80fa93b3addbd07dfd8b996c03ccb7b07dc011e0b5c5ea9699c76519d0559e0d"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-settings/src/theme.ts",
+            "type": "file",
+            "byte_count": 941,
+            "executable": false,
+            "digest": "1b77b59f3def1aa0d09f54a55f229711cc2b18fd717162d9ff50530151be5091"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-settings/src/types.ts",
+            "type": "file",
+            "byte_count": 4261,
+            "executable": false,
+            "digest": "aae836379d592f039a63ffde7ba33cf7ef7cba72ee4f6ee5fdca86e7897b9c15"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-ui",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-ui/CHANGELOG.md",
+            "type": "file",
+            "byte_count": 2729,
+            "executable": false,
+            "digest": "1aeb4004f11ec911e98110567d64e44c8e02680a9f787c56413caa4f8043aa34"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-ui/NOTICE",
+            "type": "file",
+            "byte_count": 349,
+            "executable": false,
+            "digest": "82159b664c7241d018d05e4938c65fcd0184ebc1fddc73b6606410d243c5045e"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-ui/README.md",
+            "type": "file",
+            "byte_count": 753,
+            "executable": false,
+            "digest": "d3f6753dc2414448321203a5846001d146173389939ddde28e1ca376bcc03de9"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-ui/package.json",
+            "type": "file",
+            "byte_count": 1297,
+            "executable": false,
+            "digest": "91bc081fdcd5a22b755ba258f38a854b4f0722765164446bf0776e7d256801a5"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-ui/src",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-ui/src/containers",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-ui/src/containers/panel.ts",
+            "type": "file",
+            "byte_count": 4488,
+            "executable": false,
+            "digest": "902c250e14085a9871ae0c4ab4fe850935aeedc07ebe3283590da861e747c41f"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-ui/src/containers/section.ts",
+            "type": "file",
+            "byte_count": 1939,
+            "executable": false,
+            "digest": "92267b5f9345548885d277907c002ca0e66b6ed621817f257bf717b0b255bd91"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-ui/src/data",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-ui/src/data/data-table.ts",
+            "type": "file",
+            "byte_count": 5152,
+            "executable": false,
+            "digest": "30353cfb559fb3eba37f455d3cf7d89698e8ac861232a1db609ff3cb8df0b61d"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-ui/src/data/description-list.ts",
+            "type": "file",
+            "byte_count": 3185,
+            "executable": false,
+            "digest": "cbc8e00d39d69cb503446df40178249cbbe9551679247365a2c37f4af603422e"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-ui/src/data/tree-view.ts",
+            "type": "file",
+            "byte_count": 5553,
+            "executable": false,
+            "digest": "ac950919dda678cd3d42c46cc4133782038c47e0bc6da2458db99a9e21eb1c6c"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-ui/src/feedback",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-ui/src/feedback/alert.ts",
+            "type": "file",
+            "byte_count": 3190,
+            "executable": false,
+            "digest": "e15acc97f879426da69e8824dadcdeacdf1f05c7bad5ee64e5502407ce04b70c"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-ui/src/feedback/badge.ts",
+            "type": "file",
+            "byte_count": 621,
+            "executable": false,
+            "digest": "e12db72894000386c0aa16f7ae8dce07e7ffb5f2f7cb6f2df03bb5e70d1f632a"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-ui/src/feedback/empty-state.ts",
+            "type": "file",
+            "byte_count": 1824,
+            "executable": false,
+            "digest": "3e7ee20daa34f7abc95f95cd52b81606f13feeb8fe6157190967d340b954d38a"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-ui/src/feedback/progress-bar.ts",
+            "type": "file",
+            "byte_count": 2840,
+            "executable": false,
+            "digest": "3c8b95f60eca7264fe12d6ad5e160a8944d5120a2087eed08abf15bed2643e78"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-ui/src/feedback/steps.ts",
+            "type": "file",
+            "byte_count": 2705,
+            "executable": false,
+            "digest": "a54d9add5f81c78aa7a99c0b71fbad6a708cf4b062b8d9e8818d0dd9534302b3"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-ui/src/forms",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-ui/src/forms/field.ts",
+            "type": "file",
+            "byte_count": 2705,
+            "executable": false,
+            "digest": "dbbbe4387a44fa0a1fe859c06884332c693a523351e6ad91c418b06694b02a43"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-ui/src/index.ts",
+            "type": "file",
+            "byte_count": 1493,
+            "executable": false,
+            "digest": "56f544cb98ed7680168dd5d59ca189a858a2502753b97777cde9608c4c966aa8"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-ui/src/layout",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-ui/src/layout/columns.ts",
+            "type": "file",
+            "byte_count": 4934,
+            "executable": false,
+            "digest": "48c13e57a4495c649216bef93740e4c60fd219b6d2ba4f0950e7f25872f18edc"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-ui/src/layout/stack.ts",
+            "type": "file",
+            "byte_count": 1609,
+            "executable": false,
+            "digest": "b7d177ce7e9576de1fa616925c5fb9cb54274c7900a07f712f48a86d509fb8a8"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-ui/src/navigation",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-ui/src/navigation/breadcrumbs.ts",
+            "type": "file",
+            "byte_count": 2551,
+            "executable": false,
+            "digest": "c338e2c75504b5a21410ab83384d1c9fc5d26075cd4a7e37d721fad2ade628e0"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-ui/src/navigation/status-line.ts",
+            "type": "file",
+            "byte_count": 2277,
+            "executable": false,
+            "digest": "0e2c9dbc3c4a4536785dbfc8163a1ee3fe6769f95f11271c0904183a126bcd4e"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-ui/src/navigation/tabs.ts",
+            "type": "file",
+            "byte_count": 9596,
+            "executable": false,
+            "digest": "3ebc7352e5590dbce16765238340983b2d470273febea8136a513245c4d10c91"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-ui/src/shared",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-ui/src/shared/truncate.test.ts",
+            "type": "file",
+            "byte_count": 2290,
+            "executable": false,
+            "digest": "ba3c14bad79ae5d069923a533d89fb6055ab94919536866a9669670743fc310f"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-ui/src/shared/truncate.ts",
+            "type": "file",
+            "byte_count": 7501,
+            "executable": false,
+            "digest": "25fd3cbfa909f736ee41b18b20c190f8a70c8a5288b8d4b12dcde1d0556de5bb"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-ui/src/tools",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-ui/src/tools/fields",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-ui/src/tools/fields/failed-tool-calls.ts",
+            "type": "file",
+            "byte_count": 2215,
+            "executable": false,
+            "digest": "36e877df28611d5259e765fc1770216adf4e1c1d7f28dc91bb5c44537ba86691"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-ui/src/tools/fields/file-list.ts",
+            "type": "file",
+            "byte_count": 1194,
+            "executable": false,
+            "digest": "40aad5877cb5cdc45561fb67f06a21077cbae6a4c791fcc04fbc7bdc51c7bf94"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-ui/src/tools/fields/index.ts",
+            "type": "file",
+            "byte_count": 243,
+            "executable": false,
+            "digest": "b204ca5ce47b3d6278d442cac11cbb37982da7f2ee8d541ceda22b8ac7e137b7"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-ui/src/tools/fields/tool-call-list.ts",
+            "type": "file",
+            "byte_count": 1636,
+            "executable": false,
+            "digest": "5d711fee8f48192f8891fbb277a449accded33d72aea43fda521da1459b0b668"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-ui/src/tools/fields/tool-call-summary.ts",
+            "type": "file",
+            "byte_count": 1405,
+            "executable": false,
+            "digest": "9eb13c0b47d933886c17a6593350b4955cde3a5931bcbb0b8303d172b1a9df70"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-ui/src/tools/index.ts",
+            "type": "file",
+            "byte_count": 236,
+            "executable": false,
+            "digest": "44332be54d2d97a72d8fed9e6b8521de490517f27de1f61998cf49e9937a9d72"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-ui/src/tools/render-cache.ts",
+            "type": "file",
+            "byte_count": 847,
+            "executable": false,
+            "digest": "9a174ee59eb6f7b4dea9d9a26885c18f30995d987eb776318eaf2250cd4943c6"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-ui/src/tools/states.ts",
+            "type": "file",
+            "byte_count": 366,
+            "executable": false,
+            "digest": "81081487ef4ceafd2edbe1e5dcddb7dd55f5080062cbeced5dd43855a785fb68"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-ui/src/tools/theme.ts",
+            "type": "file",
+            "byte_count": 999,
+            "executable": false,
+            "digest": "2976844358fa4ac0b7e873f86019bcd24282c984a7170fde12e94d91c244b0ef"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-ui/src/tools/tool-body.ts",
+            "type": "file",
+            "byte_count": 1788,
+            "executable": false,
+            "digest": "6e1ad40d65043595c87d4fffb799bcfa0e1ba111dd4cc94837b0fa90a9afd70b"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-ui/src/tools/tool-call-header.ts",
+            "type": "file",
+            "byte_count": 2159,
+            "executable": false,
+            "digest": "2a532546b22b8455cbec372c10ee43ed4d025c18dbd1d7c3075131d411c4b94a"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-ui/src/tools/tool-footer.ts",
+            "type": "file",
+            "byte_count": 1195,
+            "executable": false,
+            "digest": "e25fef39b3d428e3c10903c3f0ff357886ea8b78d80eee9f620689d9640fed2a"
+          },
+          {
+            "path": "node_modules/@aliou/pi-utils-ui/src/tools/tool-header.ts",
+            "type": "file",
+            "byte_count": 1093,
+            "executable": false,
+            "digest": "0cf1938fcd9bed4c83ac095e0ad57fe4f1a5a5d5b74d632ab3cf3fcdd07f9882"
+          },
+          {
+            "path": "node_modules/@aliou/sh",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "node_modules/@aliou/sh/CHANGELOG.md",
+            "type": "file",
+            "byte_count": 6064,
+            "executable": false,
+            "digest": "c2e72480a294e7b484bce5b41466cf0fe1fe75177f221de6fd7164f03b4ae8f9"
+          },
+          {
+            "path": "node_modules/@aliou/sh/LICENSE",
+            "type": "file",
+            "byte_count": 2733,
+            "executable": false,
+            "digest": "04a80f81f412dd607c658d34a7c458254d92aead08a3ecffe4bdd7f58fd87a06"
+          },
+          {
+            "path": "node_modules/@aliou/sh/README.md",
+            "type": "file",
+            "byte_count": 5051,
+            "executable": false,
+            "digest": "5e47e8b48bcc0dbeacf8f0607319e4a9a6705741b09399b9bb7393ab9baad696"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/ast.d.ts",
+            "type": "file",
+            "byte_count": 10271,
+            "executable": false,
+            "digest": "b4299c4875d41aaeb8e1baad033b24ce7073f39c88abf86568279db19ddfddf6"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/ast.d.ts.map",
+            "type": "file",
+            "byte_count": 9830,
+            "executable": false,
+            "digest": "d177088dee5421ea68d73317ccc74690d5ad9e90612e295db765a04516eda700"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/dialect.d.ts",
+            "type": "file",
+            "byte_count": 982,
+            "executable": false,
+            "digest": "f778f8d2def7b6735ccea3b912155b9487c92294544cb0b2d2d738a02f4e57d8"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/dialect.d.ts.map",
+            "type": "file",
+            "byte_count": 619,
+            "executable": false,
+            "digest": "835c3f503968f8a62b7cd3e02d8325e59bea51c0e2e86a618d47984d621ae93d"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/index.d.ts",
+            "type": "file",
+            "byte_count": 1254,
+            "executable": false,
+            "digest": "500ec585a853fec2790fe87bd29213d14557d9d47af66b4538ed70e81ce1c6f1"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/index.d.ts.map",
+            "type": "file",
+            "byte_count": 1258,
+            "executable": false,
+            "digest": "4bb30838072aabc7baabf6c05db90b15ddc1008d108866be1d9a090eec1fcb8a"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/index.js",
+            "type": "file",
+            "byte_count": 100607,
+            "executable": false,
+            "digest": "7a8eadd652696194d5db83c28144bca535160d80b1eeb6620666696eb77b1f11"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/index.js.map",
+            "type": "file",
+            "byte_count": 225105,
+            "executable": false,
+            "digest": "293a6b645872c9cc67f965c1c7d9d3ef46c0faa3a6d6bd342ae95d0a362c95b5"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parse.d.ts",
+            "type": "file",
+            "byte_count": 175,
+            "executable": false,
+            "digest": "66fd0c540a7689a30028f185ccec359c4bf1d0035d518bd4e6a0fcd7cf797f3a"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parse.d.ts.map",
+            "type": "file",
+            "byte_count": 233,
+            "executable": false,
+            "digest": "c05a5bca940bc5e9141820dbf1f58cbac62b3bb7dcb32e552316a49a784503d2"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/arith-parser.d.ts",
+            "type": "file",
+            "byte_count": 795,
+            "executable": false,
+            "digest": "9e722fa62814b89c5fd9dd067369ac6927ae35e2b122aa55b25dfd652ff674d5"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/arith-parser.d.ts.map",
+            "type": "file",
+            "byte_count": 433,
+            "executable": false,
+            "digest": "5ae76967f05dae5eec207e1cee5d6e00b69b22f0d42660d7e389db62d3a3f7a2"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/arithmetic.test.d.ts",
+            "type": "file",
+            "byte_count": 56,
+            "executable": false,
+            "digest": "2c0253f7b7a67439655ae0b0e1debe97419261c740d2808bb9c7151563c8af15"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/arithmetic.test.d.ts.map",
+            "type": "file",
+            "byte_count": 134,
+            "executable": false,
+            "digest": "adf0f236f6f429860479cb92f67466b3f39af014d0520316ad8c2ff66a58e034"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/basic.test.d.ts",
+            "type": "file",
+            "byte_count": 51,
+            "executable": false,
+            "digest": "dd8358bd3b542050e854dcc13e045d632ea8d0793622f090b47acc0c6898ef35"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/basic.test.d.ts.map",
+            "type": "file",
+            "byte_count": 124,
+            "executable": false,
+            "digest": "63496ccca4667057c23ca893b0ba415c3797218a397af08b949e4d8d4206508c"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/brace-expansion.test.d.ts",
+            "type": "file",
+            "byte_count": 61,
+            "executable": false,
+            "digest": "51f121f0ad0ac13ae32be2cc85cde1f500a7c30f958192da461853ca10a71731"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/brace-expansion.test.d.ts.map",
+            "type": "file",
+            "byte_count": 144,
+            "executable": false,
+            "digest": "d03e9bf2df5795977ba1b88fc18ace1015c907b37d0726bcb21a4454e35b0372"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/case.d.ts",
+            "type": "file",
+            "byte_count": 253,
+            "executable": false,
+            "digest": "49a608ce7d92c351ad520d0131b88d8b21174f83a5d53c7801e618ebb295f795"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/case.d.ts.map",
+            "type": "file",
+            "byte_count": 312,
+            "executable": false,
+            "digest": "56d85b1c4c0ea05a5954b4b2a8ba86c188776b2a757014508687c399ae313d66"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/case.test.d.ts",
+            "type": "file",
+            "byte_count": 50,
+            "executable": false,
+            "digest": "2d7c689a71a54e8657411fa6dff95de3bb7f70c489829b33dd94b698984bd60e"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/case.test.d.ts.map",
+            "type": "file",
+            "byte_count": 122,
+            "executable": false,
+            "digest": "13a9d65b69d1fb1eef422010445dec242f08e319d12b43895ecd62b6bd4d24d0"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/clauses.d.ts",
+            "type": "file",
+            "byte_count": 727,
+            "executable": false,
+            "digest": "7771ed0c1a2d0394def43b7811d0ef6e07bd1f176fed9f6fa01652dd93ab0bff"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/clauses.d.ts.map",
+            "type": "file",
+            "byte_count": 745,
+            "executable": false,
+            "digest": "03dd29421fc94ba437bb74763914de975b2c057a3c848fbbbdf2e16a63e4b82e"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/clauses.test.d.ts",
+            "type": "file",
+            "byte_count": 53,
+            "executable": false,
+            "digest": "1ce639efd3f6f942bbf39fef64b676d519e1476b254e49b237038d2aa83c40db"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/clauses.test.d.ts.map",
+            "type": "file",
+            "byte_count": 128,
+            "executable": false,
+            "digest": "68e411902f93a16c18ddcb7dd60c13c04906f5395bc3241d014a764cd04fea19"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/commands.d.ts",
+            "type": "file",
+            "byte_count": 855,
+            "executable": false,
+            "digest": "0dcb837e7bb255fcdf9aeb11fd7ab21f6e570b32b9e7eddef3e4ff2f9698bc53"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/commands.d.ts.map",
+            "type": "file",
+            "byte_count": 753,
+            "executable": false,
+            "digest": "bac43fb121ef0d3789a7c4e4cc25f902e8da8e6322bc5e81b3e000a7ece114cf"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/commands.test.d.ts",
+            "type": "file",
+            "byte_count": 54,
+            "executable": false,
+            "digest": "8ac8109dfe6708727d5264304ee9b346bc25a667416fe835afa90fe3aed9150b"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/commands.test.d.ts.map",
+            "type": "file",
+            "byte_count": 130,
+            "executable": false,
+            "digest": "80c7afcdd5765d4e14992d340043456721442c267ee2ea9e92c8380579610c51"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/compound-redirects.test.d.ts",
+            "type": "file",
+            "byte_count": 64,
+            "executable": false,
+            "digest": "c5444a7add861a4adc5c4b050c17450fffd72d338ca7f909836e0c6f25144c57"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/compound-redirects.test.d.ts.map",
+            "type": "file",
+            "byte_count": 150,
+            "executable": false,
+            "digest": "c69f25719a16e6544960e17f838d9d84198bf3c10125717148f5a3e0d7fb8503"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/constants.d.ts",
+            "type": "file",
+            "byte_count": 88,
+            "executable": false,
+            "digest": "618f3b9cfbea7f643dd196d97cf2a720a1d3597b401bf59bc1ff489eb6f2a81d"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/constants.d.ts.map",
+            "type": "file",
+            "byte_count": 152,
+            "executable": false,
+            "digest": "af3e8b17cd8bf65c469d77afa14500155ec0508689c004cf33194450c259c802"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/decl-let-cstyle.test.d.ts",
+            "type": "file",
+            "byte_count": 61,
+            "executable": false,
+            "digest": "c93a4c90746ffca73d04a365d34c2a53a860b7ba3127d6bf78be2e4bf9c4744a"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/decl-let-cstyle.test.d.ts.map",
+            "type": "file",
+            "byte_count": 144,
+            "executable": false,
+            "digest": "01b6960d89d09e3efafaf1223ef9d0ba27f06096efa6686bec87dc30d7e49e16"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/decl-let.d.ts",
+            "type": "file",
+            "byte_count": 338,
+            "executable": false,
+            "digest": "df75cca96862de64f48490293cb4e9484e0fdbc186424b24401125b355c597af"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/decl-let.d.ts.map",
+            "type": "file",
+            "byte_count": 385,
+            "executable": false,
+            "digest": "365d60c1d253b4e367cdf234e901648404b72eaa7a2a7ad7aa61cd1ebd17776a"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/dialect.test.d.ts",
+            "type": "file",
+            "byte_count": 53,
+            "executable": false,
+            "digest": "d67a5f8b1895e8844a5b34681f188b84d5a721c99cdb60f89e60b630c9ee3974"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/dialect.test.d.ts.map",
+            "type": "file",
+            "byte_count": 128,
+            "executable": false,
+            "digest": "5a13fecbb848b7ce449d673c1e0864c893f252a24849f4c5f56c9587e3ef1402"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/errors.d.ts",
+            "type": "file",
+            "byte_count": 203,
+            "executable": false,
+            "digest": "8450621229b0f3bf217f52281bfcf81d37e221a8954696942f0c3cda52a45dd8"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/errors.d.ts.map",
+            "type": "file",
+            "byte_count": 267,
+            "executable": false,
+            "digest": "1bf8ed3a4a125ddc69a9f0f9899a097d1fc739bf5c2919d656f82a695aeb4475"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/expansions.test.d.ts",
+            "type": "file",
+            "byte_count": 56,
+            "executable": false,
+            "digest": "4afd63a2781a6a15e5d8ab5698a9bdae3db5dd517681afb0914f035ac611b270"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/expansions.test.d.ts.map",
+            "type": "file",
+            "byte_count": 134,
+            "executable": false,
+            "digest": "4c8261159e7f180e33cdd384b44240ffe4a16e7737a3ac2098cac614bf518e34"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/extglob.test.d.ts",
+            "type": "file",
+            "byte_count": 53,
+            "executable": false,
+            "digest": "6efa47e858dab995b668c89941daf9eae21b2c4294b318431daf7ca765da2cdd"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/extglob.test.d.ts.map",
+            "type": "file",
+            "byte_count": 128,
+            "executable": false,
+            "digest": "7246fb4746fec2ffcd70343d020c071b83ef742a999f505ef69c9f4aa85abe82"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/guardrails.test.d.ts",
+            "type": "file",
+            "byte_count": 56,
+            "executable": false,
+            "digest": "5d583fb8c238be9fd1d20d484258ac16a7052fb89b9705f78afafff61bbd1c45"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/guardrails.test.d.ts.map",
+            "type": "file",
+            "byte_count": 134,
+            "executable": false,
+            "digest": "9621767f8a8c3b805edc1872d8c0a66665e491d2c8e1d52d89e585db9bcdcf1d"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/heredoc.test.d.ts",
+            "type": "file",
+            "byte_count": 53,
+            "executable": false,
+            "digest": "a23f584cf3abe357165f84a9e9419df6004e5102cef6f4ceea671b52bf02959b"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/heredoc.test.d.ts.map",
+            "type": "file",
+            "byte_count": 128,
+            "executable": false,
+            "digest": "33ee574745413671ea6c4ab7c07e2f66861a399f4eff3f5536a1dbbc577a33a8"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/index.d.ts",
+            "type": "file",
+            "byte_count": 120,
+            "executable": false,
+            "digest": "dac4183b433f7afe0ca9b301c3ce5b5b9261dd5650d042bb215e58d44a474a77"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/index.d.ts.map",
+            "type": "file",
+            "byte_count": 196,
+            "executable": false,
+            "digest": "029190005b69cb065a611f486aeb88033c0753b48b0464db3a1796332f580a5a"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/iterators.d.ts",
+            "type": "file",
+            "byte_count": 398,
+            "executable": false,
+            "digest": "86348c7b313f88f3cc6297a3b12c339b670078e5c5305fb80c7dd9294fd0a877"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/iterators.d.ts.map",
+            "type": "file",
+            "byte_count": 441,
+            "executable": false,
+            "digest": "c1737f1a7f765c61f607d1b8350cb176037fac989da17a14a4d66e7617337f08"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/iterators.test.d.ts",
+            "type": "file",
+            "byte_count": 55,
+            "executable": false,
+            "digest": "baa1c2d39ed267b233d4c2bc59aeb391cc203c400a956b3137cbd652d8a9122a"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/iterators.test.d.ts.map",
+            "type": "file",
+            "byte_count": 132,
+            "executable": false,
+            "digest": "6249e6bf0904b455c7331bed8f4471d8803bb5a39ddce36561a08380d0112cde"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/keep-comments-option.test.d.ts",
+            "type": "file",
+            "byte_count": 66,
+            "executable": false,
+            "digest": "fd13aa7fedca3b367b28a10f7b8bab5e5577de7f57b5d624d3a75084d5ff38c1"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/keep-comments-option.test.d.ts.map",
+            "type": "file",
+            "byte_count": 154,
+            "executable": false,
+            "digest": "bc9f7f390fdabc7a396b22629c65c1ef8f6ea981b2b60b8eadde753526a47e9e"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/operator-continuations.test.d.ts",
+            "type": "file",
+            "byte_count": 68,
+            "executable": false,
+            "digest": "ba1585f684f5cf5c8071026a4246321b2f51c119b660527929d5b40ed3bba3a9"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/operator-continuations.test.d.ts.map",
+            "type": "file",
+            "byte_count": 158,
+            "executable": false,
+            "digest": "8e32841232d4f2d66e5399753354f6b93a7580edc00895a2bafd9ec4f8d2f8a2"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/param-exp.test.d.ts",
+            "type": "file",
+            "byte_count": 55,
+            "executable": false,
+            "digest": "a22da579cc0dbe371a055ac572e92ac5348f117473b04376758c770d1fbfa439"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/param-exp.test.d.ts.map",
+            "type": "file",
+            "byte_count": 132,
+            "executable": false,
+            "digest": "85eeb113e319fc6a988b1436c8b9839ed8287c6df6d4905f20496e4a2cdee055"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/parser.d.ts",
+            "type": "file",
+            "byte_count": 1183,
+            "executable": false,
+            "digest": "7a531cf086b822aac931641563ef52ee9a7c4562fc63473120e91b5c491db879"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/parser.d.ts.map",
+            "type": "file",
+            "byte_count": 706,
+            "executable": false,
+            "digest": "d8ff4da84a9ca13e995b8d80c8f3202121b91a4523e57df2cee51ff77e3729e5"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/parser.test.d.ts",
+            "type": "file",
+            "byte_count": 52,
+            "executable": false,
+            "digest": "96a5461ac4df6114b8c9f1446494f929565a446f84d89b700b6de149d2447adc"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/parser.test.d.ts.map",
+            "type": "file",
+            "byte_count": 126,
+            "executable": false,
+            "digest": "42ca1bd65f145aa31cd08a7482a2aa3b11e386b4880572b3efe2f887923a2aeb"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/positions.test.d.ts",
+            "type": "file",
+            "byte_count": 55,
+            "executable": false,
+            "digest": "4e4004d11c8e8d796e2d4e22c50eebec7d8e975be2970ef0d405ae096757b581"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/positions.test.d.ts.map",
+            "type": "file",
+            "byte_count": 132,
+            "executable": false,
+            "digest": "28fd9dc195c0dda7c9ace230c0fd98e452162d355baa9721dfd6a95b1b59cfac"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/recover-errors.test.d.ts",
+            "type": "file",
+            "byte_count": 60,
+            "executable": false,
+            "digest": "b7620d3d77cf826670f41834b3f01212ea63eaf5840ac76af9d2488d917ca428"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/recover-errors.test.d.ts.map",
+            "type": "file",
+            "byte_count": 142,
+            "executable": false,
+            "digest": "03444cadd8f7ca90098bf1a12b5c79c5f033241572ee12b2a90f71a664b26924"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/redirects.d.ts",
+            "type": "file",
+            "byte_count": 1371,
+            "executable": false,
+            "digest": "ffc7597ac80aedfb57c079ce7d5ddae4ff1773f93218f5e77bbc0d441f2b948b"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/redirects.d.ts.map",
+            "type": "file",
+            "byte_count": 708,
+            "executable": false,
+            "digest": "9639540d4eaa49df0570b942053bf6d26d5592cef41f5dc8a3191c0eb533b75f"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/redirects.test.d.ts",
+            "type": "file",
+            "byte_count": 55,
+            "executable": false,
+            "digest": "98b1c984ab7451bb649f9b9cd0806fb9aa90004f7c9f003c80db40c5acfeaeb6"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/redirects.test.d.ts.map",
+            "type": "file",
+            "byte_count": 132,
+            "executable": false,
+            "digest": "b5925ffa283951e3a3d0251cf8f042628a71449aa1aa625e75dbae0a8aff5104"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/security-arith-operands.test.d.ts",
+            "type": "file",
+            "byte_count": 69,
+            "executable": false,
+            "digest": "ea58b85f76565c2734397102538fda4ddde3021690c3248baa7b37e884b78f78"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/security-arith-operands.test.d.ts.map",
+            "type": "file",
+            "byte_count": 160,
+            "executable": false,
+            "digest": "0d543088f8767ff6709658ef6fff1307ff8ef1b716fa8dc1a2ab602415912ad2"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/security-heredoc.test.d.ts",
+            "type": "file",
+            "byte_count": 62,
+            "executable": false,
+            "digest": "04c7ff988079c578abc5012fc94914022c66fdf63ebeb209496de106f2d45184"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/security-heredoc.test.d.ts.map",
+            "type": "file",
+            "byte_count": 146,
+            "executable": false,
+            "digest": "fa7c19dfbec6304324e413d1f8701b7b2296e0792a9d26d1f436672e1087b3ec"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/security-lexical.test.d.ts",
+            "type": "file",
+            "byte_count": 62,
+            "executable": false,
+            "digest": "3da187a7322db02c9aeb14f76ec10bc83c9d1cb39b3e5c3e3b1067adaf2d8ed1"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/security-lexical.test.d.ts.map",
+            "type": "file",
+            "byte_count": 146,
+            "executable": false,
+            "digest": "4aff535c5beddad82c853b72f38e33953406d94794d48e04bd5e3a998f88db9b"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/security-operator.test.d.ts",
+            "type": "file",
+            "byte_count": 63,
+            "executable": false,
+            "digest": "d5a5840e4548e72325e0b2255840174708a7a806c3df93d14cfbfdc817782a7c"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/security-operator.test.d.ts.map",
+            "type": "file",
+            "byte_count": 148,
+            "executable": false,
+            "digest": "216ca734a6de794d6a2c2928edbabcfd330b751f2ad55baa393a084faf7edb7e"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/small-fixes.test.d.ts",
+            "type": "file",
+            "byte_count": 57,
+            "executable": false,
+            "digest": "c09da89d4e742b3a73b936c2320b21898e4f2d760543c1eac7c5920450a8b963"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/small-fixes.test.d.ts.map",
+            "type": "file",
+            "byte_count": 136,
+            "executable": false,
+            "digest": "017ebf6905e86c2e0f36db7f4a233db2a475ead7caa92c02b1897878362b290c"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/state.d.ts",
+            "type": "file",
+            "byte_count": 2405,
+            "executable": false,
+            "digest": "69dd025e6a974892e019d4a3f531917b6f77a779f0f41e075c896cd96813c2fc"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/state.d.ts.map",
+            "type": "file",
+            "byte_count": 1554,
+            "executable": false,
+            "digest": "f9557cd0e04d1fc7acd53e2bdddcde6b1ce62ec4920ca510187c7f4095ddadb5"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/state.test.d.ts",
+            "type": "file",
+            "byte_count": 51,
+            "executable": false,
+            "digest": "89ea171ee5ff3c591361d50750ad5ff1cf6e82f64fd51b7a109ecb51b32bcc5c"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/state.test.d.ts.map",
+            "type": "file",
+            "byte_count": 124,
+            "executable": false,
+            "digest": "e57bc5820a8b92dfa5cd7ff3030c29824d6bd08109a1f0dad64ec7059dd71652"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/test-clause.d.ts",
+            "type": "file",
+            "byte_count": 196,
+            "executable": false,
+            "digest": "d63e1a1fece5289da14c9357ce5cd57e6b4f18cf827cdb93959b31bf869f564e"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/test-clause.d.ts.map",
+            "type": "file",
+            "byte_count": 273,
+            "executable": false,
+            "digest": "120bf4f083dd1e7c43eee32a21534b946e33387aaffcc3c5016a6b7f795bc4e8"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/test-clause.test.d.ts",
+            "type": "file",
+            "byte_count": 57,
+            "executable": false,
+            "digest": "7ac44aabca779b3758acf05112d0baf4b7e23dd06df81984c4ba21c24e9fc6dc"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/test-clause.test.d.ts.map",
+            "type": "file",
+            "byte_count": 136,
+            "executable": false,
+            "digest": "45a7020fe9b145876159fbe94a9468710b7a07c602e9654c6bce5019246ffba0"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/words-quotes-comments.test.d.ts",
+            "type": "file",
+            "byte_count": 67,
+            "executable": false,
+            "digest": "98e57f6589b949c68bdf3d7d295b011885eee091889611c3491b778c945db71a"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/words-quotes-comments.test.d.ts.map",
+            "type": "file",
+            "byte_count": 156,
+            "executable": false,
+            "digest": "b5a7dab69a8bc0cabd5ee1a917b517847e6bd8a57819eefe463c5cc71f20916f"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/words.d.ts",
+            "type": "file",
+            "byte_count": 2840,
+            "executable": false,
+            "digest": "9b918a86918eea9b408bf7d51fc5483a802a44c7ecae92f7abebcc85f499a1db"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/words.d.ts.map",
+            "type": "file",
+            "byte_count": 1486,
+            "executable": false,
+            "digest": "8fcf80c7bf38f9a6421897e3d36e9583b6637fa7bcee83a5e01ece4d6447e284"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/words.test.d.ts",
+            "type": "file",
+            "byte_count": 51,
+            "executable": false,
+            "digest": "ae14f54a3568cddab47f62223d3224b96d097527b1b2c770f82fcfd6396805e7"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/parser/words.test.d.ts.map",
+            "type": "file",
+            "byte_count": 124,
+            "executable": false,
+            "digest": "50e60ae7e8dfd5da997786ff127e929d99503b0361cafaf4118a5ebe6498a6a9"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/seq.d.ts",
+            "type": "file",
+            "byte_count": 724,
+            "executable": false,
+            "digest": "14f2d35be4fb880b2cec30ee45366f109980ddf12ab2064f6ffba324ebb305e6"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/seq.d.ts.map",
+            "type": "file",
+            "byte_count": 376,
+            "executable": false,
+            "digest": "f9001b392fe6e155e3fae6b554f45639282f5c72c4a99a37590495e10a7208ea"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/split-braces.d.ts",
+            "type": "file",
+            "byte_count": 609,
+            "executable": false,
+            "digest": "6e865f335606d4b45f38e8aac14607a41258dc1af414391b277fbd3dd290abaa"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/split-braces.d.ts.map",
+            "type": "file",
+            "byte_count": 236,
+            "executable": false,
+            "digest": "384d2de9beee0176aea82ecca9bee3c0337c8207a2232aa922581c6aecb80a9a"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/test-helpers",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/test-helpers/ast-builders.d.ts",
+            "type": "file",
+            "byte_count": 3598,
+            "executable": false,
+            "digest": "c2012dcb3a1c08d1ef7a97575b8fc667329530cccd8c76b27c7bd09989d15f89"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/test-helpers/ast-builders.d.ts.map",
+            "type": "file",
+            "byte_count": 3040,
+            "executable": false,
+            "digest": "37380e759d067bb052105bb1b048b619f58d4cf0ec0f73b34561591a3a8cb00b"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/test-helpers/extract-command-names.d.ts",
+            "type": "file",
+            "byte_count": 248,
+            "executable": false,
+            "digest": "05a76ac7f4ad8b2fb839e1700c126b6e36127d23e8256a30558e1af64531f819"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/test-helpers/extract-command-names.d.ts.map",
+            "type": "file",
+            "byte_count": 224,
+            "executable": false,
+            "digest": "1a89a76ea41533d0c740c05a44bcf06f0a980e4f48577e2bf37edbe4c2b2ffd6"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/test-helpers/has-substitution.d.ts",
+            "type": "file",
+            "byte_count": 297,
+            "executable": false,
+            "digest": "03152f03485ceddbb8b204b221a2df1b9d4dd820e971e0ae8be970800be688fa"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/test-helpers/has-substitution.d.ts.map",
+            "type": "file",
+            "byte_count": 207,
+            "executable": false,
+            "digest": "854ed7f43fb8bb732dba6f280ca5ba99579366280fa2ddde9b8dc23163157cd3"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/test-helpers/setup.d.ts",
+            "type": "file",
+            "byte_count": 374,
+            "executable": false,
+            "digest": "29f555ecf6f747bf03b6a38755ce26735a554b00e128ae13b9f0b19bdbe8f56a"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/test-helpers/setup.d.ts.map",
+            "type": "file",
+            "byte_count": 250,
+            "executable": false,
+            "digest": "7c826bb675ff627328882d3f2aaddecab7435a2bdcdf28e5183c97e57caffa29"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/test-helpers/strip-pos.d.ts",
+            "type": "file",
+            "byte_count": 218,
+            "executable": false,
+            "digest": "a173bdc3837f7c3daa329862a04c75afbcc28fee90d9a6905fa1afa05a1ca0dc"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/test-helpers/strip-pos.d.ts.map",
+            "type": "file",
+            "byte_count": 202,
+            "executable": false,
+            "digest": "87f2344403aa4fa7f70a5f4175eed2ccaf853bb43f87327a4bfd1f8578c0844a"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/tokenizer",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/tokenizer/charsets.d.ts",
+            "type": "file",
+            "byte_count": 741,
+            "executable": false,
+            "digest": "20bfdfc9503df73d034ed182ba0e096e8a291f7e72dd45f4e44fd8038dd133f3"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/tokenizer/charsets.d.ts.map",
+            "type": "file",
+            "byte_count": 573,
+            "executable": false,
+            "digest": "83b29977ceb7003d7b05dea058c0af9098591b9985bb1d616f4c96d32af0d014"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/tokenizer/cursor.d.ts",
+            "type": "file",
+            "byte_count": 618,
+            "executable": false,
+            "digest": "2993b6e8425f60d59a640a3da34556af7af585af2a1fdb3f81085ac48459c12e"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/tokenizer/cursor.d.ts.map",
+            "type": "file",
+            "byte_count": 333,
+            "executable": false,
+            "digest": "4a577bed44a2e26eca963dfdbc3b9f8d00522f4af6e26d72d4d36370c9ee5bd9"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/tokenizer/index.d.ts",
+            "type": "file",
+            "byte_count": 249,
+            "executable": false,
+            "digest": "87f646dbf6ad3d74063b3507e46dc454cfea2ab10082842d0a3b405403e17fcf"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/tokenizer/index.d.ts.map",
+            "type": "file",
+            "byte_count": 322,
+            "executable": false,
+            "digest": "f7f76d4f0f1cce020b9dc4b533c59e2d71bf82f5dcd15c169626797278a4aa42"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/tokenizer/scan-backtick.d.ts",
+            "type": "file",
+            "byte_count": 262,
+            "executable": false,
+            "digest": "69f12fca02ea85b46bf16332bdc5e6b0b345dbb00eafba5c11e1b4d012c771e3"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/tokenizer/scan-backtick.d.ts.map",
+            "type": "file",
+            "byte_count": 370,
+            "executable": false,
+            "digest": "541fee0af03074807537aa50a7c9d43e81aba5a7a3cdd3676fda4e4273547b6f"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/tokenizer/scan-expansion.d.ts",
+            "type": "file",
+            "byte_count": 339,
+            "executable": false,
+            "digest": "90e8fac24bc8365ae2a7b27814bcfbb97c87716d59f68b093f1230fd5967d393"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/tokenizer/scan-expansion.d.ts.map",
+            "type": "file",
+            "byte_count": 449,
+            "executable": false,
+            "digest": "3de250cc3517f8355ab17d71264323a64c2ef1da802ba4a8315fc63be4aec981"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/tokenizer/scan-extglob.d.ts",
+            "type": "file",
+            "byte_count": 481,
+            "executable": false,
+            "digest": "c6e1367a1cec6246028b5efe1ae6788cfd9d0a87e6ef8e0fb7793dc286ce4408"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/tokenizer/scan-extglob.d.ts.map",
+            "type": "file",
+            "byte_count": 390,
+            "executable": false,
+            "digest": "ca36c8aebad775c85190884b57e070c47c3e81d4cc5814e84c920ed29754fea4"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/tokenizer/scan-redir.d.ts",
+            "type": "file",
+            "byte_count": 190,
+            "executable": false,
+            "digest": "fde7601c12709a99cfc5145d7ddea0b07f4d028115bd07f6e67fd232b1f86035"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/tokenizer/scan-redir.d.ts.map",
+            "type": "file",
+            "byte_count": 306,
+            "executable": false,
+            "digest": "5de04c6954ee116401553e32d009a43841009277b5803a61d547ad89a2392914"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/tokenizer/tokenize.d.ts",
+            "type": "file",
+            "byte_count": 238,
+            "executable": false,
+            "digest": "179d49ea81707fd47a4de63a7315a203cbfdf57cbd708a94f5c64f5af3f3f6bb"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/tokenizer/tokenize.d.ts.map",
+            "type": "file",
+            "byte_count": 339,
+            "executable": false,
+            "digest": "42063b5eed33669e5276cbf39a4c927cbbc1420c0877cfea17c223c25443b6b8"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/tokenizer/tokenize.test.d.ts",
+            "type": "file",
+            "byte_count": 54,
+            "executable": false,
+            "digest": "97e8824445207cff2d8dc2ccb661c399460021e7865203e87dd3b95c8fbd8b5b"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/tokenizer/tokenize.test.d.ts.map",
+            "type": "file",
+            "byte_count": 133,
+            "executable": false,
+            "digest": "e38f53d3f648aa8c1da77b1392b049dbabc4db7312a3b466ea570b5d1b4766fd"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/tokenizer/types.d.ts",
+            "type": "file",
+            "byte_count": 2639,
+            "executable": false,
+            "digest": "128b8f5bb707c95e505a79b8d5bd631bf831f0497942627bd0336bb55a164460"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/tokenizer/types.d.ts.map",
+            "type": "file",
+            "byte_count": 2940,
+            "executable": false,
+            "digest": "0b369dc4de49b67f69952c3ca8765f78607fb000ba1f1ef833f7e76631148b13"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/tokenizer/utils.d.ts",
+            "type": "file",
+            "byte_count": 941,
+            "executable": false,
+            "digest": "946f672f708dc9b3a5cfe533697925f99c0f58ccde74e52db90abf30b9c5117c"
+          },
+          {
+            "path": "node_modules/@aliou/sh/dist/tokenizer/utils.d.ts.map",
+            "type": "file",
+            "byte_count": 430,
+            "executable": false,
+            "digest": "1052ad36bd8f6c7c12706638ba60cf07c5343393c368bbfd060d20a45c8abd7e"
+          },
+          {
+            "path": "node_modules/@aliou/sh/package.json",
+            "type": "file",
+            "byte_count": 1196,
+            "executable": false,
+            "digest": "9e4c59f84b31ae7a2dae59cb6b9cc06f0d3d545d38d4bf2bdc11eb3f8b2f0cc2"
+          },
+          {
+            "path": "node_modules/@aliou/sh/skills",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "node_modules/@aliou/sh/skills/sh-ast",
+            "type": "directory",
+            "byte_count": 0,
+            "executable": false,
+            "digest": null
+          },
+          {
+            "path": "node_modules/@aliou/sh/skills/sh-ast/SKILL.md",
+            "type": "file",
+            "byte_count": 10917,
+            "executable": false,
+            "digest": "9b8961e7f5dc1efcdd457c9ece602b6fb9e757287f96ada95d11afac1cd12cf1"
+          }
+        ],
+        "tree_digest": "1f7c494a52cbf30d2138cc4d628af5249ee2fdbecc3f3fff5e92c726c6215b68"
+      },
+      "rule_digest": "8a89cb1f3de418a90f1ea46d4d1b77f7b9d4f8ce080e35d5787e819a45bc290c",
+      "dependency_tree": [
+        {
+          "path": "node_modules/@aliou/pi-guardrails",
+          "name": "@aliou/pi-guardrails",
+          "version": "0.24.2",
+          "license": "MIT",
+          "notices": [
+            "node_modules/@aliou/pi-guardrails/NOTICE"
+          ],
+          "dependencies": [
+            "node_modules/@aliou/pi-utils-settings",
+            "node_modules/@aliou/pi-utils-ui",
+            "node_modules/@aliou/sh"
+          ]
+        },
+        {
+          "path": "node_modules/@aliou/pi-utils-settings",
+          "name": "@aliou/pi-utils-settings",
+          "version": "0.24.3",
+          "license": "MIT",
+          "notices": [
+            "node_modules/@aliou/pi-utils-settings/NOTICE"
+          ],
+          "dependencies": [
+            "node_modules/@aliou/pi-utils-ui"
+          ]
+        },
+        {
+          "path": "node_modules/@aliou/pi-utils-ui",
+          "name": "@aliou/pi-utils-ui",
+          "version": "0.6.1",
+          "license": "MIT",
+          "notices": [
+            "node_modules/@aliou/pi-utils-ui/NOTICE"
+          ],
+          "dependencies": []
+        },
+        {
+          "path": "node_modules/@aliou/sh",
+          "name": "@aliou/sh",
+          "version": "0.4.1",
+          "license": "MIT AND BSD-3-Clause",
+          "notices": [
+            "node_modules/@aliou/sh/LICENSE"
+          ],
+          "dependencies": []
+        }
+      ],
+      "notices": [
+        "node_modules/@aliou/pi-guardrails/NOTICE",
+        "node_modules/@aliou/pi-utils-settings/NOTICE",
+        "node_modules/@aliou/pi-utils-ui/NOTICE",
+        "node_modules/@aliou/sh/LICENSE"
+      ],
+      "entry_points": [
+        {
+          "role": "permissions",
+          "package": "node_modules/@aliou/pi-guardrails",
+          "path": "node_modules/@aliou/pi-guardrails/extensions/guardrails/index.ts"
+        },
+        {
+          "role": "permissions",
+          "package": "node_modules/@aliou/pi-guardrails",
+          "path": "node_modules/@aliou/pi-guardrails/extensions/permission-gate/index.ts"
+        }
+      ]
+    }
+  ],
+  "qualifications": [
     {
       "name": "pi-lite",
       "revision": "1",
       "mode": "manual",
-      "host_version": "1.10.0",
-      "reason": "missing-release-evidence",
-      "components": [{"name": "@aliou/pi-guardrails", "version": "0.24.2"}]
-    },
+      "manifest": "pi-lite-r1-linux-x86_64-1.10.0-guardrails-0.24.2",
+      "evidence_ids": [
+        "pi-r1-ff4acda-pty-with-helpers",
+        "pi-r1-ff4acda-pty-without-helpers",
+        "pi-r1-ff4acda-wheel-laptop",
+        "pi-r1-ff4acda-wheel-workstation"
+      ]
+    }
+  ],
+  "candidates": [
     {
       "name": "pi-lite",
       "revision": "2",
       "mode": "manual",
       "host_version": "1.10.0",
       "reason": "missing-release-evidence",
-      "components": [{"name": "@gotgenes/pi-permission-system", "version": "53.0.0"}]
+      "components": [
+        {
+          "name": "@gotgenes/pi-permission-system",
+          "version": "53.0.0"
+        }
+      ]
     },
     {
       "name": "pi-lite",
@@ -65,7 +4201,16 @@
       "mode": "smart",
       "host_version": "1.10.0",
       "reason": "missing-release-evidence",
-      "components": [{"name": "pi-permission-classifier", "version": "0.7.2"}, {"name": "@gotgenes/pi-permission-system", "version": "53.0.0"}]
+      "components": [
+        {
+          "name": "pi-permission-classifier",
+          "version": "0.7.2"
+        },
+        {
+          "name": "@gotgenes/pi-permission-system",
+          "version": "53.0.0"
+        }
+      ]
     }
   ]
 }

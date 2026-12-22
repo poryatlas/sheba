@@ -1,6 +1,6 @@
 # Validation guide for daily presets
 
-The [implementation record](tasks.md) separates executed scenarios from pending qualification. The CLI supports read-only previews. The shipped catalog deliberately blocks positive installations. Use hermetic fixtures for lifecycle checks and treat the native installation examples as future acceptance targets. A missing host, prerequisite, tracer or environment is `BLOCKED / unverified`. A future test that has not run is `NOT RUN / unverified`.
+The [implementation record](tasks.md) separates executed scenarios from pending qualification. The CLI supports read-only previews. The production catalog admits Pi Lite r1 manual interactive terminals on the pinned Linux x86_64 standalone only. A missing host, prerequisite, tracer or environment is `BLOCKED / unverified`. A future test that has not run is `NOT RUN / unverified`.
 
 ## Baseline on the current checkout
 
@@ -60,18 +60,24 @@ verify_pi_candidate --output "$LAB/source"
 
 The first call only checks inputs. The next two publish and verify the same `--source` directory under a private parent (mode 0700). A changed destination blocks reuse and stays intact. The verifier checks each digest before parsing, runs no package manager or install hooks and never starts Pi. Expect 234 host members and 283 extension files totaling 1,147,370 bytes. The extension tree includes 334 members and has SHA-256 `1f7c494a52cbf30d2138cc4d628af5249ee2fdbecc3f3fff5e92c726c6215b68`. It preserves `@aliou/sh/LICENSE` and adds three deterministic local provenance NOTICEs. All three reports keep `qualified=false`.
 
-The [archive and installed-wheel opt-ins](../../tests/test_pi_distribution.py) verify the exact distribution and component manifest and exercise activation and recovery with a disposable test catalog. The [Guardrails PTY opt-ins](../../tests/test_host_evidence.py) supply a synthetic loopback coding model. Use Linux x86_64 with `strace`, user and network namespaces, `ip`, `setpriv`, `mount`, `fd`, `rg` and a PTY. Prepare the offline wheel build dependencies in the local uv cache before the run. The wheel tests mask the checkout's source in a private mount namespace. Keep the benchmark on an idle machine and preserve pytest's JSON observation lines. The two test homes use one physical machine. Repeat the wheel lifecycle on a separate machine for the release gate.
+The archive verifier checks and restores the exact pinned bytes. The historical disposable-catalog wheel tests cover timing and injected interruption. The production acceptance test uses an offline-installed wheel, the packaged catalog and the real console with the checkout source masked. It runs the lifecycle in two independent homes on one physical machine. A separate physical machine is optional and remains NOT RUN / `unverified`.
+
+Use Linux x86_64 with `strace`, user and network namespaces, `ip`, `setpriv`, `mount`, `fd`, `rg` and a PTY. Prepare the offline build dependencies in the local uv cache. The synthetic coding model uses isolated loopback. Keep the benchmark on an idle machine and preserve pytest's JSON lines.
 
 ```bash
-SHEBA_TEST_PI_PRESET_ARCHIVES="$ARCHIVES" \
-SHEBA_TEST_PI_PRESET_BIN="$PI_DIR/pi" \
-SHEBA_TEST_PI_PRESET_BIN_SHA256=751cbf0ae60a3783a90c9490798cfdd79fa2e49fda1125ea8a87658af6a1b4f2 \
-  .venv/bin/python -IB -m pytest -s -q -rs -p no:cacheprovider \
+export SHEBA_TEST_PI_PRESET_ARCHIVES="$ARCHIVES"
+export SHEBA_TEST_PI_PRESET_BIN="$PI_DIR/pi"
+export SHEBA_TEST_PI_PRESET_BIN_SHA256=751cbf0ae60a3783a90c9490798cfdd79fa2e49fda1125ea8a87658af6a1b4f2
+
+.venv/bin/python -IB -m pytest -s -q -rs -p no:cacheprovider \
+  tests/test_pi_distribution.py::test_offline_standalone_archives_guardrails_production_wheel
+
+.venv/bin/python -IB -m pytest -s -q -rs -p no:cacheprovider \
   tests/test_host_evidence.py tests/test_pi_distribution.py \
   -k 'offline_standalone_archives or pi_guardrails'
 ```
 
-The recorded run passed five archive and runtime cases plus the interleaved `execve` regression. Each PTY case made 38 loopback coding requests. The wheel trials use two disposable homes. One runs the 48 matched warm starts and four excluded traced warm-ups, and the other interrupts and recovers activation. See the [measured timings and lifecycle results](../../docs/daily-presets.md#guardrails-0242-standalone-verification).
+The pre-freeze run passed five archive and runtime cases plus the interleaved `execve` regression. Each PTY case made 38 loopback coding requests. The disposable-catalog wheel trials use two independent homes. One runs the 48 matched warm starts and four excluded traced warm-ups, and the other interrupts and recovers activation. See the [measured timings and lifecycle results](../../docs/daily-presets.md#guardrails-0242-standalone-verification).
 
 ### Lightweight manual approval experiment
 
@@ -162,7 +168,9 @@ Exercise 60, 69, 70, 90, 119, 120 and 130 columns with CJK text and branch chang
 
 Verify public and private handoffs using Python audit and the platform OS tracer with independent positive controls, bounded through successful exec. Require zero credential/session opens for reading and no unauthorized environment values. Compare 12 or more paired warm runs each of native, footer-only, identical components and the managed entry. Report sample counts, median and p95 for first input and first result separately from cold preparation. Attribute each extra request and process.
 
-### C. Independent machines and recovery
+### C. Independent homes and recovery
+
+Use separate HOME/XDG roots, Pi instances and working directories. A single physical machine suffices for r1 acceptance. Test removal and reinstallation with the production wheel. Run injected interruption and recovery in the separate fault-injection fixtures.
 
 ```bash
 select_preset_machine workstation

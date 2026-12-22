@@ -166,11 +166,17 @@ sheba check --preset pi-lite --json
 sheba doctor --preset dsh-lite --json
 ```
 
-**No daily launcher is qualified yet.** Keep using your existing entry. Pi's experimental terminal footer and manual prompts worked in isolated trials, but losing the extension during reload allowed an unconfirmed write. Both smart modes are blocked. DSH also needs an independently verified stable release.
+**Pi Lite revision 1 is qualified for manual interactive terminals on the pinned Linux x86_64 Pi 1.10.0 standalone with Guardrails 0.24.2.** Evidence comes from two isolated homes on one physical machine using the installed wheel and native L2 PTY trials. A second physical machine is optional and remains unverified. Pi r1 smart, both r2 modes and both DSH modes remain blocked.
 
-The [offline Pi rehearsal](specs/004-v03-daily-presets/quickstart.md#offline-pi-rehearsal) checks the complete Linux x86_64 distribution and restores a verified local extension tree. An optional Machine setting `hosts.pi.preset_binary` selects a separate executable for presets. Ordinary Pi launchers still use their existing binding. Preparing files never enables a launcher.
+Use the [offline Pi preparation guide](specs/004-v03-daily-presets/quickstart.md#offline-pi-rehearsal) to restore a verified component tree to `SOURCE`. Configure the dedicated instance and set `hosts.pi.preset_binary` to the pinned executable if it differs from your native Pi binding. Confirm the instance permits optional assistance, then confirm installation separately. The dedicated instance may need a separate login.
 
-For a qualified recipe, preparation will require a verified offline component tree and a dedicated instance that may need a separate login. Sheba does not install dependencies or edit shell startup files. An interrupted operation is inspected with `sheba preset recover pi-lite --dry-run`. Recovery applies only to the recorded installation. Removing an entry preserves host data.
+```sh
+sheba preset apply pi-lite --revision 1 --instance personal --source "$SOURCE"
+"${XDG_DATA_HOME:-$HOME/.local/share}/sheba/preset-bin/pi-lite"
+sheba preset remove pi-lite
+```
+
+Once `sheba/preset-bin` precedes any other `pi-lite` on `PATH` (check `path_precedence` in `sheba check --preset pi-lite --json`), you can invoke `pi-lite` directly. Ordinary edits proceed without per-write approval. An identical command may reuse a session allowance. Reload can remove protection, and native edit previews can read sensitive files. Jiti filesystem caching stays disabled with `JITI_FS_CACHE=0`. Use `sheba preset recover pi-lite --dry-run` to inspect an interrupted operation. Removal preserves native Pi and host data.
 
 Smart approval will require separate consent in each worktree. Stale consent blocks launch. Select `--approval manual` on the affected worktree to withdraw it. Stop older processes separately. For Codex, start a new task after withdrawing a skill to exclude its previous content from the next request.
 

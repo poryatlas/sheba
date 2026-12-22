@@ -7478,6 +7478,7 @@ def test_t106_selected_worktree_ref_never_reads_canary(
     [
         ("preset", "apply", "pi-lite", "--dry-run"),
         ("preset", "apply", "pi-lite"),
+        ("preset", "apply", "pi-lite", "--revision", "2"),
         ("check", "--preset", "pi-lite"),
         ("doctor", "--preset", "pi-lite"),
         ("preset", "remove", "pi-lite"),
@@ -7496,7 +7497,12 @@ def forbid_activity(event, args):
 sys.addaudithook(forbid_activity)
 """,
     )
-    assert result.returncode == (5 if args == ("preset", "apply", "pi-lite") else 0), result.stderr
+    first_apply = 3 if (sys.platform, os.uname().machine) == ("linux", "x86_64") else 5
+    expected = {
+        ("preset", "apply", "pi-lite"): first_apply,
+        ("preset", "apply", "pi-lite", "--revision", "2"): 5,
+    }
+    assert result.returncode == expected.get(args, 0), result.stderr
     assert json.loads(result.stdout)["schema_version"] == 1
     _assert_no_write_opens(result)
     _assert_snapshot_preserved(boundary_env, before)
@@ -7564,9 +7570,11 @@ def test_installed_preset_release_gates_do_not_change_home(
     """Exercise the installed launcher instead of resolving the package in the checkout."""
     monkeypatch.setattr(sys, "executable", str(wheel_venv / "bin" / "python"))
     before = _snapshot(boundary_env)
+    first_apply = 3 if (sys.platform, os.uname().machine) == ("linux", "x86_64") else 5
     for args, code in [
         (("preset", "apply", "pi-lite", "--dry-run"), 0),
-        (("preset", "apply", "pi-lite"), 5),
+        (("preset", "apply", "pi-lite"), first_apply),
+        (("preset", "apply", "pi-lite", "--revision", "2"), 5),
         (("preset", "apply", "pi-lite", "--approval", "smart", "--review-model", "judge"), 4),
         (
             (

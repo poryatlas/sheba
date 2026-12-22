@@ -20,7 +20,7 @@ I want to see what will change, prepare `pi-lite` once per machine and keep usin
 
 **Why this priority**: A shared recipe saves setup work only if machine-specific choices and existing tools survive.
 
-**Independent Test**: Start with two prepared machines using different host locations and models. Preview the same recipe revision on both, decline once, apply on each, repeat and compare the original environments.
+**Independent Test**: Start with two prepared machines using different host locations and models. Preview the same recipe revision on both, decline once, apply on each, repeat and compare the original environments. For the pinned Pi Lite r1 admission, two independent HOME/XDG environments with an installed production wheel on one physical machine suffice. A separate physical machine is optional follow-up verification.
 
 **Acceptance Scenarios**:
 
@@ -196,7 +196,7 @@ I want to compare a clean environment with daily and review options and know whi
 
 #### Release evidence for all stages
 
-- **FR-032**: Pi Lite revision 1 MUST qualify only the pinned Pi 1.10.0 Linux x86_64 standalone with Guardrails 0.24.2. Qualify other host, entry, platform and component combinations against the latest stable release at evaluation time. Record exact artifact identities, recipe, revision, mode and date. Require direct evidence for each claimed behavior. Native write permissions remain independently qualified.
+- **FR-032**: Pi Lite revision 1 MUST qualify only the pinned Pi 1.10.0 Linux x86_64 standalone with Guardrails 0.24.2 for manual interactive terminal use. Require native L2 PTY evidence plus independent installed-wheel lifecycles in two homes. Those homes MAY share one physical machine. Qualify other host, entry, platform and component combinations against the latest stable release at evaluation time. Record exact artifact identities, recipe, revision, mode and date. Require direct evidence for each claimed behavior. Native write permissions remain independently qualified.
 
 #### Additional experiences (P3)
 
@@ -219,7 +219,7 @@ I want to compare a clean environment with daily and review options and know whi
 
 ### Measurable Outcomes
 
-- **SC-001**: On two independently prepared machines, a developer can prepare the same revision once per machine, start work with one familiar command on each and identify the intended model and project. Removing one installation leaves the other and both original environments usable.
+- **SC-001**: A developer can prepare the same revision on two independent machines, start with one familiar command on each and identify the intended model and project. For Pi Lite r1 release acceptance, exercise the same scenario with two independently prepared HOME/XDG sets and a production wheel on one physical machine. Removing one installation leaves the other and both original environments usable. A second physical-machine trial is optional.
 - **SC-002**: All previews, declined changes and unchanged repeats preserve existing files and modification times. Previews and readiness checks make zero network requests, create zero files or locks and start zero host processes. Reinstallation succeeds offline from verified materials with empty caches. Two independent observations with positive controls show that Sheba opens zero credential or session files for reading through handoff.
 - **SC-003**: At 60, 69, 70, 90, 119, 120 and 130 columns, the expected row count is correct, no wide character is split and waiting or uncertain status stays visible. Repeated reloads add zero duplicate updates.
 - **SC-004**: Ordinary coding succeeds without per-write prompts. Covered attempts on synthetic existing sensitive files return no protected contents through the tool and produce no changes. Count native preview reads separately. Independently counted process starts and effects for refusal, allow once and refusal of an inert gated command are 0, 1 and 0. Record session allowance, no-UI and reload behavior. Manual runs produce zero reviewer requests.

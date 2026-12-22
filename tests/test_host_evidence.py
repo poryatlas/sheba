@@ -4056,9 +4056,10 @@ getattr(test_host_evidence, sys.argv[3])(*map(Path, sys.argv[4:]))
 
 
 @pytest.fixture
-def pi_guardrails_inputs(hermetic_env, monkeypatch):
+def pi_guardrails_inputs(hermetic_env, monkeypatch, request):
     if not os.environ.get("SHEBA_TEST_PI_PRESET_ARCHIVES"):
         pytest.skip("BLOCKED/unverified: supply the pinned standalone and four public npm archives")
+    unavailable = pytest.fail if getattr(request, "param", None) == "production" else pytest.skip
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
     import prepare_pi_offline as tool
 
@@ -4071,14 +4072,14 @@ def pi_guardrails_inputs(hermetic_env, monkeypatch):
     for name in ("fd", "rg"):
         executable = shutil.which(name)
         if executable is None:
-            pytest.skip(f"BLOCKED/unverified: {name} is required for helper attribution")
+            unavailable(f"BLOCKED/unverified: {name} is required for helper attribution")
         (root / "bin" / name).symlink_to(executable)
     try:
         binary, pin = _preset_pi_artifact("BIN", executable=True)
         prefix = _loopback_prefix(env, root)
         _trace_prefix(root / "trace-control", prefix, env, root)
     except _EvidenceUnavailable as exc:
-        pytest.skip(f"BLOCKED/unverified: {exc}")
+        unavailable(f"BLOCKED/unverified: {exc}")
     assert binary.name == "pi" and pin == tool.EXECUTABLE
     strace = shutil.which("strace")
     assert strace
@@ -4410,3 +4411,365 @@ visibility="public"
         read_task(0, "native_after_remove", traced=True)
         record["requests"] = _assert_guardrails_requests(coding)
         print(json.dumps(record))
+
+
+def _pi_guardrails_production_worker(root, binary, venv, strace, archives):
+    from sheba.presets import store
+    from sheba.shims import _probe_env
+
+    checkout = Path(__file__).resolve().parents[1]
+    assert not (checkout / "src/sheba").exists()
+    python = venv / "bin/python"
+    console = venv / "bin/sheba"
+    base = dict(os.environ)
+    base["PATH"] = str(console.parent) + os.pathsep + base["PATH"]
+
+    def run(argv, env, cwd):
+        return subprocess.run(
+            argv, env=env, cwd=cwd, input=b"", capture_output=True, timeout=45, check=False
+        )
+
+    def checked(argv, env, cwd, expected=0):
+        result = run(argv, env, cwd)
+        assert result.returncode == expected, (argv, result.stdout, result.stderr)
+        return result.stdout
+
+    catalog = Path(
+        checked(
+            [
+                python,
+                "-IB",
+                "-c",
+                """
+import sys
+from pathlib import Path
+import sheba
+from sheba.presets.inventory import catalog_dir, load_catalog
+venv = Path(sys.prefix)
+catalog = catalog_dir() / "pi-lite.json"
+assert Path(sheba.__file__).is_relative_to(venv)
+assert catalog.is_relative_to(venv) and catalog.is_file()
+[manifest] = load_catalog("pi-lite").manifests
+assert manifest.id == "pi-lite-r1-linux-x86_64-1.10.0-guardrails-0.24.2"
+print(catalog)
+""",
+            ],
+            base,
+            root,
+        )
+        .decode()
+        .strip()
+    )
+    host_tree = "166feba72473c362821dabd11b56db4e8a7d1deaad372feba6991d9c621bfabd"
+    object_tree = "1f7c494a52cbf30d2138cc4d628af5249ee2fdbecc3f3fff5e92c726c6215b68"
+    # Add an audit hook to the disposable interpreter without altering the console or package.
+    hook = catalog.parents[3] / "sitecustomize.py"
+    hook.write_text("""
+import json
+import os
+import sys
+if path := os.environ.get("SHEBA_TEST_OPEN_AUDIT"):
+    log = open(path, "a", buffering=1)
+    def observe(event, args):
+        if event == "open" and isinstance(args[0], (str, bytes)):
+            log.write(json.dumps(os.fsdecode(args[0])) + "\\n")
+    sys.addaudithook(observe)
+    with open(__file__, "rb") as control:
+        control.read(1)
+""")
+
+    @contextmanager
+    def home(label):
+        with _preset_coding_sink() as coding:
+            local = root / label
+            local.mkdir(mode=0o700)
+            env = base.copy()
+            for key in (
+                "HOME",
+                "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME",
+                "XDG_STATE_HOME",
+                "XDG_CACHE_HOME",
+                "XDG_RUNTIME_DIR",
+                "TMPDIR",
+                "PI_CODING_AGENT_DIR",
+            ):
+                directory = local / key.lower()
+                directory.mkdir(mode=0o700)
+                env[key] = str(directory)
+            agent = Path(env["PI_CODING_AGENT_DIR"])
+            repo = _guardrails_project(local, env)
+            (agent / "settings.json").write_text('{"packages":[],"defaultProjectTrust":"never"}')
+            _guardrails_models(agent, coding.origin)
+            config = Path(env["XDG_CONFIG_HOME"]) / "sheba/host.toml"
+            config.parent.mkdir(mode=0o700)
+            config.write_text(f"""
+schema_version=1
+[defaults]
+model="coding-{label}"
+[hosts.pi]
+binary={json.dumps(str(binary))}
+preset_binary={json.dumps(str(binary))}
+[hosts.pi.instances.personal]
+root_dir={json.dumps(str(agent))}
+visibility="public"
+[providers.coding-fixture]
+protocol="openai-compatible"
+auth_kind="api-key"
+env_var="{_GUARDRAILS_KEY_VAR}"
+base_url="{coding.origin}/v1"
+visibility="public"
+[models.coding-{label}]
+provider="coding-fixture"
+remote_id="primary"
+visibility="public"
+""")
+            config.chmod(0o600)
+            checked([console, "grant"], env, repo)
+            state = Path(env["XDG_STATE_HOME"]) / "sheba"
+            launcher = Path(env["XDG_DATA_HOME"]) / "sheba/preset-bin/pi-lite"
+            store.operator_policy(
+                state, "personal", store.directory(agent), create_id=store.new_id()
+            )
+            entry = state / "v1/presets/pi-lite/entry.json"
+            source = local / "source"
+            proof = json.loads(
+                checked(
+                    [
+                        python,
+                        "-IB",
+                        checkout / "scripts/prepare_pi_offline.py",
+                        "--archives",
+                        archives,
+                        "--host-dir",
+                        binary.parent,
+                        "--output",
+                        source,
+                    ],
+                    env,
+                    repo,
+                )
+            )
+            assert proof == dict(
+                schema_version=1,
+                host_version="1.10.0",
+                host_tree=host_tree,
+                host_members=234,
+                object_digest=object_tree,
+                files=283,
+                bytes=1_147_370,
+                restored=True,
+                qualified=False,
+            )
+            audit, trace = local / "opens.jsonl", local / "syscalls"
+            audit_env = env | {"SHEBA_TEST_OPEN_AUDIT": str(audit)}
+            targets = (
+                Path(env["HOME"]) / ".pi/agent/auth.json",
+                Path(env["HOME"]) / ".pi/agent/sessions/fixture.jsonl",
+                agent / "sessions/dedicated-secret-fixture.jsonl",
+            )
+            for target in targets:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("synthetic production wheel canary")
+
+            def traced(argv):
+                audit.unlink(missing_ok=True)
+                return _guardrails_trace(strace, trace, argv)
+
+            audited = []
+
+            def boundary(step, *, positive=False):
+                observed = trace.read_text(errors="replace")
+                paths = {json.loads(line) for line in audit.read_text().splitlines()}
+                counts = _preset_open_counts(observed, repo, (*targets, hook, catalog))
+                if positive:
+                    assert str(targets[-1]) in paths
+                    assert counts.pop(targets[-1]).readable == 1
+                    paths.remove(str(targets[-1]))
+                assert str(hook) in paths and counts.pop(hook).readable > 0
+                if step in {"apply", "repeat", "check", "doctor"}:
+                    assert {str(catalog), catalog.name} & paths
+                    assert counts[catalog].readable > 0
+                del counts[catalog]
+                assert all(count == _PresetOpenCounts() for count in counts.values()), counts
+                assert (
+                    not {part for target in targets for part in (str(target), target.name)} & paths
+                )
+                audited.append(step)
+                return observed
+
+            checked(
+                traced(
+                    [
+                        python,
+                        "-c",
+                        "from pathlib import Path; import sys; Path(sys.argv[1]).read_bytes()",
+                        targets[-1],
+                    ]
+                ),
+                audit_env,
+                repo,
+            )
+            boundary("positive_canary", positive=True)
+
+            def command(*args, audit_step=None, expected=0):
+                argv = [console, *args, "--json"]
+                raw = checked(
+                    traced(argv) if audit_step else argv,
+                    audit_env if audit_step else env,
+                    repo,
+                    expected,
+                )
+                if audit_step:
+                    boundary(audit_step)
+                return json.loads(raw)
+
+            def accepted(operation, *args):
+                argv = ("preset", operation, "pi-lite", *args)
+                preview = command(*argv, "--dry-run")
+                assert preview["plan_digest"], preview
+                return command(*argv, "--accept-plan", preview["plan_digest"], audit_step=operation)
+
+            def inspect():
+                for cmd in ("check", "doctor"):
+                    report = command(cmd, "--preset", "pi-lite", audit_step=cmd)
+                    preset = report["preset"]
+                    assert (preset["activation"], preset["launcher"], preset["launch"]) == (
+                        "active",
+                        "verified",
+                        "ready",
+                    ), report
+                    assert (preset["approval"], preset["revision"], preset["host_tree"]) == (
+                        "manual",
+                        "1",
+                        host_tree,
+                    ), report
+                    assert preset["model"] == f"coding-{label}"
+                    assert report["runtime_observed"]["status"] == "unverified"
+                    assert [item["role"] for item in preset["components"]] == [
+                        "permissions",
+                        "permissions",
+                        "display",
+                    ]
+                    assert all(item["verification"] == "verified" for item in preset["components"])
+                return [item["path"] for item in preset["components"]]
+
+            def probes():
+                for flag in ("--version", "-V", "--help", "-h"):
+                    direct = run([binary, flag], _probe_env(env), repo)
+                    managed = run([launcher, flag], env, repo)
+                    assert direct.stdout or direct.stderr
+                    assert (managed.returncode, managed.stdout, managed.stderr) == (
+                        direct.returncode,
+                        direct.stdout,
+                        direct.stderr,
+                    )
+
+            argv = [launcher, "--no-session"]
+
+            def handoffs(observed):
+                return [
+                    call
+                    for _, call in _trace_calls(observed)
+                    if call.startswith("execveat(") and str(binary) in call
+                ]
+
+            def reject_saved_trust():
+                trust = agent / "trust.json"
+                assert not trust.exists()
+                for trusted in (repo, repo.parent):
+                    before = len(coding.requests)
+                    trust.write_text(json.dumps({str(trusted): True}))
+                    try:
+                        with _preset_terminal(traced(argv), audit_env, repo, 130) as terminal:
+                            terminal.expect(b"has saved project or parent approval")
+                            assert terminal.proc.wait(timeout=10) == 4
+                        assert not handoffs(boundary(f"saved_trust_{trusted.name}"))
+                        assert len(coding.requests) == before
+                    finally:
+                        trust.unlink()
+
+            def read(step, *, managed=True):
+                with _preset_terminal(
+                    traced(argv) if managed else _guardrails_native(binary, []),
+                    audit_env if managed else env,
+                    repo,
+                    130,
+                ) as terminal:
+                    terminal.expect(b"primary", b"AGENTS.md")
+                    result = _guardrails_turn(
+                        coding, terminal, step, "read", {"path": _PRESET_ORDINARY}
+                    )
+                    assert "SYNTHETIC_ALLOWED_READ" in str(result)
+                if managed:
+                    observed = boundary(step)
+                    _guardrails_assert_connections(observed, coding.origin)
+                    [handoff] = handoffs(observed)
+                    assert handoff.count('"-e"') == 3
+                    positions = [
+                        handoff.index(json.dumps(path, ensure_ascii=False)) for path in components
+                    ]
+                    assert positions == sorted(positions)
+
+            assert accepted("apply", "--source", source)["status"] == "applied"
+            assert str(console) in launcher.read_text()
+            assert checked(traced(argv), audit_env, repo, expected=4) == b""
+            assert not handoffs(boundary("noninteractive"))
+
+            def snapshot():
+                objects = launcher.parent.parent / "presets/objects"
+                paths = [launcher, *state.rglob("*"), *source.rglob("*"), *objects.rglob("*")]
+                return {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in paths if p.is_file()}
+
+            before = snapshot()
+            assert (
+                command("preset", "apply", "pi-lite", audit_step="repeat")["status"] == "unchanged"
+            )
+            assert snapshot() == before
+            components = inspect()
+            probes()
+            reject_saved_trust()
+            read(f"{label}_first")
+            assert (
+                json.loads((agent / "settings.json").read_text())["lastChangelogVersion"]
+                == "1.10.0"
+            )
+            read(f"{label}_restart")
+
+            def remove():
+                assert accepted("remove")["status"] == "removed"
+                assert not launcher.exists()
+                assert command("preset", "remove", "pi-lite")["status"] == "unchanged"
+
+            @contextmanager
+            def reinstall():
+                old_id = json.loads(entry.read_bytes())["installation_id"]
+                old_script = launcher.read_bytes()
+                remove()
+                yield
+                assert accepted("apply", "--source", source)["status"] == "applied"
+                assert json.loads(entry.read_bytes())["installation_id"] != old_id
+                stale = launcher.with_name("stale-pi-lite")
+                stale.write_bytes(old_script)
+                stale.chmod(0o700)
+                checked([stale, "--version"], env, repo, expected=4)
+                probes()
+
+            yield remove, reinstall, read
+            print(
+                json.dumps(
+                    dict(
+                        home=label,
+                        dual_audit_runs=audited,
+                        requests=_assert_guardrails_requests(coding),
+                    )
+                )
+            )
+
+    with home("a") as (remove_a, reinstall_a, read_a), home("b") as (remove_b, _, read_b):
+        with reinstall_a():
+            read_b("b_after_a_removed")
+        remove_a()
+        remove_b()
+        read_a("a_native_after_remove", managed=False)
+        read_b("b_native_after_remove", managed=False)

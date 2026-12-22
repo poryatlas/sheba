@@ -394,16 +394,15 @@ def test_archive_publish_does_not_weaken_component_rules(tmp_path, data):
     assert not dest.exists()
 
 
-def _standalone_fixture_catalog(tool, archives, demo, display):
-    """Rehearse the manifest schema with the exact archive bytes and defaults."""
+PRODUCTION_MANIFEST = "pi-lite-r1-linux-x86_64-1.10.0-guardrails-0.24.2"
+
+
+def _standalone_manifest(tool, archives, manifest_id):
     with safeio.open_pinned_directory(archives) as (_, fd):
         target = tool.host_target(fd)
         tree, contents = tool.component(fd)
-    data = json.loads(demo.catalog_bytes)
-    data["recipes"][0]["ui_policy"]["display"] = asdict(display)
-    data["qualifications"] = []
-    manifest = data["manifests"][0]
-    manifest.update(asdict(target))
+    manifest = dict(schema_version=1, id=manifest_id, **asdict(target))
+    manifest.update(allowed_modes=["manual"], review=None)
     manifest["distribution"]["schema_version"] = 1
     manifest["object"] = dict(schema_version=1, **asdict(tree))
     deps, notices = [], []
@@ -439,6 +438,15 @@ def _standalone_fixture_catalog(tool, archives, demo, display):
             for name in ("guardrails", "permission-gate")
         ],
     )
+    return manifest
+
+
+def _standalone_fixture_catalog(tool, archives, demo, display):
+    """Rehearse the manifest schema with the exact archive bytes and defaults."""
+    data = json.loads(demo.catalog_bytes)
+    data["recipes"][0]["ui_policy"]["display"] = asdict(display)
+    data["qualifications"] = []
+    data["manifests"][0] = _standalone_manifest(tool, archives, data["manifests"][0]["id"])
     return json.dumps(data).encode()
 
 
@@ -467,7 +475,12 @@ def test_offline_standalone_archives(demo, tmp_path, monkeypatch):
     before = {path: path.stat().st_mtime_ns for path in [source, *source.rglob("*")]}
     assert tool.prepare(archives, binary.parent, source) == result
     assert {path: path.stat().st_mtime_ns for path in [source, *source.rglob("*")]} == before
-    display = inventory.load_catalog("pi-lite").recipe("pi-lite", "1").ui_policy.display
+    production = inventory.load_catalog("pi-lite")
+    display = production.recipe("pi-lite", "1").ui_policy.display
+    rebuilt = _standalone_manifest(tool, archives, PRODUCTION_MANIFEST)
+    assert production.manifests == (
+        inventory.ComponentManifest.parse(json.dumps(rebuilt).encode()),
+    )
     demo.prepare(demo.lab.laptop)
     catalog = inventory.Catalog.parse(_standalone_fixture_catalog(tool, archives, demo, display))
     manifest = catalog.manifests[0]
@@ -481,7 +494,7 @@ def test_offline_standalone_archives(demo, tmp_path, monkeypatch):
     }
 
     # Exercise the launcher with a test-only release record, intercepting exec at
-    # the descriptor boundary. The shipped catalog above stays unqualified.
+    # the descriptor boundary. Only this fixture receives the injected qualification.
     qualifications = inventory.Catalog.parse(demo.catalog_bytes).qualifications
     admitted = replace(catalog, qualifications=qualifications)
     footer = Path(inventory.__file__).parent / "catalog" / display.path
@@ -664,3 +677,75 @@ def test_offline_standalone_archives_guardrails_wheel(
         timeout=660,
         installed=guardrails_wheel,
     )
+
+
+@pytest.mark.parametrize(
+    "pi_guardrails_inputs", [pytest.param("production", id="pinned")], indirect=True
+)
+def test_offline_standalone_archives_guardrails_production_wheel(pi_guardrails_inputs):
+    """Run the two-home lifecycle through the installed, unmodified console."""
+    import shutil
+    from tempfile import TemporaryDirectory
+    from zipfile import ZipFile
+
+    from test_host_evidence import _loopback_prefix, _run_guardrails_worker
+
+    root, env, _, binary, _, _, strace, _ = pi_guardrails_inputs
+    checkout = Path(__file__).resolve().parents[1]
+    uv = shutil.which("uv")
+    assert uv, "uv is required for production wheel acceptance"
+
+    def run(*args):
+        result = subprocess.run(
+            [uv, *args], cwd=checkout, capture_output=True, text=True, timeout=90, check=False
+        )
+        assert result.returncode == 0, result.stderr
+
+    with TemporaryDirectory(prefix="sheba-production-wheel-") as work:
+        dist = Path(work) / "dist"
+        venv = Path(work) / "venv"
+        run("build", "--offline", "--wheel", "--out-dir", dist)
+        (wheel,) = dist.glob("sheba-*.whl")
+        catalog = checkout / "src/sheba/presets/catalog/pi-lite.json"
+        with ZipFile(wheel) as archive:
+            prefix = "sheba/presets/catalog/"
+            assert {name for name in archive.namelist() if name.startswith(prefix)} == {
+                prefix + name for name in ("pi-lite.json", "pi-footer.ts", "pi-footer-v2.ts")
+            }
+            assert archive.read(prefix + catalog.name) == catalog.read_bytes()
+            assert not any(
+                set(Path(name).parts)
+                & {"node_modules", "host.toml", "auth.json", "trust.json", "sessions"}
+                for name in archive.namelist()
+            )
+        print(
+            json.dumps(dict(wheel_bytes=wheel.stat().st_size, catalog_bytes=catalog.stat().st_size))
+        )
+        run("venv", "--offline", "--python", sys.executable, venv)
+        run(
+            "pip",
+            "install",
+            "--offline",
+            "--no-build",
+            "--no-deps",
+            "--no-compile",
+            "--link-mode",
+            "copy",
+            "--python",
+            venv / "bin/python",
+            wheel,
+        )
+        prefix = _loopback_prefix(env, root, mask_source=checkout / "src")
+        (installed,) = venv.glob("lib/python*/site-packages")
+        _run_guardrails_worker(
+            "_pi_guardrails_production_worker",
+            prefix,
+            env,
+            root,
+            binary,
+            venv,
+            strace,
+            Path(os.environ["SHEBA_TEST_PI_PRESET_ARCHIVES"]),
+            timeout=300,
+            installed=installed,
+        )

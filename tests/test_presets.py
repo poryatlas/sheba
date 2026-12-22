@@ -832,6 +832,7 @@ def test_unadmitted_preview_is_not_approval(preset_lab, name):
             command="preset",
             operation="apply",
             name=name,
+            revision="2" if name == "pi-lite" else None,
             dry_run=True,
             json=True,
             approval=mode,
@@ -841,7 +842,10 @@ def test_unadmitted_preview_is_not_approval(preset_lab, name):
             args, str(h.root), h.env, lambda _: pytest.fail("unexpected prompt")
         )
         assert code == 0 and report["plan_digest"] is None and not report["can_apply"]
-        assert report["blockers"]
+        blocker = (
+            "preset_manifest_unqualified" if name == "pi-lite" else "dsh_stable_artifact_unverified"
+        )
+        assert report["blockers"] == [blocker]
         p = report["preset"]
         assert p["comparison"]["clean"]["added"] == []
         assert p["comparison"]["clean"]["native_discovery"] == "unknown"
@@ -850,13 +854,37 @@ def test_unadmitted_preview_is_not_approval(preset_lab, name):
         if name == "pi-lite":
             assert p["candidates"][0]["host_version"] == "1.10.0"
             assert p["candidates"][0]["reason"] == "missing-release-evidence"
-        else:
-            assert report["blockers"] == ["dsh_stable_artifact_unverified"]
         assert p["reviewer"]["observed"] is None
         assert p["reviewer"]["status"] == "unverified"
         assert p["usage"]["coding"]["requests"] is None
         assert p["usage"]["review"]["requests"] is None
+        args.dry_run = False
+        report, code = run_preset(
+            args, str(h.root), h.env, lambda _: pytest.fail("unexpected prompt")
+        )
+        assert code == 5 and report["blockers"] == [blocker]
         assert not h.sheba_state_dir.exists()
+
+
+def test_production_pi_revision_one_rejects_smart_approval(preset_lab):
+    from types import SimpleNamespace
+
+    from sheba.presets.service import run_preset
+
+    h = preset_lab.laptop
+    args = SimpleNamespace(
+        command="preset",
+        operation="apply",
+        name="pi-lite",
+        revision="1",
+        dry_run=False,
+        json=True,
+        approval="smart",
+        review_model="observer",
+    )
+    report, code = run_preset(args, str(h.root), h.env, lambda _: pytest.fail("unexpected prompt"))
+    assert code == 4 and report["blockers"] == ["preset_approval_unqualified"]
+    assert not h.sheba_state_dir.exists()
 
 
 def test_scoped_withdrawal_survives_lost_policy_and_grant(demo):

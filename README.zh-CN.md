@@ -156,11 +156,17 @@ sheba check --preset pi-lite --json
 sheba doctor --preset dsh-lite --json
 ```
 
-**当前没有通过验收的日常启动入口。** 请继续使用现有入口。Pi 的实验性状态栏与人工询问已在隔离终端实测，但重载时丢失审批扩展后，出现过未经确认的写入。Pi 和 DSH 的智能审批均未开放，DSH 还缺少已核验的原生稳定版。
+**Pi Lite 修订版 1 已通过人工审批交互终端验收，仅适用于固定的 Linux x86_64 Pi 1.10.0 独立发行版与 Guardrails 0.24.2。** 验收使用同一台物理机上的两套隔离 HOME、已安装的 wheel 和原生 L2 PTY 测试。第二台物理机验证为可选，尚未运行。Pi r1 智能审批、r2 两种模式以及 DSH 两种模式仍未开放。
 
-[Pi 离线演练](specs/004-v03-daily-presets/quickstart.md#offline-pi-rehearsal)会核验 Linux x86_64 完整发行目录，并从本地归档恢复已核验的扩展目录。可选的本机配置 `hosts.pi.preset_binary` 为预设单独指定可执行文件，普通 Pi 入口继续使用原有配置。准备文件不会启用入口。
+按 [Pi 离线准备指南](specs/004-v03-daily-presets/quickstart.md#offline-pi-rehearsal) 将已核验的组件还原到 `SOURCE`。配置专用实例。如果普通 Pi 入口使用不同的可执行文件，请在本机配置中用 `hosts.pi.preset_binary` 指定固定版本。先确认实例允许可选辅助，再单独确认安装。专用实例可能需要单独登录。
 
-配方通过验收后，准备时需要已核验的离线组件和专用实例，可能需要单独登录。Sheba 不会自动安装依赖或修改 shell 启动文件。中断后可用 `sheba preset recover pi-lite --dry-run` 查看恢复计划。恢复只处理已记录的安装，移除入口会保留宿主数据。
+```sh
+sheba preset apply pi-lite --revision 1 --instance personal --source "$SOURCE"
+"${XDG_DATA_HOME:-$HOME/.local/share}/sheba/preset-bin/pi-lite"
+sheba preset remove pi-lite
+```
+
+确认 `sheba/preset-bin` 在 `PATH` 中位于任何同名程序之前（可通过 `sheba check --preset pi-lite --json` 查看 `path_precedence`）后，即可直接运行 `pi-lite`。普通编辑无需逐次确认，同一命令可以复用会话授权。重载可能丢失保护，原生编辑预览可能读取敏感文件。`JITI_FS_CACHE=0` 继续关闭 Jiti 文件系统缓存。中断后可用 `sheba preset recover pi-lite --dry-run` 查看恢复计划，移除入口会保留原生 Pi 和宿主数据。
 
 智能审批将按工作树单独征得同意。旧同意失效后会阻止启动，可以在对应工作树用 `--approval manual` 撤回。旧进程需要单独退出。Codex 撤下技能后，请新建任务，避免下一次请求再次发送历史内容。
 

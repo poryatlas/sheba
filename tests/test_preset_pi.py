@@ -481,6 +481,10 @@ def test_installed_wheel_loads_pi_catalog_and_exact_first_party_display(tmp_path
             archive.read(f"{prefix}pi-footer.ts")
             == display_path(load_catalog("pi-lite").recipe("pi-lite", "1")).read_bytes()
         )
+        assert (
+            archive.read(f"{prefix}pi-lite.json")
+            == (Path(__file__).resolve().parents[1] / "src" / prefix / "pi-lite.json").read_bytes()
+        )
         assert any(name.endswith("/licenses/LICENSE") for name in archive.namelist())
         assert not any(
             set(Path(name).parts)
@@ -511,7 +515,9 @@ def test_installed_wheel_loads_pi_catalog_and_exact_first_party_display(tmp_path
             "-c",
             """from sheba.presets.inventory import load_catalog, display_path
 catalog = load_catalog('pi-lite')
-assert not catalog.qualifications
+[pin] = catalog.qualifications
+assert (pin.name, pin.revision, pin.mode) == ('pi-lite', '1', 'manual')
+assert pin.manifest == catalog.recipe('pi-lite','1').compatible_manifests[0]
 assert display_path(catalog.recipe('pi-lite','2')).name == 'pi-footer-v2.ts'
 print(display_path(catalog.recipe('pi-lite', '1')))
 """,
