@@ -31,7 +31,7 @@ from sheba.presets.inventory import (
 )
 from sheba.presets.store import canonical
 
-_PACKAGE = "node_modules/@example/permissions"
+_PACKAGE = "node_modules/@gotgenes/pi-permission-system"
 
 
 def _raw(value):
@@ -98,7 +98,7 @@ def release_catalog():
         "dependency_tree": [
             {
                 "path": _PACKAGE,
-                "name": "@example/permissions",
+                "name": "@gotgenes/pi-permission-system",
                 "version": "1.0.0",
                 "dependencies": [],
                 "license": "MIT",
@@ -112,7 +112,7 @@ def release_catalog():
         "object": _tree(
             [
                 _dir("node_modules"),
-                _dir("node_modules/@example"),
+                _dir("node_modules/@gotgenes"),
                 _dir(_PACKAGE),
                 _file(f"{_PACKAGE}/index.ts", b"synthetic extension"),
                 _file(f"{_PACKAGE}/package.json", b"synthetic package metadata"),
@@ -335,7 +335,7 @@ def test_manifest_checks_nested_and_shadowed_dependencies(release_catalog):
     manifest["dependency_tree"][2]["dependencies"] = [top_shared]
 
     parsed = ComponentManifest.parse(_raw(manifest))
-    assert parsed.names == ("@example/permissions", "shared", "extra", "shared")
+    assert parsed.names == ("@gotgenes/pi-permission-system", "shared", "extra", "shared")
     manifest["dependency_tree"][0]["dependencies"] = [top_shared, extra]
     with pytest.raises(InvalidInputError, match="shadowed dependency"):
         ComponentManifest.parse(_raw(manifest))
@@ -380,7 +380,7 @@ def local_component(tmp_path):
     package = source / _PACKAGE
     package.mkdir(parents=True)
     files = {"index.ts": b"fixture source", "LICENSE": b"fixture license notice"}
-    members = [_dir("node_modules"), _dir("node_modules/@example"), _dir(_PACKAGE)]
+    members = [_dir("node_modules"), _dir("node_modules/@gotgenes"), _dir(_PACKAGE)]
     for name, content in files.items():
         (package / name).write_bytes(content)
         members.append(_file(f"{_PACKAGE}/{name}", content))

@@ -478,3 +478,115 @@ def test_offline_standalone_archives(demo, tmp_path, monkeypatch):
     assert dict(zip(manifest.names, manifest.versions, strict=True)) == {
         name: version for name, (version, _) in tool.PACKAGES.items()
     }
+
+    # Exercise the launcher with a test-only release record, intercepting exec at
+    # the descriptor boundary. The shipped catalog above stays unqualified.
+    qualifications = inventory.Catalog.parse(demo.catalog_bytes).qualifications
+    admitted = replace(catalog, qualifications=qualifications)
+    footer = Path(inventory.__file__).parent / "catalog" / display.path
+    monkeypatch.setattr(inventory, "load_catalog", lambda _: admitted)
+    monkeypatch.setattr(inventory, "display_path", lambda _: footer)
+    h = demo.h
+    dedicated = h.root / "dedicated"
+    legacy_rules = dedicated / "extensions/pi-permission-system/config.json"
+    legacy_rules.unlink()
+    legacy_rules.parent.rmdir()
+    config = h.sheba_config_dir / "host.toml"
+    h.write_host_toml(
+        config.read_text().replace(
+            "[hosts.pi]", f"[hosts.pi]\npreset_binary={json.dumps(str(binary))}"
+        )
+    )
+
+    preview, code = demo.run(source=str(source), dry_run=True)
+    assert code == 0, preview
+    allowance = (
+        "An identical command may reuse a session allowance. Reloading configuration may clear it."
+    )
+    assert allowance in preview["preset"]["coverage"]
+    components = preview["preset"]["components"]
+    assert [part["bytes"] for part in components] == [result["bytes"], 0, footer.stat().st_size]
+    prompts = []
+
+    def accept(prompt):
+        prompts.append(prompt)
+        return True
+
+    report, code = demo.run(source=str(source), answer=accept)
+    assert code == 0 and report["status"] == "applied", report
+    assert len(prompts) == 2
+    for prompt in prompts:
+        assert "without per-write approval" in prompt
+        assert "Risky shell commands may prompt" in prompt
+        assert "allow a command for the session" in prompt
+        assert allowance in prompt
+        assert "may be lost after /reload" in prompt
+    assert demo.run()[0]["status"] == "unchanged"
+    assert demo.run("recover")[0]["status"] == "unchanged"
+
+    handoffs = []
+
+    def handoff(argv, env, cwd, *, binary_fd):
+        assert os.path.samestat(os.fstat(binary_fd), binary.stat())
+        assert env["PI_OFFLINE"] == "1" and env["JITI_FS_CACHE"] == "0"
+        assert env["PI_CODING_AGENT_DIR"] == str(dedicated)
+        handoffs.append(argv)
+
+    monkeypatch.setattr(os, "isatty", lambda _: True)
+    monkeypatch.setattr(shims, "_exec_host", handoff)
+    demo.launch("fixture prompt")
+    assert [handoffs[0][i + 1] for i, arg in enumerate(handoffs[0]) if arg == "-e"] == [
+        part["path"] for part in components
+    ]
+
+    for folder in (dedicated, Path(demo.cwd) / ".pi", Path(demo.cwd).parent / ".pi"):
+        override = folder / "extensions/guardrails.json"
+        override.parent.mkdir(parents=True, exist_ok=True)
+        override.write_text("{}")
+        with pytest.raises(ShebaError, match="Guardrails overrides"):
+            demo.launch()
+        assert demo.run()[1] == 4
+        assert override.read_text() == "{}"
+        override.unlink()
+        if folder != dedicated:
+            override.parent.rmdir()
+
+    policy = h.sheba_state_dir / "v1/presets/policy/pi/personal.json"
+    saved = json.loads(policy.read_bytes())
+    for change in ({"requirement": "mandatory"}, {"instance_id": "other"}, None):
+        if change is None:
+            policy.unlink()
+        else:
+            policy.write_text(json.dumps(saved | change))
+        with pytest.raises(ShebaError):
+            demo.launch()
+        assert demo.run()[1] == 4
+    policy.write_text(json.dumps(saved))
+    policy.chmod(0o600)
+
+    manifest = replace(manifest, rule_digest="0" * 64)
+    with monkeypatch.context() as patch:
+        patch.setattr(inventory, "load_catalog", lambda _: replace(admitted, manifests=(manifest,)))
+        with pytest.raises(ShebaError, match="pinned Guardrails defaults"):
+            demo.launch()
+
+    entry = Path(components[0]["path"])
+    original = entry.read_bytes()
+    entry.chmod(0o600)
+    entry.write_bytes(b"x" * len(original))
+    entry.chmod(0o400)
+    with pytest.raises(ShebaError):
+        demo.launch()
+    assert demo.run()[1] != 0
+    entry.parent.chmod(0o700)
+    entry.unlink()
+    with pytest.raises(ShebaError):
+        demo.launch()
+    assert demo.run()[1] != 0
+    assert len(handoffs) == 1
+
+    token = json.loads(demo.entry.read_bytes())["installation_id"]
+    assert demo.run("remove")[0]["status"] == "removed"
+    with pytest.raises(ShebaError):
+        shims.launch_preset("pi-lite", token, [], h.env, demo.cwd)
+    assert not demo.launcher.exists()

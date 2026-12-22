@@ -15,7 +15,7 @@
       "ui_policy": {
         "display": {
           "path": "pi-footer.ts",
-          "digest": "802cb5ab0884712d12842c27f3c69057006ed79305583a3c73cb228c7c470bfd"
+          "digest": "f842b1a74b4cb51f869062f840c19be4bb2f5009417c64581a92c7ead0482981"
         },
         "width_breakpoints": [70, 120]
       }

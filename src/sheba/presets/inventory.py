@@ -578,6 +578,11 @@ class ComponentManifest:
     review: ReviewLimits | None
 
     @property
+    def permissions_provider(self) -> PackageDependency:
+        package = next(entry.package for entry in self.entry_points if entry.role == "permissions")
+        return next(dep for dep in self.dependency_tree if dep.path == package)
+
+    @property
     def names(self) -> tuple[str, ...]:
         return tuple(dependency.name for dependency in self.dependency_tree)
 

@@ -38,17 +38,23 @@ export default function activate(pi: ExtensionAPI): void {
   let cacheRead: number | undefined;
   let totalCost: number | undefined;
   const tools = new Set<string>();
+  const guardrailsPrompts = new Set<string>();
+
+  function promptId(event: unknown): string | undefined {
+    const id = (event as { prompt?: { id?: unknown } } | null)?.prompt?.id;
+    return typeof id === "string" && id ? id : undefined;
+  }
 
   function resetUsage(): void {
     input = output = cacheRead = totalCost = undefined;
   }
 
   pi.on("session_start", (event, ctx) => {
-    if (ctx.mode !== "tui") return;
     dispose?.();
+    if (ctx.mode !== "tui") return;
     started = performance.now();
     waiting = running = false;
-    stale = event.reason === "reload";
+    stale = event.reason !== "startup";
     model = ctx.model;
     effort = pi.getThinkingLevel();
     resetUsage();
@@ -58,6 +64,17 @@ export default function activate(pi: ExtensionAPI): void {
       const request = () => tui.requestRender();
       const unsubscribers = [
         data.onBranchChange(request),
+        pi.events.on("guardrails:prompt:opened", (event) => {
+          const id = promptId(event);
+          if (id) {
+            guardrailsPrompts.add(id);
+            request();
+          }
+        }),
+        pi.events.on("guardrails:prompt:closed", (event) => {
+          const id = promptId(event);
+          if (id && guardrailsPrompts.delete(id)) request();
+        }),
         pi.on("ui_prompt_start", () => { waiting = true; request(); }),
         pi.on("ui_prompt_end", () => { waiting = false; request(); }),
         pi.on("agent_start", () => { running = true; request(); }),
@@ -67,7 +84,13 @@ export default function activate(pi: ExtensionAPI): void {
         pi.on("model_select", (event) => { model = event.model; request(); }),
         pi.on("thinking_level_select", (event) => { effort = event.level; request(); }),
         pi.on("session_compact", request),
-        pi.on("session_tree", () => { resetUsage(); waiting = false; stale = true; request(); }),
+        pi.on("session_tree", () => {
+          resetUsage();
+          waiting = false;
+          guardrailsPrompts.clear();
+          stale = true;
+          request();
+        }),
         pi.on("message_end", ({ message }) => {
           if (message.role !== "assistant") return;
           const usage = message.usage;
@@ -81,6 +104,8 @@ export default function activate(pi: ExtensionAPI): void {
       const detach = () => {
         if (dispose !== detach) return;
         for (const unsubscribe of unsubscribers) unsubscribe();
+        waiting = false;
+        guardrailsPrompts.clear();
         redraw = undefined;
         dispose = undefined;
       };
@@ -93,7 +118,7 @@ export default function activate(pi: ExtensionAPI): void {
         render(width: number): string[] {
           const compact = width < 70;
           const wide = width >= 120;
-          const prompt = waiting ? "Waiting for you" : stale ? "Manual prompts unverified. Restart Pi."
+          const prompt = waiting || guardrailsPrompts.size ? "Waiting for you" : stale ? "Manual prompts unverified. Restart Pi."
             : compact ? "Prompts unverified" : "Manual prompts unverified";
           const identity = safeLabel(model?.id) || "Model --";
           const activity = running ? "Working" : "Idle";

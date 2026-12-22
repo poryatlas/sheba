@@ -199,7 +199,7 @@ remote_id="{tag}-model"
 visibility="{"granted-projects" if private else "public"}"
 ''')
             source = h.root / "source"
-            package = source / "node_modules/@example/permissions"
+            package = source / "node_modules/@gotgenes/pi-permission-system"
             package.mkdir(parents=True)
             (package / "index.ts").write_bytes(b"synthetic extension")
             (package / "LICENSE").write_bytes(b"synthetic license")
@@ -295,6 +295,18 @@ def test_preset_two_machines_prepare_and_launch(demo, monkeypatch):
         assert capture["argv"][-1] == "literal ; $ not shell"
         assert capture["argv"].count("-e") == 2
         assert capture["env"]["PI_OFFLINE"] == "1"
+
+
+def test_legacy_preset_operator_acceptance_retains_reload_warning(demo):
+    demo.prepare(demo.lab.laptop)
+    prompts = []
+    report, code = demo.run(source=demo.source, answer=prompts.append)
+    assert code == 4 and report["blockers"] == ["preset_confirmation_required"]
+    assert len(prompts) == 1
+    assert (
+        "Prompt assistance may disappear on reload. Decline if continuous enforcement "
+        "is required. Accept assistance for this dedicated instance?"
+    ) in prompts[0]
 
 
 @pytest.mark.parametrize(

@@ -10,7 +10,7 @@ from pathlib import Path
 
 from sheba import safeio, shim_state
 from sheba.hosts.base import ApprovalObservation
-from sheba.types import ConflictOrDeniedError, InvalidInputError, ShebaError
+from sheba.types import ConflictOrDeniedError, ExitCode, InvalidInputError, ShebaError
 
 from . import enrollment, inventory, planning, store
 from .publication import Target, conflict
@@ -409,7 +409,7 @@ def _remedy(code, name):
     return f"Resolve the blocker and run sheba check --preset {name} --cwd DIR."
 
 
-def _diagnostic(plan: Plan):
+def _diagnostic(plan: Plan, *, next_action: str | None = None):
     t = plan.target
     p = plan.preset
     name = t.path.name
@@ -461,7 +461,9 @@ def _diagnostic(plan: Plan):
         preset=p,
         blockers=plan.blockers,
         next_action=(
-            _remedy("preset_review_stale", name)
+            next_action
+            if next_action is not None
+            else _remedy("preset_review_stale", name)
             if p["consent"]["state"] == "stale"
             else _remedy(plan.blockers[0], name)
             if plan.blockers
@@ -486,9 +488,8 @@ def _confirmation(plan: Plan) -> str:
             ]
         )
         for c in p["components"]:
-            lines.append(
-                f"{c['role']} {c['version']} ({c['bytes']} bytes) from {c['source']} to {c['path']}"
-            )
+            size = f"{c['bytes']} bytes" if c["bytes"] else "shared component tree"
+            lines.append(f"{c['role']} {c['version']} ({size}) from {c['source']} to {c['path']}")
     if plan.review:
         reviewer, consent = p["reviewer"], p["consent"]
         lines.extend(
@@ -508,6 +509,21 @@ def _confirmation(plan: Plan) -> str:
     lines.extend(f"{c['target']} — {c['summary']}" for c in plan.changes)
     lines.extend(f"Blocked launch · {b}" for b in plan.blockers)
     return "\n".join(lines)
+
+
+def _operator_acceptance(plan: Plan) -> str:
+    setup = plan.setup
+    assert setup is not None
+    disclosure = (
+        plan.preset["coverage"]
+        if setup.manifest.permissions_provider.name == "@aliou/pi-guardrails"
+        else "Prompt assistance may disappear on reload."
+    )
+    return (
+        f"For {plan.preset['instance']} at {setup.value['root']['path']}. "
+        f"{disclosure} Decline if continuous enforcement is required. "
+        "Accept assistance for this dedicated instance?"
+    )
 
 
 def run_preset(
@@ -536,13 +552,18 @@ def run_preset(
         plan.blockers.append(exc.code.partition(":")[0])
         if exc.code in ("preset_manifest_unqualified", "preset_approval_unqualified"):
             plan.preset.update(planning.candidate_details(name, plan.preset["revision"]))
-        if diagnostic:
-            return _diagnostic(plan), 0
-        if args.dry_run:
-            return plan.report("preview", _remedy(exc.code, name), code=exc.exit_code), 0
-        return plan.report("blocked", _remedy(exc.code, name), code=exc.exit_code), int(
-            exc.exit_code
+        diagnostic_action = (
+            f"{exc.message} {exc.hint}"
+            if exc.hint
+            and exc.code in ("preset_guardrails_override", "session_directory_outside_agent_root")
+            else None
         )
+        if diagnostic:
+            return _diagnostic(plan, next_action=diagnostic_action), 0
+        next_action = diagnostic_action or _remedy(exc.code, name)
+        if args.dry_run:
+            return plan.report("preview", next_action, code=exc.exit_code), 0
+        return plan.report("blocked", next_action, code=exc.exit_code), int(exc.exit_code)
     if diagnostic:
         return _diagnostic(plan), 0
     if args.dry_run:
@@ -567,11 +588,7 @@ def run_preset(
         if args.accept_plan is None:
             if args.json:
                 raise denied("preset_confirmation_required")
-            if plan.needs_policy and not confirm(
-                f"For {plan.preset['instance']} at {plan.setup.value['root']['path']}. "
-                "Prompt assistance may disappear on reload. Decline if continuous enforcement "
-                "is required. Accept assistance for this dedicated instance?"
-            ):
+            if plan.needs_policy and not confirm(_operator_acceptance(plan)):
                 raise denied("preset_confirmation_required")
             preview = _confirmation(plan)
             if plan.needs_consent:
@@ -592,6 +609,8 @@ def run_preset(
             try:
                 _plan(args, cwd, env, fresh)
             except ShebaError as exc:
+                if exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
+                    raise
                 raise denied("preset_plan_changed") from exc
             if plan.digest != fresh.digest:
                 raise denied("preset_plan_changed")
@@ -625,6 +644,8 @@ def run_preset(
                 {"remove": "removed", "apply": "applied", "recover": "recovered"}[op]
             ), 0
     except ShebaError as exc:
+        if exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
+            raise
         plan.blockers.append(exc.code.partition(":")[0])
         if exc.code == "preset_launcher_conflict":
             plan.preset = snapshot().preset

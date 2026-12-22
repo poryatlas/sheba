@@ -27,6 +27,15 @@ from sheba.types import (
 from . import inventory, store
 from .publication import Target, conflict
 
+_GUARDRAILS_DISCLOSURE = (
+    "Ordinary coding edits run without per-write approval. Risky shell commands may prompt, "
+    "and you can allow a command for the session. "
+    "An identical command may reuse a session allowance. Reloading configuration may clear it. "
+    "Protection may be lost after /reload."
+)
+_GUARDRAILS_DEFAULTS = "node_modules/@aliou/pi-guardrails/src/shared/config/defaults.ts"
+_GUARDRAILS_DEFAULTS_DIGEST = "8a89cb1f3de418a90f1ea46d4d1b77f7b9d4f8ce080e35d5787e819a45bc290c"
+
 
 def with_profile(
     config: LoadedConfig | None, host: HostId, name: str | None, instance: str
@@ -260,13 +269,14 @@ class Setup:
     def summary(self):
         m = self.manifest
         result = []
-        for entry, path in zip(m.entry_points, self.extensions, strict=False):
-            version = next(d.version for d in m.dependency_tree if d.path == entry.package)
+        object_bytes = sum(member.byte_count for member in m.object.members)
+        packages = {dep.path: dep for dep in m.dependency_tree}
+        for index, (entry, path) in enumerate(zip(m.entry_points, self.extensions, strict=False)):
             result.append(
                 dict(
                     role=entry.role,
-                    version=version,
-                    bytes=sum(o.byte_count for o in m.object.members),
+                    version=packages[entry.package].version,
+                    bytes=object_bytes if index == 0 else 0,
                     source=str(self.source or self.destination),
                     path=str(path),
                     verification="verified",
@@ -304,7 +314,11 @@ class Setup:
             ),
             login="Dedicated instance. Separate native login may be needed.",
             discovery="Explicit extensions only. Native project instructions remain available.",
-            coverage="Interactive prompts only. Stop and restart after loss of a handler.",
+            coverage=(
+                _GUARDRAILS_DISCLOSURE
+                if m.permissions_provider.name == "@aliou/pi-guardrails"
+                else "Interactive prompts only. Stop and restart after loss of a handler."
+            ),
         )
 
 
@@ -377,7 +391,11 @@ def prepare(
     from sheba.hosts.pi import verify_preset_instance
 
     verify_preset_instance(
-        path, cwd, manifest.rule_digest, host_version=manifest.target.host_version
+        path,
+        cwd,
+        manifest.rule_digest,
+        provider=manifest.permissions_provider.name,
+        host_version=manifest.target.host_version,
     )
     policy_path, policy = store.operator_policy(target.state, inst.id, root)
     old_key = target.entry.get("binding")
@@ -403,6 +421,19 @@ def prepare(
     else:
         inventory.verify_object(manifest.object, destination, private=True, excluded=excluded)
         cached = True
+    if manifest.permissions_provider.name == "@aliou/pi-guardrails" and (
+        manifest.rule_digest != _GUARDRAILS_DEFAULTS_DIGEST
+        or not any(
+            member.path == _GUARDRAILS_DEFAULTS
+            and member.type == "file"
+            and member.digest == _GUARDRAILS_DEFAULTS_DIGEST
+            for member in manifest.object.members
+        )
+    ):
+        raise ConflictOrDeniedError(
+            "the verified component tree must contain the pinned Guardrails defaults",
+            code="preset_guardrails_defaults",
+        )
     extensions = (*(destination / e.path for e in manifest.entry_points), display)
     # Keep the machine default separate from any per-project selection.
     model = next(

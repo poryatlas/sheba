@@ -62,6 +62,7 @@ from sheba.safeio import (
     path_from_utf8_surrogateescape,
     path_to_utf8_surrogateescape,
     realpath_preserving_io,
+    redact_secret_path,
     reject_protected_path,
     reraise_if_io_error,
     resolve_existing_dir,
@@ -425,6 +426,40 @@ def _preset_instance_error(reason: str) -> ConflictOrDeniedError:
     return ConflictOrDeniedError(f"dedicated Pi instance {reason}", code="preset_pi_instance")
 
 
+def _guardrails_override(path: Path, *, project: bool) -> ConflictOrDeniedError:
+    location = redact_secret_path(path_to_utf8_surrogateescape(path))
+    return ConflictOrDeniedError(
+        f"Guardrails overrides or unsafe configuration at {location!r}.",
+        code="preset_guardrails_override",
+        hint=(
+            "Use a project whose directory and ancestors have readable .pi directories "
+            "where present and no Guardrails overrides or extra configuration."
+            if project
+            else "Use a dedicated Pi instance with no extensions directory, or ensure it is "
+            "owned by the current user, set its mode to 0700, and remove unexpected overrides."
+        ),
+    )
+
+
+def _verify_guardrails_project(directory: Path) -> None:
+    location = directory / _PROJECT_DIR
+    try:
+        with _directory_fd(directory, (_PROJECT_DIR,)) as fd:
+            for name in ("extensions", *_PRESET_RESOURCE_DIRS, "settings.json", "models.json"):
+                location = directory / _PROJECT_DIR / name
+                try:
+                    os.stat(name, dir_fd=fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                # Any extensions entry is a conflict, including an empty directory or a symlink.
+                raise _guardrails_override(location, project=True)
+    except FileNotFoundError:
+        pass
+    except (OSError, PathError) as exc:
+        reraise_if_io_error(exc)
+        raise _guardrails_override(location, project=True) from None
+
+
 def _preset_instance_json(root: Path, relative: str, *, digest: str | None = None) -> dict:
     try:
         raw, info = safe_read_bytes(root, relative, require_owner=True)
@@ -467,7 +502,12 @@ def _check_preset_permission_rules(rules: dict) -> None:
 
 
 def verify_preset_instance(
-    root: Path, cwd: str, rule_digest: str, *, host_version: str | None = None
+    root: Path,
+    cwd: str,
+    rule_digest: str,
+    *,
+    provider: str,
+    host_version: str | None = None,
 ) -> None:
     """Check the separate Pi terminal instance without loading its auth or session data."""
     project = Path(resolve_existing_dir(cwd))
@@ -477,20 +517,45 @@ def verify_preset_instance(
         or is_inside_any_git_worktree(root)
     ):
         raise _preset_instance_error("must be outside the worktree")
+    guardrails = provider == "@aliou/pi-guardrails"
+    if not guardrails and provider != "@gotgenes/pi-permission-system":
+        raise _preset_instance_error("has an unsupported permissions provider")
+    directories = [((), None)]
+    if guardrails:
+        directories.append((("extensions",), set()))
+    else:
+        directories.extend(
+            [
+                (("extensions",), {"pi-permission-system"}),
+                (("extensions", "pi-permission-system"), {"config.json"}),
+            ]
+        )
     try:
-        for relative, expected in (
-            ((), None),
-            (("extensions",), {"pi-permission-system"}),
-            (("extensions", "pi-permission-system"), {"config.json"}),
-        ):
-            with _directory_fd(root, relative) as fd:
-                info = os.fstat(fd)
-                if info.st_uid != os.geteuid() or info.st_mode & 0o7022:
-                    raise _preset_instance_error("has unsafe directory permissions")
-                if expected is not None and set(os.listdir(fd)) != expected:
-                    raise _preset_instance_error("contains another extension or rule source")
+        for relative, expected in directories:
+            guardrails_extensions = guardrails and relative == ("extensions",)
+            try:
+                with _directory_fd(root, relative) as fd:
+                    info = os.fstat(fd)
+                    if info.st_uid != os.geteuid() or info.st_mode & 0o7022:
+                        if guardrails_extensions:
+                            raise _guardrails_override(root / "extensions", project=False)
+                        raise _preset_instance_error("has unsafe directory permissions")
+                    if expected is not None and set(os.listdir(fd)) != expected:
+                        if guardrails_extensions:
+                            raise _guardrails_override(root / "extensions", project=False)
+                        raise _preset_instance_error("contains another extension or rule source")
+            except FileNotFoundError:
+                if not guardrails_extensions:
+                    raise
+            except (OSError, PathError) as exc:
+                reraise_if_io_error(exc)
+                if guardrails_extensions:
+                    raise _guardrails_override(root / "extensions", project=False) from None
+                raise
         settings = _preset_instance_json(root, "settings.json")
-        rules = _preset_instance_json(root, _PRESET_RULES, digest=rule_digest)
+        if not guardrails:
+            rules = _preset_instance_json(root, _PRESET_RULES, digest=rule_digest)
+            _check_preset_permission_rules(rules)
     except FileNotFoundError:
         raise _preset_instance_error("is missing its settings or permission rules") from None
     # Native Pi records this marker on first use. It cannot select a version.
@@ -518,17 +583,18 @@ def verify_preset_instance(
     if any(value is not None and type(value) is not bool for value in trust.values()):
         raise _preset_instance_error("has unverified saved trust")
     for directory in (project, *project.parents):
+        if guardrails:
+            _verify_guardrails_project(directory)
         if (
             trust.get(str(directory)) is True
             or trust.get(path_to_utf8_surrogateescape(directory)) is True
         ):
             raise _preset_instance_error("has saved project or parent approval")
-        if any(
+        if not guardrails and any(
             path_exists_preserving_io(directory / _PROJECT_DIR / name, follow_symlinks=False)
             for name in (*_PRESET_RESOURCE_DIRS, "extensions", "settings.json", "models.json")
         ):
             raise _preset_instance_error("would use an additional project configuration source")
-    _check_preset_permission_rules(rules)
 
 
 def _worktree_root(cwd: str) -> str:
@@ -5772,9 +5838,14 @@ class PiAdapter(HostAdapter):
                 project_startup = {}
             except (PathError, OSError) as exc:
                 reraise_if_io_error(exc)
+                location = redact_secret_path(
+                    path_to_utf8_surrogateescape(Path(cwd) / _PROJECT_DIR)
+                )
                 raise ConflictOrDeniedError(
-                    "native Pi session directory settings could not be verified",
+                    f"Native Pi session directory settings could not be verified at {location!r}.",
                     code="session_directory_outside_agent_root",
+                    hint="Use a readable .pi directory with readable settings.json if present, "
+                    "and remove or relocate any conflicting file or symlink.",
                 ) from None
             if project_startup:
                 startup_settings = (*startup_settings, project_startup)
