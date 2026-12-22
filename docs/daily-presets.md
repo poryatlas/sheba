@@ -394,6 +394,48 @@ The managed median moved in opposite directions across the two runs. Median elap
 
 Pairwise savings use the difference within each pair before taking the median. Keep the parser change and repeat the full terminal trial on a quiet machine with the final wheel.
 
+### Guardrails 0.24.2 standalone verification
+
+The 2026-12-22 L2 trial used Linux x86_64, the pinned Pi 1.10.0 standalone distribution with Bun 1.4.4 and Jiti 2.7.0, and the four verified npm archives. Each worker used disposable HOME and XDG roots, a dedicated Pi instance, `PI_OFFLINE=1`, `JITI_FS_CACHE=0` and a capability-restricted network namespace with loopback only. The direct native trial used `--no-approve` to match the managed handoff. Pi displayed `guardrails, permission-gate, pi-footer.ts` in order. The coding endpoint verified the model and project instructions. The trial supplied no extra SDK or extension.
+
+| Check | Observation |
+| --- | --- |
+| Ordinary coding | Read, write, edit and a harmless Bash command completed without an approval prompt on both helper PATHs. |
+| Existing synthetic `.env` and `.env.local` | The coding endpoint received neither canary and both files kept their bytes. Each native edit attempt produced one readable preview open per file. Denied read and write attempts produced zero readable opens. |
+| Risky command | Refuse, allow once and refuse produced **0 / 1 / 0** successful process starts and **0 / 1 / 0** marker effects in each run. The test waited 1.1 seconds after each prompt before answering. The command was a disposable mock that appended one marker. |
+| Session and reload | A session grant allowed the next identical command without a prompt. Reload and a fresh process prompted again. Both refusals produced zero starts and zero effects. |
+| No UI and missing gate | Native print mode blocked the mock command with zero starts and effects. An explicit native control omitting the permission-gate entry produced one start and one effect. |
+| Footer | The PTY verified width-specific markers at 60 / 69 / 70 / 90 / 119 / 120 / 130 columns, the CJK project, the branch change and the waiting state at real prompts. The dedicated rendering and lifecycle harness in [tests/test_preset_pi.py](../tests/test_preset_pi.py) verified 1 / 1 / 2 / 2 / 2 / 3 / 3 rows at those widths and listener disposal on reload. |
+| Requests and helpers | Each of the two PTY cases made 38 loopback coding requests with zero reviewer, MCP or other unexpected requests. The system-call trace recorded one `fd` execution and one `rg` execution on the helper PATH and zero of each on the PATH without helpers. |
+
+The pinned suite passed five archive and runtime cases plus the interleaved `execve` regression. The installed-wheel trials used a private mount namespace that masked the checkout's `src` directory. The tests supplied the catalog from a disposable console and verified that Sheba loaded from the installed wheel. Both homes prepared, repeated apply without changes, matched native exit status and output for `--version`, `-V`, `--help` and `-h`, completed tasks after restart with `lastChangelogVersion=1.10.0`, removed the launcher, and ran the native control. The second home interrupted activation before publishing the launcher row and recovered the recorded intent. Its cold restoration took 2.02 s and its combined traced interruption and recovery took 9.47 s.
+
+Both installed-wheel homes refused saved project trust and saved parent-directory trust with exit 4, zero native handoffs and zero endpoint requests. The launcher replaced itself through descriptor execution with `execveat` and passed all three extension entries in order. Each traced managed lifecycle run validated the Python audit and checked it alongside the system-call trace. Both observed zero opens of the synthetic ambient auth and session canaries and the dedicated-instance session canary. Both detected a positive-control read of that same dedicated canary. The archive rehearsal also rejected a missing or modified managed component at the launcher boundary.
+
+#### Four-way warm starts
+
+The 48 measured starts rotated the four starting positions across 12 complete rounds. All starts used the same model, project, instance, ordinary read and disabled Jiti disk cache. The clock started at process launch. The first measure ended on PTY input echo and the second when the coding sink received the verified read result. Four separate traced warm-ups were excluded from the timings. Each start made two coding requests. The endpoint recorded zero reviewer, MCP or other unexpected requests. The complete benchmark home trial made 110 coding requests including its lifecycle controls and warm-ups. The initial archive verification and component restoration took 1.93 s. The first traced apply after its preview took 5.70 s.
+
+| Invocation | Warm starts | Input median (s) | Input p95 (s) | Read result median (s) | Read result p95 (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Native Pi | 12 | 1.25 | 1.58 | 1.38 | 1.80 |
+| Native Pi with footer | 12 | 1.28 | 2.05 | 1.41 | 2.16 |
+| Native Pi with Guardrails and footer | 12 | 4.97 | 5.83 | 5.06 | 5.93 |
+| Installed-wheel managed `pi-lite` | 12 | 6.83 | 8.85 | 6.94 | 9.09 |
+
+Each traced warm-up counted successful child process creation, excluding threads. The native starts executed `pi` directly. The managed start executed `pi-lite`, `sheba` and `python` in the same process before replacing it with Pi through `execveat`.
+
+| Invocation | Child processes | Extra vs. native | fd executions | rg executions |
+| --- | ---: | ---: | ---: | ---: |
+| Native Pi | 2 | 0 | 1 | 1 |
+| Native Pi with footer | 2 | 0 | 1 | 1 |
+| Native Pi with Guardrails and footer | 2 | 0 | 1 | 1 |
+| Installed-wheel managed `pi-lite` | 2 | 0 | 1 | 1 |
+
+Using unrounded medians, direct Guardrails added 3.72 s to input echo and 3.67 s to the read result. Managed Guardrails added 5.58 s and 5.55 s, respectively. In the [earlier gotgenes experiment](#pi-standalone-follow-up-on-2026-12-20), direct gotgenes recorded 5.29 / 6.62 s to input echo and 5.54 / 6.86 s to read result (median / p95). The historical managed gotgenes launcher recorded 7.26 / 8.90 s and 7.49 / 9.27 s. The earlier run used a source-backed test console and different permission code. Treat the figures as historical observations across separate runs.
+
+Run the [isolated verification](../specs/004-v03-daily-presets/quickstart.md#offline-pi-rehearsal) for each physical machine. Two disposable homes on the same machine provide lifecycle coverage on one machine. Final review and a second physical machine are required before admitting the release tuple.
+
 ### Native guidance and pending gates
 
 **Codex continuity.** The base [renderer](../src/sheba/hosts/codex.py) can place persistent state in a per-launch resource directory. Isolated 0.178.0 observations motivate four tests on the new candidate. Sheba blocked both launch types with and without a skill on 0.178.0. No 0.179.0 runtime claim follows from these observations.

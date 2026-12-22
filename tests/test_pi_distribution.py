@@ -16,6 +16,7 @@ from sheba import safeio, shims
 from sheba.presets import inventory, planning
 from sheba.presets.publication import Target
 from sheba.types import HostUnavailableError, InvalidInputError, ShebaError
+from test_host_evidence import pi_guardrails_inputs as pi_guardrails_inputs
 from test_preset_inventory import _dir, _file, _tree
 from test_presets import demo as demo
 
@@ -590,3 +591,76 @@ def test_offline_standalone_archives(demo, tmp_path, monkeypatch):
     with pytest.raises(ShebaError):
         shims.launch_preset("pi-lite", token, [], h.env, demo.cwd)
     assert not demo.launcher.exists()
+
+
+@pytest.fixture
+def guardrails_wheel(tmp_path):
+    import shutil
+
+    uv = shutil.which("uv")
+    assert uv, "uv is required for the installed-wheel rehearsal"
+    checkout = Path(__file__).resolve().parents[1]
+    wheels = tmp_path / "dist"
+    installed = tmp_path / "installed"
+
+    def run(*args):
+        result = subprocess.run(
+            [uv, *args], cwd=checkout, capture_output=True, text=True, timeout=90, check=False
+        )
+        assert result.returncode == 0, result.stderr
+
+    run("build", "--offline", "--wheel", "--out-dir", wheels)
+    (wheel,) = wheels.glob("sheba-*.whl")
+    run("pip", "install", "--offline", "--no-deps", "--target", installed, wheel)
+    return installed
+
+
+@pytest.mark.parametrize("home", ["laptop", "workstation"])
+def test_offline_standalone_archives_guardrails_wheel(
+    demo, home, pi_guardrails_inputs, guardrails_wheel
+):
+    import prepare_pi_offline as tool
+
+    from test_host_evidence import _EvidenceUnavailable, _loopback_prefix, _run_guardrails_worker
+
+    root, env, _, binary, source, footer, strace, restore_seconds = pi_guardrails_inputs
+    try:
+        prefix = _loopback_prefix(
+            env, root, mask_source=Path(__file__).resolve().parents[1] / "src"
+        )
+    except _EvidenceUnavailable as exc:
+        pytest.skip(f"BLOCKED/unverified: {exc}")
+    h = getattr(demo.lab, home)
+    demo.prepare(h, home)
+    dedicated = h.root / "dedicated"
+    legacy = dedicated / "extensions/pi-permission-system/config.json"
+    legacy.unlink()
+    legacy.parent.rmdir()
+    legacy.parent.parent.rmdir()
+    archives = Path(os.environ["SHEBA_TEST_PI_PRESET_ARCHIVES"])
+    display = inventory.DisplayAsset(footer.name, _sha(footer.read_bytes()))
+    raw = _standalone_fixture_catalog(tool, archives, demo, display)
+    fixture = root / "test-catalog.json"
+    catalog = json.loads(raw)
+    catalog["qualifications"] = inventory.Catalog.parse(demo.catalog_bytes).qualifications
+    catalog["qualifications"] = [asdict(q) for q in catalog["qualifications"]]
+    fixture.write_text(json.dumps(catalog))
+    env |= {
+        key: h.env[key] for key in ("HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME")
+    }
+    env["PI_CODING_AGENT_DIR"] = str(dedicated)
+    env["SHEBA_FIXTURE_RESTORE_SECONDS"] = str(restore_seconds)
+    _run_guardrails_worker(
+        "_pi_guardrails_wheel_worker",
+        prefix,
+        env,
+        root,
+        binary,
+        source,
+        guardrails_wheel,
+        fixture,
+        strace,
+        home,
+        timeout=660,
+        installed=guardrails_wheel,
+    )

@@ -60,15 +60,18 @@ verify_pi_candidate --output "$LAB/source"
 
 The first call only checks inputs. The next two publish and verify the same `--source` directory under a private parent (mode 0700). A changed destination blocks reuse and stays intact. The verifier checks each digest before parsing, runs no package manager or install hooks and never starts Pi. Expect 234 host members and 283 extension files totaling 1,147,370 bytes. The extension tree includes 334 members and has SHA-256 `1f7c494a52cbf30d2138cc4d628af5249ee2fdbecc3f3fff5e92c726c6215b68`. It preserves `@aliou/sh/LICENSE` and adds three deterministic local provenance NOTICEs. All three reports keep `qualified=false`.
 
-The [archive opt-in](../../tests/test_pi_distribution.py) checks the exact distribution and component manifest in a disposable fixture. It performs no Pi handoff. The historical gotgenes launcher rehearsal remains reproducible from commit `eaff372` with its original archives and test. The real Guardrails launcher and PTY trials belong to subsequent milestones.
+The [archive and installed-wheel opt-ins](../../tests/test_pi_distribution.py) verify the exact distribution and component manifest and exercise activation and recovery with a disposable test catalog. The [Guardrails PTY opt-ins](../../tests/test_host_evidence.py) supply a synthetic loopback coding model. Use Linux x86_64 with `strace`, user and network namespaces, `ip`, `setpriv`, `mount`, `fd`, `rg` and a PTY. Prepare the offline wheel build dependencies in the local uv cache before the run. The wheel tests mask the checkout's source in a private mount namespace. Keep the benchmark on an idle machine and preserve pytest's JSON observation lines. The two test homes use one physical machine. Repeat the wheel lifecycle on a separate machine for the release gate.
 
 ```bash
 SHEBA_TEST_PI_PRESET_ARCHIVES="$ARCHIVES" \
 SHEBA_TEST_PI_PRESET_BIN="$PI_DIR/pi" \
 SHEBA_TEST_PI_PRESET_BIN_SHA256=751cbf0ae60a3783a90c9490798cfdd79fa2e49fda1125ea8a87658af6a1b4f2 \
-  .venv/bin/python -IB -m pytest -q -rs -p no:cacheprovider \
-  tests/test_pi_distribution.py -k offline_standalone_archives
+  .venv/bin/python -IB -m pytest -s -q -rs -p no:cacheprovider \
+  tests/test_host_evidence.py tests/test_pi_distribution.py \
+  -k 'offline_standalone_archives or pi_guardrails'
 ```
+
+The recorded run passed five archive and runtime cases plus the interleaved `execve` regression. Each PTY case made 38 loopback coding requests. The wheel trials use two disposable homes. One runs the 48 matched warm starts and four excluded traced warm-ups, and the other interrupts and recovers activation. See the [measured timings and lifecycle results](../../docs/daily-presets.md#guardrails-0242-standalone-verification).
 
 ### Lightweight manual approval experiment
 

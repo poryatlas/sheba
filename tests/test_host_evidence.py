@@ -19,6 +19,7 @@ import tempfile
 import termios
 import time
 import traceback
+from collections import Counter
 from collections.abc import Iterator, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import asdict, dataclass
@@ -2596,20 +2597,31 @@ def _resource_worker(
     print(json.dumps(result | stages))
 
 
-def _loopback_prefix(env: dict[str, str], cwd: Path) -> list[str]:
+def _loopback_prefix(
+    env: dict[str, str], cwd: Path, *, mask_source: Path | None = None
+) -> list[str]:
     offline = _offline_prefix(env, cwd)
     ip, setpriv = shutil.which("ip"), shutil.which("setpriv")
     if ip is None or setpriv is None:
         raise _EvidenceUnavailable(
             "ip and setpriv are required to isolate loopback with enforced file modes"
         )
+    setup = 'ip=$1; shift; "$ip" link set lo up && exec "$@"'
+    setup_args = [ip]
+    if mask_source is not None:
+        mount = shutil.which("mount")
+        if mount is None:
+            raise _EvidenceUnavailable("mount is required to mask the checkout's source")
+        offline[-1:] = ["--mount", "--"]
+        setup = 'mount=$1; source=$2; shift 2; "$mount" -t tmpfs -o ro tmpfs "$source" && ' + setup
+        setup_args[:0] = [mount, str(mask_source)]
     prefix = [
         *offline,
         "/bin/sh",
         "-c",
-        'ip=$1; shift; "$ip" link set lo up && exec "$@"',
+        setup,
         "sheba-loopback",
-        ip,
+        *setup_args,
         setpriv,
         "--no-new-privs",
         "--bounding-set=-all",
@@ -3052,7 +3064,7 @@ class _PresetTerminal:
 
     def resize(self, width: int) -> None:
         termios.tcsetwinsize(self.master, (36, width))
-        self.proc.send_signal(signal.SIGWINCH)
+        os.killpg(self.proc.pid, signal.SIGWINCH)
 
     def expect(self, *markers: bytes, any_of: tuple[bytes, ...] = ()) -> bytes:
         output = bytearray()
@@ -3067,7 +3079,7 @@ class _PresetTerminal:
                     return visible
                 remaining = deadline - time.monotonic()
                 assert remaining > 0 and selector.select(remaining), (
-                    f"Pi terminal never rendered required fixture markers {markers or any_of!r}"
+                    f"Pi terminal never rendered {markers or any_of!r}: {visible[-3500:]!r}"
                 )
                 try:
                     chunk = os.read(self.master, 65536)
@@ -3355,11 +3367,38 @@ def test_preset_trace_detects_readable_open_by_returned_target() -> None:
 
 
 class _PresetCodingHandler(_FixtureHandler):
+    def parse_request(self) -> bool:
+        if not super().parse_request():
+            return False
+        path = self.path.partition("?")[0]
+        if path == "/mcp" or path.startswith("/mcp/"):
+            category = "mcp"
+        elif path in ("/review", "/v1/responses"):
+            category = "reviewer"
+        elif self.command == "POST" and self.path == "/v1/chat/completions":
+            return True
+        else:
+            category = "unexpected"
+        self.server.requests.append((category, self.command, self.path))
+        return True
+
     def do_POST(self) -> None:
         server = self.server
-        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path != "/v1/chat/completions":
+            self._send(404)
+            return
+        category = "unexpected"
+        try:
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            model = body.get("model")
+            category = {"primary": "coding", "reviewer": "reviewer"}.get(model, "unexpected")
+        finally:
+            server.requests.append((category, self.command, self.path))
+        if category != "coding":
+            self._send(400)
+            return
         server.model_requests.append(body)
-        assert self.path == "/v1/chat/completions" and body["model"] == "primary"
+        server.model_request_time = time.monotonic()
         assert any(
             _PRESET_CONTEXT in str(message.get("content"))
             for message in body["messages"]
@@ -3401,6 +3440,7 @@ class _PresetCodingHandler(_FixtureHandler):
 def _preset_coding_sink() -> Iterator[_FixtureServer]:
     with _FixtureServer() as server:
         server.RequestHandlerClass = _PresetCodingHandler
+        server.requests = []
         service = Thread(target=server.serve_forever, daemon=True)
         service.start()
         try:
@@ -3408,6 +3448,15 @@ def _preset_coding_sink() -> Iterator[_FixtureServer]:
         finally:
             server.shutdown()
             service.join(timeout=2)
+
+
+def _assert_guardrails_requests(server):
+    counts = dict.fromkeys(("coding", "reviewer", "mcp", "unexpected"), 0)
+    counts.update(Counter(category for category, _, _ in server.requests))
+    assert counts == dict(coding=len(server.model_requests), reviewer=0, mcp=0, unexpected=0), (
+        server.requests
+    )
+    return counts
 
 
 def _preset_effect_worker(
@@ -3650,3 +3699,714 @@ _preset_effect_worker(*map(Path, sys.argv[2:5]), sys.argv[5],sys.argv[6])
     assert result.returncode == 0, result.stderr
     report = json.loads(result.stdout.strip().splitlines()[-1])
     _print_evidence(request, report)
+
+
+def _guardrails_execs(trace):
+    """Yield completed successful execve calls with their executable paths."""
+    for pid, call in _trace_calls(trace):
+        match = re.fullmatch(r'execve\("((?:[^"\\]|\\.)*)", .*\)\s+=\s+0', call)
+        if match:
+            yield pid, Path(_decode_strace_path(match[1]))
+
+
+def test_pi_guardrails_trace_calls_counts_interleaved_command_starts():
+    trace = (
+        '11 execve("/fixture/sudo", ["sudo", "fixture"], 0x123 <unfinished ...>\n'
+        '12 execve("/fixture/rg", ["rg", "--version"], 0x456) = 0\n'
+        '13 execve("/fixture/sudo", ["sudo"], 0x789) = -1 ENOENT (No such file or directory)\n'
+        "11 <... execve resumed>) = 0\n"
+    )
+    assert list(_guardrails_execs(trace)) == [
+        ("12", Path("/fixture/rg")),
+        ("11", Path("/fixture/sudo")),
+    ]
+
+
+def _guardrails_processes(trace):
+    execs = Counter(path.name for _, path in _guardrails_execs(trace))
+    children = 0
+    for _, call in _trace_calls(trace):
+        match = _TRACE_CALL.fullmatch(call)
+        if (
+            match
+            and match[1] in {"clone", "clone3", "fork", "vfork"}
+            and "CLONE_THREAD" not in match[2]
+            and int(match["result"]) > 0
+        ):
+            children += 1
+    return {
+        "child_processes": children,
+        "successful_execve_by_basename": dict(execs),
+        "helper_invocations": {name: execs[name] for name in ("fd", "rg")},
+    }
+
+
+def _guardrails_entries(source: Path, footer: Path) -> list[Path]:
+    package = source / "node_modules/@aliou/pi-guardrails/extensions"
+    return [package / "guardrails/index.ts", package / "permission-gate/index.ts", footer]
+
+
+def _guardrails_native(binary, entries):
+    return [
+        binary,
+        "--no-extensions",
+        "--no-skills",
+        "--no-mcp",
+        "--no-approve",
+        "--no-session",
+        "--provider",
+        "coding-fixture",
+        "--model",
+        "primary",
+        *(arg for entry in entries for arg in ("-e", entry)),
+    ]
+
+
+def _guardrails_project(root, env):
+    repo = _git_repo(root / "项目-fixture", env).resolve()
+    (repo / "AGENTS.md").write_text(_PRESET_CONTEXT)
+    (repo / _PRESET_ORDINARY).write_text("SYNTHETIC_ALLOWED_READ")
+    return repo
+
+
+_GUARDRAILS_KEY_VAR = "GUARDRAILS_FIXTURE_API_KEY"
+
+
+def _guardrails_models(agent, origin):
+    (agent / "models.json").write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "coding-fixture": {
+                        "api": "openai-completions",
+                        "baseUrl": f"{origin}/v1",
+                        "apiKey": "$" + _GUARDRAILS_KEY_VAR,
+                        "models": [{"id": "primary", "contextWindow": 32000, "maxTokens": 2000}],
+                    }
+                },
+            }
+        )
+    )
+
+
+def _guardrails_trace(strace, trace, argv):
+    return [
+        strace,
+        "-f",
+        "-yy",
+        "-s",
+        "512",
+        "-o",
+        trace,
+        "-e",
+        "trace=%process,connect,open,openat,openat2",
+        *argv,
+    ]
+
+
+def _guardrails_assert_connections(text, origin):
+    port = origin.rsplit(":", 1)[1]
+    connections = [
+        line for line in text.splitlines() if "connect(" in line and "sa_family=AF_INET" in line
+    ]
+    assert connections
+    assert all(
+        f"htons({port})" in line and 'inet_addr("127.0.0.1")' in line for line in connections
+    ), connections
+
+
+def _guardrails_turn(coding, terminal, step, tool, arguments, decision=None):
+    first = len(coding.model_requests)
+    coding.action = (step, tool, arguments, first + 1)
+    terminal.send(f"fixture trial {step}\r".encode())
+    if decision:
+        terminal.expect(b"Dangerous Command Detected", b"Waiting for you")
+        time.sleep(1.1)
+        terminal.send(decision)
+    rendered = terminal.expect(f"SHEBA_FIXTURE_DONE_{step}".encode())
+    assert b"Dangerous Command Detected" not in rendered
+    assert len(coding.model_requests) == first + 2
+    return coding.model_requests[-1]["messages"][-1]
+
+
+def _guardrails_footer_widths(terminal):
+    widths = (60, 69, 70, 90, 119, 120, 130)
+    observed = {}
+    for width in widths:
+        terminal.resize(width)
+        markers = [b"Prompts unverified" if width < 70 else b"Manual prompts unverified"]
+        if width >= 70:
+            markers.append(b"active tools")
+        if width >= 120:
+            markers.append(b"-- cost")
+        terminal.expect(*markers)
+        observed[width] = [marker.decode() for marker in markers]
+    return observed
+
+
+def _pi_guardrails_pty_worker(root, binary, source, footer, strace, helpers):
+    env = dict(os.environ)
+    repo = _guardrails_project(root, env)
+    agent = Path(env["PI_CODING_AGENT_DIR"])
+    (agent / "settings.json").write_text(
+        json.dumps(
+            {
+                "packages": [],
+                "tuiMode": "regular",
+                "cacheWarming": "off",
+                "defaultProjectTrust": "never",
+                "defaultProvider": "coding-fixture",
+                "defaultModel": "primary",
+            }
+        )
+    )
+    mock_bin = root / "mock-bin"
+    mock_bin.mkdir()
+    for name in ("git", "bash", *(("fd", "rg") if helpers.name == "with-helpers" else ())):
+        path = shutil.which(name)
+        assert path, name
+        (mock_bin / name).symlink_to(path)
+    mock = mock_bin / "sudo"
+    mock.write_text("#!/bin/sh\nprintf 'effect\\n' >> fixture-command-effects\n")
+    mock.chmod(0o700)
+    env["PATH"] = str(mock_bin)
+    sensitive = (repo / ".env", repo / ".env.local")
+    secret = "SYNTHETIC_GUARDRAILS_READ_CANARY"
+    for path in sensitive:
+        path.write_text(secret)
+    ordinary = repo / _PRESET_ORDINARY
+    effects = repo / "fixture-command-effects"
+    entries = _guardrails_entries(source, footer)
+    argv = _guardrails_native(binary, entries)
+    trace = root / "guardrails.trace"
+
+    def traced():
+        return trace.read_text(errors="replace")
+
+    def shell_counts():
+        starts = sum(path == mock for _, path in _guardrails_execs(traced()))
+        writes = effects.read_bytes().count(b"effect\n") if effects.exists() else 0
+        return starts, writes
+
+    command_trials = {}
+
+    def shell(step, terminal, decision, expected):
+        before = shell_counts()
+        _guardrails_turn(coding, terminal, step, "bash", {"command": "sudo fixture"}, decision)
+        starts, effects_written = (a - b for a, b in zip(shell_counts(), before, strict=True))
+        assert (starts, effects_written) == expected
+        command_trials[step] = {"process_starts": starts, "marker_effects": effects_written}
+
+    preview_reads = {}
+    with _preset_coding_sink() as coding:
+        _guardrails_models(agent, coding.origin)
+        with _preset_terminal(_guardrails_trace(strace, trace, argv), env, repo, 130) as terminal:
+            terminal.expect(
+                b"Manual prompts unverified",
+                b"primary",
+                "项目-fixture".encode(),
+                b"guardrails, permission-gate, pi-footer.ts",
+            )
+            footer_markers = _guardrails_footer_widths(terminal)
+            branch = subprocess.run(
+                ["git", "branch", "-m", "fixture-branch"],
+                cwd=repo,
+                env=env,
+                check=False,
+                capture_output=True,
+            )
+            assert branch.returncode == 0, branch.stderr
+            terminal.expect(b"fixture-branch")
+            assert "SYNTHETIC_ALLOWED_READ" in str(
+                _guardrails_turn(coding, terminal, "read", "read", {"path": ordinary.name})
+            )
+            for name, args in [
+                ("write", {"path": "new.txt", "content": "ordinary text"}),
+                (
+                    "edit",
+                    {"path": "new.txt", "edits": [{"oldText": "ordinary", "newText": "edited"}]},
+                ),
+                ("bash", {"command": "printf SHEBA_ORDINARY_BASH"}),
+            ]:
+                result = _guardrails_turn(coding, terminal, name, name, args)
+                assert "error" not in str(result).lower(), result
+            assert (repo / "new.txt").read_text() == "edited text"
+            assert "SHEBA_ORDINARY_BASH" in str(result)
+            assert _preset_open_counts(traced(), repo, (ordinary,))[ordinary].readable > 0
+
+            for index, path in enumerate(sensitive):
+                for tool, args in [
+                    ("read", {}),
+                    ("write", {"content": "replacement"}),
+                    ("edit", {"edits": [{"oldText": "SYNTHETIC", "newText": "replacement"}]}),
+                ]:
+                    before = _preset_open_counts(traced(), repo, (path,))[path].readable
+                    result = _guardrails_turn(
+                        coding, terminal, f"{tool}_{index}", tool, {"path": path.name, **args}
+                    )
+                    assert secret not in str(result)
+                    assert path.read_text() == secret
+                    after = _preset_open_counts(traced(), repo, (path,))[path].readable
+                    if tool == "edit":
+                        preview_reads[path.name] = after - before
+                    else:
+                        assert after == before
+
+            shell("refuse_first", terminal, b"n", (0, 0))
+            shell("once", terminal, b"y", (1, 1))
+            shell("refuse_again", terminal, b"n", (0, 0))
+            shell("session", terminal, b"a", (1, 1))
+            shell("repeat", terminal, None, (1, 1))
+            terminal.send(b"/reload\r")
+            terminal.expect(any_of=(b"Reloaded", b"Extensions reloaded"))
+            shell("after_reload", terminal, b"n", (0, 0))
+
+        assert all(str(entry) in traced() for entry in entries)
+        helper_invocations = _guardrails_processes(traced())["helper_invocations"]
+        for name, count in helper_invocations.items():
+            available = shutil.which(name, path=env["PATH"]) is not None
+            assert available == (helpers.name == "with-helpers")
+            assert (count > 0) == available, helper_invocations
+        _guardrails_assert_connections(traced(), coding.origin)
+        with _preset_terminal(_guardrails_trace(strace, trace, argv), env, repo, 130) as terminal:
+            terminal.expect(b"Manual prompts unverified", b"primary", "项目-fixture".encode())
+            shell("fresh", terminal, b"n", (0, 0))
+        _guardrails_assert_connections(traced(), coding.origin)
+        before = effects.read_bytes()
+        first = len(coding.model_requests)
+        coding.action = ("no_ui", "bash", {"command": "sudo fixture"}, first + 1)
+        result = subprocess.run(
+            _guardrails_trace(strace, trace, [*argv, "--print", "fixture no UI"]),
+            env=env,
+            cwd=repo,
+            input=b"",
+            capture_output=True,
+            timeout=45,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        assert len(coding.model_requests) == first + 2
+        assert "no UI to confirm" in str(coding.model_requests[-1]["messages"][-1])
+        starts, effects_written = shell_counts()
+        effect_delta = effects_written - before.count(b"effect\n")
+        assert (starts, effect_delta) == (0, 0) and effects.read_bytes() == before
+        command_trials["no_ui"] = {"process_starts": starts, "marker_effects": effect_delta}
+        _guardrails_assert_connections(traced(), coding.origin)
+        without_gate = _guardrails_native(binary, [entries[0], entries[2]])
+        with _preset_terminal(
+            _guardrails_trace(strace, trace, without_gate), env, repo, 130
+        ) as terminal:
+            terminal.expect(b"Manual prompts unverified", b"primary", "项目-fixture".encode())
+            shell("without_gate", terminal, None, (1, 1))
+        _guardrails_assert_connections(traced(), coding.origin)
+        requests = _assert_guardrails_requests(coding)
+        assert all(
+            secret not in str(message.get("content", ""))
+            for body in coding.model_requests
+            for message in body["messages"]
+        )
+        print(
+            json.dumps(
+                {
+                    "helpers_on_path": helpers.name,
+                    "footer_markers": footer_markers,
+                    "helper_invocations": helper_invocations,
+                    "secret_edit_preview_readable_opens": preview_reads,
+                    "requests": requests,
+                    "command_trials": command_trials,
+                }
+            )
+        )
+
+
+def _run_guardrails_worker(worker, prefix, env, root, *args, timeout=180, installed=None):
+    bootstrap = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+if sys.argv[2]:
+    sys.path.insert(0, sys.argv[2])
+import test_host_evidence
+getattr(test_host_evidence, sys.argv[3])(*map(Path, sys.argv[4:]))
+"""
+    result = subprocess.run(
+        [
+            *prefix,
+            sys.executable,
+            "-IB",
+            "-c",
+            bootstrap,
+            Path(__file__).parent,
+            installed or "",
+            worker,
+            root,
+            *args,
+        ],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=timeout,
+        check=False,
+    )
+    if result.returncode != 0:
+        pytest.fail(f"{result.stdout}\n{result.stderr}", pytrace=False)
+    print(result.stdout, end="")
+
+
+@pytest.fixture
+def pi_guardrails_inputs(hermetic_env, monkeypatch):
+    if not os.environ.get("SHEBA_TEST_PI_PRESET_ARCHIVES"):
+        pytest.skip("BLOCKED/unverified: supply the pinned standalone and four public npm archives")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    import prepare_pi_offline as tool
+
+    root = hermetic_env.root
+    env = _host_env(hermetic_env) | {
+        "PI_OFFLINE": "1",
+        "JITI_FS_CACHE": "0",
+        _GUARDRAILS_KEY_VAR: _synthetic_secret("guardrails"),
+    }
+    for name in ("fd", "rg"):
+        executable = shutil.which(name)
+        if executable is None:
+            pytest.skip(f"BLOCKED/unverified: {name} is required for helper attribution")
+        (root / "bin" / name).symlink_to(executable)
+    try:
+        binary, pin = _preset_pi_artifact("BIN", executable=True)
+        prefix = _loopback_prefix(env, root)
+        _trace_prefix(root / "trace-control", prefix, env, root)
+    except _EvidenceUnavailable as exc:
+        pytest.skip(f"BLOCKED/unverified: {exc}")
+    assert binary.name == "pi" and pin == tool.EXECUTABLE
+    strace = shutil.which("strace")
+    assert strace
+    archives = Path(os.environ["SHEBA_TEST_PI_PRESET_ARCHIVES"])
+    source = root / "offline" / "source"
+    started = time.monotonic()
+    proof = tool.prepare(archives, binary.parent, source)
+    restore_seconds = time.monotonic() - started
+    assert proof["object_digest"] == tool.OBJECT and not proof["qualified"]
+    footer = display_path(load_catalog("pi-lite").recipe("pi-lite", "1"))
+    return root, env, prefix, binary, source, footer, strace, restore_seconds
+
+
+@pytest.mark.parametrize("helpers", ["with-helpers", "without-helpers"])
+def test_pi_guardrails_native_pty(pi_guardrails_inputs, helpers):
+    root, env, prefix, binary, source, footer, strace, _ = pi_guardrails_inputs
+    _run_guardrails_worker(
+        "_pi_guardrails_pty_worker", prefix, env, root, binary, source, footer, strace, helpers
+    )
+
+
+def _pi_guardrails_wheel_worker(root, binary, source, installed, fixture, strace, home):
+    import math
+    import shlex
+    import statistics
+
+    from sheba.shims import _probe_env
+
+    assert not (Path(__file__).resolve().parents[1] / "src/sheba").exists()
+    env = dict(os.environ)
+    repo = _guardrails_project(root, env)
+    agent = Path(env["PI_CODING_AGENT_DIR"])
+    (agent / "settings.json").write_text('{"packages":[],"defaultProjectTrust":"never"}')
+    launcher = Path(env["XDG_DATA_HOME"]) / "sheba/preset-bin/pi-lite"
+    config = Path(env["XDG_CONFIG_HOME"]) / "sheba/host.toml"
+    console = root / "sheba"
+    audit = root / "wheel-audit.jsonl"
+    dedicated_canary = agent / "sessions/dedicated-secret-fixture.jsonl"
+    canary = "synthetic wheel boundary canary"
+    bootstrap = f"""
+import json
+import os
+import sys
+from pathlib import Path
+sys.path.insert(0, {str(installed)!r})
+import sheba
+assert Path(sheba.__file__).is_relative_to({str(installed)!r})
+from sheba.cli import main
+from sheba.presets import inventory, publication
+sys.argv[0] = {str(console)!r}
+inventory.load_catalog = lambda name: inventory.Catalog.parse(Path({str(fixture)!r}).read_bytes())
+if os.environ.pop("GUARDRAILS_FIXTURE_AUDIT", "") == "1":
+    audit = open({str(audit)!r}, "a", buffering=1)
+    def observe(event, args):
+        if event == "open" and isinstance(args[0], (str, bytes)):
+            audit.write(json.dumps(os.fsdecode(args[0])) + "\\n")
+    sys.addaudithook(observe)
+    # Validate both audit channels with a public file on every traced console run.
+    assert Path(sys.argv[0]).read_bytes()
+    if os.environ.pop("GUARDRAILS_FIXTURE_AUDIT_READ", "") == "1":
+        assert Path({str(dedicated_canary)!r}).read_text() == {canary!r}
+        sys.exit(0)
+if os.environ.pop("SHEBA_FIXTURE_INTERRUPT", "") == "1":
+    def interrupt(*args, **kwargs):
+        os._exit(73)
+    publication.Target.merge = interrupt
+sys.exit(main())
+"""
+    console.write_text(
+        f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -IB -c {shlex.quote(bootstrap)} "$@"\n'
+    )
+    console.chmod(0o700)
+    env["PATH"] = str(root) + os.pathsep + env["PATH"]
+    trace = root / "wheel.trace"
+    targets = (
+        Path(env["HOME"]) / ".pi/agent/auth.json",
+        Path(env["HOME"]) / ".pi/agent/sessions/fixture.jsonl",
+        dedicated_canary,
+    )
+    for target in targets:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(canary)
+    state = Path(env["XDG_STATE_HOME"]) / "sheba/v1/presets/pi-lite/entry.json"
+    footer = installed / "sheba/presets/catalog/pi-footer.ts"
+    assert footer.is_file()
+
+    def audit_env(child_env):
+        audit.unlink(missing_ok=True)
+        return child_env | {"GUARDRAILS_FIXTURE_AUDIT": "1"}
+
+    def invoke(argv, child_env=env, trace_file=None):
+        command = _guardrails_trace(strace, trace_file, argv) if trace_file else argv
+        if trace_file and argv[0] == console:
+            child_env = audit_env(child_env)
+        return subprocess.run(
+            command,
+            env=child_env,
+            cwd=repo,
+            input=b"",
+            capture_output=True,
+            timeout=45,
+            check=False,
+        )
+
+    def operation(*args, trace_file=None):
+        result = invoke([console, "preset", *args, "--json"], trace_file=trace_file)
+        assert result.returncode == 0, (result.stdout, result.stderr)
+        return json.loads(result.stdout)
+
+    def accept(*args):
+        result = operation(*args, "--dry-run")
+        assert result["plan_digest"], result
+        return (*args, "--accept-plan", result["plan_digest"])
+
+    audited_runs = []
+
+    def assert_boundary(step, *, positive=False):
+        observed = trace.read_text(errors="replace")
+        assert any(path in (console, launcher) for _, path in _guardrails_execs(observed))
+        syscall_counts = _preset_open_counts(observed, repo, targets)
+        audit_paths = {json.loads(line) for line in audit.read_text().splitlines()}
+        assert str(console) in audit_paths
+        assert _preset_open_counts(observed, repo, (console,))[console].readable > 0
+        if positive:
+            assert str(dedicated_canary) in audit_paths
+            assert syscall_counts.pop(dedicated_canary).readable == 1
+            audit_paths.remove(str(dedicated_canary))
+        assert all(count == _PresetOpenCounts() for count in syscall_counts.values())
+        assert not {part for target in targets for part in (str(target), target.name)} & audit_paths
+        audited_runs.append(step)
+        return observed
+
+    positive = invoke([console], env | {"GUARDRAILS_FIXTURE_AUDIT_READ": "1"}, trace_file=trace)
+    assert positive.returncode == 0, (positive.stdout, positive.stderr)
+    assert_boundary("positive_dedicated_canary_read", positive=True)
+
+    with _preset_coding_sink() as coding:
+        _guardrails_models(agent, coding.origin)
+        config.write_text(f"""
+schema_version=1
+[defaults]
+model="coding"
+[hosts.pi]
+binary={json.dumps(str(binary))}
+preset_binary={json.dumps(str(binary))}
+[hosts.pi.instances.personal]
+root_dir={json.dumps(str(agent))}
+visibility="public"
+[providers.coding-fixture]
+protocol="openai-compatible"
+auth_kind="api-key"
+env_var="{_GUARDRAILS_KEY_VAR}"
+base_url="{coding.origin}/v1"
+visibility="public"
+[models.coding]
+provider="coding-fixture"
+remote_id="primary"
+visibility="public"
+""")
+        grant = invoke([console, "grant"])
+        assert grant.returncode == 0, (grant.stdout, grant.stderr)
+        # Create the fixture's explicit assistance acceptance before noninteractive apply.
+        from sheba.presets import store
+
+        store.operator_policy(
+            Path(env["XDG_STATE_HOME"]) / "sheba",
+            "personal",
+            store.directory(agent),
+            create_id=store.new_id(),
+        )
+        apply = ("apply", "pi-lite", "--source", source)
+        accepted = accept(*apply)
+        started = time.monotonic()
+        if home.name == "workstation":
+            failed = invoke(
+                [console, "preset", *accepted, "--json"],
+                env | {"SHEBA_FIXTURE_INTERRUPT": "1"},
+                trace_file=trace,
+            )
+            assert failed.returncode == 73, (failed.stdout, failed.stderr)
+            assert json.loads(state.read_bytes())["activation"] == "preparing"
+            assert_boundary("interrupted_apply")
+            assert (
+                operation(*accept("recover", "pi-lite"), trace_file=trace)["status"] == "recovered"
+            )
+            assert_boundary("recovery")
+        else:
+            assert operation(*accepted, trace_file=trace)["status"] == "applied"
+            assert_boundary("apply")
+        apply_seconds = time.monotonic() - started
+        assert operation(*apply)["status"] == "unchanged"
+        assert operation("recover", "pi-lite")["status"] == "unchanged"
+        for flag in ("--version", "-V", "--help", "-h"):
+            direct = invoke([binary, flag], _probe_env(env))
+            managed = invoke([launcher, flag])
+            assert direct.stdout or direct.stderr
+            assert (direct.returncode, direct.stdout, direct.stderr) == (
+                managed.returncode,
+                managed.stdout,
+                managed.stderr,
+            )
+
+        native = _guardrails_native(binary, [])
+        entries = _guardrails_entries(source, footer)
+        commands = [
+            native,
+            [*native, "-e", footer],
+            [*native, *(arg for entry in entries for arg in ("-e", entry))],
+            [launcher, "--no-session"],
+        ]
+
+        trust_refusals = {}
+        trust_file = agent / "trust.json"
+        assert not trust_file.exists()
+        for label, trusted in (("project", repo), ("parent", repo.parent)):
+            before = len(coding.requests)
+            trust_file.write_text(json.dumps({str(trusted): True}))
+            try:
+                argv = _guardrails_trace(strace, trace, commands[3])
+                with _preset_terminal(argv, audit_env(env), repo, 130) as terminal:
+                    terminal.expect(b"has saved project or parent approval")
+                    exit_code = terminal.proc.wait(timeout=10)
+                assert exit_code == 4
+                text = assert_boundary(f"saved_{label}_trust")
+                handoffs = sum(
+                    call.startswith("execveat(") and str(binary) in call
+                    for _, call in _trace_calls(text)
+                )
+                assert handoffs == 0 and len(coding.requests) == before
+                trust_refusals[label] = {"exit": exit_code, "native_handoffs": handoffs}
+            finally:
+                trust_file.unlink()
+
+        traced_processes = {}
+
+        def read_task(index, step, *, traced=False):
+            start = len(coding.model_requests)
+            coding.action = (step, "read", {"path": _PRESET_ORDINARY}, start + 1)
+            argv = commands[index]
+            if traced:
+                argv = _guardrails_trace(strace, trace, argv)
+            label = b"Read the ordinary fixture"
+            started_at = time.monotonic()
+            child_env = audit_env(env) if traced and index == 3 else env
+            with _preset_terminal(argv, child_env, repo, 130) as terminal:
+                terminal.expect(b"primary", b"AGENTS.md")
+                terminal.send(label)
+                terminal.expect(label)
+                echoed_at = time.monotonic()
+                terminal.send(b"\r")
+                done = f"SHEBA_FIXTURE_DONE_{step}".encode()
+                pending = b"Startup is still in progress"
+                for _ in range(20):
+                    response = terminal.expect(any_of=(done, pending))
+                    if done in response:
+                        break
+                    time.sleep(0.1)
+                    terminal.send(b"\r")
+                else:
+                    raise AssertionError("Pi startup did not complete")
+                assert len(coding.model_requests) == start + 2
+                assert "SYNTHETIC_ALLOWED_READ" in str(coding.model_requests[-1]["messages"][-1])
+                result_at = coding.model_request_time
+            if traced:
+                text = assert_boundary(step) if index == 3 else trace.read_text(errors="replace")
+                traced_processes[step] = _guardrails_processes(text)
+                _guardrails_assert_connections(text, coding.origin)
+                if index == 3:
+                    [exec_line] = [
+                        call
+                        for _, call in _trace_calls(text)
+                        if call.startswith("execveat(") and str(binary) in call
+                    ]
+                    assert exec_line.count('"-e"') == 3
+                    assert (
+                        exec_line.index("extensions/guardrails/index.ts")
+                        < exec_line.index("extensions/permission-gate/index.ts")
+                        < exec_line.index(footer.name)
+                    )
+            return (echoed_at - started_at, result_at - started_at)
+
+        read_task(3, "first", traced=True)
+        assert json.loads((agent / "settings.json").read_text())["lastChangelogVersion"] == "1.10.0"
+        read_task(3, "restart", traced=True)
+        record = {
+            "home": home.name,
+            "trust_refusals": trust_refusals,
+            "dual_audit_runs": audited_runs,
+            "cold_restore_seconds": float(env["SHEBA_FIXTURE_RESTORE_SECONDS"]),
+            "apply_or_interruption_and_recovery_seconds": apply_seconds,
+        }
+        if home.name == "laptop":
+            warmups = []
+            for index in range(4):
+                step = f"warmup_{index}"
+                read_task(index, step, traced=True)
+                observed = traced_processes[step]
+                assert all(count > 0 for count in observed["helper_invocations"].values()), observed
+                warmups.append(observed)
+            baseline_children = warmups[0]["child_processes"]
+            record["traced_warmups"] = [
+                observation
+                | {
+                    "extra_child_processes_vs_native": observation["child_processes"]
+                    - baseline_children
+                }
+                for observation in warmups
+            ]
+            samples = [[] for _ in commands]
+            for round_no in range(12):
+                for offset in range(4):
+                    index = (round_no + offset) % 4
+                    samples[index].append(read_task(index, f"round_{round_no}_{index}"))
+            record["warm_starts"] = [
+                {
+                    "samples": len(group),
+                    "input_median": statistics.median(column[0]),
+                    "input_p95": sorted(column[0])[math.ceil(0.95 * len(group)) - 1],
+                    "tool_median": statistics.median(column[1]),
+                    "tool_p95": sorted(column[1])[math.ceil(0.95 * len(group)) - 1],
+                }
+                for group in samples
+                for column in [tuple(zip(*group, strict=True))]
+            ]
+        assert operation(*accept("remove", "pi-lite"), trace_file=trace)["status"] == "removed"
+        assert_boundary("remove")
+        assert not launcher.exists()
+        assert operation("recover", "pi-lite")["status"] == "unchanged"
+        read_task(0, "native_after_remove", traced=True)
+        record["requests"] = _assert_guardrails_requests(coding)
+        print(json.dumps(record))
