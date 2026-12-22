@@ -1192,7 +1192,7 @@ def _install_fake_hosts(
     henv: HermeticEnv, capture_dir: Path, *, process_log: Path | None = None
 ) -> dict[str, FakeHostBinary]:
     # The legacy Codex pin works with the initial launcher used by projection tests.
-    versions = {"pi": "1.10.0", "codex": "0.179.0", "dsh": "0.2.0", "agy": "1.5.25"}
+    versions = {"pi": "1.10.0", "codex": "0.179.0", "dsh": "0.2.0", "agy": "1.6.2"}
     tools = henv.root / "tools"
     hosts = {
         host: _fake_v02_host(

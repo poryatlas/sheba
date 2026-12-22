@@ -1,4 +1,4 @@
-"""Independent offline terminal and ACP observations of native AGY 1.6.1."""
+"""Independent offline terminal and ACP observations of native AGY 1.6.2."""
 
 from __future__ import annotations
 
@@ -22,11 +22,11 @@ from typing import NoReturn
 
 import pytest
 
+from sheba.hosts.agy import _PINNED_SHA256 as _SHA256
+from sheba.hosts.agy import _PINNED_VERSION as _VERSION
 from test_host_evidence import _kill_process_group, _print_evidence, _rpc_process
 
-_OPT_IN = "SHEBA_TEST_AGY_161_BIN"
-_VERSION = "1.6.1"
-_SHA256 = "93a2c733b736b700109b4efe9455e553fd97727d69f3dd3974cda0229b899a57"
+_OPT_IN = "SHEBA_TEST_AGY_BIN"
 _TIMEOUT = 12
 _LIBRARIES = (
     "ld-linux-x86-64.so.2",
@@ -158,7 +158,7 @@ def _prefix(request, root: Path, entry: str) -> list[str]:
     except (OSError, subprocess.TimeoutExpired):
         _blocked(request, entry, "preflight", "cannot start the isolated AGY version probe")
     if version.returncode or version.stdout.strip() != _VERSION.encode():
-        _blocked(request, entry, "preflight", "the isolated AGY version probe did not report 1.6.1")
+        _blocked(request, entry, "preflight", f"the isolated AGY probe did not report {_VERSION}")
     return prefix
 
 
@@ -212,7 +212,7 @@ def _terminal_auth_output(prefix: list[str], root: Path) -> bytes:
         os.close(master)
 
 
-def test_agy_161_terminal_auth_boundary(tmp_path: Path, request: pytest.FixtureRequest) -> None:
+def test_agy_162_terminal_auth_boundary(tmp_path: Path, request: pytest.FixtureRequest) -> None:
     entry = "native-terminal-pty"
     prefix = _prefix(request, tmp_path, entry)
     output = _terminal_auth_output(prefix, tmp_path)
@@ -231,15 +231,9 @@ def test_agy_161_terminal_auth_boundary(tmp_path: Path, request: pytest.FixtureR
         passed=True,
         reason="The alternate-screen UI reported no login and offered methods without input.",
     )
-    _blocked(
-        request,
-        entry,
-        "authenticated_resource_selection_and_approval",
-        "Login is required to observe session cwd, resource selection and approval effects.",
-    )
 
 
-def test_agy_161_acp_auth_boundary(tmp_path: Path, request: pytest.FixtureRequest) -> None:
+def test_agy_162_acp_auth_boundary(tmp_path: Path, request: pytest.FixtureRequest) -> None:
     entry = "native-acp-stdio"
     prefix = _prefix(request, tmp_path, entry)
     argv = [
@@ -279,15 +273,9 @@ def test_agy_161_acp_auth_boundary(tmp_path: Path, request: pytest.FixtureReques
         passed=True,
         reason="ACP refused session/new without returning a session ID.",
     )
-    _blocked(
-        request,
-        entry,
-        "authenticated_resource_selection_and_approval",
-        "ACP authentication is required to observe session cwd, selected resources and effects.",
-    )
 
 
-def test_agy_161_native_mcp_inventory(tmp_path: Path, request: pytest.FixtureRequest) -> None:
+def test_agy_162_native_mcp_inventory(tmp_path: Path, request: pytest.FixtureRequest) -> None:
     entry = "native-mcp-inventory"
     prefix = _prefix(request, tmp_path, entry)
     fixture_name = "sheba-synthetic-local-inventory"
@@ -325,4 +313,52 @@ def test_agy_161_native_mcp_inventory(tmp_path: Path, request: pytest.FixtureReq
         "synthetic_mcp_inventory",
         passed=True,
         reason="Native listing enumerated the synthetic HOME MCP entry against an empty control.",
+    )
+
+
+def test_agy_162_native_plugin_inventory(tmp_path: Path, request: pytest.FixtureRequest) -> None:
+    entry = "native-plugin-inventory"
+    prefix = _prefix(request, tmp_path, entry)
+
+    def plugin(*args: str) -> bytes:
+        result = subprocess.run(
+            [*prefix, "plugin", *args],
+            env={},
+            cwd=tmp_path,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=False,
+            timeout=_TIMEOUT,
+        )
+        assert result.returncode == 0, result.stderr
+        return result.stdout
+
+    name = "sheba-synthetic-plugin"
+    refs = (name, f"{name}@first", f"{name}@second")
+
+    def inventory() -> dict[str, bool]:
+        rows = json.loads(plugin("list", "--json"))
+        return {row["name"]: row["enabled"] for row in rows if row["name"] in refs}
+
+    assert inventory() == {}
+    config = tmp_path / "home" / ".gemini" / "config"
+    for ref in refs:
+        package = config / "plugins" / ref
+        package.mkdir(parents=True)
+        (package / "plugin.json").write_text(json.dumps({"name": name, "version": "1.0.0"}))
+    assert inventory() == dict.fromkeys(refs, True)
+    report = json.loads(plugin("validate", f"/lab/home/.gemini/config/plugins/{refs[1]}", "--json"))
+    assert report["manifest"] == "plugin.json" and report["name"] == name
+    plugin("disable", name)
+    assert inventory() == dict.fromkeys(refs, False)
+    plugin("enable", refs[1])
+    assert inventory() == {name: False, refs[1]: True, refs[2]: False}
+    plugin("disable", refs[1])
+    assert inventory() == dict.fromkeys(refs, False)
+    _record(
+        request,
+        entry,
+        "synthetic_plugin_inventory",
+        passed=True,
+        reason="Native listing kept three identities and honored qualified toggles.",
     )

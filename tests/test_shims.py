@@ -15303,7 +15303,7 @@ def test_phase5_agy_public_root_checks_ambient_home(isolated_cli, primary, relat
     public = {"equal": ambient, "public-child": ambient / "public", "public-parent": env.home}[
         relation
     ]
-    fake = _fake_host(env, "agy", "1.5.25")
+    fake = _fake_host(env, "agy", "1.6.2")
     env.write_host_toml(
         (
             f"[hosts.agy]\nroot_dir = {json.dumps(str(env.root / 'another-root'))}\n"
@@ -15323,7 +15323,7 @@ def test_phase5_public_root_rechecked_at_use_time(isolated_cli, host, relation):
     env = isolated_cli
     public = env.root / "public"
     private = env.root / "private-parent" / "private"
-    fake = _fake_host(env, host, "1.5.25")
+    fake = _fake_host(env, host, "1.6.2")
     env.write_host_toml(f"""
 [hosts.{host}]
 root_dir = {json.dumps(str(private))}
@@ -15367,7 +15367,7 @@ remote_id = "restricted"
 visibility = "granted-projects"
 """
     )
-    fake = _fake_host(env, host, "1.5.25")
+    fake = _fake_host(env, host, "1.6.2")
     _assert_exit(_export(env), 0)
     _assert_no_handoff(
         env, fake, _run_shim(env, "sheba-private", clone_a, "--version", "--help"), 4
@@ -15979,7 +15979,7 @@ def test_phase5_codex_versions_and_modes_gate_independently(
 @pytest.mark.parametrize("host", ["codex", "agy"])
 def test_phase5_daemon_rejects_private_resources_even_with_grant(isolated_cli, clone_a, host):
     env = isolated_cli
-    _fake_host(env, host, "1.5.25")
+    _fake_host(env, host, "1.6.2")
     env.write_global_config(
         '[rules.fixture]\ntext = "Private rule"\nvisibility = "granted-projects"\n'
     )
@@ -16066,6 +16066,16 @@ def test_phase5_runtime_uses_mcp_transport_leaves(
 @pytest.mark.parametrize(
     "args",
     [
+        ("server", "start"),
+        ("--server",),
+        ("--server=false",),
+        ("--hub",),
+        ("--hub_port=4400",),
+        ("--no-server=false",),
+        ("--gemini-dir", "other"),
+        ("plugin", "link", "fixture", "other"),
+        ("acp", "--no-server"),
+        ("acp", "--hub-port", "4400"),
         ("remote-control",),
         ("--remote-agent",),
         ("--remote-control=true",),
@@ -16080,15 +16090,28 @@ def test_phase5_runtime_uses_mcp_transport_leaves(
 )
 def test_phase5_agy_rejects_unsafe_launch_args(isolated_cli, args):
     env = isolated_cli
-    fake = _fake_host(env, "agy", "1.5.25")
+    fake = _fake_host(env, "agy", "1.6.2")
     _assert_no_handoff(env, fake, _launch(env, "agy", *args), 4)
+
+
+@pytest.mark.parametrize("version", ["1.5.25", "1.6.1"])
+def test_phase5_agy_rejects_previous_versions(isolated_cli, monkeypatch, version):
+    from sheba.hosts import agy
+
+    env = isolated_cli
+    fake = _fake_host(env, "agy", version)
+    fake.binary.write_text(f'#!/bin/sh\nprintf "%s\\n" "{version}"\n')
+    monkeypatch.setattr(agy, "_PINNED_SHA256", hashlib.sha256(fake.binary.read_bytes()).hexdigest())
+    error = _launch_error(env, "agy", env.root, ())
+    assert error.code == "unsupported_agy_binary"
+    assert not fake.capture.exists()
 
 
 def test_phase5_agy_write_free_pin_and_model_projection(isolated_cli, monkeypatch):
     from sheba.hosts import agy, get_adapter
 
     env = isolated_cli
-    fake = _fake_host(env, "agy", "1.5.25")
+    fake = _fake_host(env, "agy", "1.6.2")
     env.write_global_config(
         _phase5_agy_catalog() + 'effort = "high"\nmode = "plan"\nagent = "analyst"\n'
     )
@@ -16097,11 +16120,11 @@ def test_phase5_agy_write_free_pin_and_model_projection(isolated_cli, monkeypatc
     unknown = adapter.observe_readonly(str(env.root), env.env, None)
     assert (unknown.host_binary_status, unknown.host_binary_version) == ("unverified", None)
     assert _snapshot(env.root) == before
-    fake.binary.write_text('#!/bin/sh\nprintf "1.5.25\\n"\n')
+    fake.binary.write_text('#!/bin/sh\nprintf "1.6.2\\n"\n')
     monkeypatch.setattr(agy, "_PINNED_SHA256", hashlib.sha256(fake.binary.read_bytes()).hexdigest())
     before = _snapshot(env.root)
     known = adapter.observe_readonly(str(env.root), env.env, None)
-    assert (known.host_binary_status, known.host_binary_version) == ("available", "1.5.25")
+    assert (known.host_binary_status, known.host_binary_version) == ("available", "1.6.2")
     assert _snapshot(env.root) == before
 
     with (
@@ -16113,21 +16136,115 @@ def test_phase5_agy_write_free_pin_and_model_projection(isolated_cli, monkeypatc
             None,
             [
                 "--model=fixture",
-                "--effort",
-                "low",
-                "--print",
-                "prompt",
+                "--no-server=true",
+                "--effort=none",
+                "--print=--help",
                 "--disable-slash-commands=true",
             ],
             env.env,
             env.root,
         )
     argv, _, _ = handoff.call_args.args
-    assert _option_values(argv, "--model") == ["native-model"]
-    assert _option_values(argv, "--effort") == ["low"]
+    assert "--model=native-model" in argv
+    assert "--effort=none" in argv
+    assert "--print=--help" in argv and "--help" not in argv
+    assert argv.count("--no-server") == 1
     assert _option_values(argv, "--mode") == ["plan"]
     assert _option_values(argv, "--agent") == ["analyst"]
     assert "--disable-slash-commands" in argv
+
+
+@pytest.mark.parametrize(
+    ("token", "expected"),
+    [
+        ("-p=--help", "-p=--help"),
+        ("--print=--help", "--print=--help"),
+        ("--output_format=json", "--output-format=json"),
+        ("--json_schema=first=second_value", "--json-schema=first=second_value"),
+        ("--print=--", "--print=--"),
+    ],
+)
+def test_agy_normalizes_joined_option_names_and_preserves_values(token, expected):
+    from sheba.hosts import get_adapter
+
+    assert get_adapter("agy").parse_args([token], "/").passthrough_args == (expected,)
+
+
+@pytest.mark.parametrize(
+    ("args", "code"),
+    [
+        (["--output_format="], "invalid_arguments"),
+        (["--", "--print=fixture"], "unsupported_agy_backend"),
+    ],
+)
+def test_agy_rejects_empty_joined_value_and_option_separator(args, code):
+    from sheba.hosts import get_adapter
+
+    with pytest.raises(ShebaError) as error:
+        get_adapter("agy").parse_args(args, "/")
+    assert error.value.code == code
+
+
+@pytest.mark.parametrize(
+    ("enabled_by_default", "enabled", "disabled", "projected_enabled", "blocker"),
+    [
+        ("false", '["first"]', '["second"]', None, "agy_plugin_identity_collision"),
+        ("false", '["first", "second"]', "[]", True, "agy_standalone_isolation_unverified"),
+        ("true", "[]", "[]", True, "agy_standalone_isolation_unverified"),
+        ("false", "[]", "[]", False, "agy_standalone_isolation_unverified"),
+    ],
+)
+def test_agy_plugin_readiness_matches_launch_and_renderer(
+    isolated_cli, enabled_by_default, enabled, disabled, projected_enabled, blocker
+):
+    from sheba.hosts import get_adapter
+
+    env = isolated_cli
+    fake = _fake_host(env, "agy", "1.6.2")
+    env.write_global_config(f"""
+[plugins.first]
+host = "agy"
+native_ref = "sample@market"
+enabled_by_default = {enabled_by_default}
+[plugins.second]
+host = "agy"
+native_ref = "sample@market"
+enabled_by_default = {enabled_by_default}
+[profiles.fixture]
+host = "agy"
+plugins_enable = {enabled}
+plugins_disable = {disabled}
+""")
+    result = run_sheba_subprocess(
+        ["check", "--host", "agy", "--profile", "fixture", "--json"], env.env, cwd=env.root
+    )
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert {
+        "agy_plugin_identity_collision",
+        "agy_standalone_isolation_unverified",
+    }.intersection(report["blockers"]) == {blocker}
+
+    config = load_config(env.root, env.env)
+    resolution = resolve_effective(
+        config, effective_cwd=str(env.root), env=env.env, host="agy", cli_profile="fixture"
+    )
+    adapter = get_adapter("agy")
+    parsed = adapter.parse_args([], str(env.root))
+    _assert_no_handoff(env, fake, _launch(env, "agy", profile="fixture"), 4)
+    assert _launch_error(env, "agy", env.root, (), profile="fixture").code == blocker
+    if blocker == "agy_plugin_identity_collision":
+        assert "Resolve conflicting toggles" in report["next_action"]
+        with pytest.raises(ShebaError) as conflict:
+            adapter.plan_resource_projection(parsed, resolution, str(env.root), ())
+        assert conflict.value.code == blocker
+    else:
+        assert "Clear enabled and disabled AGY plugin selections" in report["next_action"]
+        plan = adapter.plan_resource_projection(parsed, resolution, str(env.root), ())
+        (output,) = plan.native_outputs
+        assert json.loads(output.content) == {
+            "plugins": {"sample@market": {"enabled": projected_enabled}}
+        }
 
 
 @pytest.mark.parametrize(
@@ -16139,7 +16256,7 @@ def test_phase5_agy_write_free_pin_and_model_projection(isolated_cli, monkeypatc
 )
 def test_phase5_agy_standalone_rejects_unbound_provider(isolated_cli, route, code):
     env = isolated_cli
-    fake = _fake_host(env, "agy", "1.5.25")
+    fake = _fake_host(env, "agy", "1.6.2")
     env.write_host_toml(
         _phase5_agy_catalog()
         .replace(
@@ -16156,7 +16273,7 @@ def test_phase5_agy_standalone_rejects_unbound_provider(isolated_cli, route, cod
 
 def test_phase5_agy_standalone_denies_parent_of_private_native_root(isolated_cli):
     env = isolated_cli
-    fake = _fake_host(env, "agy", "1.5.25")
+    fake = _fake_host(env, "agy", "1.6.2")
     private = env.home / ".gemini/config"
     private.mkdir(parents=True)
     (private / "config.json").write_text("{}")
@@ -16168,7 +16285,7 @@ def test_phase5_agy_standalone_denies_parent_of_private_native_root(isolated_cli
 @pytest.mark.parametrize("enabled_by_default", [True, False])
 def test_phase5_agy_standalone_denies_unauthorized_native_plugin(isolated_cli, enabled_by_default):
     env = isolated_cli
-    fake = _fake_host(env, "agy", "1.5.25")
+    fake = _fake_host(env, "agy", "1.6.2")
     native = env.home / ".gemini/config"
     native.mkdir(parents=True)
     (native / "config.json").write_text('{"plugins":{"private-plugin":{"enabled":true}}}')
@@ -16187,8 +16304,8 @@ def test_phase5_agy_handoff_keeps_verified_fd_after_path_replacement(isolated_cl
     from sheba.hosts import agy
 
     env = isolated_cli
-    fake = _fake_host(env, "agy", "1.5.25")
-    verified = b'#!/bin/sh\nprintf "1.5.25\\n"\n'
+    fake = _fake_host(env, "agy", "1.6.2")
+    verified = b'#!/bin/sh\nprintf "1.6.2\\n"\n'
     fake.binary.write_bytes(verified)
     monkeypatch.setattr(agy, "_PINNED_SHA256", hashlib.sha256(verified).hexdigest())
     replacement = fake.binary.with_name("replacement")
@@ -16241,7 +16358,7 @@ def test_phase5_agy_standalone_checks_mcp_transport_before_isolation(
     from sheba.types import CapabilityState, McpTransport
 
     env = isolated_cli
-    fake = _fake_host(env, "agy", "1.5.25")
+    fake = _fake_host(env, "agy", "1.6.2")
     binding = (
         f'command = "{fake.binary}"\n' if transport == "stdio" else 'endpoint_ref = "fixture"\n'
     )
@@ -16264,12 +16381,12 @@ enabled_by_default = true
         lambda: replace(
             cap,
             version_mcp_transport_capabilities={
-                ("1.5.25", "standalone", McpTransport(transport)): CapabilityState(state),
-                ("1.5.25", "acp", McpTransport(transport)): CapabilityState.PASSED,
+                ("1.6.2", "standalone", McpTransport(transport)): CapabilityState(state),
+                ("1.6.2", "acp", McpTransport(transport)): CapabilityState.PASSED,
             },
         ),
     )
-    monkeypatch.setattr(adapter, "inspect_binary_version", lambda *args: "1.5.25")
+    monkeypatch.setattr(adapter, "inspect_binary_version", lambda *args: "1.6.2")
     error = _launch_error(env, "agy", env.root, ())
     assert error.exit_code == exit_code and error.code == code
     assert f"MCP transport {transport} fixture" in error.message
@@ -16279,7 +16396,7 @@ enabled_by_default = true
 
 def test_phase5_agy_standalone_private_resources_fail_closed(isolated_cli, clone_a):
     env = isolated_cli
-    _fake_host(env, "agy", "1.5.25")
+    _fake_host(env, "agy", "1.6.2")
     env.write_global_config(
         '[rules.fixture]\ntext = "Private rule"\nvisibility = "granted-projects"\n'
     )
@@ -16297,7 +16414,7 @@ def test_phase5_agy_public_acp_renders_disposable_customizations(isolated_cli, m
     env = isolated_cli
     public = env.root / "agy-public"
     public.mkdir(mode=0o700)
-    fake = _fake_host(env, "agy", "1.5.25")
+    fake = _fake_host(env, "agy", "1.6.2")
     env.write_host_toml(
         f'[hosts.agy.public]\nroot_dir = "{public}"\n'
         '[mcp_env.private]\nenv_var = "PRIVATE_AGY_CREDENTIAL"\n'
@@ -16308,7 +16425,7 @@ text = "Public rule"
 enabled_by_default = true
 [plugins.extra]
 host = "agy"
-native_ref = "extra-public"
+native_ref = "extra-public@marketplace"
 enabled_by_default = true
 """)
     config = load_config(env.root, env.env)
@@ -16331,9 +16448,15 @@ enabled_by_default = true
     assert manifest["x-sheba-content-digest"] == hashlib.sha256(b"Public rule").hexdigest()
     assert files["native/config/plugins/sheba-rule-fixture/rules/AGENTS.md"] == b"Public rule"
     assert json.loads(files["native/config/config.json"])["plugins"] == {
-        "extra-public": {"enabled": True},
+        "extra-public@marketplace": {"enabled": True},
         "sheba-rule-fixture": {"enabled": True},
     }
+    conflicting = replace(resolution, plugins_disabled=resolution.plugins_enabled)
+    with pytest.raises(ShebaError) as collision:
+        adapter.plan_resource_projection(
+            parsed, conflicting, str(root), collect_projection_inputs(config, resolution)
+        )
+    assert collision.value.code == "agy_plugin_identity_collision"
     native = adapter.build_launch_projection(parsed, resolution, env.env, config, "/usr/bin/agy")
     (app_data,) = _option_values(list(plan.args), "--app-data-dir")
     assert (root / "native" / app_data).resolve() == public / "antigravity-cli"
@@ -16341,13 +16464,13 @@ enabled_by_default = true
     cap = replace(
         adapter.capability(),
         version_resource_capabilities={
-            ("1.5.25", "acp"): {
+            ("1.6.2", "acp"): {
                 ResourceKind.RULE: CapabilityState.PASSED,
             }
         },
     )
     monkeypatch.setattr(adapter, "capability", lambda: cap)
-    fake.binary.write_text('#!/bin/sh\nprintf "1.5.25\\n"\n')
+    fake.binary.write_text('#!/bin/sh\nprintf "1.6.2\\n"\n')
     monkeypatch.setattr(agy, "_PINNED_SHA256", hashlib.sha256(fake.binary.read_bytes()).hexdigest())
     with (
         patch.object(shims, "_exec_host", side_effect=RuntimeError("handoff")) as handoff,
@@ -16439,7 +16562,7 @@ enabled_by_default = true
         "observe_native_write_version",
         lambda *args, **kwargs: NativeObservation(
             host_binary_status="available",
-            host_binary_version="1.5.25",
+            host_binary_version="1.6.2",
         ),
     )
     monkeypatch.setattr(AgyAdapter, "verify_write_window", lambda *args, **kwargs: True)

@@ -63,12 +63,16 @@ Registered linked worktrees therefore share the clone grant automatically, while
 ### 3.1 Host Adapter Contract (`HostAdapter`)
 Each target host is implemented behind a version-aware `HostAdapter` interface rather than hardcoded guesses:
 
-| Host | Target Release | Managed Scope | Native Mechanisms Preferred |
-| --- | --- | --- | --- |
-| **Pi** | `v0.1` (core) · `v0.2` (resources) | Default model, profiles, plugins/packages, `skill`/`mcp`/`rule` | Per-session launch shims (`PI_CODING_AGENT_DIR`, `--mode rpc` & extension args preserved, supported CLI flags); safe field-level sync for `.pi/settings.json` once write window is verified. |
-| **Codex CLI** | `v0.1` (core) · `v0.2` (resources) | Default model, native profiles, plugins/MCPs, `skill`/`rule` | Subcommand-aware shims (`CODEX_HOME`, supported CLI flags / `-c` overrides; never passing `--profile` to `app-server`, which rejects it in `0.134.0`); refuse `granted-projects` private injection into reused `app-server` processes unless per-thread workspace enforcement is active; read-only inspection of `[projects]` trust & managed policies. |
-| **dsh** | `v0.2` | Default model, profiles, plugins, `skill`/`mcp`/`rule` | Native flags/env + verified config/resource paths pinned by `L2` evidence in `v0.2`. |
-| **agy** | `v0.2` | Default model, profiles, plugins, `skill`/`mcp`/`rule` | Native flags/env + verified config/resource paths pinned by `L2` evidence in `v0.2`. |
+| Host | Current pin | Verified scope and boundaries |
+| --- | --- | --- |
+| **Pi** | `1.10.0` | Standalone and RPC skill and rule probes and the `.pi/settings.json` write window are `PASS` / `passed`. Managed MCP is `unverified` and exits `4`. Pi Lite r1 manual is qualified on Linux x86_64 with Guardrails `0.24.2`. |
+| **Codex CLI** | `0.179.0` | All eight standalone and `app-server` resource probes are `PASS` / `passed`. The shim preserves isolated state roots and CLI `-c` overrides, and refuses `--profile` on `app-server`. Reused processes receive public resources only. Shared `config.toml` is unadmitted. |
+| **AGY** | `1.6.2` | Unauthenticated terminal, MCP and plugin inventory, and ACP protocol 1 probes are `PASS`. Authenticated selection is `BLOCKED` / `unverified`. Both `user_mcp_config` and `user_plugins` are unadmitted. |
+| **DSH** | — | `BLOCKED` / `unverified`. Native TUI and Web integration are deferred. |
+
+AGY standalone adds `--no-server` to use the embedded server. The shim rejects shared-server, hub, remote and directory overrides. ACP uses public-only inputs with an isolated `--gemini-dir`, a relative `--app-data-dir`, and `--include-default-customizations=false`. Native plugin references accept a bare name or `name@marketplace`. A bare toggle can affect qualified entries that lack their own toggle. Qualified entries use their exact identity.
+
+Pi `0.85.1`, Codex `0.172.0` and `0.174.0`, and AGY `1.5.25` and `1.6.1` are historical evidence. See the [current release gate](../ROADMAP.md#v02--unified-skill--mcp--rule-dsh--agy--bundled-workflow-skills).
 
 Each adapter explicitly declares its verified capability map per pinned `host@version`:
 `launch_projection`, `subcommand_matrix`, `config_observe`, `plugin_manage`, `resource_project` (`skill`/`mcp`/`rule`), and `write_window_verified`. Any unverified capability stays strictly `unverified` (never silently mutated).

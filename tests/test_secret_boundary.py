@@ -5301,6 +5301,31 @@ def _require_strace(result: DualAuditResult) -> None:
         pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
 
 
+def test_agy_import_reads_qualified_toggles_without_opening_plugin_payloads(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv
+) -> None:
+    native = boundary_env.home / ".gemini"
+    config = native / "config"
+    package = config / "plugins" / "fixture@market"
+    package.mkdir(parents=True)
+    (config / "config.json").write_text('{"plugins":{"fixture@market":{"enabled":false}}}')
+    manifest = package / "plugin.json"
+    manifest.write_text(CANARY_AUTH_TOKEN)
+    result = audit_cli(
+        "import",
+        "--host",
+        "agy",
+        "--dry-run",
+        "--json",
+        forbidden_paths=(manifest,),
+    )
+    assert result.returncode == 0, result.stderr
+    (report,) = json.loads(result.stdout)["hosts"]
+    proposal = tomllib.loads(report["proposal_toml"]["machine"])
+    assert proposal["plugins"]["fixture-market"]["native_ref"] == "fixture@market"
+    _require_strace(result)
+
+
 @pytest.fixture
 def live_projection_audit(
     audit_cli: AuditCLI,

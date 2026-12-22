@@ -2,7 +2,7 @@
 
 **Feature**: [spec.md](spec.md) · **Plan**: [plan.md](plan.md) · **Data Model**: [data-model.md](data-model.md) · **Contracts**: [config-schema.md](contracts/config-schema.md) · [cli-contract.md](contracts/cli-contract.md)
 
-This guide defines the reproducible offline validation scenarios proving `v0.2` end-to-end without real API credentials, network calls, or touching your real `$HOME`.
+This guide records the original `v0.2` offline validation scenarios. Its version-specific commands and results refer to the historical pins. See the [current pins and release gate](../../ROADMAP.md#v02--unified-skill--mcp--rule-dsh--agy--bundled-workflow-skills).
 
 ---
 
@@ -10,7 +10,7 @@ This guide defines the reproducible offline validation scenarios proving `v0.2` 
 
 - Python `3.12+` managed by `uv` (`uv run --frozen --offline`)
 - `git` (`2.30+`) and `strace` (for `L1` OS-level zero-secret-open verification; missing `strace` logs `BLOCKED` and keeps OS-tracer coverage `unverified`)
-- Optional pinned unmodified native host binaries for `L2`:
+- Historical native binaries used by the original `L2` matrix:
   - `SHEBA_TEST_PI_BIN` (+ `SHEBA_TEST_PI_EXPECTED_VERSION=0.85.1` or `SHEBA_TEST_PI_EXPECTED_SHA256`; legacy `SHEBA_TEST_PI_SHA256` fallback supported)
   - `SHEBA_TEST_CODEX_BIN` (+ `SHEBA_TEST_CODEX_EXPECTED_VERSION=0.174.0` or `SHEBA_TEST_CODEX_EXPECTED_SHA256`; optional legacy `v0.1` regression pin via `SHEBA_TEST_CODEX_V01_BIN` + `SHEBA_TEST_CODEX_V01_EXPECTED_VERSION=0.172.0` / `SHEBA_TEST_CODEX_V01_EXPECTED_SHA256`)
   - `SHEBA_TEST_AGY_BIN` (+ `SHEBA_TEST_AGY_EXPECTED_VERSION=1.5.25` or `SHEBA_TEST_AGY_EXPECTED_SHA256`)

@@ -11,7 +11,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from sheba import safeio
-from sheba.config import AGY_EFFORTS, AGY_MANAGED_PLUGIN_PREFIXES, AGY_MODES
+from sheba.config import AGY_EFFORTS, AGY_MODES, validate_agy_plugin_ref
 from sheba.hosts.base import (
     AUTH_HEADERS,
     HostAdapter,
@@ -57,9 +57,9 @@ from sheba.types import (
     WriteTargetAdmission,
 )
 
-_PINNED_VERSION = "1.5.25"
+_PINNED_VERSION = "1.6.2"
 # This native Linux binary's --version was traced in an isolated read-only home.
-_PINNED_SHA256 = "f3eb9b40b736feb411c086e41f2bb314af91470c60d4fe1973125482f983e449"
+_PINNED_SHA256 = "d44ab3fb5911bb0d5cf11ec64b53c6bb5f53d2958b01431c99ab3c3750052fab"
 _FD_EXEC_SUPPORTED = os.execve in os.supports_fd
 _MCP_CONFIG = "config/mcp_config.json"
 _PLUGIN_CONFIG = "config/config.json"
@@ -97,6 +97,7 @@ _STANDALONE_SWITCHES = _PROBES | {
     "--disable-slash-commands",
     "--sandbox",
 }
+_SHARED_BACKENDS = frozenset({"server", "--server", "--hub", "--hub-port", "remote-control"})
 _ACP_SWITCHES = _PROBES | {"--stdio", "--disable-telemetry", "--sandbox"}
 _ALIASES = {
     "-p": "--print",
@@ -107,6 +108,7 @@ _ALIASES = {
 
 @dataclass(frozen=True)
 class _AgyArgs(ParsedHostArgs):
+    joined_selectors: frozenset[str] = frozenset()
     effort: str | None = None
     mode: str | None = None
     agent: str | None = None
@@ -130,7 +132,7 @@ def _json_bytes(value: object) -> bytes:
 
 
 def _acp_root_args(gemini_dir: Path, public_root: str) -> tuple[str, ...]:
-    # AGY 1.5.25 resolves this option relative to --gemini-dir and rejects absolutes.
+    # AGY 1.6.2 resolves this path relative to --gemini-dir.
     app_data = Path(public_root) / "antigravity-cli"
     return (
         "--gemini-dir",
@@ -166,6 +168,40 @@ def managed_plugin_manifest(kind: ResourceKind, resource_id: str, digest: str) -
         "x-sheba-resource-id": resource_id,
         "x-sheba-content-digest": digest,
     }
+
+
+def _plugin_toggles(resolution: EffectiveResolution) -> dict[str, dict[str, bool]]:
+    # AGY checks the exact identity first, then falls back to the bare name for
+    # qualified plugins. Keep explicit values for both identities when declared.
+    plugins: dict[str, dict[str, bool]] = {}
+    for enabled, declarations in (
+        (False, resolution.plugins_disabled),
+        (True, resolution.plugins_enabled),
+    ):
+        for plugin in declarations:
+            ref = plugin.native_ref
+            if ref in plugins and plugins[ref]["enabled"] != enabled:
+                raise ConflictOrDeniedError(
+                    "conflicting toggles for the same AGY plugin identity",
+                    code="agy_plugin_identity_collision",
+                )
+            plugins[ref] = {"enabled": enabled}
+    return plugins
+
+
+def _validate_standalone_plugins(
+    loaded_config: LoadedConfig | None, resolution: EffectiveResolution
+) -> None:
+    if unauthorized_host_plugins(loaded_config, resolution):
+        raise ConflictOrDeniedError(
+            "AGY standalone cannot suppress an unauthorized native plugin",
+            code="unauthorized_plugin_override",
+        )
+    if resolution.plugins_enabled or resolution.plugins_disabled:
+        raise ConflictOrDeniedError(
+            "AGY standalone plugin isolation is unverified for configured plugin selections",
+            code="agy_standalone_isolation_unverified",
+        )
 
 
 def _render_resources(
@@ -215,7 +251,7 @@ def _render_resources(
                 tuple(mcp_keys),
             )
         )
-    if plugins and items:
+    if plugins:
         keys = (
             tuple(entry.item.item_key for entry in items) if plugin_toggles else tuple(plugin_keys)
         )
@@ -250,6 +286,7 @@ class AgyAdapter(HostAdapter):
         from sheba.hosts.import_config import (
             ImportProposalBuilder,
             import_json,
+            import_table,
             prepare_import_host,
         )
         from sheba.jsonedit import json_pointer_get
@@ -287,11 +324,17 @@ class AgyAdapter(HostAdapter):
             for name, spec in builder.entries(servers, "mcpServers"):
                 url = spec.get("serverUrl", spec.get("url"))
                 builder.mcp(name, f"mcpServers.{name}", spec, url=url)
-            plugins = documents.get(_PLUGIN_CONFIG, {}).get("plugins")
-            for name, plugin in builder.entries(plugins, "plugins"):
-                enabled = plugin.get("enabled")
-                if type(enabled) is bool and not name.startswith(AGY_MANAGED_PLUGIN_PREFIXES):
-                    builder.plugin(name, enabled, "plugins")
+            plugins = import_table(documents.get(_PLUGIN_CONFIG, {}).get("plugins"))
+            for name, plugin in sorted(plugins.items()):
+                enabled = import_table(plugin).get("enabled")
+                if type(enabled) is not bool:
+                    continue
+                try:
+                    validate_agy_plugin_ref(name)
+                except InvalidInputError:
+                    builder.redact("plugins", "omitted_unsafe_plugin")
+                    continue
+                builder.plugin(name, enabled, "plugins")
 
         return prepare_import_host(
             self.host_id,
@@ -477,21 +520,32 @@ class AgyAdapter(HostAdapter):
             if resolution.authorization_verdict == "allowed"
             else None,
         )
+        try:
+            _plugin_toggles(resolution)
+            _validate_standalone_plugins(loaded_config, resolution)
+        except ConflictOrDeniedError as exc:
+            return NativeReadiness(blockers=(exc.code,))
         return NativeReadiness()
 
     def parse_args(self, host_args: list[str], default_cwd: str) -> ParsedHostArgs:
         acp = bool(host_args and host_args[0] == "acp")
         args = ["acp"] if acp else []
         selectors = {}
+        joined_selectors: set[str] = set()
         disables_slash_commands = False
         pending = iter(host_args[int(acp) :])
         for raw in pending:
-            option, equals, value = raw.partition("=")
-            if option.startswith("--"):
-                option = option.replace("_", "-")
-            option = _ALIASES.get(option, option)
-            if option.startswith("--remote-") or option == "remote-control":
+            name, equals, value = raw.partition("=")
+            if name.startswith("--"):
+                name = name.replace("_", "-")
+            option = _ALIASES.get(name, name)
+            if option.startswith("--remote-") or option in _SHARED_BACKENDS:
                 raise _unsupported()
+            if option == "--no-server":
+                if acp or (equals and value != "true"):
+                    raise _unsupported()
+                # Emit exactly one mandatory flag when forming the standalone argv.
+                continue
             if option in _DISCOVERY_OPTIONS or (
                 option == "--include-default-customizations"
                 and not (acp and equals and value == "false")
@@ -505,6 +559,12 @@ class AgyAdapter(HostAdapter):
                     raise InvalidInputError(f"{option} requires a value", code="invalid_arguments")
                 if option in _SELECTORS:
                     selectors[option] = value
+                    if equals:
+                        joined_selectors.add(option)
+                    else:
+                        joined_selectors.discard(option)
+                elif equals:
+                    args.append(f"{name}={value}")
                 else:
                     args.extend((option, value))
                 continue
@@ -532,6 +592,7 @@ class AgyAdapter(HostAdapter):
             effective_cwd=default_cwd,
             cli_model=selectors.get("--model"),
             passthrough_args=tuple(args),
+            joined_selectors=frozenset(joined_selectors),
             effort=selectors.get("--effort"),
             mode=selectors.get("--mode"),
             agent=selectors.get("--agent"),
@@ -553,6 +614,7 @@ class AgyAdapter(HostAdapter):
             cwd, env, loaded_config, authorized_instance=resolution.instance
         )
         active = (*resolution.skills_enabled, *resolution.mcps_enabled, *resolution.rules_enabled)
+        _plugin_toggles(resolution)
         plugins = (*resolution.plugins_enabled, *resolution.plugins_disabled)
         compat = resolution.model.native.get(self.host_id) if resolution.model is not None else None
         compat = compat if isinstance(compat, AgyModelNativeCompat) else AgyModelNativeCompat()
@@ -573,7 +635,7 @@ class AgyAdapter(HostAdapter):
                     resolution.provider,
                     resolution.instance,
                     *active,
-                    *resolution.plugins_enabled,
+                    *plugins,
                 )
             ):
                 raise ConflictOrDeniedError(
@@ -620,6 +682,8 @@ class AgyAdapter(HostAdapter):
                     )
                 args.extend(_acp_root_args(empty_root, public.root_dir))
         else:
+            if not parsed_args.is_standalone_probe:
+                args.append("--no-server")
             ambient = os.path.abspath(os.path.join(cwd, safeio.resolve_home_dir(env), ".gemini"))
             provider = resolution.provider
             if provider is not None:
@@ -635,25 +699,32 @@ class AgyAdapter(HostAdapter):
                         "AGY cannot bind the selected provider to its native service",
                         code="unverifiable_native_provider",
                     )
-            if unauthorized_host_plugins(loaded_config, resolution):
-                raise ConflictOrDeniedError(
-                    "AGY standalone cannot suppress an unauthorized native plugin",
-                    code="unauthorized_plugin_override",
-                )
+            _validate_standalone_plugins(loaded_config, resolution)
             private_selection = any(
                 item is not None and item.visibility is not Visibility.PUBLIC
                 for item in (resolution.model, resolution.provider, resolution.instance)
             )
-            if not active and (plugins or root != ambient or private_selection):
+            if not active and (root != ambient or private_selection):
                 raise ConflictOrDeniedError(
                     "AGY standalone customization isolation is unverified",
                     code="agy_standalone_isolation_unverified",
                 )
-            for option, value in (("--model", model), ("--effort", effort), ("--mode", mode)):
-                if value is not None:
+        selectors = (
+            (("--agent", agent),)
+            if acp
+            else (
+                ("--model", model),
+                ("--effort", effort),
+                ("--mode", mode),
+                ("--agent", agent),
+            )
+        )
+        for option, value in selectors:
+            if value is not None:
+                if option in parsed_args.joined_selectors:
+                    args.append(f"{option}={value}")
+                else:
                     args.extend((option, value))
-        if agent is not None:
-            args.extend(("--agent", agent))
         return LaunchProjection(
             tuple(args),
             {},
@@ -667,14 +738,7 @@ class AgyAdapter(HostAdapter):
         generation_root: str,
         items: tuple[ResourceRenderInput, ...],
     ) -> ResourceRenderPlan:
-        plugins = {
-            plugin.native_ref: {"enabled": enabled}
-            for enabled, declarations in (
-                (False, resolution.plugins_disabled),
-                (True, resolution.plugins_enabled),
-            )
-            for plugin in declarations
-        }
+        plugins = _plugin_toggles(resolution)
         public_root = None
         if parsed_args.subcommand == "acp":
             instance = resolution.instance

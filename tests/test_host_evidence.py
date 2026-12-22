@@ -42,6 +42,8 @@ from conftest import (
     run_sheba_subprocess,
 )
 from sheba.hosts import get_adapter
+from sheba.hosts.agy import _PINNED_SHA256 as _AGY_SHA256
+from sheba.hosts.agy import _PINNED_VERSION as _AGY_VERSION
 from sheba.hosts.base import serialize_host_resource_evidence
 from sheba.presets.inventory import display_path, load_catalog
 from sheba.shims import launch_host
@@ -136,6 +138,7 @@ def _host_evidence(
     target: str | None = None,
     selection: str | None = None,
     entry_mode: str = "standalone",
+    success_reason: str | None = None,
 ) -> Iterator[_HostEvidence]:
     evidence = _HostEvidence(host, target=target, selection=selection, entry_mode=entry_mode)
     try:
@@ -157,7 +160,9 @@ def _host_evidence(
         )
         raise
     else:
-        if selection is not None:
+        if success_reason is not None:
+            reason = success_reason
+        elif selection is not None:
             reason = f"Verified native {selection} selection"
         elif target is not None:
             reason = "Verified exclusive write window, state-changing sync and native reload"
@@ -364,6 +369,12 @@ def _verify_pin(
         )
 
 
+def _verify_agy_pin(
+    evidence: _HostEvidence, binary: Path, prefix: list[str], env: dict[str, str], root: Path
+) -> None:
+    _verify_pin(evidence, binary, prefix, env, root, _AGY_VERSION, expected_sha256=_AGY_SHA256)
+
+
 def test_verify_pin_rejects_wrong_digest_before_version(tmp_path: Path) -> None:
     binary = tmp_path / "candidate"
     binary.write_bytes(b"candidate bytes")
@@ -373,7 +384,7 @@ def test_verify_pin_rejects_wrong_digest_before_version(tmp_path: Path) -> None:
             patch(f"{__name__}._run") as run,
             pytest.raises(_EvidenceUnavailable, match="SHA-256 pin mismatch"),
         ):
-            _verify_pin(evidence, binary, [], {}, tmp_path, "1.5.25", expected_sha256=expected)
+            _verify_pin(evidence, binary, [], {}, tmp_path, "1.6.2", expected_sha256=expected)
         run.assert_not_called()
         assert evidence.version is None
         assert evidence.binary_sha256 == hashlib.sha256(binary.read_bytes()).hexdigest()
@@ -1497,7 +1508,7 @@ trust_level = "trusted"
         _assert_codex_native_profile_forwarding(binary, offline, env, clone_b, henv)
 
 
-_RESOURCE_PINS = {"pi": "1.10.0", "codex": _CODEX_VERSION, "agy": "1.5.25"}
+_RESOURCE_PINS = {"pi": "1.10.0", "codex": _CODEX_VERSION, "agy": _AGY_VERSION}
 _RESOURCE_NAME = "sheba-evidence"
 _RESOURCE_MARKER = "sheba-resource-body-5a6cd2"
 _MODEL_MARKER = "sheba-native-response-3dc24b"
@@ -2505,7 +2516,9 @@ def _agy_native_case(
         # Package inventory is tracked here without treating it as native skill or rule discovery.
         assert (f"sheba-{kind}-{_RESOURCE_NAME}" in result.stdout) is enabled, result.stdout
     result = _run_agy_auth_probe(
-        [binary, "--print", "Evidence prompt", "--output-format", "json"], native_env, cwd
+        [binary, "--no-server", "--print", "Evidence prompt", "--output-format", "json"],
+        native_env,
+        cwd,
     )
     output = f"{result.stdout}\n{result.stderr}".lower()
     assert result.returncode != 0 and "authentication" in output, output
@@ -2689,13 +2702,26 @@ def test_pinned_resource_evidence(
             digest = os.environ.get("SHEBA_TEST_PI_SHA256")
         if host is HostId.DSH:
             expected_version, digest = _dsh_pin_inputs(binary)
-        if version is not None and expected_version not in {None, version}:
+        if (
+            host is not HostId.AGY
+            and version is not None
+            and expected_version not in {None, version}
+        ):
             raise _EvidenceUnavailable("configured binary version does not match the v0.2 pin")
         env = _host_env(henv)
         prefix = _loopback_prefix(env, henv.root)
-        _verify_pin(
-            pin, binary, prefix, env, henv.root, version or expected_version, expected_sha256=digest
-        )
+        if host is HostId.AGY:
+            _verify_agy_pin(pin, binary, prefix, env, henv.root)
+        else:
+            _verify_pin(
+                pin,
+                binary,
+                prefix,
+                env,
+                henv.root,
+                version or expected_version,
+                expected_sha256=digest,
+            )
         if host is HostId.DSH:
             raise _EvidenceUnavailable("standalone dsh discovery and protocol are still unverified")
         fields = (
@@ -2759,24 +2785,45 @@ def test_pinned_resource_evidence(
     assert evidence.execution_status is ExecutionStatus.PASS, stderr or evidence.evidence_notes
 
 
+@pytest.mark.parametrize("override_pin", [False, True])
+def test_agy_resource_evidence_rejects_wrong_binary_before_execution(
+    hermetic_env: HermeticEnv, monkeypatch, request: pytest.FixtureRequest, override_pin: bool
+) -> None:
+    binary = hermetic_env.root / "wrong-agy"
+    binary.write_bytes(b"wrong AGY binary")
+    binary.chmod(0o700)
+    monkeypatch.setenv("SHEBA_TEST_AGY_BIN", str(binary))
+    monkeypatch.delenv("SHEBA_TEST_AGY_EXPECTED_SHA256", raising=False)
+    if override_pin:
+        monkeypatch.setenv(
+            "SHEBA_TEST_AGY_EXPECTED_SHA256", hashlib.sha256(binary.read_bytes()).hexdigest()
+        )
+    with (
+        patch(f"{__name__}._loopback_prefix", return_value=[]),
+        patch("subprocess.run") as execute,
+        pytest.raises(pytest.skip.Exception, match="SHA-256 pin mismatch"),
+    ):
+        test_pinned_resource_evidence(
+            HostId.AGY, "standalone", ResourceKind.RULE, None, hermetic_env, request
+        )
+    execute.assert_not_called()
+
+
 @pytest.mark.parametrize("host", ["agy", "dsh"])
 @pytest.mark.parametrize("selection", ["model", "profile", "plugin"])
 def test_pinned_native_selection_evidence(
     host: str, selection: str, hermetic_env: HermeticEnv, request: pytest.FixtureRequest
 ) -> None:
-    from sheba.hosts.agy import _PINNED_SHA256
-
     henv = hermetic_env
     with _host_evidence(request, host, selection=selection) as evidence:
         binary = _host_binary(host)
-        if host == "dsh":
-            version, digest = _dsh_pin_inputs(binary)
-        else:
-            version = _RESOURCE_PINS[host]
-            digest = os.environ.get("SHEBA_TEST_AGY_EXPECTED_SHA256", _PINNED_SHA256)
         env = _host_env(henv)
         offline = _offline_prefix(env, henv.root)
-        _verify_pin(evidence, binary, offline, env, henv.root, version, expected_sha256=digest)
+        if host == "dsh":
+            version, digest = _dsh_pin_inputs(binary)
+            _verify_pin(evidence, binary, offline, env, henv.root, version, expected_sha256=digest)
+        else:
+            _verify_agy_pin(evidence, binary, offline, env, henv.root)
         if host == "dsh":
             repo = _git_repo(henv.root / "repo", env)
             henv.write_host_toml(f"[hosts.dsh]\nbinary = {json.dumps(str(binary))}\n")
@@ -2869,8 +2916,10 @@ plugins_disable = ["user-fixture"]
                     env,
                     repo,
                 )
+                report = json.loads(checked.stdout)
                 assert checked.returncode == 0, checked.stderr
-                declared = json.loads(checked.stdout)["declared"]
+                assert "agy_standalone_isolation_unverified" in report["blockers"]
+                declared = report["declared"]
                 assert ("user-fixture" in declared["plugins_enabled"]) is expected
                 (config / "config.json").write_text(
                     json.dumps({"plugins": {plugin: {"enabled": expected}}})
@@ -2907,6 +2956,7 @@ plugins_disable = ["user-fixture"]
                 output = f"{trial.stdout}\n{trial.stderr}".lower()
                 assert trial.returncode != 0 and "authentication" in output, output
                 (handoff,) = _native_exec_lines(trace.read_text(), binary)
+                assert '"--no-server"' in handoff, handoff
                 assert f'"--model", "{expected}"' in handoff, handoff
                 if selection == "profile" and expected == second:
                     assert '"--effort", "low"' in handoff and '"--mode", "plan"' in handoff
@@ -2914,7 +2964,7 @@ plugins_disable = ["user-fixture"]
             raise _EvidenceUnavailable(
                 "AGY check --profile and native plugin inventory matched both controls. "
                 "agy-enabled and agy-disabled standalone launches fail closed (exit 4) because "
-                "AGY standalone customization isolation is unverified"
+                "AGY standalone plugin isolation is unverified"
             )
         raise _EvidenceUnavailable(
             "AGY shim arguments matched both controls. "
@@ -4897,3 +4947,129 @@ visibility="public"
         remove_b()
         read_a("a_native_after_remove", managed=False)
         read_b("b_native_after_remove", managed=False)
+
+
+def test_agy_projected_plugin_identity_fallback(
+    hermetic_env: HermeticEnv, request: pytest.FixtureRequest
+) -> None:
+    from sheba.config import load_config
+    from sheba.policy import resolve_effective
+
+    with _host_evidence(
+        request,
+        "agy",
+        target="projected plugin inventory",
+        success_reason="Both identity forms honored. Authenticated loading is unverified.",
+    ) as evidence:
+        henv = hermetic_env
+        binary = _host_binary("agy")
+        env = _host_env(henv)
+        offline = _offline_prefix(env, henv.root)
+        _verify_agy_pin(evidence, binary, offline, env, henv.root)
+        repo = _git_repo(henv.root / "repo", env)
+        henv.write_host_toml(f"[hosts.agy]\nbinary = {json.dumps(str(binary))}\n")
+        adapter = get_adapter("agy")
+        parsed = adapter.parse_args([], str(repo))
+        native = henv.home / ".gemini" / "config"
+        for ref in ("sample", "sample@market"):
+            package = native / "plugins" / ref
+            package.mkdir(parents=True)
+            (package / "plugin.json").write_text(json.dumps({"name": "sample", "version": "1.0.0"}))
+
+        def inventory() -> dict[str, bool]:
+            result = _run([*offline, binary, "plugin", "list", "--json"], env, repo)
+            assert result.returncode == 0, result.stderr
+            return {row["name"]: row["enabled"] for row in json.loads(result.stdout)}
+
+        for bare, qualified in ((True, False), (False, True), (False, False)):
+            henv.write_global_config(f"""
+[plugins.bare]
+host = "agy"
+native_ref = "sample"
+enabled_by_default = {json.dumps(bare)}
+[plugins.qualified]
+host = "agy"
+native_ref = "sample@market"
+enabled_by_default = {json.dumps(qualified)}
+""")
+            config = load_config(repo, env)
+            resolution = resolve_effective(config, effective_cwd=str(repo), env=env, host="agy")
+            (output,) = adapter.plan_resource_projection(
+                parsed, resolution, str(repo), ()
+            ).native_outputs
+            settings = native / "config.json"
+            settings.write_text(json.dumps({"plugins": {"sample": {"enabled": bare}}}))
+            assert inventory() == dict.fromkeys(("sample", "sample@market"), bare)
+            settings.write_bytes(output.content)
+            assert inventory() == {"sample": bare, "sample@market": qualified}
+
+        launch = _run(
+            [
+                *offline,
+                sys.executable,
+                "-m",
+                "sheba",
+                "_launch",
+                "--host",
+                "agy",
+                "--",
+                "--print=probe",
+            ],
+            env,
+            repo,
+        )
+        assert launch.returncode == 4 and "isolation is unverified" in launch.stderr
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("--print=--help",),
+        ("--print=probe", "--output_format=json"),
+        ("--print=probe", "--output_format", "json"),
+    ],
+    ids=["joined-print", "joined-output-format", "split-output-format"],
+)
+def test_agy_print_options_reach_authentication_gate(
+    hermetic_env: HermeticEnv, request: pytest.FixtureRequest, args: tuple[str, ...]
+) -> None:
+    with _host_evidence(
+        request,
+        "agy",
+        target=f"print authentication gate ({request.node.callspec.id})",
+        success_reason="Sheba's projected print arguments reached authentication.",
+    ) as evidence:
+        henv = hermetic_env
+        binary = _host_binary("agy")
+        env = _host_env(henv)
+        offline = _offline_prefix(env, henv.root)
+        _verify_agy_pin(evidence, binary, offline, env, henv.root)
+        repo = _git_repo(henv.root / "repo", env)
+        henv.write_host_toml(f"[hosts.agy]\nbinary = {json.dumps(str(binary))}\n")
+        help_marker = "usage of antigravity:"
+        if args == ("--print=--help",):
+            split = _run([*offline, binary, "--print", "--help", "--no-server"], env, repo)
+            assert split.returncode == 0 and help_marker in (split.stdout + split.stderr).lower()
+        result = _run_agy_auth_probe(
+            [
+                *offline,
+                sys.executable,
+                "-m",
+                "sheba",
+                "_launch",
+                "--host",
+                "agy",
+                "--",
+                *args,
+                "--no-server",
+            ],
+            env,
+            repo,
+        )
+        output = f"{result.stdout}\n{result.stderr}".lower()
+        if "listen tcp 127.0.0.1:" in output and "socket: operation not permitted" in output:
+            raise _EvidenceUnavailable("sandbox denied AGY's local authentication listener")
+        assert result.returncode != 0 and (
+            "waiting for authentication" in output or "authentication required" in output
+        ), output
+        assert help_marker not in output

@@ -22,7 +22,7 @@
 
 ---
 
-> **当前状态。** `v0.1` 启动发布门禁已通过。当前 Pi 和 Codex 的固定版本分别为 `1.10.0` 和 `0.179.0`。`v0.2` 命令和四种宿主适配器已实现，发布门禁仍为 **BLOCKED**，等待 AGY 原生运行时选择证据及固定版本的独立 `dsh` 二进制。
+> **当前状态。** `v0.1` 启动发布门禁已通过。当前固定版本为 Pi `1.10.0`、Codex `0.179.0` 和 AGY `1.6.2`。`v0.2` 命令和四种宿主适配器已实现，发布门禁仍为 **BLOCKED**，等待托管 Pi MCP、AGY 认证后的运行时选择以及固定版本的独立 DSH 验证。
 >
 > `v0.3` 已实现并在 Linux 上验证，涵盖 `MuxAdapter`（`rex` CLI 与服务端 `1.0.1`，`api_revision: 31`，以及 `tmux` `3.5a`）、宿主本地 Neovim `0.11.2` 的 `ReviewBridge v1`、更新后的 `ai-diff-review` 技能及静态 `completion`。预留的 `zellij` 插槽返回 `exit 5`。`zellij` 与 `herdr-core` 实机评估、Darwin `posix_spawn` / `LOCAL_PEERCRED`、Linux 非特权环境下 fork 子进程的 `os_strace` 仍为 **BLOCKED** / `unverified`。
 
@@ -117,12 +117,12 @@ uv pip install --offline --no-build --link-mode copy dist/sheba-*.whl
 
 - Pi `1.10.0` 的 standalone 和 RPC 技能、规则均为 `PASS` / `passed`。托管 stdio 和 streamable HTTP MCP 投影均为 `unverified`。启用面向 Pi 的 MCP 会使启动退出 `4`。
 - Codex `0.179.0` 在 standalone 和 `app-server` 的八项资源探测均为 `PASS` / `passed`，覆盖两种 MCP 传输。
-- AGY `1.5.25` 的 ACP 和 standalone 均为 `BLOCKED` / `unverified`，隔离环境下的运行时选择需要原生认证。
-- `dsh` 为 `BLOCKED` / `unverified`，需要未经修改的独立二进制。
+- AGY `1.6.2` 的未登录终端、MCP 和插件清单，以及 ACP 协议 1 探测均为 `PASS`。需要认证的模型、配置档、插件及资源运行时选择仍为 `BLOCKED` / `unverified`。
+- `dsh` 为 `BLOCKED` / `unverified`，原生 TUI 和 Web 集成留待后续验证。
 
 普通 Pi 会话要求使用 Pi `1.10.0`。Shim 支持固定的 Linux x86_64 独立发行版，以及该版本已识别的 npm 启动器布局。
 
-共享原生文件写入按宿主版本和具体目标独立准入。Pi `1.10.0` 的 `.pi/settings.json` 已准入。固定版本的 Linux x86_64 独立发行版通过了原生锁竞争、过期锁回收以及 claim、sync 和 RPC 重新加载验证。Pi `.pi/models.json`、Codex `0.179.0` 的 `config.toml`、AGY `1.5.25` 的 `user_mcp_config` 和 `user_plugins` 以及 `dsh` 均未准入。[Phase 8 门禁证据](specs/002-v02-resources-hosts/tasks.md#final-gate-evidence-summary)。
+共享原生文件写入按宿主版本和具体目标独立准入。Pi `1.10.0` 的 `.pi/settings.json` 已准入。固定版本的 Linux x86_64 独立发行版通过了原生锁竞争、过期锁回收以及 claim、sync 和 RPC 重新加载验证。Pi `.pi/models.json`、Codex `0.179.0` 的 `config.toml`、AGY `1.6.2` 的 `user_mcp_config` 和 `user_plugins` 以及 `dsh` 均未准入。[历史 Phase 8 门禁证据](specs/002-v02-resources-hosts/tasks.md#final-gate-evidence-summary)。
 
 ## v0.3 多路复用器桥接与 AI Diff Review
 

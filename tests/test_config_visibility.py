@@ -112,7 +112,7 @@ def test_phase2_host_resource_evidence_round_trips_closed_fields() -> None:
 
     evidence = t.HostResourceEvidence(
         host=t.HostId.AGY,
-        version="1.5.25",
+        version="1.6.2",
         binary_sha256="a" * 64,
         entry_mode="acp",
         resource_kind=t.ResourceKind.MCP,
@@ -129,7 +129,7 @@ def test_phase2_host_resource_evidence_round_trips_closed_fields() -> None:
     payload = base.serialize_host_resource_evidence(evidence)
     assert payload == {
         "host": "agy",
-        "version": "1.5.25",
+        "version": "1.6.2",
         "binary_sha256": "a" * 64,
         "entry_mode": "acp",
         "resource_kind": "mcp",
@@ -14726,7 +14726,7 @@ def test_phase6_model_set_leaves_interrupted_projection_bytes_untouched(
     state = hermetic_env.sheba_state_dir
     preparing = projections.build_projection_generation(
         host=HostId.AGY,
-        host_version="1.5.25",
+        host_version="1.6.2",
         entry_mode="standalone",
         renderer_format_version=1,
         profile_name=None,

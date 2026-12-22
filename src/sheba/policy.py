@@ -705,16 +705,19 @@ def resolve_effective(
             )
 
     plugins_enabled = [config.plugins[name] for name in merged.plugins_enabled]
-    plugins_disabled = tuple(config.plugins[name] for name in merged.plugins_disabled)
+    plugins_disabled = [config.plugins[name] for name in merged.plugins_disabled]
     plugin_choices = set(merged.plugins_enabled).union(merged.plugins_disabled)
     for plugin in config.plugins.values():
         scope = f"plugin:{plugin.id}"
         if (
             plugin.host is merged.host
-            and plugin.enabled_by_default
             and plugin.id not in plugin_choices
             and policy.allows(scope, plugin.visibility)
         ):
+            if not plugin.enabled_by_default:
+                if merged.host is HostId.AGY:
+                    plugins_disabled.append(plugin)
+                continue
             plugins_enabled.append(plugin)
             provenance[scope] = ProvenanceField(
                 True,
@@ -847,7 +850,7 @@ def resolve_effective(
         model=model,
         instance=instance,
         plugins_enabled=tuple(plugins_enabled),
-        plugins_disabled=plugins_disabled,
+        plugins_disabled=tuple(plugins_disabled),
         provenance=provenance,
         env_vars_to_scrub=scrubbed,
         authorization_verdict="allowed" if denial is None else "denied",

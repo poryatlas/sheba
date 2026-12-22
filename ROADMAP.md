@@ -48,6 +48,15 @@
 
 ## v0.2 · Unified `skill` / `mcp` / `rule`, `dsh` & `agy` & Bundled Workflow Skills
 
+**Release gate: BLOCKED.** Pi managed MCP, authenticated AGY selection, and native DSH remain unverified.
+
+| Host | Current pin | Evidence and shared writes |
+| --- | --- | --- |
+| Pi | `1.10.0` | Standalone and RPC skills and rules, plus the `.pi/settings.json` write window, are `PASS` / `passed`. Managed MCP is `unverified` and exits `4`. Pi Lite r1 manual is qualified on Linux x86_64 with Guardrails `0.24.2`. |
+| Codex | `0.179.0` | All eight standalone and `app-server` resource probes are `PASS` / `passed`. Shared `config.toml` is unadmitted. |
+| AGY | `1.6.2` | Unauthenticated terminal, MCP and plugin inventory, and ACP protocol 1 probes are `PASS`. Authenticated selection is `BLOCKED` / `unverified`. Both shared write targets are unadmitted. |
+| DSH | — | `BLOCKED` / `unverified`. Native TUI and Web integration are deferred. |
+
 - **Goal**: Expand Sheba into a unified 4-host control plane managing `skill`, `mcp`, and `rule` resources consistently with revocable private isolation, smoother daily onboarding/editing UX, and reusable multi-model workflow skills.
 - **Deliverables**:
   - **Unified Resource Registry, Revocable Projection, Flat Presets & Honest Footprints**: Canonical `skill` / `mcp` / `rule` definitions across Global / Machine-Local / Project layers with visibility & per-host filtering (`hosts = [...]`). Project `public` resources safely to host-native paths; project `granted-projects` private resources **only** into non-Git, grant-scoped revocable directories cleaned up on `sheba grant --revoke` / `sync` (documenting honestly that revocation governs subsequent launches/discovery, not already-running host memory). Support flat presets via profile resource-ID lists (authorized item-by-item), separate byte-footprint reporting (`rule_bytes`, `skill_index_bytes`, `skill_body_bytes`, with dynamic MCP tool schemas marked `unknown`), and `LICENSE`-preserving safe skill collection.

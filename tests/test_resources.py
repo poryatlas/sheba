@@ -2748,7 +2748,7 @@ def test_phase4_f8_multi_target_claim_and_release_emit_sorted_results_and_exit_p
         def capability(self):
             return HostAdapterCapability(
                 host=HostId.AGY,
-                pinned_version="1.5.25",
+                pinned_version="1.6.2",
                 subcommand_matrix={},
                 write_targets={},
             )
@@ -2757,7 +2757,7 @@ def test_phase4_f8_multi_target_claim_and_release_emit_sorted_results_and_exit_p
             return str(env.home / ".gemini")
 
         def observe_readonly(self, *_a, **_kw):
-            return NativeObservation(host_binary_status="available", host_binary_version="1.5.25")
+            return NativeObservation(host_binary_status="available", host_binary_version="1.6.2")
 
         def managed_fields(self, *_a, **_kw):
             return ()
@@ -3489,22 +3489,35 @@ def test_phase6_import_agy_settings_plugins_and_http_credentials(
     root = config.parent.parent
     settings = root / "antigravity-cli" / "settings.json"
     settings.parent.mkdir()
-    settings.write_text(json.dumps({"model": "gemini-example", "effort": "high", "mode": "plan"}))
+    settings.write_text(json.dumps({"model": "gemini-example", "effort": "none", "mode": "plan"}))
     (config.parent / "config.json").write_text(
         json.dumps(
             {
-                "plugins": {"custom": {"enabled": True}, "sheba-rule-imported": {"enabled": True}},
+                "plugins": {
+                    "custom": {"enabled": True},
+                    "custom@market": {"enabled": False},
+                    "custom-market": {"enabled": True},
+                    "custom@@invalid": {"enabled": True},
+                    "sheba-rule-imported@market": {"enabled": True},
+                },
             }
         )
     )
     result = _phase6_import(v02_env, monkeypatch, capsys, "agy")
     row = _phase6_proposal(*result, "agy")
     machine = tomllib.loads(row["proposal_toml"]["machine"])
-    assert set(machine["mcps"]) == {"corp"} and set(machine["plugins"]) == {"custom"}
+    assert set(machine["mcps"]) == {"corp"}
+    assert {
+        item["native_ref"]: item["enabled_by_default"] for item in machine["plugins"].values()
+    } == {
+        "custom": True,
+        "custom@market": False,
+        "custom-market": True,
+    }
     endpoint = machine["mcps"]["corp"]["endpoint_ref"]
     assert machine["providers"][endpoint]["env_var"] == "IMPORTED_AGY_1_TOKEN"
     assert machine["models"]["gemini-example"]["native"]["agy"] == {
-        "effort": "high",
+        "effort": "none",
         "mode": "plan",
     }
     assert all(

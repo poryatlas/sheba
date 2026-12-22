@@ -8802,7 +8802,7 @@ class _TwoNativeTargets(_WritableCodex):
     paths = ("config/mcp_config.json", "config/config.json")
 
     def __init__(self, root: Path):
-        super().__init__(version="1.5.25")
+        super().__init__(version="1.6.2")
         self.root = root
         self.admission = True
         self.before_window: Callable[[str], None] | None = None

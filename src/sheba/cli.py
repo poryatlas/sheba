@@ -1722,6 +1722,16 @@ def _check(args) -> dict:
             "Install a pinned standalone dsh binary and set [hosts.dsh].binary in host.toml. "
             + next_action
         )
+    if host is HostId.AGY:
+        if "agy_plugin_identity_collision" in blockers:
+            next_action = (
+                "Resolve conflicting toggles for the same AGY plugin identity. " + next_action
+            )
+        elif "agy_standalone_isolation_unverified" in blockers:
+            next_action = (
+                "Clear enabled and disabled AGY plugin selections to use standalone launch. "
+                + next_action
+            )
     display_shim_name = redact_label(shim["name"])
     shim = {**shim, "name": display_shim_name}
     return {

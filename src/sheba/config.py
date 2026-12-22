@@ -95,7 +95,7 @@ from sheba.types import (
 type TomlTable = dict[str, object]
 
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
-AGY_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
+AGY_EFFORTS = frozenset({"none", "low", "medium", "high", "xhigh", "max"})
 AGY_MODES = frozenset({"accept-edits", "auto", "plan"})
 AGY_MANAGED_PLUGIN_PREFIXES = ("sheba-skill-", "sheba-rule-")
 _URL_USERINFO = re.compile(r"://[^/\s?#]*@")
@@ -784,6 +784,18 @@ def _models(
     return models
 
 
+def validate_agy_plugin_ref(ref: str) -> None:
+    name, separator, marketplace = ref.partition("@")
+    _identifier(name, "AGY plugin name")
+    if separator:
+        _identifier(marketplace, "AGY plugin marketplace")
+    if name.startswith(AGY_MANAGED_PLUGIN_PREFIXES):
+        raise InvalidInputError(
+            "AGY native_ref uses a reserved Sheba plugin prefix",
+            code="reserved_agy_plugin_ref",
+        )
+
+
 def _plugins(data: TomlTable, layer: SourceLayer) -> dict[str, PluginDeclaration]:
     plugins = {}
     keys = {"host", "native_ref", "visibility", "enabled_by_default"}
@@ -795,12 +807,7 @@ def _plugins(data: TomlTable, layer: SourceLayer) -> dict[str, PluginDeclaration
         if host is HostId.PI and "://" in ref:
             raise InvalidInputError("Pi native_ref must be a local path or identifier")
         if host is HostId.AGY:
-            _identifier(ref, "AGY native_ref")
-            if ref.startswith(AGY_MANAGED_PLUGIN_PREFIXES):
-                raise InvalidInputError(
-                    "AGY native_ref uses a reserved Sheba plugin prefix",
-                    code="reserved_agy_plugin_ref",
-                )
+            validate_agy_plugin_ref(ref)
         if layer is SourceLayer.GLOBAL and (
             Path(ref).is_absolute() or PureWindowsPath(ref).is_absolute()
         ):
