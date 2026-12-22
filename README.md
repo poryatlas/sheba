@@ -125,12 +125,14 @@ uv pip install --offline --no-build --link-mode copy dist/sheba-*.whl
 
 | Host | Pinned version | Resource evidence |
 | --- | --- | --- |
-| Pi | `0.85.1` | Skills and rules are `PASS` / `passed` in standalone and RPC. Both MCP transports are `PASS` / `unmet`. An enabled Pi MCP request exits `5`. |
+| Pi | `1.10.0` | Skills and rules are `PASS` / `passed` in standalone and RPC. Managed stdio and streamable HTTP MCP projection remains `unverified`. An enabled Pi MCP request exits `4`. |
 | Codex | `0.174.0` | All eight resource probes are `PASS` / `passed` across standalone and `app-server`, including both MCP transports. |
 | AGY | `1.5.25` | `BLOCKED` / `unverified` in ACP and standalone. Isolated runtime selection requires native authentication. |
 | `dsh` | — | `BLOCKED` / `unverified`. An unmodified standalone binary is required. |
 
-Shared native writes are admitted per host version and target. Pi `0.85.1` `.pi/settings.json` is admitted. Pi `.pi/models.json`, Codex `0.174.0` `config.toml`, AGY `1.5.25` `user_mcp_config` and `user_plugins`, and `dsh` are unadmitted. [Phase 8 gate evidence](specs/002-v02-resources-hosts/tasks.md#final-gate-evidence-summary).
+Ordinary Pi sessions require Pi `1.10.0`. The shim admits the pinned Linux x86_64 standalone distribution and the recognized npm launcher layout at that version.
+
+Shared native writes are admitted per host version and target. Pi `1.10.0` `.pi/settings.json` is admitted. Native lock contention and stale-lock reclaim, followed by claim, sync, and RPC reload, passed on the pinned Linux x86_64 standalone distribution. Pi `.pi/models.json`, Codex `0.174.0` `config.toml`, AGY `1.5.25` `user_mcp_config` and `user_plugins`, and `dsh` are unadmitted. [Phase 8 gate evidence](specs/002-v02-resources-hosts/tasks.md#final-gate-evidence-summary).
 
 ## v0.3 Multiplexer Bridge and AI Diff Review
 

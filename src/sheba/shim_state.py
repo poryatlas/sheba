@@ -283,10 +283,78 @@ def _reject_denied_host_paths(
         )
 
 
+def is_pi_standalone_candidate(binary: str) -> bool:
+    path = Path(binary)
+    return path.name == "pi" and _is_pi_elf(path)
+
+
+def _is_pi_elf(binary: Path) -> bool:
+    try:
+        info = binary.stat()
+        # A multiply linked executable is identified without a readable open.
+        return info.st_nlink == 1 and _read_binary_header(binary, info).startswith(b"\x7fELF")
+    except (FileNotFoundError, IsADirectoryError):
+        return False
+
+
+@contextmanager
+def open_pi_standalone(binary: str, *, denied_roots: Sequence[str] = ()) -> Iterator[int]:
+    """Pin the release Pi executable and verify every bundled member."""
+    from sheba.presets.inventory import (
+        PI_STANDALONE_DIGEST,
+        pi_standalone_target,
+        standalone_identity,
+    )
+
+    path = Path(binary)
+    _reject_denied_host_paths((path,), denied_roots, kind="binary")
+    if path.name == "pi" and not path_uses_denied_instance_root(
+        (path.parent,), denied_roots, check_overlap=True
+    ):
+        try:
+            with open_digest_pinned_artifact(binary, PI_STANDALONE_DIGEST) as artifact:
+                if artifact is not None:
+                    fd, hashed = artifact
+                    if standalone_identity(pi_standalone_target(), path, fd, hashed) is not None:
+                        yield fd
+                        return
+        except HostUnavailableError as exc:
+            if exc.code != "preset_host_mismatch":
+                raise
+    raise HostUnavailableError(
+        "Pi standalone distribution is unverified", code="invalid_host_binary"
+    )
+
+
+@contextmanager
+def open_pi_launch_binary(
+    binary: str, *, denied_roots: Sequence[str] = (), standalone: bool = False
+) -> Iterator[int | None]:
+    from sheba.presets.inventory import PI_STANDALONE_VERSION
+
+    _reject_denied_host_paths((binary,), denied_roots, kind="binary")
+    if standalone or is_pi_standalone_candidate(binary):
+        with open_pi_standalone(binary, denied_roots=denied_roots) as fd:
+            yield fd
+        return
+    version = read_pi_package_version(binary, denied_roots=denied_roots)
+    if version != PI_STANDALONE_VERSION:
+        raise HostUnavailableError("Pi version is unsupported", code="host_version_unverified")
+    yield None
+
+
 def read_pi_package_version(binary_path: str, *, denied_roots: Sequence[str] = ()) -> str | None:
-    """Read the version for a resolved npm Pi launcher without executing it."""
+    """Identify a resolved Pi standalone distribution or npm launcher without executing it."""
     _reject_denied_host_paths((binary_path,), denied_roots, kind="package")
     executable = Path(binary_path)
+    if is_pi_standalone_candidate(binary_path):
+        from sheba.presets.inventory import PI_STANDALONE_VERSION
+
+        try:
+            with open_pi_standalone(binary_path, denied_roots=denied_roots):
+                return PI_STANDALONE_VERSION
+        except HostUnavailableError:
+            return None
     for directory in executable.parents[:3]:
         _reject_denied_host_paths(
             (directory, directory / "package.json"), denied_roots, kind="package"

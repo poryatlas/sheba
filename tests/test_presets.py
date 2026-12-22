@@ -352,7 +352,7 @@ def test_preset_binary_selects_one_artifact_for_terminal_and_probes(demo, monkey
     h = demo.lab.laptop
     demo.prepare(h)
     native = demo.obs.hosts["pi"].binary
-    preset = native.with_name("preset-pi")
+    preset = native.parent / "preset-package" / "pi"
     machine = h.sheba_config_dir / "host.toml"
     selection = f"preset_binary={json.dumps(str(preset))}"
     h.write_host_toml(machine.read_text().replace("[hosts.pi]\n", f"[hosts.pi]\n{selection}\n", 1))
@@ -360,7 +360,9 @@ def test_preset_binary_selects_one_artifact_for_terminal_and_probes(demo, monkey
     assert code == 0 and report["blockers"] == ["missing_host_binary"]
     assert not report["can_apply"] and not demo.entry.exists()
 
+    preset.parent.mkdir()
     shutil.copy2(native, preset)
+    shutil.copy2(native.with_name("package.json"), preset.with_name("package.json"))
     report, code = demo.run(source=demo.source)
     assert code == 0 and report["status"] == "applied", report
 

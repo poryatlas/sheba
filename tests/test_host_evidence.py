@@ -401,6 +401,33 @@ def _export_shims(henv: HermeticEnv, cwd: Path, env: dict[str, str]) -> None:
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.parametrize("flag", ["--version", "-V", "--help", "-h"])
+def test_ordinary_pi_standalone_metadata_probe(hermetic_env: HermeticEnv, flag: str) -> None:
+    from sheba.presets.inventory import PI_STANDALONE_DIGEST, PI_STANDALONE_VERSION
+    from sheba.shim_state import read_pi_package_version
+
+    try:
+        binary = _host_binary("pi")
+    except _EvidenceUnavailable as exc:
+        pytest.skip(f"BLOCKED/unverified: {exc}")
+    with binary.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if binary.name != "pi" or digest != PI_STANDALONE_DIGEST:
+        pytest.skip("BLOCKED/unverified: requires the pinned Pi 1.10.0 standalone")
+    assert read_pi_package_version(str(binary)) == PI_STANDALONE_VERSION
+
+    henv = hermetic_env
+    henv.write_host_toml(f"schema_version = 1\n[hosts.pi]\nbinary = {json.dumps(str(binary))}\n")
+    env = henv.env
+    _export_shims(henv, henv.root, env)
+    native = _run([binary, flag], env, henv.root)
+    wrapped = _run([henv.sheba_bin_dir / "sheba-pi", flag], env, henv.root)
+    # Pi 1.10.0 reports an unknown option for -V. The shim preserves that result.
+    assert wrapped.returncode == native.returncode == (1 if flag == "-V" else 0), wrapped.stderr
+    assert wrapped.stdout == native.stdout
+    assert wrapped.stderr == native.stderr
+
+
 def _proc_env(pid: int) -> dict[str, str]:
     try:
         raw = (Path("/proc") / str(pid) / "environ").read_bytes()
@@ -757,6 +784,15 @@ def _probe_pi_settings_lock(
     unblocked = _run(writer, env, cwd)
     assert unblocked.returncode == 0, unblocked.stderr
     assert json.loads(probe_settings.read_bytes()).get("packages"), unblocked.stderr
+    probe_settings.write_bytes(before)
+    with _hold_pi_settings_lock(probe_settings) as lock:
+        old = time.time() - 12
+        os.utime(lock, (old, old))
+        stale = _run(writer, env, cwd)
+        assert stale.returncode == 0, stale.stderr
+        assert json.loads(probe_settings.read_bytes()).get("packages"), stale.stderr
+        assert not lock.exists()
+
     return exclusive
 
 
@@ -1462,7 +1498,7 @@ trust_level = "trusted"
         _assert_codex_native_profile_forwarding(binary, offline, env, clone_b, henv)
 
 
-_RESOURCE_PINS = {"pi": "0.85.1", "codex": "0.174.0", "agy": "1.5.25"}
+_RESOURCE_PINS = {"pi": "1.10.0", "codex": "0.174.0", "agy": "1.5.25"}
 _RESOURCE_NAME = "sheba-evidence"
 _RESOURCE_MARKER = "sheba-resource-body-5a6cd2"
 _MODEL_MARKER = "sheba-native-response-3dc24b"
@@ -2040,40 +2076,17 @@ def _pi_resource_case(
     version: str,
 ) -> None:
     if kind is ResourceKind.MCP:
-        from sheba.config import load_config
-        from sheba.hosts.codex import codex_mcp_fields
-        from sheba.resources.projections import collect_projection_input
-
         help_result = _run([binary, "--help"], env | {"PI_OFFLINE": "1"}, cwd)
-        assert help_result.returncode == 0 and "--skill" in help_result.stdout
-        assert not re.search(r"(?im)^\s*(?:--\S*mcp|mcp\b)", help_result.stdout)
+        assert help_result.returncode == 0 and "--no-mcp" in help_result.stdout
         _, machine = _resource_catalog(root, env, HostId.PI, kind, transport, server.origin)
-        config = load_config(cwd, env)
-        item = collect_projection_input(config.mcps[_RESOURCE_NAME], config, ())
-        assert item.mcp is not None and machine.is_file()
-        registry = {"mcpServers": {_RESOURCE_NAME: codex_mcp_fields(item.mcp)}}
-        agent_dir = Path(env["PI_CODING_AGENT_DIR"])
-        for name in ("mcp.json", "settings.json"):
-            (agent_dir / name).write_text(json.dumps(registry), encoding="utf-8")
-        trace = root / "pi-mcp.trace"
-        data = _pi_native_case(
-            binary, mode, kind, server.origin, (), env, cwd, trace, enabled=False
-        )
-        assert len(server.model_requests) == 1
-        assert _FIXTURE_TOOL["name"] not in json.dumps(server.model_requests[0].get("tools"))
-        assert not any("mcp" in item["name"].lower() for item in data.get("commands", []))
-        assert not server.mcp_requests
-        assert str(agent_dir / "mcp.json") not in trace.read_text(errors="replace")
-        if (
+        assert (
             get_adapter(HostId.PI)
             .capability()
             .mcp_transport_state(version, mode, McpTransport(transport))
-            is CapabilityState.UNMET
-        ):
-            _assert_pi_mcp_runtime_denial(binary, mode, root, cwd, env, machine, transport)
-        raise _CapabilityUnmet(
-            "pinned native help, discovery and provider tool inventory expose no MCP surface"
+            is CapabilityState.UNVERIFIED
         )
+        _assert_pi_mcp_runtime_denial(binary, mode, root, cwd, env, machine, transport)
+        return
 
     for enabled in (True, False):
         server.model_requests.clear()
@@ -2108,7 +2121,12 @@ def _pi_resource_case(
         messages = body["messages"]
         assert body["model"] == _RESOURCE_NAME
         if kind is ResourceKind.SKILL:
-            assert (_RESOURCE_NAME in messages[0]["content"]) is enabled
+            system_messages = [
+                message["content"]
+                for message in messages
+                if message["role"] in {"system", "developer"}
+            ]
+            assert (f"<name>{_RESOURCE_NAME}</name>" in json.dumps(system_messages)) is enabled
             if mode == "rpc":
                 assert (
                     any(
@@ -2148,8 +2166,8 @@ def _assert_pi_mcp_runtime_denial(
     assert exported.returncode == 0, exported.stderr
     args = ("--mode", "rpc") if mode == "rpc" else ()
     launch = _run([launchers / "sheba-pi", *args], launch_env, cwd)
-    assert launch.returncode == 5 and launch.stdout == "", launch.stderr or launch.stdout
-    assert f"pi does not support MCP transport {transport} {_RESOURCE_NAME}" in launch.stderr
+    assert launch.returncode == 4 and launch.stdout == "", launch.stderr or launch.stdout
+    assert f"MCP transport {transport} {_RESOURCE_NAME} projection is unverified" in launch.stderr
 
 
 def _codex_native_case(
@@ -2574,6 +2592,11 @@ def _resource_worker(
     try:
         with _fixture_server() as server:
             observe(binary, mode, kind, transport, root, cwd, env, server, stages, version)
+            if host is HostId.PI and kind is ResourceKind.MCP:
+                result.update(
+                    capability_state=CapabilityState.UNVERIFIED,
+                    evidence_notes="Native MCP surface present; managed request fails closed",
+                )
     except _CapabilityUnmet as exc:
         result.update(
             capability_state=CapabilityState.UNMET,
@@ -3066,9 +3089,11 @@ class _PresetTerminal:
         termios.tcsetwinsize(self.master, (36, width))
         os.killpg(self.proc.pid, signal.SIGWINCH)
 
-    def expect(self, *markers: bytes, any_of: tuple[bytes, ...] = ()) -> bytes:
+    def expect(
+        self, *markers: bytes, any_of: tuple[bytes, ...] = (), timeout: float = _TIMEOUT
+    ) -> bytes:
         output = bytearray()
-        deadline = time.monotonic() + _TIMEOUT
+        deadline = time.monotonic() + timeout
         with selectors.DefaultSelector() as selector:
             selector.register(self.master, selectors.EVENT_READ)
             while True:
@@ -3823,7 +3848,16 @@ def _guardrails_turn(coding, terminal, step, tool, arguments, decision=None):
         terminal.expect(b"Dangerous Command Detected", b"Waiting for you")
         time.sleep(1.1)
         terminal.send(decision)
-    rendered = terminal.expect(f"SHEBA_FIXTURE_DONE_{step}".encode())
+    done = f"SHEBA_FIXTURE_DONE_{step}".encode()
+    pending = b"Startup is still in progress"
+    for _ in range(20):
+        rendered = terminal.expect(any_of=(done, pending))
+        if done in rendered:
+            break
+        time.sleep(0.1)
+        terminal.send(b"\r")
+    else:
+        raise AssertionError("Pi startup did not complete")
     assert b"Dangerous Command Detected" not in rendered
     assert len(coding.model_requests) == first + 2
     return coding.model_requests[-1]["messages"][-1]
@@ -4325,7 +4359,8 @@ visibility="public"
             started_at = time.monotonic()
             child_env = audit_env(env) if traced and index == 3 else env
             with _preset_terminal(argv, child_env, repo, 130) as terminal:
-                terminal.expect(b"primary", b"AGENTS.md")
+                # The fixture server checks project context in every model request.
+                terminal.expect(b"primary", timeout=45)
                 terminal.send(label)
                 terminal.expect(label)
                 echoed_at = time.monotonic()
@@ -4696,7 +4731,8 @@ visibility="public"
                     repo,
                     130,
                 ) as terminal:
-                    terminal.expect(b"primary", b"AGENTS.md")
+                    # The fixture server checks project context in every model request.
+                    terminal.expect(b"primary", timeout=45)
                     result = _guardrails_turn(
                         coding, terminal, step, "read", {"path": _PRESET_ORDINARY}
                     )

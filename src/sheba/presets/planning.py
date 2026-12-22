@@ -84,7 +84,7 @@ def resolve_launch(name: str, instance: str, args: list[str], env: dict[str, str
         adapter,
         name,
         [*flags, *args],
-        env,
+        {key: value for key, value in env.items() if key != "PI_PACKAGE_DIR"},
         cwd,
         shim_dir=None,
         effective_uid_fn=os.geteuid,
@@ -182,23 +182,11 @@ def host_identity(
             with shim_state.open_digest_pinned_binary(runtime, target.runtime.digest) as runtime_fd:
                 if runtime_fd is None:
                     return None
-        elif target.runtime.digest != target.artifact_digest or not target.distribution:
-            return None
         else:
-            root = store.directory(Path(binary).parent)
-
-            def recheck(pinned_fd: int) -> None:
-                # An open descriptor pins the inode but does not freeze its contents.
-                inventory.verify_distribution(target, Path(binary), pinned_fd, hashed)
-                if store.directory(Path(binary).parent) != root:
-                    raise conflict()
-
-            recheck(fd)
-            identity["distribution"] = dict(
-                root=root,
-                archive_digest=target.distribution.archive_digest,
-                tree_digest=target.distribution.tree_digest,
-            )
+            standalone = inventory.standalone_identity(target, Path(binary), fd, hashed)
+            if standalone is None:
+                return None
+            identity["distribution"], recheck = standalone
             if pin:
                 pin(fd, recheck)
         return identity

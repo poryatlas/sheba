@@ -1229,6 +1229,7 @@ class _LaunchPlan:
     generation: ProjectionGeneration | None
     resources: ResourceRenderPlan | None
     injected_env_vars: frozenset[str] = frozenset()
+    pi_standalone: bool = False
 
 
 def _plan_launch(
@@ -1323,6 +1324,9 @@ def _plan_launch(
             authorized_instance=resolution.instance,
             preset=preset_instance is not None,
         )
+    from sheba.shim_state import is_pi_standalone_candidate
+
+    pi_standalone = adapter.host_id is HostId.PI and is_pi_standalone_candidate(real_binary)
     active = (*resolution.skills_enabled, *resolution.mcps_enabled, *resolution.rules_enabled)
     if preset_instance is not None and (active or resolution.plugins_enabled or public_only):
         raise ConflictOrDeniedError("incompatible preset resources", code="preset_resources")
@@ -1490,6 +1494,7 @@ def _plan_launch(
         generation,
         resources,
         injected_env_vars,
+        pi_standalone=pi_standalone,
     )
 
 
@@ -1534,6 +1539,19 @@ def _verify_launch_environment(plan: _LaunchPlan) -> None:
 
 def _handoff_launch(adapter: HostAdapter, plan: _LaunchPlan, env: dict[str, str]) -> NoReturn:
     _verify_launch_environment(plan)
+    if adapter.host_id is HostId.PI:
+        from sheba.shim_state import _denied_machine_instance_roots, open_pi_launch_binary
+
+        denied = _denied_machine_instance_roots(
+            plan.machine, authorized_instance=plan.resolution.instance
+        )
+        with open_pi_launch_binary(
+            plan.argv[0], denied_roots=denied, standalone=plan.pi_standalone
+        ) as fd:
+            if fd is not None:
+                return _exec_host(
+                    list(plan.argv), plan.final_env, plan.native.effective_cwd, binary_fd=fd
+                )
     if (open_verified := getattr(adapter, "open_verified_launch_binary", None)) is not None:
         with open_verified(plan.argv[0], plan.native.effective_cwd, plan.final_env) as fd:
             return _exec_host(
@@ -1596,6 +1614,21 @@ def launch_host(
             check_wrapper := getattr(probe_adapter, "reject_incompatible_wrapper", None)
         ) is not None:
             check_wrapper(real_binary)
+        if host_id is HostId.PI:
+            from sheba.shim_state import (
+                _denied_machine_instance_roots,
+                is_pi_standalone_candidate,
+                open_pi_standalone,
+            )
+
+            if is_pi_standalone_candidate(real_binary):
+                with open_pi_standalone(
+                    real_binary,
+                    denied_roots=_denied_machine_instance_roots(machine, authorized_instance=None),
+                ) as fd:
+                    return _exec_host(
+                        [real_binary, *host_args], _probe_env(env), initial_cwd, binary_fd=fd
+                    )
         return _exec_host([real_binary, *host_args], _probe_env(env), initial_cwd)
 
     from sheba.hosts import get_adapter

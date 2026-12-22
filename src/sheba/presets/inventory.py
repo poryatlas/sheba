@@ -6,9 +6,11 @@ import json
 import os
 import re
 import stat
+import sys
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass
+from functools import cache
 from pathlib import Path
 from secrets import token_hex
 from shutil import rmtree
@@ -20,7 +22,7 @@ from sheba import safeio
 from sheba._safe_path import _mkdir_at, _open_verified_directory_at, _redact_os_errors
 from sheba._safe_write import _fsync_directory, _rename_noreplace_at
 from sheba.presets import catalog_dir
-from sheba.presets.store import decode, digest, fingerprint, guard_roots, valid_id
+from sheba.presets.store import decode, digest, directory, fingerprint, guard_roots, valid_id
 from sheba.types import (
     ConflictOrDeniedError,
     HostUnavailableError,
@@ -1046,6 +1048,55 @@ def _read_object(
         _object_check(
             safeio.pin_authorized_directory(path) == (pinned.path, pinned.dev, pinned.ino)
         )
+
+
+PI_STANDALONE_VERSION = "1.10.0"
+PI_STANDALONE_DIGEST = "751cbf0ae60a3783a90c9490798cfdd79fa2e49fda1125ea8a87658af6a1b4f2"
+
+
+@cache
+def pi_standalone_target() -> HostTarget:
+    """Reuse the packaged distribution manifest independently of preset qualification."""
+    return next(
+        manifest.target
+        for manifest in load_catalog("pi-lite").manifests
+        if manifest.target.distribution
+        and manifest.target.artifact_digest == PI_STANDALONE_DIGEST
+        and manifest.target.host_version == PI_STANDALONE_VERSION
+    )
+
+
+def standalone_identity(
+    target: HostTarget, binary: Path, fd: int, hashed: os.stat_result
+) -> tuple[dict, Callable[[int], None]] | None:
+    """Check a digest-pinned executable, and keep its tree bound through handoff."""
+    if (
+        target.distribution is None
+        or (target.platform, target.architecture) != (sys.platform, os.uname().machine)
+        or target.loader.digest != target.artifact_digest
+        or target.runtime.digest != target.artifact_digest
+        or os.execve not in os.supports_fd
+        or not os.pread(fd, 4, 0).startswith(b"\x7fELF")
+    ):
+        return None
+    root = directory(binary.parent)
+
+    def recheck(pinned_fd: int) -> None:
+        verify_distribution(target, binary, pinned_fd, hashed)
+        if directory(binary.parent) != root:
+            raise HostUnavailableError(
+                "Pi distribution is missing or changed", code="preset_host_mismatch"
+            )
+
+    recheck(fd)
+    return (
+        dict(
+            root=root,
+            archive_digest=target.distribution.archive_digest,
+            tree_digest=target.distribution.tree_digest,
+        ),
+        recheck,
+    )
 
 
 def verify_distribution(

@@ -68,6 +68,56 @@ def _release(demo, monkeypatch):
     return root, catalog.manifests[0].target
 
 
+@pytest.mark.parametrize("choice", ["fallback", "override", "invalid_override"])
+def test_standalone_preset_binary_selection(demo, monkeypatch, choice):
+    import shutil
+
+    from sheba.shim_state import read_pi_package_version
+
+    root, target = _release(demo, monkeypatch)
+    host = demo.lab.laptop
+    binary = root / "pi"
+    machine = host.sheba_config_dir / "host.toml"
+    config = machine.read_text().replace(f'preset_binary="{binary}"\n', "")
+    config = "\n".join(
+        f"binary={json.dumps(str(binary))}" if line.startswith("binary=") else line
+        for line in config.splitlines()
+    )
+    selected = binary
+    if choice != "fallback":
+        alternate = root.with_name("preset-standalone")
+        shutil.copytree(root, alternate)
+        selected = alternate / "pi"
+        if choice == "invalid_override":
+            (alternate / "native" / "clipboard.node").write_bytes(b"changed")
+        config = config.replace("[hosts.pi]", f'[hosts.pi]\npreset_binary="{selected}"')
+    host.write_host_toml(config)
+    monkeypatch.setattr(inventory, "PI_STANDALONE_DIGEST", target.artifact_digest)
+    monkeypatch.setattr(inventory, "pi_standalone_target", lambda: target)
+    assert read_pi_package_version(str(binary)) == "1.10.0"
+
+    report, code = demo.run(source=demo.source, dry_run=True)
+    assert code == 0
+    if choice == "invalid_override":
+        assert report["blockers"] == ["preset_host_mismatch"]
+        assert read_pi_package_version(str(selected)) is None
+    else:
+        assert report["preset"]["host_tree"] == target.distribution.tree_digest
+        applied, result = demo.run(source=demo.source)
+        assert result == 0 and applied["status"] == "applied", applied
+        assert read_pi_package_version(str(selected)) == "1.10.0"
+
+        observed = []
+
+        def handoff(argv, env, cwd, *, binary_fd):
+            assert os.path.samestat(os.fstat(binary_fd), selected.stat())
+            observed.append(argv)
+
+        monkeypatch.setattr(shims, "_exec_host", handoff)
+        demo.launch("--version")
+        assert observed == [[str(selected), "--version"]]
+
+
 def test_host_proof_and_component_limits_are_independent(demo, monkeypatch):
     root, target = _release(demo, monkeypatch)
     binary = str(root / "pi")

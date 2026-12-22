@@ -115,12 +115,14 @@ uv pip install --offline --no-build --link-mode copy dist/sheba-*.whl
 
 ### 宿主能力状态
 
-- Pi `0.85.1` 的 standalone 和 RPC 技能、规则均为 `PASS` / `passed`，两种 MCP 传输均为 `PASS` / `unmet`。启用面向 Pi 的 MCP 会使启动退出 `5`。
+- Pi `1.10.0` 的 standalone 和 RPC 技能、规则均为 `PASS` / `passed`。托管 stdio 和 streamable HTTP MCP 投影均为 `unverified`。启用面向 Pi 的 MCP 会使启动退出 `4`。
 - Codex `0.174.0` 在 standalone 和 `app-server` 的八项资源探测均为 `PASS` / `passed`，覆盖两种 MCP 传输。
 - AGY `1.5.25` 的 ACP 和 standalone 均为 `BLOCKED` / `unverified`，隔离环境下的运行时选择需要原生认证。
 - `dsh` 为 `BLOCKED` / `unverified`，需要未经修改的独立二进制。
 
-共享原生文件写入按宿主版本和具体目标独立准入。Pi `0.85.1` 的 `.pi/settings.json` 已准入。Pi `.pi/models.json`、Codex `0.174.0` 的 `config.toml`、AGY `1.5.25` 的 `user_mcp_config` 和 `user_plugins` 以及 `dsh` 均未准入。[Phase 8 门禁证据](specs/002-v02-resources-hosts/tasks.md#final-gate-evidence-summary)。
+普通 Pi 会话要求使用 Pi `1.10.0`。Shim 支持固定的 Linux x86_64 独立发行版，以及该版本已识别的 npm 启动器布局。
+
+共享原生文件写入按宿主版本和具体目标独立准入。Pi `1.10.0` 的 `.pi/settings.json` 已准入。固定版本的 Linux x86_64 独立发行版通过了原生锁竞争、过期锁回收以及 claim、sync 和 RPC 重新加载验证。Pi `.pi/models.json`、Codex `0.174.0` 的 `config.toml`、AGY `1.5.25` 的 `user_mcp_config` 和 `user_plugins` 以及 `dsh` 均未准入。[Phase 8 门禁证据](specs/002-v02-resources-hosts/tasks.md#final-gate-evidence-summary)。
 
 ## v0.3 多路复用器桥接与 AI Diff Review
 

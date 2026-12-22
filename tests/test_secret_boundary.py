@@ -84,7 +84,7 @@ from sheba.types import (
 from test_presets import demo as demo
 
 _CONFIG_V1 = "schema_version = 1\n"
-_HOST_VERSIONS = {"pi": "pi 0.64.0", "codex": "codex-cli 0.172.0"}
+_HOST_VERSIONS = {"pi": "pi 1.10.0", "codex": "codex-cli 0.172.0"}
 _BOUNDARY_ORIGIN = "https://boundary.example.invalid"
 _DEFAULT_SHIM_NAMES = {"sheba-pi", "sheba-codex", "sheba-dsh", "sheba-agy"}
 _SHIM_NAMES = _DEFAULT_SHIM_NAMES | {"sheba-pi-boundary"}
@@ -557,14 +557,35 @@ def repo(boundary_env: HermeticEnv) -> Path:
 def configured_repo(boundary_env: HermeticEnv, repo: Path) -> Path:
     henv = boundary_env
     tools = henv.root / "tools"
-    for host, version in _HOST_VERSIONS.items():
-        make_fake_host_binary(
-            tools,
-            host,
-            henv.root / f"{host}-launch.json",
-            version_text=version,
-            extra_stdout=f"{host} handoff\n",
-        )
+    pi = _install_pinned_pi(
+        henv,
+        directory=tools / "pi-package",
+        capture=henv.root / "pi-launch.json",
+        extra_stdout="pi handoff\n",
+    )
+    (tools / "pi").symlink_to(pi)
+    make_fake_host_binary(
+        tools,
+        "codex",
+        henv.root / "codex-launch.json",
+        version_text=_HOST_VERSIONS["codex"],
+        extra_stdout="codex handoff\n",
+    )
+    (henv.pi_agent_dir / "models.json").write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "boundary": {
+                        "baseUrl": f"{_BOUNDARY_ORIGIN}/v1",
+                        "api": "openai-completions",
+                        "apiKey": "fixture-boundary",
+                        "models": [{"id": "boundary-v1"}],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
     henv.write_global_config(
         _CONFIG_V1
         + f"""
@@ -732,8 +753,9 @@ def test_diagnostics_redact_host_version_with_dual_audit(
     marker: str,
 ) -> None:
     henv = boundary_env
-    pinned = "0.85.1" if host == "pi" else "0.172.0"
+    pinned = "1.10.0" if host == "pi" else "0.172.0"
     expected_version = "<redacted>" if marker else pinned
+    expected_status = "unverified" if host == "pi" and marker else "available"
     expected_blockers = ["unsupported_codex_backend"] if host == "codex" and marker else []
     package = henv.root / "host-package"
     capture = henv.root / "host-invoked.json"
@@ -753,13 +775,13 @@ def test_diagnostics_redact_host_version_with_dual_audit(
     if json_output:
         report = json.loads(result.stdout)
         assert report["readiness"]["host_binary"] == {
-            "status": "available",
+            "status": expected_status,
             "version": expected_version,
         }
         assert report["blockers"] == expected_blockers
     else:
         lines = result.stdout.splitlines()
-        assert f"Host binary available (version {expected_version!r})" in lines
+        assert f"Host binary {expected_status} (version {expected_version!r})" in lines
         assert [line for line in lines if line.startswith("Blocker ")] == [
             f"Blocker {blocker}" for blocker in expected_blockers
         ]
@@ -775,7 +797,7 @@ def test_diagnostics_redact_host_version_with_dual_audit(
 @pytest.mark.parametrize(
     ("host", "entrypoint", "package_name", "version"),
     [
-        ("pi", "pi", "@earendil-works/pi-coding-agent", "0.85.1"),
+        ("pi", "pi", "@earendil-works/pi-coding-agent", "1.10.0"),
         ("codex", "bin/codex.js", "@openai/codex", "0.172.0"),
     ],
     ids=["pi", "codex"],
@@ -1406,14 +1428,14 @@ def test_diagnostics_keep_private_ambient_instance_closed(
     binary_paths: tuple[Path, ...] = ()
     if host == "pi":
         root = Path(henv.env["PI_CODING_AGENT_DIR"])
-        binary = make_fake_host_binary(root, "pi", version_text="pi 0.85.1")
+        binary = make_fake_host_binary(root, "pi", version_text="pi 1.10.0")
         package = root / "package.json"
         package.write_text(
             json.dumps(
                 {
                     "name": "@earendil-works/pi-coding-agent",
                     "bin": {"pi": "./pi"},
-                    "version": "0.85.1",
+                    "version": "1.10.0",
                 }
             ),
             encoding="utf-8",
@@ -1841,7 +1863,7 @@ def test_prefix_wheel_preserves_symlinked_console_in_shims_and_next_actions(
         _, command, _ = json.loads(checked.stdout)["next_action"].split("`")
         assert shlex.split(command)[0] == expected
 
-    make_fake_host_binary(henv.root / "tools", "pi", extra_stdout="prefix wheel handoff\n")
+    _install_pinned_pi(henv, extra_stdout="prefix wheel handoff\n")
     launched = invoke(shim)
     assert launched.returncode == 0, launched.stderr
     assert launched.stdout == "prefix wheel handoff\n"
@@ -2562,7 +2584,7 @@ visibility = "{visibility}"
     assert canaries.pi_auth.is_file()
     assert "OPENAI_API_KEY" not in henv.env
     (agent_dir / "settings.json").write_text(
-        '{"defaultProvider":"openai","defaultModel":"gpt-4"}', encoding="utf-8"
+        '{"defaultProvider":"openai","defaultModel":"gpt-6.2-sol"}', encoding="utf-8"
     )
     registry = agent_dir / "models.json"
     registry.write_text('{"providers": {}}', encoding="utf-8")
@@ -2577,8 +2599,8 @@ visibility = "{visibility}"
                         "models": [
                             {
                                 "provider": "openai",
-                                "id": "gpt-4",
-                                "name": "GPT-4 fixture",
+                                "id": "gpt-6.2-sol",
+                                "name": "GPT fixture",
                                 "api": "openai-completions",
                                 "baseUrl": f"{_BOUNDARY_ORIGIN}/v1",
                             }
@@ -2590,9 +2612,7 @@ visibility = "{visibility}"
         )
         expected_reads.add(str(store))
     capture = henv.root / "pi-launch.json"
-    binary = make_fake_host_binary(
-        henv.root / "tools", "pi", capture, version_text="pi 0.85.1", extra_stdout="pi handoff\n"
-    )
+    binary = _install_pinned_pi(henv, capture=capture, extra_stdout="pi handoff\n")
 
     result = _launch_boundary_host(audit_cli, henv, repo, "pi")
 
@@ -2600,7 +2620,7 @@ visibility = "{visibility}"
     if public:
         assert result.returncode == 0, result.stderr
         assert result.stdout == "pi handoff\n"
-        assert json.loads(capture.read_bytes())["argv"] == [str(binary)]
+        assert json.loads(capture.read_bytes())["argv"] == [str(binary), "--no-mcp"]
     else:
         assert result.returncode == 4, result.stderr
         assert "native default provider requires authorization" in result.stderr
@@ -2736,7 +2756,7 @@ visibility = "public"
 
     assert result.returncode == 0, result.stderr
     report = json.loads(result.stdout)
-    assert report["readiness"]["host_binary"] == {"status": "available", "version": "0.85.1"}
+    assert report["readiness"]["host_binary"] == {"status": "available", "version": "1.10.0"}
     assert report["readiness"]["env_vars"] == [{"name": "BETA_KEY", "present": True}]
     assert report["blockers"] == []
     expected_reads = {str(registry), str(saved_settings), str(manifest)}
@@ -2828,7 +2848,7 @@ visibility = "public"
         store.write_text('{"llama.cpp":{"lastModified":0,"models":[]}}', encoding="utf-8")
         expected_reads.add(str(store))
     if case == "unverified":
-        make_fake_host_binary(henv.root / "tools", "pi", version_text="pi 0.85.1")
+        make_fake_host_binary(henv.root / "tools", "pi", version_text="pi 1.10.0")
     else:
         expected_reads.add(str(_install_pinned_pi(henv).with_name("package.json")))
     henv.env.update(BETA_KEY="synthetic-beta-key", BETA_WORKING_HEADER="synthetic-working-header")
@@ -2841,7 +2861,7 @@ visibility = "public"
     assert report["readiness"]["host_binary"] == (
         {"status": "unverified", "version": None}
         if case == "unverified"
-        else {"status": "available", "version": "0.85.1"}
+        else {"status": "available", "version": "1.10.0"}
     )
     expected_env = {"BETA_KEY": True, "BETA_WORKING_HEADER": True}
     expected_blockers = []
@@ -2910,9 +2930,8 @@ base_url = "https://beta.example.invalid/v1"
     registry = henv.pi_agent_dir / "models.json"
     registry.write_text(json.dumps({"providers": providers}), encoding="utf-8")
     (henv.pi_agent_dir / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
-    make_fake_host_binary(
-        henv.root / "tools", "pi", henv.root / "pi-launch.json", version_text="pi 0.85.1"
-    )
+    _install_pinned_pi(henv, capture=henv.root / "pi-launch.json")
+    (henv.pi_agent_dir / "auth.json").write_text('{"alpha":{"type":"oauth"}}', encoding="utf-8")
 
     result = _launch_boundary_host(audit_cli, henv, repo, "pi")
 
@@ -2931,13 +2950,13 @@ base_url = "https://beta.example.invalid/v1"
     [
         pytest.param(
             "cloudflare-workers-ai",
-            "@cf/moonshotai/kimi-k2.6",
+            "@cf/zai-org/glm-5.3",
             ("CLOUDFLARE_ACCOUNT_ID",),
             id="cloudflare-workers-ai",
         ),
         pytest.param(
             "cloudflare-ai-gateway",
-            "workers-ai/@cf/moonshotai/kimi-k2.6",
+            "workers-ai/@cf/zai-org/glm-5.3",
             ("CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_GATEWAY_ID"),
             id="cloudflare-ai-gateway",
         ),
@@ -2957,13 +2976,7 @@ def test_pi_native_env_auth_and_fallback_keep_auth_json_closed(
     (henv.pi_agent_dir / "settings.json").write_text(
         json.dumps({"defaultProvider": provider, "defaultModel": model}), encoding="utf-8"
     )
-    make_fake_host_binary(
-        henv.root / "tools",
-        "pi",
-        henv.root / "pi-launch.json",
-        version_text="pi 0.85.1",
-        extra_stdout="pi handoff\n",
-    )
+    _install_pinned_pi(henv, capture=henv.root / "pi-launch.json", extra_stdout="pi handoff\n")
     config = (
         _CONFIG_V1
         + """
@@ -2974,6 +2987,7 @@ visibility = "granted-projects"
 """
     )
     if cloudflare_ids:
+        henv.env["ANTHROPIC_API_KEY"] = "fixture-anthropic-fallback"
         henv.env["CLOUDFLARE_API_KEY"] = "synthetic-cloudflare-key"
         henv.env.update(dict.fromkeys(cloudflare_ids, "fixture-cloudflare-id"))
     else:
@@ -3050,13 +3064,7 @@ env_var = "OPENAI_API_KEY"
 visibility = "public"
 """
     )
-    make_fake_host_binary(
-        henv.root / "tools",
-        "pi",
-        henv.root / "pi-launch.json",
-        version_text="pi 0.85.1",
-        extra_stdout="pi handoff\n",
-    )
+    _install_pinned_pi(henv, capture=henv.root / "pi-launch.json", extra_stdout="pi handoff\n")
 
     for opaque_store in (True, False):
         if not opaque_store:
@@ -3148,13 +3156,7 @@ visibility = "granted-projects"
     )
     settings = henv.pi_agent_dir / "settings.json"
     settings.write_text('{"defaultProvider":"openai","defaultModel":"gpt-5.5"}', encoding="utf-8")
-    make_fake_host_binary(
-        henv.root / "tools",
-        "pi",
-        henv.root / "pi-launch.json",
-        version_text="pi 0.85.1",
-        extra_stdout="pi handoff\n",
-    )
+    _install_pinned_pi(henv, capture=henv.root / "pi-launch.json", extra_stdout="pi handoff\n")
     args = (flag, str(canaries.pi_session)) if flag == "--session" else (flag,)
     if source in ("explicit", "auto-discovered"):
         directory = henv.root if source == "explicit" else henv.pi_agent_dir / "extensions"
@@ -3245,7 +3247,7 @@ def test_launch_finds_unconfigured_host_binary_on_path(
     assert result.returncode == 0, result.stderr
     assert result.stdout == f"{host} handoff\n"
     capture = json.loads((henv.root / f"{host}-launch.json").read_bytes())
-    assert capture["argv"][0] == str(henv.root / "tools" / host)
+    assert capture["argv"][0] == str((henv.root / "tools" / host).resolve())
 
 
 def test_launch_rejects_hardlinked_transcript_without_opening_it(
@@ -3285,7 +3287,7 @@ def test_launch_passes_through_standalone_metadata_probe(
     expected = _HOST_VERSIONS[host] if flag == "--version" else f"Usage: {host} [OPTIONS]"
     assert result.stdout == expected + "\n"
     capture = json.loads((henv.root / f"{host}-launch.json").read_bytes())
-    assert capture["argv"] == [str(henv.root / "tools" / host), flag]
+    assert capture["argv"] == [str((henv.root / "tools" / host).resolve()), flag]
     assert capture["cwd"] == str(configured_repo)
     assert capture["env"] == {key: henv.env[key] for key in ("HOME", "PATH", "TMPDIR")} | {
         "LC_ALL": "C"
@@ -4078,7 +4080,7 @@ def test_public_profile_never_opens_the_private_binary_root(
     private_root = henv.root / "private-instance"
     private_root.mkdir(mode=0o700)
     capture = henv.root / f"{host}-launch.json"
-    version = "pi 0.85.1" if host == "pi" else _HOST_VERSIONS["codex"]
+    version = "pi 1.10.0" if host == "pi" else _HOST_VERSIONS["codex"]
     binary = make_fake_host_binary(
         private_root / "bin", host, capture, version_text=version, extra_stdout="native handoff\n"
     )
@@ -4091,6 +4093,17 @@ def test_public_profile_never_opens_the_private_binary_root(
                     "variant": "codex",
                     "entrypoint": "bin/codex",
                     "version": "0.172.0",
+                }
+            ),
+            encoding="utf-8",
+        )
+    else:
+        (private_root / "package.json").write_text(
+            json.dumps(
+                {
+                    "name": "@earendil-works/pi-coding-agent",
+                    "bin": {"pi": "./bin/pi"},
+                    "version": "1.10.0",
                 }
             ),
             encoding="utf-8",
@@ -4249,11 +4262,14 @@ def test_launch_enforces_native_provider_endpoint_lock(
     endpoint = "https://unexpected.example.invalid/v1" if drift else allowed
     if host == "pi":
         native = henv.pi_agent_dir / "models.json"
-        route: dict[str, object] = {"baseUrl": allowed if model_override else endpoint}
+        model = {"id": "boundary-v1"}
         if model_override:
-            route["models"] = [
-                {"id": "boundary-v1", "api": "openai-completions", "baseUrl": endpoint}
-            ]
+            model["baseUrl"] = endpoint
+        route = {
+            "api": "openai-completions",
+            "baseUrl": allowed if model_override else endpoint,
+            "models": [model],
+        }
         native.write_text(json.dumps({"providers": {"boundary": route}}), encoding="utf-8")
     else:
         native = henv.codex_home / "config.toml"
@@ -4446,9 +4462,9 @@ def test_pi_launch_accepts_model_endpoint_inherited_from_matching_api(
     [
         pytest.param("boundary", "fallback-second", False, True, 2, id="blocked-first"),
         pytest.param("boundary", "fallback-second", True, False, 0, id="allowed-first"),
-        pytest.param("openai", "gpt-5.5", True, True, 2, id="blocked-built-in-default"),
-        pytest.param("openai", "gpt-5.5", False, True, 0, id="allowed-built-in-default"),
-        pytest.param("openai", "gpt-5.5", False, False, 2, id="blocked-built-in-provider-url"),
+        pytest.param("openai", "gpt-6.2-sol", True, True, 2, id="blocked-built-in-default"),
+        pytest.param("openai", "gpt-6.2-sol", False, True, 0, id="allowed-built-in-default"),
+        pytest.param("openai", "gpt-6.2-sol", False, False, 2, id="blocked-built-in-provider-url"),
         pytest.param("openai", "fallback-second", True, False, 2, id="blocked-built-in-catalog"),
     ],
 )
@@ -4712,14 +4728,22 @@ def _seed_pending_pi_sync(henv: HermeticEnv, repo: Path, settings: Path) -> None
     ledger.chmod(0o600)
 
 
-def _install_pinned_pi(henv: HermeticEnv) -> Path:
-    tools = henv.root / "tools"
-    binary = make_fake_host_binary(tools, "pi", version_text="pi 0.85.1")
+def _install_pinned_pi(
+    henv: HermeticEnv,
+    *,
+    directory: Path | None = None,
+    capture: Path | None = None,
+    extra_stdout: str = "",
+) -> Path:
+    tools = directory if directory is not None else henv.root / "tools"
+    binary = make_fake_host_binary(
+        tools, "pi", capture, version_text="pi 1.10.0", extra_stdout=extra_stdout
+    )
     (tools / "package.json").write_text(
         json.dumps(
             {
                 "name": "@earendil-works/pi-coding-agent",
-                "version": "0.85.1",
+                "version": "1.10.0",
                 "bin": {"pi": "./pi"},
             }
         ),
