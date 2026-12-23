@@ -21,11 +21,11 @@ _sheba_complete() {
     (( i += 1 ))
   done
   if (( index == 1 )); then
-    candidates='"'"'check doctor init grant export-bin claim release sync recover import model mux review completion --help -h'"'"'
+    candidates='"'"'check doctor preset init grant export-bin claim release sync recover import model mux review completion --help -h'"'"'
   else
     case "$command" in
-      check) candidates='"'"'--host --profile --model --entry --evidence -C --cwd --json --help -h'"'"' ;;
-      doctor) candidates='"'"'--host --profile --model --entry --evidence -C --cwd --json --help -h'"'"' ;;
+      check) candidates='"'"'--host --profile --model --preset --entry --evidence -C --cwd --json --help -h'"'"' ;;
+      doctor) candidates='"'"'--host --profile --model --preset --entry --evidence -C --cwd --json --help -h'"'"' ;;
       init) candidates='"'"'--cwd --json --help -h'"'"' ;;
       grant) candidates='"'"'--revoke --scope -C --cwd --json --help -h'"'"' ;;
       export-bin) candidates='"'"'--bin-dir --dry-run --prune --force --json --help -h'"'"' ;;
@@ -54,6 +54,17 @@ _sheba_complete() {
           esac
         fi
         ;;
+      preset)
+        if (( index == 2 )); then
+          candidates='"'"'apply remove recover --help -h'"'"'
+        else
+          case "$subcommand" in
+            apply) candidates='"'"'--revision --instance --source --cwd --approval --review-model --dry-run --accept-plan --json --help -h'"'"' ;;
+            remove) candidates='"'"'--dry-run --accept-plan --json --help -h'"'"' ;;
+            recover) candidates='"'"'--dry-run --accept-plan --json --help -h'"'"' ;;
+          esac
+        fi
+        ;;
     esac
     if [[ " $candidates " == *" $previous "* ]]; then
       case "$previous" in
@@ -61,6 +72,7 @@ _sheba_complete() {
         --evidence) candidates='"'"'-'"'"' ;;
         --backend) candidates='"'"'rex tmux zellij'"'"' ;;
         --split) candidates='"'"'right left above below'"'"' ;;
+        --approval) candidates='"'"'manual smart'"'"' ;;
         --scope)
           candidates='"'"''"'"'
           if [[ "$command" == model && "$subcommand" == set ]]; then
@@ -74,7 +86,7 @@ _sheba_complete() {
             candidates='"'"'project_models project_settings user_config user_mcp_config user_plugins'"'"'
           fi
           ;;
-        --bin-dir|--cwd|-C|--profile|--model|--entry|--size|--title|--base|--head|--path|--focus|--annotations) candidates='"'"''"'"' ;;
+        --bin-dir|--cwd|-C|--profile|--model|--preset|--revision|--instance|--source|--review-model|--accept-plan|--entry|--size|--title|--base|--head|--path|--focus|--annotations) candidates='"'"''"'"' ;;
       esac
     fi
   fi
@@ -100,11 +112,11 @@ fi
     (( i += 1 ))
   done
   if (( index == 1 )); then
-    candidates='"'"'check doctor init grant export-bin claim release sync recover import model mux review completion --help -h'"'"'
+    candidates='"'"'check doctor preset init grant export-bin claim release sync recover import model mux review completion --help -h'"'"'
   else
     case "$command" in
-      check) candidates='"'"'--host --profile --model --entry --evidence -C --cwd --json --help -h'"'"' ;;
-      doctor) candidates='"'"'--host --profile --model --entry --evidence -C --cwd --json --help -h'"'"' ;;
+      check) candidates='"'"'--host --profile --model --preset --entry --evidence -C --cwd --json --help -h'"'"' ;;
+      doctor) candidates='"'"'--host --profile --model --preset --entry --evidence -C --cwd --json --help -h'"'"' ;;
       init) candidates='"'"'--cwd --json --help -h'"'"' ;;
       grant) candidates='"'"'--revoke --scope -C --cwd --json --help -h'"'"' ;;
       export-bin) candidates='"'"'--bin-dir --dry-run --prune --force --json --help -h'"'"' ;;
@@ -133,6 +145,17 @@ fi
           esac
         fi
         ;;
+      preset)
+        if (( index == 2 )); then
+          candidates='"'"'apply remove recover --help -h'"'"'
+        else
+          case "$subcommand" in
+            apply) candidates='"'"'--revision --instance --source --cwd --approval --review-model --dry-run --accept-plan --json --help -h'"'"' ;;
+            remove) candidates='"'"'--dry-run --accept-plan --json --help -h'"'"' ;;
+            recover) candidates='"'"'--dry-run --accept-plan --json --help -h'"'"' ;;
+          esac
+        fi
+        ;;
     esac
     if [[ " $candidates " == *" $previous "* ]]; then
       case "$previous" in
@@ -140,6 +163,7 @@ fi
         --evidence) candidates='"'"'-'"'"' ;;
         --backend) candidates='"'"'rex tmux zellij'"'"' ;;
         --split) candidates='"'"'right left above below'"'"' ;;
+        --approval) candidates='"'"'manual smart'"'"' ;;
         --scope)
           candidates='"'"''"'"'
           if [[ "$command" == model && "$subcommand" == set ]]; then
@@ -153,7 +177,7 @@ fi
             candidates='"'"'project_models project_settings user_config user_mcp_config user_plugins'"'"'
           fi
           ;;
-        --bin-dir|--cwd|-C|--profile|--model|--entry|--size|--title|--base|--head|--path|--focus|--annotations) candidates='"'"''"'"' ;;
+        --bin-dir|--cwd|-C|--profile|--model|--preset|--revision|--instance|--source|--review-model|--accept-plan|--entry|--size|--title|--base|--head|--path|--focus|--annotations) candidates='"'"''"'"' ;;
       esac
     fi
   fi
@@ -178,22 +202,24 @@ complete -F _sheba_complete sheba
         test (count $tokens) -ge 3
         and test "$tokens[2]" = "$argv[1]"
         and test "$tokens[3]" = "$argv[2]"
-    else if test "$argv[1]" = model; or test "$argv[1]" = mux
+    else if contains -- "$argv[1]" model mux preset
         test (count $tokens) -eq 2; and test "$tokens[2]" = "$argv[1]"
     else
         test (count $argv) -eq 1; and test "$tokens[2]" = "$argv[1]"
     end
 end
 complete -c sheba -f
-complete -c sheba -n '"'"'__sheba_context root'"'"' -a '"'"'check doctor init grant export-bin claim release sync recover import model mux review completion'"'"'
+complete -c sheba -n '"'"'__sheba_context root'"'"' -a '"'"'check doctor preset init grant export-bin claim release sync recover import model mux review completion'"'"'
 complete -c sheba -n '"'"'__sheba_context model'"'"' -a set
 complete -c sheba -n '"'"'__sheba_context mux'"'"' -a '"'"'status open run'"'"'
+complete -c sheba -n '"'"'__sheba_context preset'"'"' -a '"'"'apply remove recover'"'"'
 complete -c sheba -n '"'"'__sheba_context completion'"'"' -a '"'"'zsh bash fish'"'"'
 complete -c sheba -n '"'"'__sheba_context root'"'"' -l help
 complete -c sheba -n '"'"'__sheba_context root'"'"' -s h
 complete -c sheba -n '"'"'__sheba_context check'"'"' -l host -r -f -a '"'"'pi codex dsh agy'"'"'
 complete -c sheba -n '"'"'__sheba_context check'"'"' -l profile -r -f
 complete -c sheba -n '"'"'__sheba_context check'"'"' -l model -r -f
+complete -c sheba -n '"'"'__sheba_context check'"'"' -l preset -r -f
 complete -c sheba -n '"'"'__sheba_context check'"'"' -l entry -r -f
 complete -c sheba -n '"'"'__sheba_context check'"'"' -l evidence -r -f -a '"'"'-'"'"'
 complete -c sheba -n '"'"'__sheba_context check'"'"' -s C -r -f
@@ -204,6 +230,7 @@ complete -c sheba -n '"'"'__sheba_context check'"'"' -s h
 complete -c sheba -n '"'"'__sheba_context doctor'"'"' -l host -r -f -a '"'"'pi codex dsh agy'"'"'
 complete -c sheba -n '"'"'__sheba_context doctor'"'"' -l profile -r -f
 complete -c sheba -n '"'"'__sheba_context doctor'"'"' -l model -r -f
+complete -c sheba -n '"'"'__sheba_context doctor'"'"' -l preset -r -f
 complete -c sheba -n '"'"'__sheba_context doctor'"'"' -l entry -r -f
 complete -c sheba -n '"'"'__sheba_context doctor'"'"' -l evidence -r -f -a '"'"'-'"'"'
 complete -c sheba -n '"'"'__sheba_context doctor'"'"' -s C -r -f
@@ -211,6 +238,8 @@ complete -c sheba -n '"'"'__sheba_context doctor'"'"' -l cwd -r -f
 complete -c sheba -n '"'"'__sheba_context doctor'"'"' -l json
 complete -c sheba -n '"'"'__sheba_context doctor'"'"' -l help
 complete -c sheba -n '"'"'__sheba_context doctor'"'"' -s h
+complete -c sheba -n '"'"'__sheba_context preset'"'"' -l help
+complete -c sheba -n '"'"'__sheba_context preset'"'"' -s h
 complete -c sheba -n '"'"'__sheba_context init'"'"' -l cwd -r -f
 complete -c sheba -n '"'"'__sheba_context init'"'"' -l json
 complete -c sheba -n '"'"'__sheba_context init'"'"' -l help
@@ -320,6 +349,27 @@ complete -c sheba -n '"'"'__sheba_context mux run'"'"' -l no-focus
 complete -c sheba -n '"'"'__sheba_context mux run'"'"' -l wait
 complete -c sheba -n '"'"'__sheba_context mux run'"'"' -l help
 complete -c sheba -n '"'"'__sheba_context mux run'"'"' -s h
+complete -c sheba -n '"'"'__sheba_context preset apply'"'"' -l revision -r -f
+complete -c sheba -n '"'"'__sheba_context preset apply'"'"' -l instance -r -f
+complete -c sheba -n '"'"'__sheba_context preset apply'"'"' -l source -r -f
+complete -c sheba -n '"'"'__sheba_context preset apply'"'"' -l cwd -r -f
+complete -c sheba -n '"'"'__sheba_context preset apply'"'"' -l approval -r -f -a '"'"'manual smart'"'"'
+complete -c sheba -n '"'"'__sheba_context preset apply'"'"' -l review-model -r -f
+complete -c sheba -n '"'"'__sheba_context preset apply'"'"' -l dry-run
+complete -c sheba -n '"'"'__sheba_context preset apply'"'"' -l accept-plan -r -f
+complete -c sheba -n '"'"'__sheba_context preset apply'"'"' -l json
+complete -c sheba -n '"'"'__sheba_context preset apply'"'"' -l help
+complete -c sheba -n '"'"'__sheba_context preset apply'"'"' -s h
+complete -c sheba -n '"'"'__sheba_context preset remove'"'"' -l dry-run
+complete -c sheba -n '"'"'__sheba_context preset remove'"'"' -l accept-plan -r -f
+complete -c sheba -n '"'"'__sheba_context preset remove'"'"' -l json
+complete -c sheba -n '"'"'__sheba_context preset remove'"'"' -l help
+complete -c sheba -n '"'"'__sheba_context preset remove'"'"' -s h
+complete -c sheba -n '"'"'__sheba_context preset recover'"'"' -l dry-run
+complete -c sheba -n '"'"'__sheba_context preset recover'"'"' -l accept-plan -r -f
+complete -c sheba -n '"'"'__sheba_context preset recover'"'"' -l json
+complete -c sheba -n '"'"'__sheba_context preset recover'"'"' -l help
+complete -c sheba -n '"'"'__sheba_context preset recover'"'"' -s h
 ' ;;
 # END GENERATED COMPLETIONS
         esac

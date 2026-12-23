@@ -705,16 +705,19 @@ def resolve_effective(
             )
 
     plugins_enabled = [config.plugins[name] for name in merged.plugins_enabled]
-    plugins_disabled = tuple(config.plugins[name] for name in merged.plugins_disabled)
+    plugins_disabled = [config.plugins[name] for name in merged.plugins_disabled]
     plugin_choices = set(merged.plugins_enabled).union(merged.plugins_disabled)
     for plugin in config.plugins.values():
         scope = f"plugin:{plugin.id}"
         if (
             plugin.host is merged.host
-            and plugin.enabled_by_default
             and plugin.id not in plugin_choices
             and policy.allows(scope, plugin.visibility)
         ):
+            if not plugin.enabled_by_default:
+                if merged.host is HostId.AGY:
+                    plugins_disabled.append(plugin)
+                continue
             plugins_enabled.append(plugin)
             provenance[scope] = ProvenanceField(
                 True,
@@ -847,7 +850,7 @@ def resolve_effective(
         model=model,
         instance=instance,
         plugins_enabled=tuple(plugins_enabled),
-        plugins_disabled=plugins_disabled,
+        plugins_disabled=tuple(plugins_disabled),
         provenance=provenance,
         env_vars_to_scrub=scrubbed,
         authorization_verdict="allowed" if denial is None else "denied",
@@ -1163,6 +1166,8 @@ class GrantResult:
     granted_at: str | None
     host_toml_path: str
     reconciliation: ProjectionReconciliation | None = None
+    preset_retirement: str | None = None
+    projection_cleanup: str | None = None
 
 
 def _grant_worktree(cwd: str | Path, *, revoke: bool = False) -> WorktreeIdentity:
@@ -1215,13 +1220,17 @@ def _reconcile_grant_edit(
     env: dict[str, str],
     identity: WorktreeIdentity,
     plan: Callable[[MachineConfig | None, Path], _GrantEdit],
+    *,
+    revoke: bool = False,
 ) -> GrantResult:
+    from sheba.presets.consent import finish_retirement, prepare_retirement, target_has_proof
     from sheba.resources.projections import (
         observe_retained_renderer,
         projection_state_lock,
         reconcile_projections_locked,
     )
     from sheba.tomledit import commit_host_toml_edits
+    from sheba.types import ShebaError
 
     state_dir = resolve_state_dir(env)
 
@@ -1230,10 +1239,44 @@ def _reconcile_grant_edit(
         _grant_config_dir(path)
         return plan(machine, path)
 
-    def apply_locked(edit: _GrantEdit) -> GrantResult:
-        def load_grants() -> dict[str, CloneGrant]:
+    def touches_preset(edit: _GrantEdit) -> bool:
+        clone_id = edit.result.clone_id
+        return clone_id is not None and target_has_proof(
+            state_dir, Path(edit.result.host_toml_path), clone_id
+        )
+
+    def apply_locked(edit: _GrantEdit, *, coordinated: bool = False) -> GrantResult:
+        result = edit.result
+        retirement = None
+        affects_preset = (edit.changed or revoke) and touches_preset(edit)
+        if affects_preset:
+            if _grant_worktree(cwd, revoke=revoke) != identity:
+                raise ConflictOrDeniedError(
+                    "worktree identity changed during grant reconciliation",
+                    code="grant_identity_changed",
+                )
+            if coordinated:
+                assert result.clone_id is not None
+                retirement = prepare_retirement(
+                    state_dir, Path(result.host_toml_path), result.clone_id, identity=identity
+                )
+            if not revoke:
+                if retirement is None or not retirement.complete:
+                    raise ConflictOrDeniedError(
+                        "preset grant retirement is incomplete", code="preset_retirement_incomplete"
+                    )
+                if result.status == "granted" or retirement.existing_fence:
+                    if not finish_retirement(retirement):
+                        raise ConflictOrDeniedError(
+                            "preset grant retirement is incomplete",
+                            code="preset_retirement_incomplete",
+                        )
+                    retirement = replace(retirement, fence=None)
+
+        def commit_grant() -> None:
+            nonlocal result
             if edit.changed:
-                if _grant_worktree(cwd) != identity:
+                if _grant_worktree(cwd, revoke=revoke) != identity:
                     raise ConflictOrDeniedError(
                         "worktree identity changed during grant reconciliation",
                         code="grant_identity_changed",
@@ -1250,24 +1293,58 @@ def _reconcile_grant_edit(
                     remove_tables=list(edit.remove_tables),
                     create_if_missing=not edit.remove_tables,
                 )
+            if affects_preset:
+                status = (
+                    "retired"
+                    if retirement is not None and finish_retirement(retirement)
+                    else "incomplete"
+                )
+                result = replace(result, preset_retirement=status)
+
+        # Withdrawal must commit even when verifying the projection tree itself fails.
+        preset_withdrawal = revoke and affects_preset
+        if preset_withdrawal:
+            commit_grant()
+
+        def load_grants() -> dict[str, CloneGrant]:
+            if not preset_withdrawal:
+                commit_grant()
             machine, _ = load_machine_config_for_mutation(env)
             return machine.grants if machine is not None else {}
 
-        reconciliation = reconcile_projections_locked(
-            state_dir,
-            load_grants,
-            renderer_for_generation=lambda gen: observe_retained_renderer(gen, str(cwd), env),
-        )
-        return replace(edit.result, reconciliation=reconciliation)
+        try:
+            reconciliation = reconcile_projections_locked(
+                state_dir,
+                load_grants,
+                renderer_for_generation=lambda gen: observe_retained_renderer(gen, str(cwd), env),
+            )
+        except (OSError, ShebaError):
+            if not preset_withdrawal:
+                raise
+            return replace(result, projection_cleanup="incomplete")
+        return replace(result, reconciliation=reconciliation)
+
+    def coordinated(edit: _GrantEdit) -> GrantResult:
+        from sheba.safeio import machine_guard
+
+        if not edit.changed and not (revoke and touches_preset(edit)):
+            return apply_locked(edit)
+        parent = Path(edit.result.host_toml_path).parent
+        if not parent.exists():
+            if not edit.changed:
+                return apply_locked(edit)
+            ensure_private_dir(parent)
+        with machine_guard(parent, required=False) as locked:
+            return apply_locked(read_edit(), coordinated=locked)
 
     with projection_state_lock(state_dir) as lock:
         edit = read_edit()
         if lock is not None:
-            return apply_locked(edit)
-        if not edit.changed:
+            return coordinated(edit)
+        if not edit.changed and not (revoke and touches_preset(edit)):
             return edit.result
     with acquire_state_lock(state_dir):
-        return apply_locked(read_edit())
+        return coordinated(read_edit())
 
 
 def grant_clone(
@@ -1379,4 +1456,4 @@ def revoke_clone(cwd: str | Path, env: dict[str, str]) -> GrantResult:
 
     _, path = load_machine_config_for_mutation(env)
     _grant_config_dir(path)
-    return _reconcile_grant_edit(cwd, env, identity, plan)
+    return _reconcile_grant_edit(cwd, env, identity, plan, revoke=True)

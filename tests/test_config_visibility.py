@@ -112,7 +112,7 @@ def test_phase2_host_resource_evidence_round_trips_closed_fields() -> None:
 
     evidence = t.HostResourceEvidence(
         host=t.HostId.AGY,
-        version="1.5.25",
+        version="1.6.2",
         binary_sha256="a" * 64,
         entry_mode="acp",
         resource_kind=t.ResourceKind.MCP,
@@ -129,7 +129,7 @@ def test_phase2_host_resource_evidence_round_trips_closed_fields() -> None:
     payload = base.serialize_host_resource_evidence(evidence)
     assert payload == {
         "host": "agy",
-        "version": "1.5.25",
+        "version": "1.6.2",
         "binary_sha256": "a" * 64,
         "entry_mode": "acp",
         "resource_kind": "mcp",
@@ -171,9 +171,9 @@ def test_phase2_host_resource_evidence_round_trips_closed_fields() -> None:
     assert base.validate_host_resource_evidence(blocked) is blocked
     unmet = replace(
         blocked,
-        host=t.HostId.PI,
-        entry_mode="rpc",
-        version="0.85.1",
+        host=t.HostId.DSH,
+        entry_mode="standalone",
+        version="0.2.0",
         binary_sha256="b" * 64,
         mcp_transport=None,
         execution_status=t.ExecutionStatus.PASS,
@@ -201,7 +201,7 @@ def test_phase2_mcp_kind_derives_from_exact_transport_caps(
     from sheba import types as t
     from sheba.hosts.base import validate_host_adapter_capability
 
-    key = ("0.174.0", "standalone")
+    key = ("0.179.0", "standalone")
     cap = validate_host_adapter_capability(
         t.HostAdapterCapability(
             t.HostId.CODEX,
@@ -658,7 +658,7 @@ def test_codex_diagnostics_verify_standalone_manifest_without_executing_binary(
         "layoutVersion": 1,
         "variant": "codex",
         "entrypoint": "bin/codex",
-        "version": "0.172.0",
+        "version": "0.179.0",
     }
     manifest = root / "codex-package.json"
     if field == "symlink":
@@ -674,7 +674,7 @@ def test_codex_diagnostics_verify_standalone_manifest_without_executing_binary(
     for command in ("check", "doctor"):
         report = _report(_diagnose(henv, repo, command, "--host", "codex"))
         assert report["readiness"]["host_binary"] == (
-            {"status": "available", "version": "0.173.0" if field == "version" else "0.172.0"}
+            {"status": "available", "version": "0.173.0" if field == "version" else "0.179.0"}
             if field in (None, "version")
             else {"status": "unverified", "version": None}
         )
@@ -689,8 +689,8 @@ def test_codex_diagnostics_verify_standalone_manifest_without_executing_binary(
     ("encoding", "package_json", "expected_version"),
     [
         pytest.param("utf-16", None, None, id="utf16-standalone-manifest"),
-        pytest.param("utf-8", '{"type": "module"}', "0.172.0", id="unrelated-package-json"),
-        pytest.param("utf-8", "{", "0.172.0", id="malformed-package-json"),
+        pytest.param("utf-8", '{"type": "module"}', "0.179.0", id="unrelated-package-json"),
+        pytest.param("utf-8", "{", "0.179.0", id="malformed-package-json"),
     ],
 )
 def test_codex_diagnostics_read_standalone_release_metadata(
@@ -709,7 +709,7 @@ def test_codex_diagnostics_read_standalone_release_metadata(
         "layoutVersion": 1,
         "variant": "codex",
         "entrypoint": "bin/codex",
-        "version": "0.172.0",
+        "version": "0.179.0",
     }
     (release / "codex-package.json").write_text(json.dumps(metadata), encoding=encoding)
     if package_json is not None:
@@ -1465,7 +1465,7 @@ def test_diagnostics_and_zero_layer_launch_validate_nested_codex_managed_policy(
     if base_config:
         _write_private_text(hermetic_env.codex_home / "config.toml", base_config)
     binary = make_fake_host_binary(
-        hermetic_env.root / "bin", "codex", version_text="codex-cli 0.172.0"
+        hermetic_env.root / "bin", "codex", version_text="codex-cli 0.179.0"
     )
 
     with patch.dict(os.environ, hermetic_env.env, clear=True):
@@ -1533,7 +1533,7 @@ def test_codex_policy_rejects_split_enterprise_mcp_across_system_and_user_config
     )
     _write_private_text(system_policy / filename, policy_content)
     binary = make_fake_host_binary(
-        hermetic_env.root / "bin", "codex", version_text="codex-cli 0.172.0"
+        hermetic_env.root / "bin", "codex", version_text="codex-cli 0.179.0"
     )
 
     with patch.dict(os.environ, hermetic_env.env, clear=True):
@@ -1601,7 +1601,7 @@ def test_codex_diagnostics_check_enterprise_mcp_without_managed_policy(
     monkeypatch.setattr(codex, "_SYSTEM_POLICY_DIR", str(system))
     _write_private_text(system / "config.toml", system_config)
     _write_private_text(henv.codex_home / "config.toml", user_config)
-    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.179.0")
 
     for command in ("check", "doctor"):
         with patch.dict(os.environ, henv.env, clear=True):
@@ -1647,14 +1647,14 @@ def _install_pi_package(
 ) -> Path:
     package = henv.root / "pi-package"
     entry = package / entrypoint
-    binary = make_fake_host_binary(entry.parent, entry.name, capture, version_text="pi 0.85.1")
+    binary = make_fake_host_binary(entry.parent, entry.name, capture, version_text="pi 1.10.0")
     _write_private_text(
         package / "package.json",
         json.dumps(
             {
                 "name": package_name,
                 "bin": {"pi": entrypoint},
-                "version": "0.85.1",
+                "version": "1.10.0",
             }
         ),
     )
@@ -1672,14 +1672,14 @@ def _install_codex_package(henv: HermeticEnv, *, standalone: bool) -> tuple[Path
             "layoutVersion": 1,
             "variant": "codex",
             "entrypoint": "bin/codex",
-            "version": "0.172.0",
+            "version": "0.179.0",
         }
     else:
         manifest = package / "package.json"
         metadata = {
             "name": "@openai/codex",
             "bin": {"codex": "bin/codex"},
-            "version": "0.172.0",
+            "version": "0.179.0",
         }
     _write_private_text(manifest, json.dumps(metadata))
     henv.env["PATH"] = os.pathsep.join((str(binary.parent), henv.env["PATH"]))
@@ -1688,7 +1688,7 @@ def _install_codex_package(henv: HermeticEnv, *, standalone: bool) -> tuple[Path
 
 @pytest.mark.parametrize(
     ("host", "package_name", "pinned"),
-    [("pi", "@earendil-works/pi-coding-agent", "0.85.1"), ("codex", "@openai/codex", "0.172.0")],
+    [("pi", "@earendil-works/pi-coding-agent", "1.10.0"), ("codex", "@openai/codex", "0.179.0")],
 )
 @pytest.mark.parametrize(
     ("separator", "marker"),
@@ -1710,6 +1710,7 @@ def test_diagnostics_render_host_versions_from_package_metadata(
 ) -> None:
     henv = hermetic_env
     version = f"{pinned}{separator}{marker}"
+    expected_status = "unverified" if host == "pi" and marker else "available"
     expected_version = "<redacted>" if marker else pinned
     expected_blockers = ["unsupported_codex_backend"] if host == "codex" and marker else []
     capture = henv.root / "host-invoked.json"
@@ -1728,13 +1729,13 @@ def test_diagnostics_render_host_versions_from_package_metadata(
             _assert_no_echo(plain, marker)
         report = _report(structured)
         assert report["readiness"]["host_binary"] == {
-            "status": "available",
+            "status": expected_status,
             "version": expected_version,
         }
         assert report["blockers"] == expected_blockers
         _assert_exit(plain, 0)
         lines = plain.stdout.splitlines()
-        assert f"Host binary available (version {expected_version!r})" in lines
+        assert f"Host binary {expected_status} (version {expected_version!r})" in lines
         assert [line for line in lines if line.startswith("Blocker ")] == [
             f"Blocker {blocker}" for blocker in expected_blockers
         ]
@@ -1744,7 +1745,7 @@ def test_diagnostics_render_host_versions_from_package_metadata(
 @pytest.mark.parametrize("diagnostic", ["check", "doctor"])
 @pytest.mark.parametrize(
     ("host", "package_name", "version"),
-    [("pi", "@earendil-works/pi-coding-agent", "0.85.1"), ("codex", "@openai/codex", "0.172.0")],
+    [("pi", "@earendil-works/pi-coding-agent", "1.10.0"), ("codex", "@openai/codex", "0.179.0")],
 )
 @pytest.mark.parametrize(
     ("encoding", "status"),
@@ -1813,7 +1814,7 @@ def test_diagnostics_reject_nonstandard_package_json_constants(
 @pytest.mark.parametrize(
     ("ancillary", "expected_version"),
     [
-        pytest.param(b'{"type": "module"}', "0.85.1", id="module-scope"),
+        pytest.param(b'{"type": "module"}', "1.10.0", id="module-scope"),
         pytest.param(b"{", None, id="malformed"),
         pytest.param('{"type": "module"}'.encode("utf-16"), None, id="utf16"),
         pytest.param(b'{"type": "module", "extra": NaN}', None, id="nan"),
@@ -1868,14 +1869,14 @@ def test_codex_diagnostics_read_release_metadata_above_bin_package_json(
 
     report = _report(_diagnose(henv, repo, diagnostic, "--host", "codex"))
     assert report["readiness"]["host_binary"] == (
-        {"status": "available", "version": "0.172.0"}
+        {"status": "available", "version": "0.179.0"}
         if root_suffix is None
         else {"status": "unverified", "version": None}
     )
 
 
 @pytest.mark.parametrize("registered", [False, True], ids=["native-path", "shim-directory"])
-def test_check_reports_pi_0851_readiness(
+def test_check_reports_pinned_pi_readiness(
     hermetic_env: HermeticEnv, repo: Path, registered: bool
 ) -> None:
     henv = hermetic_env
@@ -1895,13 +1896,13 @@ def test_check_reports_pi_0851_readiness(
         assert readiness["host_binary"] == {"status": "unverified", "version": None}
         assert "shim_loop" in report["blockers"]
     else:
-        assert readiness["host_binary"] == {"status": "available", "version": "0.85.1"}
+        assert readiness["host_binary"] == {"status": "available", "version": "1.10.0"}
         assert readiness["host_managed_policy"] == {"status": "none", "source": None}
     assert not capture.exists()
 
 
 @pytest.mark.parametrize("diagnostic", ["check", "doctor"])
-@pytest.mark.parametrize(("host", "version"), [("pi", "0.85.1"), ("codex", "0.172.0")])
+@pytest.mark.parametrize(("host", "version"), [("pi", "1.10.0"), ("codex", "0.179.0")])
 @pytest.mark.parametrize(
     ("binary_kind", "status"),
     [
@@ -2052,7 +2053,7 @@ def test_pi_diagnostics_reject_invalid_elf_executable(
     )
 
     report = _report(_diagnose(hermetic_env, repo, diagnostic, "--host", "pi"))
-    assert report["readiness"]["host_binary"] == {"status": "unverified", "version": "0.85.1"}
+    assert report["readiness"]["host_binary"] == {"status": "unverified", "version": "1.10.0"}
     assert "missing_host_interpreter" in report["blockers"]
 
 
@@ -2108,7 +2109,7 @@ def test_pi_diagnostics_verify_elf_dynamic_loader(
     try:
         unreadable = loader if mode == 0o111 else None
         report = _report(_diagnose(henv, repo, diagnostic, "--host", "pi", unreadable=unreadable))
-        assert report["readiness"]["host_binary"] == {"status": status, "version": "0.85.1"}
+        assert report["readiness"]["host_binary"] == {"status": status, "version": "1.10.0"}
         assert ("missing_host_interpreter" in report["blockers"]) == (status == "unverified")
     finally:
         if mode == 0o111:
@@ -2130,7 +2131,7 @@ def test_pi_diagnostics_do_not_open_protected_elf_dynamic_loader(
     report = _diagnose_with_closed_name(
         henv, repo, capsys, diagnostic, "--host", "pi", closed_name=loader.name
     )
-    assert report["readiness"]["host_binary"] == {"status": "unverified", "version": "0.85.1"}
+    assert report["readiness"]["host_binary"] == {"status": "unverified", "version": "1.10.0"}
     assert "missing_host_interpreter" in report["blockers"]
 
 
@@ -2179,12 +2180,12 @@ def test_pi_diagnostics_env_path_fallback_for_elf_loader_failure(
     args = (diagnostic, "--host", "pi")
 
     report = _report(_diagnose(henv, repo, *args))
-    assert report["readiness"]["host_binary"] == {"status": fallback_status, "version": "0.85.1"}
+    assert report["readiness"]["host_binary"] == {"status": fallback_status, "version": "1.10.0"}
     assert ("missing_host_interpreter" in report["blockers"]) == (fallback_status == "unverified")
 
     second.unlink()
     report = _report(_diagnose(henv, repo, *args))
-    assert report["readiness"]["host_binary"] == {"status": "unverified", "version": "0.85.1"}
+    assert report["readiness"]["host_binary"] == {"status": "unverified", "version": "1.10.0"}
     assert "missing_host_interpreter" in report["blockers"]
 
 
@@ -2212,10 +2213,10 @@ def test_pi_diagnostics_classify_resolved_env_interpreter(
     interpreter = henv.root / "bin" / name
     interpreter.symlink_to(target)
     shebang = " ".join((str(interpreter), *arguments))
-    binary.write_text(f'#!{shebang}\nprintf "0.85.1\\n"\n', encoding="utf-8")
+    binary.write_text(f'#!{shebang}\nprintf "1.10.0\\n"\n', encoding="utf-8")
 
     report = _report(_diagnose(henv, repo, diagnostic, "--host", "pi"))
-    assert report["readiness"]["host_binary"] == {"status": status, "version": "0.85.1"}
+    assert report["readiness"]["host_binary"] == {"status": status, "version": "1.10.0"}
     assert ("missing_host_interpreter" in report["blockers"]) == (status == "unverified")
 
 
@@ -2252,7 +2253,7 @@ def test_pi_diagnostics_restrict_non_gnu_env_options(
     binary.write_text(f"#!{env_binary} {env_arg}\n", encoding="utf-8")
 
     report = _report(_diagnose(henv, repo, diagnostic, "--host", "pi"))
-    assert report["readiness"]["host_binary"] == {"status": status, "version": "0.85.1"}
+    assert report["readiness"]["host_binary"] == {"status": status, "version": "1.10.0"}
     assert ("missing_host_interpreter" in report["blockers"]) == (status == "unverified")
 
 
@@ -2310,7 +2311,7 @@ def test_pi_diagnostics_inspect_uutils_coreutils_env_options(
     binary.write_text(f"#!{env_binary} {env_arg}\n", encoding="utf-8")
 
     report = _report(_diagnose(henv, repo, diagnostic, "--host", "pi"))
-    assert report["readiness"]["host_binary"] == {"status": status, "version": "0.85.1"}
+    assert report["readiness"]["host_binary"] == {"status": status, "version": "1.10.0"}
     assert ("missing_host_interpreter" in report["blockers"]) == (status == "unverified")
 
 
@@ -2361,7 +2362,7 @@ def test_pi_diagnostics_check_linux_shebang_path_boundary(
     binary.write_bytes(b"#!" + leading + os.fsencode(interpreter) + suffix)
 
     report = _report(_diagnose(henv, repo, diagnostic, "--host", "pi"))
-    assert report["readiness"]["host_binary"] == {"status": status, "version": "0.85.1"}
+    assert report["readiness"]["host_binary"] == {"status": status, "version": "1.10.0"}
     assert ("missing_host_interpreter" in report["blockers"]) == (status == "unverified")
 
 
@@ -2387,7 +2388,7 @@ def test_pi_diagnostics_check_linux_shebang_truncation(
     binary.write_bytes(shebang)
 
     report = _report(_diagnose(henv, repo, diagnostic, "--host", "pi"))
-    assert report["readiness"]["host_binary"] == {"status": status, "version": "0.85.1"}
+    assert report["readiness"]["host_binary"] == {"status": status, "version": "1.10.0"}
     assert ("missing_host_interpreter" in report["blockers"]) == (status == "unverified")
 
 
@@ -2447,7 +2448,7 @@ def test_pi_diagnostics_check_linux_shebang_trailing_whitespace(
     binary.write_bytes(shebang)
 
     report = _report(_diagnose(henv, repo, diagnostic, "--host", "pi"))
-    assert report["readiness"]["host_binary"] == {"status": status, "version": "0.85.1"}
+    assert report["readiness"]["host_binary"] == {"status": status, "version": "1.10.0"}
     assert ("missing_host_interpreter" in report["blockers"]) == (status == "unverified")
 
 
@@ -2496,7 +2497,7 @@ def test_pi_diagnostics_check_linux_shebang_nul_at_buffer_end(
     binary.write_bytes(shebang)
 
     report = _report(_diagnose(henv, repo, diagnostic, "--host", "pi"))
-    assert report["readiness"]["host_binary"] == {"status": status, "version": "0.85.1"}
+    assert report["readiness"]["host_binary"] == {"status": status, "version": "1.10.0"}
     assert ("missing_host_interpreter" in report["blockers"]) == (status == "unverified")
 
 
@@ -2527,7 +2528,7 @@ def test_pi_diagnostics_check_linux_shebang_early_nul(
     binary.write_bytes(shebang)
 
     report = _report(_diagnose(henv, repo, diagnostic, "--host", "pi"))
-    assert report["readiness"]["host_binary"] == {"status": status, "version": "0.85.1"}
+    assert report["readiness"]["host_binary"] == {"status": status, "version": "1.10.0"}
     assert ("missing_host_interpreter" in report["blockers"]) == (status == "unverified")
 
 
@@ -2555,7 +2556,7 @@ def test_pi_diagnostics_check_linux_shebang_padded_argument_boundary(
     binary.write_bytes(shebang)
 
     report = _report(_diagnose(hermetic_env, repo, diagnostic, "--host", "pi"))
-    assert report["readiness"]["host_binary"] == {"status": status, "version": "0.85.1"}
+    assert report["readiness"]["host_binary"] == {"status": status, "version": "1.10.0"}
     assert ("missing_host_interpreter" in report["blockers"]) == (status == "unverified")
 
 
@@ -2572,7 +2573,7 @@ def test_pi_diagnostics_check_linux_shebang_nul_in_missing_interpreter(
     binary.write_bytes(b"#!" + os.fsencode(interpreter) + b"\x00ue\n")
 
     report = _report(_diagnose(henv, repo, diagnostic, "--host", "pi"))
-    assert report["readiness"]["host_binary"] == {"status": "unverified", "version": "0.85.1"}
+    assert report["readiness"]["host_binary"] == {"status": "unverified", "version": "1.10.0"}
     assert "missing_host_interpreter" in report["blockers"]
 
 
@@ -2602,7 +2603,7 @@ def test_pi_diagnostics_check_shebang_chain_boundary(
         script.chmod(0o700)
 
     report = _report(_diagnose(henv, repo, diagnostic, "--host", "pi"))
-    assert report["readiness"]["host_binary"] == {"status": status, "version": "0.85.1"}
+    assert report["readiness"]["host_binary"] == {"status": status, "version": "1.10.0"}
     assert ("missing_host_interpreter" in report["blockers"]) == (status == "unverified")
 
 
@@ -2622,7 +2623,7 @@ def test_pi_diagnostics_distinguish_direct_and_env_plain_text_interpreters(
     binary.write_text(f"#!{interpreter}\n", encoding="utf-8")
 
     report = _report(_diagnose(henv, repo, diagnostic, "--host", "pi"))
-    assert report["readiness"]["host_binary"] == {"status": status, "version": "0.85.1"}
+    assert report["readiness"]["host_binary"] == {"status": status, "version": "1.10.0"}
     assert ("missing_host_interpreter" in report["blockers"]) == (status == "unverified")
 
 
@@ -2647,14 +2648,14 @@ def test_pi_diagnostics_report_shebang_interpreter_readiness(
 
     args = (diagnostic, "--host", "pi")
     report = _report(_diagnose(henv, repo, *args))
-    assert report["readiness"]["host_binary"] == {"status": "unverified", "version": "0.85.1"}
+    assert report["readiness"]["host_binary"] == {"status": "unverified", "version": "1.10.0"}
     assert "missing_host_interpreter" in report["blockers"]
 
     if shebang == "#!/usr/bin/env node":
         node = make_fake_host_binary(henv.root / "node-bin", "node", henv.root / "node-invoked")
         henv.env["PATH"] = os.pathsep.join((str(node.parent), henv.env["PATH"]))
         report = _report(_diagnose(henv, repo, *args))
-        assert report["readiness"]["host_binary"] == {"status": "available", "version": "0.85.1"}
+        assert report["readiness"]["host_binary"] == {"status": "available", "version": "1.10.0"}
         assert "missing_host_interpreter" not in report["blockers"]
 
 
@@ -2690,7 +2691,7 @@ def test_pi_diagnostics_validate_env_split_shebang(
     henv.env["PATH"] = os.pathsep.join((henv.env["PATH"], str(node.parent)))
 
     report = _report(_diagnose(henv, repo, diagnostic, "--host", "pi"))
-    assert report["readiness"]["host_binary"] == {"status": status, "version": "0.85.1"}
+    assert report["readiness"]["host_binary"] == {"status": status, "version": "1.10.0"}
     assert ("missing_host_interpreter" in report["blockers"]) == (status == "unverified")
 
 
@@ -2717,13 +2718,13 @@ def test_pi_diagnostics_accept_env_split_leading_whitespace(
 ) -> None:
     binary = _install_pi_package(hermetic_env, entrypoint="pi")
     binary.write_text(
-        f"#!/usr/bin/env -S {whitespace}/bin/sh\nprintf 'pi 0.85.1\\n'\n",
+        f"#!/usr/bin/env -S {whitespace}/bin/sh\nprintf 'pi 1.10.0\\n'\n",
         encoding="utf-8",
     )
 
     for diagnostic in ("check", "doctor"):
         report = _report(_diagnose(hermetic_env, repo, diagnostic, "--host", "pi"))
-        assert report["readiness"]["host_binary"] == {"status": "available", "version": "0.85.1"}
+        assert report["readiness"]["host_binary"] == {"status": "available", "version": "1.10.0"}
         assert report["blockers"] == []
 
     launched = run(
@@ -2736,7 +2737,7 @@ def test_pi_diagnostics_accept_env_split_leading_whitespace(
         timeout=20,
     )
     _assert_exit(launched, 0)
-    assert launched.stdout == "pi 0.85.1\n"
+    assert launched.stdout == "pi 1.10.0\n"
 
 
 @pytest.mark.usefixtures("gnu_env_split")
@@ -2749,7 +2750,7 @@ def test_pi_diagnostics_preserve_env_split_whitespace_after_assignment(
 
     for diagnostic in ("check", "doctor"):
         report = _report(_diagnose(hermetic_env, repo, diagnostic, "--host", "pi"))
-        assert report["readiness"]["host_binary"] == {"status": "unverified", "version": "0.85.1"}
+        assert report["readiness"]["host_binary"] == {"status": "unverified", "version": "1.10.0"}
         assert "missing_host_interpreter" in report["blockers"]
 
 
@@ -2765,7 +2766,7 @@ def test_pi_diagnostics_use_configured_agent_dir_for_interpreter(
         """#!/usr/bin/env -S ${PI_CODING_AGENT_DIR}/bin/sh
 for arg in "$@"; do
     if [ "$arg" = --version ]; then
-        printf '0.85.1\\n'
+        printf '1.10.0\\n'
         exit 0
     fi
 done
@@ -2787,7 +2788,7 @@ exit 1
     _assert_exit(run_sheba_subprocess(["export-bin"], henv.env, cwd=repo), 0)
     for diagnostic in ("check", "doctor"):
         report = _report(_diagnose(henv, repo, diagnostic, "--host", "pi"))
-        assert report["readiness"]["host_binary"] == {"status": "available", "version": "0.85.1"}
+        assert report["readiness"]["host_binary"] == {"status": "available", "version": "1.10.0"}
         assert report["blockers"] == []
         assert report["shim"]["status"] == "current"
 
@@ -2801,14 +2802,14 @@ exit 1
         timeout=20,
     )
     _assert_exit(launched, 0)
-    assert launched.stdout == "0.85.1\n"
+    assert launched.stdout == "1.10.0\n"
 
     caller_shell = henv.pi_agent_dir / "bin" / "sh"
     caller_shell.parent.mkdir(mode=0o700)
     configured_shell.rename(caller_shell)
     for diagnostic in ("check", "doctor"):
         report = _report(_diagnose(henv, repo, diagnostic, "--host", "pi"))
-        assert report["readiness"]["host_binary"] == {"status": "unverified", "version": "0.85.1"}
+        assert report["readiness"]["host_binary"] == {"status": "unverified", "version": "1.10.0"}
         assert "missing_host_interpreter" in report["blockers"]
 
 
@@ -2828,13 +2829,13 @@ def test_pi_diagnostics_preserve_unset_home_for_interpreter(
     _assert_exit(run_sheba_subprocess(["export-bin"], henv.env, cwd=repo), 0)
     args = (diagnostic, "--host", "pi")
     available = _report(_diagnose(henv, repo, *args))
-    assert available["readiness"]["host_binary"] == {"status": "available", "version": "0.85.1"}
+    assert available["readiness"]["host_binary"] == {"status": "available", "version": "1.10.0"}
     assert available["blockers"] == []
     assert available["shim"]["status"] == "current"
 
     henv.env["HOME"] = str(henv.root / "missing-home")
     unverified = _report(_diagnose(henv, repo, *args))
-    assert unverified["readiness"]["host_binary"] == {"status": "unverified", "version": "0.85.1"}
+    assert unverified["readiness"]["host_binary"] == {"status": "unverified", "version": "1.10.0"}
     assert "missing_host_interpreter" in unverified["blockers"]
 
 
@@ -2887,12 +2888,12 @@ visibility = "granted-projects"
 
     args = (diagnostic, "--host", "pi")
     before = _report(_diagnose(henv, repo, *args))
-    assert before["readiness"]["host_binary"] == {"status": "unverified", "version": "0.85.1"}
+    assert before["readiness"]["host_binary"] == {"status": "unverified", "version": "1.10.0"}
     assert "missing_host_interpreter" in before["blockers"]
 
     assert _report(_grant(henv, repo, "provider:priv"))["scopes"] == ["provider:priv"]
     after = _report(_diagnose(henv, repo, *args))
-    assert after["readiness"]["host_binary"] == {"status": "available", "version": "0.85.1"}
+    assert after["readiness"]["host_binary"] == {"status": "available", "version": "1.10.0"}
     assert "missing_host_interpreter" not in after["blockers"]
 
 
@@ -2916,14 +2917,14 @@ def test_codex_diagnostics_use_configured_home_for_interpreter(
 
     args = (diagnostic, "--host", "codex")
     available = _report(_diagnose(henv, repo, *args))
-    assert available["readiness"]["host_binary"] == {"status": "available", "version": "0.172.0"}
+    assert available["readiness"]["host_binary"] == {"status": "available", "version": "0.179.0"}
     assert available["blockers"] == []
 
     caller_shell = henv.codex_home / "bin" / "sh"
     caller_shell.parent.mkdir(mode=0o700)
     configured_shell.rename(caller_shell)
     unverified = _report(_diagnose(henv, repo, *args))
-    assert unverified["readiness"]["host_binary"] == {"status": "unverified", "version": "0.172.0"}
+    assert unverified["readiness"]["host_binary"] == {"status": "unverified", "version": "0.179.0"}
     assert "missing_host_interpreter" in unverified["blockers"]
 
 
@@ -2952,7 +2953,7 @@ def test_pi_diagnostics_follow_gnu_env_argument_order(
     assert shutil.which("sh", path=henv.env["PATH"]) is not None
 
     report = _report(_diagnose(henv, repo, diagnostic, "--host", "pi"))
-    assert report["readiness"]["host_binary"] == {"status": status, "version": "0.85.1"}
+    assert report["readiness"]["host_binary"] == {"status": status, "version": "1.10.0"}
     assert ("missing_host_interpreter" in report["blockers"]) == (status == "unverified")
 
 
@@ -2974,7 +2975,7 @@ def test_pi_diagnostics_inspect_symlinked_env_interpreter(
     binary.write_text(f"#!{wrapper} {env_command}\n", encoding="utf-8")
 
     report = _report(_diagnose(henv, repo, diagnostic, "--host", "pi"))
-    assert report["readiness"]["host_binary"] == {"status": status, "version": "0.85.1"}
+    assert report["readiness"]["host_binary"] == {"status": status, "version": "1.10.0"}
     assert report["blockers"] == (["missing_host_interpreter"] if status == "unverified" else [])
 
 
@@ -2988,7 +2989,7 @@ def test_pi_diagnostics_reject_zero_byte_executable(
     binary.chmod(0o755)
 
     report = _report(_diagnose(henv, repo, diagnostic, "--host", "pi"))
-    assert report["readiness"]["host_binary"] == {"status": "unverified", "version": "0.85.1"}
+    assert report["readiness"]["host_binary"] == {"status": "unverified", "version": "1.10.0"}
     assert "missing_host_interpreter" in report["blockers"]
 
 
@@ -3005,12 +3006,12 @@ def test_pi_diagnostics_search_cwd_for_node_with_empty_path(
 
     args = (diagnostic, "--host", "pi")
     report = _report(_diagnose(henv, repo, *args))
-    assert report["readiness"]["host_binary"] == {"status": "available", "version": "0.85.1"}
+    assert report["readiness"]["host_binary"] == {"status": "available", "version": "1.10.0"}
     assert "missing_host_interpreter" not in report["blockers"]
 
     node.unlink()
     report = _report(_diagnose(henv, repo, *args))
-    assert report["readiness"]["host_binary"] == {"status": "unverified", "version": "0.85.1"}
+    assert report["readiness"]["host_binary"] == {"status": "unverified", "version": "1.10.0"}
     assert "missing_host_interpreter" in report["blockers"]
 
 
@@ -3027,7 +3028,7 @@ def test_pi_diagnostics_search_cwd_for_host_with_empty_path(
 
     args = (diagnostic, "--host", "pi")
     report = _report(_diagnose(henv, repo, *args))
-    assert report["readiness"]["host_binary"] == {"status": "available", "version": "0.85.1"}
+    assert report["readiness"]["host_binary"] == {"status": "available", "version": "1.10.0"}
     assert report["blockers"] == []
 
     pi.unlink()
@@ -3055,13 +3056,13 @@ def test_pi_diagnostics_resolve_path_in_colon_worktree(
 
     args = (diagnostic, "--host", "pi", "--cwd", str(worktree))
     report = _report(_diagnose(henv, repo, *args))
-    assert report["readiness"]["host_binary"] == {"status": "available", "version": "0.85.1"}
+    assert report["readiness"]["host_binary"] == {"status": "available", "version": "1.10.0"}
     assert "missing_host_interpreter" not in report["blockers"]
 
     # The worktree's node takes precedence even if the system path also provides node.
     node.write_text("#!/no/such/audit-interpreter\n", encoding="utf-8")
     report = _report(_diagnose(henv, repo, *args))
-    assert report["readiness"]["host_binary"] == {"status": "unverified", "version": "0.85.1"}
+    assert report["readiness"]["host_binary"] == {"status": "unverified", "version": "1.10.0"}
     assert "missing_host_interpreter" in report["blockers"]
 
 
@@ -3095,11 +3096,11 @@ def test_diagnostics_resolve_npm_wrapper_node_interpreter(
     henv = hermetic_env
     if host == "pi":
         binary = _install_pi_package(henv)
-        version = "0.85.1"
+        version = "1.10.0"
     else:
         package = henv.root / "codex-package"
         binary = package / "bin" / "codex.js"
-        version = "0.172.0"
+        version = "0.179.0"
         _write_private_text(
             package / "package.json",
             json.dumps(
@@ -3142,7 +3143,7 @@ def test_diagnostics_resolve_npm_wrapper_node_interpreter(
 @pytest.mark.parametrize("diagnostic", ["check", "doctor"])
 @pytest.mark.parametrize(
     ("host", "package_name", "version"),
-    [("pi", "@earendil-works/pi-coding-agent", "0.85.1"), ("codex", "@openai/codex", "0.172.0")],
+    [("pi", "@earendil-works/pi-coding-agent", "1.10.0"), ("codex", "@openai/codex", "0.179.0")],
 )
 @pytest.mark.parametrize(
     "node_shebang",
@@ -3182,7 +3183,7 @@ def test_diagnostics_reject_unusable_node_interpreter_chain(
 @pytest.mark.parametrize("diagnostic", ["check", "doctor"])
 @pytest.mark.parametrize(
     ("host", "package_name", "version"),
-    [("pi", "@earendil-works/pi-coding-agent", "0.85.1"), ("codex", "@openai/codex", "0.172.0")],
+    [("pi", "@earendil-works/pi-coding-agent", "1.10.0"), ("codex", "@openai/codex", "0.179.0")],
 )
 def test_diagnostics_reject_execute_only_node_and_empty_shebang(
     hermetic_env: HermeticEnv,
@@ -3237,7 +3238,7 @@ def test_pi_diagnostics_find_later_node_when_first_interpreter_is_missing(
 
     report = _report(_diagnose(henv, repo, diagnostic, "--host", "pi"))
 
-    assert report["readiness"]["host_binary"] == {"status": "available", "version": "0.85.1"}
+    assert report["readiness"]["host_binary"] == {"status": "available", "version": "1.10.0"}
     assert "missing_host_interpreter" not in report["blockers"]
 
 
@@ -3264,12 +3265,12 @@ def test_pi_diagnostics_stop_at_looping_node(
 
     args = (diagnostic, "--host", "pi")
     report = _report(_diagnose(henv, repo, *args))
-    assert report["readiness"]["host_binary"] == {"status": "unverified", "version": "0.85.1"}
+    assert report["readiness"]["host_binary"] == {"status": "unverified", "version": "1.10.0"}
     assert "missing_host_interpreter" in report["blockers"]
 
     node.unlink()
     report = _report(_diagnose(henv, repo, *args))
-    assert report["readiness"]["host_binary"] == {"status": "available", "version": "0.85.1"}
+    assert report["readiness"]["host_binary"] == {"status": "available", "version": "1.10.0"}
     assert "missing_host_interpreter" not in report["blockers"]
 
 
@@ -3290,13 +3291,13 @@ def test_pi_diagnostics_require_env_chdir_target_to_be_searchable(
     try:
         locked.chmod(0o600)
         blocked = _report(_diagnose(henv, repo, *args))
-        assert blocked["readiness"]["host_binary"] == {"status": "unverified", "version": "0.85.1"}
+        assert blocked["readiness"]["host_binary"] == {"status": "unverified", "version": "1.10.0"}
         assert "missing_host_interpreter" in blocked["blockers"]
     finally:
         locked.chmod(0o700)
 
     repaired = _report(_diagnose(henv, repo, *args))
-    assert repaired["readiness"]["host_binary"] == {"status": "available", "version": "0.85.1"}
+    assert repaired["readiness"]["host_binary"] == {"status": "available", "version": "1.10.0"}
     assert repaired["blockers"] == []
 
 
@@ -3331,7 +3332,7 @@ def test_pi_diagnostics_match_installed_env_option_support(
 
     report = _report(_diagnose(henv, repo, diagnostic, "--host", "pi"))
 
-    assert report["readiness"]["host_binary"] == {"status": status, "version": "0.85.1"}
+    assert report["readiness"]["host_binary"] == {"status": status, "version": "1.10.0"}
     assert ("missing_host_interpreter" in report["blockers"]) == (status == "unverified")
 
 
@@ -3532,7 +3533,7 @@ def test_pi_diagnostics_validate_active_native_selector_types(
     status: str,
 ) -> None:
     henv = hermetic_env
-    make_fake_host_binary(henv.root / "bin", "pi", version_text="pi 0.85.1")
+    make_fake_host_binary(henv.root / "bin", "pi", version_text="pi 1.10.0")
     agent = {"defaultModel": "gpt-5.2", "defaultProjectTrust": default_trust} | agent_overrides
     _write_private_text(henv.pi_agent_dir / "settings.json", json.dumps(agent))
     if project:
@@ -4143,11 +4144,11 @@ def test_config_schema_examples_support_both_hosts(
     )
     pi_binary = _install_pi_package(henv)
     codex_binary = make_fake_host_binary(
-        henv.root / "bin", "codex", version_text="codex-cli 0.172.0"
+        henv.root / "bin", "codex", version_text="codex-cli 0.179.0"
     )
     _write_private_text(
         codex_binary.with_name("package.json"),
-        json.dumps({"name": "@openai/codex", "bin": {"codex": "./codex"}, "version": "0.172.0"}),
+        json.dumps({"name": "@openai/codex", "bin": {"codex": "./codex"}, "version": "0.179.0"}),
     )
     paths = {
         ".config/sheba/global": henv.sheba_global_dir,
@@ -4169,7 +4170,7 @@ def test_config_schema_examples_support_both_hosts(
 
     reports = {}
     with patch.dict(os.environ, henv.env, clear=True):
-        for host, version in (("pi", "0.85.1"), ("codex", "0.172.0")):
+        for host, version in (("pi", "1.10.0"), ("codex", "0.179.0")):
             status = main(["check", "--host", host, "--cwd", str(repo), "--json"])
             output = capsys.readouterr()
             assert status == 0, output.err
@@ -4835,7 +4836,7 @@ def test_pi_diagnostics_observe_exact_zero_byte_settings(
     hermetic_env: HermeticEnv, repo: Path, pi_settings: Path, location: str, baseline_status: str
 ) -> None:
     henv = hermetic_env
-    make_fake_host_binary(henv.root / "bin", "pi", version_text="pi 0.85.1")
+    make_fake_host_binary(henv.root / "bin", "pi", version_text="pi 1.10.0")
     agent = henv.pi_agent_dir / "settings.json"
     if location == "project":
         _write_private_text(agent, '{"defaultProvider": "openai", "defaultModel": "gpt-4.1"}')
@@ -5341,7 +5342,7 @@ def test_codex_diagnostics_verify_native_toml_boundary_values(
 ) -> None:
     henv = hermetic_env
     _write_private_text(henv.codex_home / "config.toml", f'model = "gpt-5.4"\nfixture = {value}\n')
-    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.179.0")
 
     for command in ("check", "doctor"):
         result = _diagnose(henv, repo, command, "--host", "codex")
@@ -5484,7 +5485,7 @@ def test_codex_diagnostics_verify_native_provider_definitions(
         f'model_provider = "{active_provider}"\n'
         f'[model_providers.{provider}]\nbase_url = "{endpoint}"\n{options}',
     )
-    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.179.0")
 
     for command in ("check", "doctor"):
         result = _diagnose(henv, repo, command, "--host", "codex")
@@ -5542,7 +5543,7 @@ base_url = "https://api.openai.com/v1"
         henv.codex_home / "config.toml",
         f'openai_base_url = "{api_origin}/v1"\n[model_providers.openai]\n{options}\n',
     )
-    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.179.0")
 
     for command in ("check", "doctor"):
         report = _report(_diagnose(henv, repo, command, "--host", "codex"))
@@ -5600,7 +5601,7 @@ def test_codex_trusted_project_cannot_open_unrelated_startup_files(
     absolute: bool,
 ) -> None:
     henv = hermetic_env
-    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.179.0")
     _write_private_text(
         henv.codex_home / "config.toml",
         f'model = "home-model"\n[projects.{json.dumps(str(repo))}]\ntrust_level = "trusted"\n',
@@ -5662,7 +5663,7 @@ def test_codex_diagnostics_validate_native_startup_settings(
         _write_private_text(catalog, _CODEX_MODEL_CATALOG)
         settings = f"model_catalog_json = {json.dumps(str(catalog))}\n" + settings
     _write_private_text(henv.codex_home / "config.toml", 'model = "gpt-5.4"\n' + settings)
-    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.179.0")
 
     for command in ("check", "doctor"):
         result = _diagnose(henv, repo, command, "--host", "codex")
@@ -5699,7 +5700,7 @@ def test_codex_diagnostics_validate_root_model_selector(
     _write_private_text(henv.codex_home / "config.toml", settings)
     if inactive_profile:
         _write_private_text(henv.codex_home / "inactive.config.toml", 'model = ""\n')
-    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.179.0")
 
     for command in ("check", "doctor"):
         report = _report(_diagnose(henv, repo, command, "--host", "codex"))
@@ -5745,7 +5746,7 @@ def test_codex_diagnostics_validate_model_selector_after_v2_profile(
         'model_providers.public_default.name = "Public default"\n',
     )
     _write_codex_v2_profile(henv, f"model = {json.dumps(profile_model)}\n")
-    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.179.0")
 
     native_overrides = codex._native_default_overrides
 
@@ -5780,7 +5781,7 @@ def codex_startup_layer(
     _write_private_text(
         config, 'model = "gpt-5.4"\nmodel_providers.public_default.name = "Public default"\n'
     )
-    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.179.0")
     return config if request.param == "root" else _write_codex_v2_profile(henv, "")
 
 
@@ -6014,7 +6015,7 @@ def test_codex_diagnostics_validate_startup_settings_after_v2_profile_overrides(
     hermetic_env: HermeticEnv, repo: Path, public_catalog: None
 ) -> None:
     henv = hermetic_env
-    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.179.0")
     _write_private_text(
         henv.codex_home / "config.toml",
         'model = "gpt-5.4"\n'
@@ -6059,7 +6060,7 @@ def test_codex_diagnostics_validate_startup_file_permissions(
     valid: bool,
 ) -> None:
     henv = hermetic_env
-    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.179.0")
     _write_private_text(
         henv.codex_home / "config.toml",
         f'model = "gpt-5.4"\n{setting} = "startup-data"\n',
@@ -7298,7 +7299,7 @@ visibility = "public"
         )
     _write_private_text(
         henv.pi_agent_dir / "settings.json",
-        '{"defaultProvider":"github-copilot","defaultModel":"gpt-5.4"}',
+        '{"defaultProvider":"github-copilot","defaultModel":"gpt-6.1-sol"}',
     )
 
     report = _report(_diagnose(henv, repo, command, "--host", "pi"))
@@ -7331,7 +7332,8 @@ def test_diagnostics_report_only_the_selected_pi_provider_env_key(
             + f'\n[mcp_env.shadow]\nenv_var = "{env_var}"\nvisibility = "granted-projects"\n'
         )
     _write_private_text(
-        henv.pi_agent_dir / "settings.json", '{"defaultProvider":"openai","defaultModel":"gpt-4"}'
+        henv.pi_agent_dir / "settings.json",
+        '{"defaultProvider":"openai","defaultModel":"gpt-6.2-sol"}',
     )
     _write_private_text(
         henv.pi_agent_dir / "models.json",
@@ -7603,7 +7605,7 @@ def test_pi_diagnostics_check_declared_provider_against_pinned_registry(
             henv.pi_agent_dir / "extensions" / "fixture.ts", "export default function () {}\n"
         )
     if registry == "unverified":
-        make_fake_host_binary(henv.root / "bin", "pi", version_text="pi 0.85.1")
+        make_fake_host_binary(henv.root / "bin", "pi", version_text="pi 1.10.0")
     else:
         _install_pi_package(henv)
 
@@ -7614,7 +7616,7 @@ def test_pi_diagnostics_check_declared_provider_against_pinned_registry(
         assert report["readiness"]["host_binary"] == (
             {"status": "unverified", "version": None}
             if registry == "unverified"
-            else {"status": "available", "version": "0.85.1"}
+            else {"status": "available", "version": "1.10.0"}
         )
         assert report["blockers"] == (
             ["missing_native_provider"]
@@ -7669,12 +7671,12 @@ def test_codex_diagnostics_check_declared_provider_against_pinned_registry(
         # A matching entry in the default home cannot satisfy the effective CODEX_HOME.
         _write_private_text(henv.codex_home / "config.toml", provider_table)
 
-    binary = make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+    binary = make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.179.0")
     if registry != "unpackaged":
         _write_private_text(
             binary.with_name("package.json"),
             json.dumps(
-                {"name": "@openai/codex", "bin": {"codex": "./codex"}, "version": "0.172.0"}
+                {"name": "@openai/codex", "bin": {"codex": "./codex"}, "version": "0.179.0"}
             ),
         )
 
@@ -7688,7 +7690,7 @@ def test_codex_diagnostics_check_declared_provider_against_pinned_registry(
         assert report["readiness"]["host_binary"] == (
             {"status": "unverified", "version": None}
             if registry == "unpackaged"
-            else {"status": "available", "version": "0.172.0"}
+            else {"status": "available", "version": "0.179.0"}
         )
         assert report["blockers"] == expected_blockers
         if redacted:
@@ -7759,7 +7761,7 @@ enabled_by_default = true
     _write_private_text(auth, '{"unrelated":{"type":"api_key","key":"synthetic-stored-key"}}')
     henv.env["BETA_KEY"] = "synthetic-beta-key"
     if case == "unverified":
-        make_fake_host_binary(henv.root / "bin", "pi", version_text="pi 0.85.1")
+        make_fake_host_binary(henv.root / "bin", "pi", version_text="pi 1.10.0")
     else:
         _install_pi_package(henv)
 
@@ -7772,7 +7774,7 @@ enabled_by_default = true
         assert report["readiness"]["host_binary"] == (
             {"status": "unverified", "version": None}
             if case == "unverified"
-            else {"status": "available", "version": "0.85.1"}
+            else {"status": "available", "version": "1.10.0"}
         )
         assert {
             item["name"]: item["present"] for item in report["readiness"]["env_vars"]
@@ -7849,7 +7851,7 @@ visibility = "public"
             henv.pi_agent_dir / "extensions" / "fixture.ts", "export default function () {}\n"
         )
     if catalog_state == "unverified":
-        make_fake_host_binary(henv.root / "bin", "pi", version_text="pi 0.85.1")
+        make_fake_host_binary(henv.root / "bin", "pi", version_text="pi 1.10.0")
     else:
         _install_pi_package(henv)
 
@@ -7921,7 +7923,7 @@ visibility = "public"
             henv.pi_agent_dir / "extensions" / "fixture.ts", "export default function () {}\n"
         )
     if case == "unverified":
-        make_fake_host_binary(henv.root / "bin", "pi", version_text="pi 0.85.1")
+        make_fake_host_binary(henv.root / "bin", "pi", version_text="pi 1.10.0")
     else:
         _install_pi_package(henv)
 
@@ -7949,7 +7951,7 @@ visibility = "public"
         assert report["readiness"]["host_binary"] == (
             {"status": "unverified", "version": None}
             if case == "unverified"
-            else {"status": "available", "version": "0.85.1"}
+            else {"status": "available", "version": "1.10.0"}
         )
         assert {
             item["name"]: item["present"] for item in report["readiness"]["env_vars"]
@@ -8044,6 +8046,8 @@ def test_pi_diagnostics_evaluate_radius_alias_credentials(
     selects_alpha: bool,
 ) -> None:
     henv = hermetic_env
+    # Keep the default Radius provider out of this Radius alias test.
+    _write_private_text(henv.pi_agent_dir / "models-store.json", '{"radius":{"models":[]}}')
     henv.write_host_toml(_PI_ALPHA_HOST_CONFIG)
     alpha = _pi_fixture_provider("alpha", oauth="radius", headers={"X-Fixture": "$ALPHA_HEADER"})
     if api_key is not None:
@@ -8089,6 +8093,8 @@ def test_pi_diagnostics_cut_off_fallback_after_static_radius_model(
     hermetic_env: HermeticEnv, repo: Path, settings: dict[str, object], auth_case: str
 ) -> None:
     henv = hermetic_env
+    # Keep the default Radius provider out of this Radius alias test.
+    _write_private_text(henv.pi_agent_dir / "models-store.json", '{"radius":{"models":[]}}')
     extension = henv.pi_agent_dir / "extensions" / "fixture.ts"
     _write_private_text(extension, "export default function () {}\n")
     henv.write_host_toml(
@@ -8127,7 +8133,7 @@ enabled_by_default = true
     elif auth_case != "absent-store":
         _write_private_text(auth, "{}")
     if auth_case == "unverified-pin":
-        make_fake_host_binary(henv.root / "bin", "pi", version_text="pi 0.85.1")
+        make_fake_host_binary(henv.root / "bin", "pi", version_text="pi 1.10.0")
     else:
         _install_pi_package(henv)
     henv.env.update(RADIUS_API_KEY="synthetic-radius-key", ALPHA_HEADER="synthetic-alpha-header")
@@ -8545,7 +8551,7 @@ base_url = "https://beta.example.invalid/v1"
     for command in ("check", "doctor"):
         result = _diagnose(henv, repo, command, "--host", "pi")
         report = _report(result)
-        assert report["readiness"]["host_binary"] == {"status": "available", "version": "0.85.1"}
+        assert report["readiness"]["host_binary"] == {"status": "available", "version": "1.10.0"}
         assert report["readiness"]["env_vars"] == [{"name": expected_env, "present": True}]
         assert report["blockers"] == []
 
@@ -8600,7 +8606,7 @@ def test_diagnostics_report_env_presence_with_native_whitespace_rules(
     if host == "pi":
         _write_private_text(
             henv.pi_agent_dir / "settings.json",
-            '{"defaultProvider":"openai","defaultModel":"gpt-4"}',
+            '{"defaultProvider":"openai","defaultModel":"gpt-6.2-sol"}',
         )
         _write_private_text(
             henv.pi_agent_dir / "models.json",
@@ -8613,7 +8619,7 @@ def test_diagnostics_report_env_presence_with_native_whitespace_rules(
             'model_provider = "custom"\n[model_providers.custom]\nname = "Custom"\n'
             'base_url = "https://api.example.invalid/v1"\nenv_key = "OPENAI_API_KEY"\n',
         )
-        make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+        make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.179.0")
 
     for command in ("check", "doctor"):
         report = _report(_diagnose(henv, repo, command, "--host", host))
@@ -8648,6 +8654,10 @@ visibility = "{model_visibility}"
     )
     if host == "pi":
         _write_private_text(
+            henv.pi_agent_dir / "models.json",
+            '{"providers":{"openai":{"apiKey":"fixture-native-openai"}}}',
+        )
+        _write_private_text(
             henv.pi_agent_dir / "settings.json",
             '{"defaultProvider":"openai","defaultModel":"gpt-5.5"}',
         )
@@ -8655,10 +8665,15 @@ visibility = "{model_visibility}"
         _write_private_text(
             henv.codex_home / "config.toml", 'model_provider = "openai"\nmodel = "gpt-5.5"\n'
         )
-    version = "pi 0.85.1" if host == "pi" else "codex-cli 0.172.0"
-    make_fake_host_binary(
+    version = "pi 1.10.0" if host == "pi" else "codex-cli 0.179.0"
+    binary = make_fake_host_binary(
         henv.root / "bin", host, version_text=version, extra_stdout="native handoff\n"
     )
+    if host == "pi":
+        _write_private_text(
+            binary.with_name("package.json"),
+            '{"name":"@earendil-works/pi-coding-agent","bin":{"pi":"./pi"},"version":"1.10.0"}',
+        )
     host_args = ("--host", host)
 
     denied = run_sheba_subprocess(["_launch", *host_args, "--"], henv.env, cwd=repo)
@@ -8755,7 +8770,7 @@ visibility = "public"
 """
     if scrubbed or shared_route:
         henv.write_host_toml(config)
-    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.179.0")
 
     present = bool(value and value.strip()) and not scrubbed
     for command in ("check", "doctor"):
@@ -8841,7 +8856,7 @@ name = "Inactive"
 X-P25-Demo = "INACTIVE_HEADER"
 """,
     )
-    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.179.0")
 
     present = env_state == "present"
     blockers = ["missing_env_var:PUBLIC_HEADER"] if shared_key and not present else []
@@ -8902,7 +8917,7 @@ X-Unrelated = "UNRELATED_HEADER"
 X-Private = "SCRUBBED_HEADER"
 """,
     )
-    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.179.0")
 
     for command in ("check", "doctor"):
         report = _report(_diagnose(henv, repo, command, "--host", "codex"))
@@ -8932,7 +8947,7 @@ def test_codex_diagnostics_redact_url_native_env_key(
         'model_provider = "custom"\n[model_providers.custom]\nname = "Custom"\n'
         f'base_url = "https://api.example.invalid/v1"\nenv_key = "{env_key}"\n',
     )
-    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.179.0")
 
     for command in ("check", "doctor"):
         args = (command, "--host", "codex")
@@ -8962,7 +8977,7 @@ def test_codex_diagnostics_reject_unusable_native_env_key(
         henv.codex_home / "config.toml",
         f'model_provider = "custom"\n[model_providers.custom]\nname = "Custom"\n{binding}\n',
     )
-    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.179.0")
 
     for command in ("check", "doctor"):
         result = _diagnose(henv, repo, command, "--host", "codex")
@@ -9367,7 +9382,7 @@ visibility = "granted-projects"
         }
     }
     _write_private_text(henv.pi_agent_dir / "models.json", json.dumps(registry))
-    make_fake_host_binary(henv.root / "bin", "pi", version_text="pi 0.85.1")
+    make_fake_host_binary(henv.root / "bin", "pi", version_text="pi 1.10.0")
 
     args = (command, "--host", "pi", "--model", "ext-sub")
     assert _report(_diagnose(henv, repo, *args))["blockers"] == []
@@ -9410,7 +9425,7 @@ def test_diagnostics_report_pi_builtin_endpoint_lock_with_active_extensions(
         + _PI_BUILTIN_GPT
     )
     henv.write_host_toml(config)
-    make_fake_host_binary(henv.root / "bin", "pi", version_text="pi 0.85.1")
+    make_fake_host_binary(henv.root / "bin", "pi", version_text="pi 1.10.0")
     args = (command, "--host", "pi", "--model", "builtin-gpt")
     assert _report(_diagnose(henv, repo, *args))["blockers"] == []
 
@@ -9499,7 +9514,7 @@ visibility = "{model_visibility}"
         settings["enabledModels"] = [extension_model]
         args += ("--model", "builtin-gpt")
     _write_private_text(henv.pi_agent_dir / "settings.json", json.dumps(settings))
-    make_fake_host_binary(henv.root / "bin", "pi", version_text="pi 0.85.1")
+    make_fake_host_binary(henv.root / "bin", "pi", version_text="pi 1.10.0")
 
     before = _report(_diagnose(henv, repo, *args))
     assert before["blockers"] == []
@@ -9556,7 +9571,7 @@ remote_id = "gpt-4o"
 visibility = "public"
 """
     )
-    make_fake_host_binary(henv.root / "bin", "pi", version_text="pi 0.85.1")
+    make_fake_host_binary(henv.root / "bin", "pi", version_text="pi 1.10.0")
     _write_project(repo, 'default_model = "project-model"\n')
 
     args = (command, "--host", "pi")
@@ -9624,7 +9639,7 @@ visibility = "{case}"
         )
     _write_private_text(henv.pi_agent_dir / "settings.json", json.dumps({"enabledModels": enabled}))
     _write_project(repo, 'default_model = "opt-in-gpt"\n')
-    make_fake_host_binary(henv.root / "bin", "pi", version_text="pi 0.85.1")
+    make_fake_host_binary(henv.root / "bin", "pi", version_text="pi 1.10.0")
 
     for command in ("check", "doctor"):
         report = _report(_diagnose(henv, repo, command, "--host", "pi"))
@@ -9645,14 +9660,14 @@ def test_diagnostics_report_denied_private_ambient_instance(
     machine = _CONFIG_V1
     if host == "pi":
         henv.env["PI_CODING_AGENT_DIR"] = str(root)
-        binary = make_fake_host_binary(root, "pi", version_text="pi 0.85.1")
+        binary = make_fake_host_binary(root, "pi", version_text="pi 1.10.0")
         _write_private_text(
             root / "package.json",
             json.dumps(
                 {
                     "name": "@earendil-works/pi-coding-agent",
                     "bin": {"pi": "./pi"},
-                    "version": "0.85.1",
+                    "version": "1.10.0",
                 }
             ),
         )
@@ -9824,7 +9839,7 @@ def test_diagnostics_verify_active_codex_profile_with_an_explicit_model(
         )
     _write_private_text(henv.codex_home / "config.toml", base_config)
     _write_private_text(henv.codex_home / "active.config.toml", profile_settings)
-    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.179.0")
 
     result = _diagnose(henv, repo, command, "--host", "codex", "--model", "public-fast")
 
@@ -9862,7 +9877,7 @@ def test_codex_validates_native_profile_names_in_config_and_readiness(
         'model_providers.public_default.env_key = "PROFILE_KEY"\n',
     )
     henv.env["PROFILE_KEY"] = "synthetic-profile-key"
-    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.179.0")
 
     loaded = load_config(repo, henv.env)
     resolution = resolve_effective(
@@ -9975,7 +9990,7 @@ def test_codex_diagnostics_verify_legacy_tables_for_selected_profile(
         '[model_providers.public_default]\nname = "Public default"\n'
         f"[profiles.{legacy_profile}]\n{legacy_selection}",
     )
-    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.179.0")
 
     for command in ("check", "doctor"):
         report = _report(
@@ -10038,7 +10053,7 @@ def test_codex_diagnostics_ignore_profile_selector_in_trusted_project(
     make_fake_host_binary(
         henv.root / "bin",
         "codex",
-        version_text="codex-cli 0.172.0",
+        version_text="codex-cli 0.179.0",
         extra_stdout="native handoff\n",
     )
 
@@ -10112,7 +10127,7 @@ visibility = "project-opt-in"
     else:
         model += new_thread
     _write_private_text(henv.codex_home / "config.toml", model)
-    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.179.0")
 
     for command in ("check", "doctor"):
         with patch.dict(os.environ, henv.env, clear=True):
@@ -10202,7 +10217,7 @@ allowed_origins = ["{origin}"]
         native += _GATEWAY_OAUTH.replace("https://fixture.example.invalid", origin)
         native += 'delivery = { kind = "header", name = "X-Catalog-Fixture" }\n'
     _write_private_text(henv.codex_home / "config.toml", native)
-    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.179.0")
 
     for command in ("check", "doctor"):
         with patch.dict(os.environ, henv.env, clear=True):
@@ -10404,7 +10419,7 @@ visibility = "granted-projects"
         'name = "Granted route"\nbase_url = "{endpoint}/v1"\n'
     )
     _write_private_text(native, config.format(endpoint=equivalent))
-    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.172.0")
+    make_fake_host_binary(henv.root / "bin", "codex", version_text="codex-cli 0.179.0")
     args = (command, "--host", "codex")
 
     denied = _report(_diagnose(henv, repo, *args))
@@ -10520,7 +10535,7 @@ def test_diagnostics_verify_pi_azure_endpoint_after_environment_scrubbing(
     config = (
         _CONFIG_V1
         + f"""
-[providers.azure-openai-responses]
+[providers.azure]
 protocol = "openai-compatible"
 auth_kind = "api-key"
 env_var = "AZURE_OPENAI_API_KEY"
@@ -10538,7 +10553,7 @@ visibility = "granted-projects"
     henv.write_host_toml(config)
     _write_private_text(
         henv.pi_agent_dir / "settings.json",
-        '{"defaultProvider":"azure-openai-responses","defaultModel":"gpt-5.4"}',
+        '{"defaultProvider":"azure","defaultModel":"gpt-6.2-sol"}',
     )
 
     report = _report(_diagnose(henv, repo, command, "--host", "pi"))
@@ -10550,7 +10565,7 @@ visibility = "granted-projects"
 @pytest.mark.parametrize("command", ["check", "doctor"])
 @pytest.mark.parametrize("override", ["base-url", "resource-name"])
 @pytest.mark.parametrize(
-    ("model", "violation"), [("fixture-completions", True), ("fixture-responses", False)]
+    ("model", "violation"), [("fixture-completions", False), ("fixture-responses", False)]
 )
 def test_diagnostics_verify_pi_azure_endpoint_by_model_api(
     hermetic_env: HermeticEnv,
@@ -10561,7 +10576,7 @@ def test_diagnostics_verify_pi_azure_endpoint_by_model_api(
     violation: bool,
 ) -> None:
     henv = hermetic_env
-    provider = "azure-openai-responses"
+    provider = "azure"
     henv.env["AZURE_OPENAI_API_KEY"] = "-".join(("synthetic", "azure", "key"))
     if override == "base-url":
         henv.env["AZURE_OPENAI_BASE_URL"] = f"{_AZURE_ORIGIN}/openai/v1"
@@ -10581,7 +10596,7 @@ visibility = "public"
     )
     models = [
         {"id": "fixture-completions", "api": "openai-completions", "baseUrl": _AZURE_ROGUE_URL},
-        {"id": "fixture-responses", "api": provider, "baseUrl": _AZURE_ROGUE_URL},
+        {"id": "fixture-responses", "api": "azure-openai-responses", "baseUrl": _AZURE_ROGUE_URL},
     ]
     _write_private_text(
         henv.pi_agent_dir / "models.json",
@@ -10692,6 +10707,84 @@ def test_diagnostics_verify_pi_models_store_without_sheba_config(
 
     assert report["declared"] is None
     assert report["blockers"] == ([] if valid else ["native_models_unverified"])
+
+
+@pytest.mark.parametrize("npm", [True, False], ids=["npm", "standalone"])
+def test_pi_check_and_multi_instance_sync_use_distribution_store_cutoff(
+    hermetic_env: HermeticEnv,
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    npm: bool,
+) -> None:
+    from contextlib import nullcontext
+
+    from sheba import shim_state
+    from sheba.cli import main
+    from sheba.config import load_config
+    from sheba.hosts.pi import ADAPTER
+
+    henv = hermetic_env
+    henv.env["OPENAI_API_KEY"] = "synthetic-openai-key"
+    if npm:
+        _install_pi_package(henv)
+    else:
+        binary = henv.root / "bin" / "pi"
+        binary.write_bytes(b"\x7fELF synthetic Pi")
+        binary.chmod(0o700)
+        monkeypatch.setattr(shim_state, "open_pi_standalone", lambda *a, **kw: nullcontext())
+
+    secondary = henv.root / "secondary-pi"
+    secondary.mkdir(mode=0o700)
+    henv.write_host_toml(
+        _CONFIG_V1
+        + _PI_OPENAI_ROUTE
+        + 'allowed_origins = ["https://api.openai.com"]\n'
+        + f"""
+[models.store-sol]
+provider = "openai"
+remote_id = "gpt-6.2-sol"
+visibility = "public"
+[hosts.pi.instances.secondary]
+root_dir = {json.dumps(str(secondary))}
+visibility = "public"
+"""
+    )
+    _write_project(repo, 'default_model = "store-sol"\n')
+    for root, base_url in (
+        (henv.pi_agent_dir, "https://first.example/v1"),
+        (secondary, "https://second.example/v1"),
+    ):
+        _write_private_text(
+            root / "models-store.json",
+            json.dumps(
+                {
+                    "openai": {
+                        "lastModified": 1797026730888,
+                        "models": [
+                            {
+                                "provider": "openai",
+                                "id": "gpt-6.2-sol",
+                                "baseUrl": base_url,
+                                "api": "openai-responses",
+                            }
+                        ],
+                    }
+                }
+            ),
+        )
+
+    with patch.dict(os.environ, henv.env, clear=True):
+        status = main(["check", "--host", "pi", "--cwd", str(repo), "--json"])
+    output = capsys.readouterr()
+    assert status == 0, output.err
+    assert ("endpoint_lock_violation" in json.loads(output.out)["blockers"]) is npm
+
+    config = load_config(repo, henv.env)
+    checked = ADAPTER.check_multi_instance_models(str(repo), henv.env, config)
+    expected = "affected Pi model registries define conflicting provider endpoints" if npm else None
+    assert checked.ok is not npm, checked.reason
+    assert checked.reason == expected
 
 
 def test_pi_multi_instance_models_check_tracks_zero_byte_store_digest(
@@ -12163,7 +12256,7 @@ def test_diagnostics_repair_unsearchable_secondary_export_directory(
 
     repaired = _report(_diagnose(henv, repo, *args))
     assert blockers.isdisjoint(repaired["blockers"])
-    assert repaired["readiness"]["host_binary"] == {"status": "available", "version": "0.85.1"}
+    assert repaired["readiness"]["host_binary"] == {"status": "available", "version": "1.10.0"}
     assert repaired["shim"]["status"] == "current"
 
 
@@ -14633,7 +14726,7 @@ def test_phase6_model_set_leaves_interrupted_projection_bytes_untouched(
     state = hermetic_env.sheba_state_dir
     preparing = projections.build_projection_generation(
         host=HostId.AGY,
-        host_version="1.5.25",
+        host_version="1.6.2",
         entry_mode="standalone",
         renderer_format_version=1,
         profile_name=None,
@@ -14690,3 +14783,73 @@ def test_phase6_model_set_rejects_runner_token_shaped_model_id(
     assert runner_id not in captured.out + captured.err
     assert json.loads(captured.err)["error"]["code"] == "invalid_model"
     assert not (repo / "sheba.toml").exists()
+
+
+def test_preset_flat_profile_only_after_validation(preset_lab):
+    from sheba.config import load_config, preset_instance
+    from sheba.presets.planning import resolve_launch
+    from sheba.types import HostId, ShebaError
+
+    lab = preset_lab
+    h = lab.laptop
+    repo = lab.worktrees.main
+    h.write_host_toml(f"""schema_version=1
+[hosts.pi.instances.a]
+root_dir="{h.root}/isolated-a"
+visibility="public"
+[hosts.pi.instances.b]
+root_dir="{h.root}/isolated-b"
+""")
+    cfg = load_config(repo, h.env)
+    with pytest.raises(ShebaError):
+        preset_instance(cfg, HostId.PI, None)
+    assert preset_instance(cfg, HostId.PI, "a").id == "a"
+    args = ["--cwd", str(repo), "hello"]
+    plan = resolve_launch("pi-lite", "a", args, h.env, str(h.root))
+    assert plan.native.effective_cwd == str(repo) and "hello" in plan.argv
+    assert plan.resolution.instance.id == "a"
+    assert "pi-lite" not in load_config(repo, h.env).profiles
+    with pytest.raises(ShebaError):
+        resolve_launch("pi-lite", "b", args, h.env, str(h.root))
+    (repo / "sheba.toml").write_text('schema_version=1\n[hosts.pi]\nprofile="pi-lite"\n')
+    with pytest.raises(ShebaError):
+        resolve_launch("pi-lite", "a", args, h.env, str(h.root))
+
+
+@pytest.mark.parametrize(
+    ("content", "valid"),
+    [
+        ('skills = ["descriptions", {enabled=false}, true, 512, []]', True),
+        ('skills = [{enabled=false}, "descriptions"]', False),
+        ('plugins.fixture.mcp_servers.server = [true, {}, "approve", ["one"], ["two"], {}]', True),
+        ('plugins.fixture.mcp_servers.server = [true, "approve", ["one"], ["two"], {}]', False),
+    ],
+)
+def test_codex_native_startup_validates_positional_config(content, valid):
+    from sheba.hosts.codex import _valid_native_startup_settings
+
+    assert _valid_native_startup_settings((tomllib.loads(content),)) is valid
+
+
+@pytest.mark.parametrize(
+    ("content", "valid"),
+    [
+        ('otel.exporter = "gateway"', True),
+        ('otel.exporter = "invalid"', False),
+        ("features.multi_agent_v2.expose_spawn_agent_environment_ids = true", True),
+        ('features.multi_agent_v2.expose_spawn_agent_environment_ids = "true"', False),
+        ("features.multi_agent_v2.expose_spawn_agent_service_tier = true", True),
+        ('features.guardianv3.housekeeper.batch_limit = {mode="tokens", limit=500}', True),
+        ('features.guardianv3.housekeeper.batch_limit = {mode="tokens", limit=0}', False),
+        ("tui.max_conversation_width = 100", True),
+        ("tui.max_conversation_width = 19", False),
+    ],
+)
+def test_codex_0179_schema_validates_native_and_managed_config(content, valid):
+    from sheba.hosts.codex import _evaluate_policy_file, _valid_native_startup_settings
+
+    config = tomllib.loads(content)
+    assert _valid_native_startup_settings((config,)) is valid
+    assert _evaluate_policy_file("managed_config.toml", config) == (
+        "enforced" if valid else "unverified"
+    )

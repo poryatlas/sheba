@@ -283,10 +283,78 @@ def _reject_denied_host_paths(
         )
 
 
+def is_pi_standalone_candidate(binary: str) -> bool:
+    path = Path(binary)
+    return path.name == "pi" and _is_pi_elf(path)
+
+
+def _is_pi_elf(binary: Path) -> bool:
+    try:
+        info = binary.stat()
+        # A multiply linked executable is identified without a readable open.
+        return info.st_nlink == 1 and _read_binary_header(binary, info).startswith(b"\x7fELF")
+    except (FileNotFoundError, IsADirectoryError):
+        return False
+
+
+@contextmanager
+def open_pi_standalone(binary: str, *, denied_roots: Sequence[str] = ()) -> Iterator[int]:
+    """Pin the release Pi executable and verify every bundled member."""
+    from sheba.presets.inventory import (
+        PI_STANDALONE_DIGEST,
+        pi_standalone_target,
+        standalone_identity,
+    )
+
+    path = Path(binary)
+    _reject_denied_host_paths((path,), denied_roots, kind="binary")
+    if path.name == "pi" and not path_uses_denied_instance_root(
+        (path.parent,), denied_roots, check_overlap=True
+    ):
+        try:
+            with open_digest_pinned_artifact(binary, PI_STANDALONE_DIGEST) as artifact:
+                if artifact is not None:
+                    fd, hashed = artifact
+                    if standalone_identity(pi_standalone_target(), path, fd, hashed) is not None:
+                        yield fd
+                        return
+        except HostUnavailableError as exc:
+            if exc.code != "preset_host_mismatch":
+                raise
+    raise HostUnavailableError(
+        "Pi standalone distribution is unverified", code="invalid_host_binary"
+    )
+
+
+@contextmanager
+def open_pi_launch_binary(
+    binary: str, *, denied_roots: Sequence[str] = (), standalone: bool = False
+) -> Iterator[int | None]:
+    from sheba.presets.inventory import PI_STANDALONE_VERSION
+
+    _reject_denied_host_paths((binary,), denied_roots, kind="binary")
+    if standalone or is_pi_standalone_candidate(binary):
+        with open_pi_standalone(binary, denied_roots=denied_roots) as fd:
+            yield fd
+        return
+    version = read_pi_package_version(binary, denied_roots=denied_roots)
+    if version != PI_STANDALONE_VERSION:
+        raise HostUnavailableError("Pi version is unsupported", code="host_version_unverified")
+    yield None
+
+
 def read_pi_package_version(binary_path: str, *, denied_roots: Sequence[str] = ()) -> str | None:
-    """Read the version for a resolved npm Pi launcher without executing it."""
+    """Identify a resolved Pi standalone distribution or npm launcher without executing it."""
     _reject_denied_host_paths((binary_path,), denied_roots, kind="package")
     executable = Path(binary_path)
+    if is_pi_standalone_candidate(binary_path):
+        from sheba.presets.inventory import PI_STANDALONE_VERSION
+
+        try:
+            with open_pi_standalone(binary_path, denied_roots=denied_roots):
+                return PI_STANDALONE_VERSION
+        except HostUnavailableError:
+            return None
     for directory in executable.parents[:3]:
         _reject_denied_host_paths(
             (directory, directory / "package.json"), denied_roots, kind="package"
@@ -524,6 +592,15 @@ def read_host_package_version(
 @contextmanager
 def open_digest_pinned_binary(binary: str, expected_sha256: str | None) -> Iterator[int | None]:
     """Pin the file descriptor used for inspection of a known native binary."""
+    with open_digest_pinned_artifact(binary, expected_sha256) as artifact:
+        yield artifact[0] if artifact else None
+
+
+@contextmanager
+def open_digest_pinned_artifact(
+    binary: str, expected_sha256: str | None
+) -> Iterator[tuple[int, os.stat_result] | None]:
+    """Return the descriptor with the exact file state checked while hashing it."""
     from hashlib import file_digest
 
     if expected_sha256 is None:
@@ -545,7 +622,7 @@ def open_digest_pinned_binary(binary: str, expected_sha256: str | None) -> Itera
             observed.st_mtime_ns,
             observed.st_ctime_ns,
         )
-        yield fd if stable and digest == expected_sha256 else None
+        yield (fd, observed) if stable and digest == expected_sha256 else None
 
 
 def resolve_trusted_host_binary(
@@ -2264,3 +2341,17 @@ def inspect_shim_status_readonly(
         env, loaded_config, host=host, profile=profile
     )
     return shim
+
+
+def preset_bin_dir(env: dict[str, str]) -> Path:
+    return _resolve_bin_dir(env, None).with_name("preset-bin")
+
+
+def render_preset_launcher(sheba_bin: str, name: str, installation_id: str) -> bytes:
+    from shlex import quote
+
+    return (
+        f"#!/bin/sh\n{SHIM_MARKER}\n"
+        f"exec {quote(sheba_bin)} _preset-launch --name {quote(name)} "
+        f'--installation-id {quote(installation_id)} -- "$@"\n'
+    ).encode()

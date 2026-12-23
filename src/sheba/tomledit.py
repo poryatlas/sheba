@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from sheba.safeio import atomic_write_bytes, ensure_private_dir, parse_native_toml, safe_read_bytes
-from sheba.types import HEX32_RE, ConflictOrDeniedError, HostId, InvalidInputError
+from sheba.types import HEX32_RE, CloneGrant, ConflictOrDeniedError, HostId, InvalidInputError
 
 _SECTIONS = {"grants", "clone_identities"}
 _MISSING = object()
@@ -783,6 +783,23 @@ def apply_host_toml_edits(
     return _apply_edits(text, changes)
 
 
+def read_machine_grant(config_dir: Path, clone_id: str) -> CloneGrant | None:
+    """Read the current Machine grant directly from verified local bytes."""
+    from sheba.config import _grants
+
+    try:
+        raw, _ = safe_read_bytes(
+            config_dir,
+            "host.toml",
+            require_owner=True,
+            required_mode=0o600,
+            require_root_mode=0o700,
+        )
+    except FileNotFoundError:
+        return None
+    return _grants(parse_toml_redacted(decode_host_toml_bytes(raw))).get(clone_id)
+
+
 def commit_host_toml_edits(
     config_dir: str | Path,
     *,
@@ -790,7 +807,7 @@ def commit_host_toml_edits(
     remove_tables: list[tuple[str, str]] | None = None,
     create_if_missing: bool = True,
 ) -> bool:
-    """Verify and atomically publish edits. Grant callers serialize with state.lock."""
+    """Verify and atomically publish edits under the grant caller's coordination locks."""
     ensure_private_dir(config_dir)
     try:
         old_bytes, _ = safe_read_bytes(

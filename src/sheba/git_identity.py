@@ -19,6 +19,7 @@ from sheba.safeio import (
     safe_read_bytes,
     safe_read_bytes_at,
     safe_stat,
+    sha256_bytes,
 )
 from sheba.types import (
     HEX32_RE,
@@ -28,6 +29,7 @@ from sheba.types import (
     ConflictOrDeniedError,
     ExitCode,
     InvalidInputError,
+    LoadedConfig,
     PathError,
     WorktreeIdentity,
 )
@@ -637,3 +639,48 @@ def verify_clone_for_authorization(
     if grant is None:
         return None, "clone_not_granted"
     return grant, None
+
+
+def preset_worktree_key(cwd: str, config: LoadedConfig) -> dict:
+    """Bind smart selection to the verified clone, worktree and Git registration."""
+    from sheba.presets import store
+
+    denied = ConflictOrDeniedError(
+        "preset review requires a verified, explicitly granted worktree",
+        code="preset_worktree_unverified",
+    )
+    state = inspect_worktree_state(cwd)
+    identity = state.identity
+    machine = config.machine_config if config is not None else None
+    if identity is None or machine is None:
+        raise denied
+    clone_id = read_clone_id(identity)
+    grant, _ = verify_clone_for_authorization(
+        identity, clone_id, machine.clone_identities, machine.grants
+    )
+    if grant is None:
+        raise denied
+    common = store.directory(identity.common_dir_realpath)
+    root = store.directory(identity.worktree_root)
+    git_dir = store.directory(identity.git_dir)
+    if (
+        (common["device"], common["inode"]) != (identity.common_dir_dev, identity.common_dir_ino)
+        or inspect_worktree_state(cwd) != state
+        or read_clone_id(identity) != clone_id
+        or store.directory(identity.worktree_root) != root
+        or store.directory(identity.git_dir) != git_dir
+    ):
+        raise denied
+    try:
+        for directory in (common, root, git_dir):
+            directory["path"].encode("utf-8")
+    except UnicodeError:
+        raise denied from None
+    return {
+        "clone_id": clone_id,
+        "common_dir": common,
+        "root": root,
+        "git_dir": git_dir,
+        "reverse_registration": True,
+        "identity_hint": sha256_bytes(os.fsencode(root["path"])),
+    }

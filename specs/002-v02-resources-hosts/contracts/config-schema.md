@@ -55,13 +55,13 @@ provider = "public_default"
 visibility = "public"
 
 [models.fast-v2.native.agy]
-effort = "high"                       # optional: "low" | "medium" | "high" | "xhigh" | "max"
+effort = "high"                       # optional: "none" | "low" | "medium" | "high" | "xhigh" | "max"
 mode = "plan"                         # optional: "accept-edits" | "auto" | "plan"
 agent = "reviewer"                    # optional: ID_RE
 
 [plugins.agy-lint]
-host = "agy"                          # AGY native_ref MUST match ID_RE (plugin directory ID under <gemini_dir>/config/plugins/)
-native_ref = "agy-lint"               # dsh plugins stay CapabilityState.UNVERIFIED until pinned standalone dsh L2 passes
+host = "agy"
+native_ref = "agy-lint"               # bare name or name@marketplace
 visibility = "public"
 enabled_by_default = false
 
@@ -85,7 +85,7 @@ arg_precedence = "caller-wins"
 **Global Validation Rules**:
 - Global `[skills.<id>]`, `[rules.<id>]`, and `[mcps.<id>]` paths MUST be relative to the Global catalog directory (no absolute paths, no `..`, no `$VAR`/backticks -> `exit 2`).
 - Global `[mcps.<id>]` MUST NOT declare raw `env_var`, `base_url`, raw headers, or `env = {...}` maps (`exit 2`). A Global `streamable-http` MCP MUST declare `endpoint_ref` referencing a `ProviderRoute` with non-null `base_url` and `auth_kind in {"api-key", "none"}` (`auth_kind == "oauth"` or missing `base_url` -> `exit 2`), and may additionally declare `env_ref` (an `McpEnvBinding.id`) ONLY when `ProviderRoute.auth_kind == "none"` (combining a credentialed `auth_kind == "api-key"` provider with an extra `env_ref` fails closed `exit 2`). All referenced bindings are conjunctively authorized in Phase 2.
-- `[models.<id>.native.agy]` closed keys: `effort` (`low|medium|high|xhigh|max`), `mode` (`accept-edits|auto|plan`), `agent` (`ID_RE`). `[plugins.<id>]` for `host = "agy"` requires `native_ref` matching `ID_RE` and MUST NOT start with the reserved Sheba resource-plugin prefixes `"sheba-skill-"` or `"sheba-rule-"` (`exit 2`); `host = "dsh"` stays `CapabilityState.UNVERIFIED` until empirically pinned.
+- `[models.<id>.native.agy]` closed keys: `effort` (`none|low|medium|high|xhigh|max`), `mode` (`accept-edits|auto|plan`), `agent` (`ID_RE`). For `host = "agy"`, `native_ref` is `name` or `name@marketplace`. Both components match `ID_RE`. The name must avoid the reserved Sheba resource-plugin prefixes `sheba-skill-` and `sheba-rule-` (`exit 2`). `host = "dsh"` stays `CapabilityState.UNVERIFIED` until empirically pinned.
 - Trusted Global/Machine layers MAY override ONLY `enabled_by_default` and `hosts` of a bundled skill ID; bundled `visibility` stays fixed `"public"` and bundled `path` stays immutable (`exit 2` on attempting to override `path` or `visibility`). Cross-layer enable/disable precedence (lowest -> highest): declaration `enabled_by_default` -> Project top-level -> Project `[hosts.<h>]` -> Machine `clone_overrides` -> active Profile.
 - Profile preset keys (`skills`, `mcps`, `rules`, `skills_disable`, `mcps_disable`, `rules_disable`) on `ProfileConfig` MUST be flat arrays of `ID_RE` strings; opposing enable/disable lists within the same profile MUST be disjoint (`exit 2`); nested keys (`presets`, `extends`, `include`), nested arrays/tables, or preset-reference syntax fail closed (`exit 2`).
 
@@ -300,7 +300,7 @@ Serialized under `$XDG_STATE_HOME/sheba/state.lock`, alongside existing `v1/ledg
       "common_dir_ino": 12345678,
       "worktree_key": "wt-e7b56b237c1d6a9c",
       "host": "codex",
-      "host_version": "0.174.0",
+      "host_version": "0.179.0",
       "entry_mode": "standalone",
       "renderer_format_version": 1,
       "profile_key": "prof-8ba94df433282cb8",
@@ -387,7 +387,7 @@ Serialized under `$XDG_STATE_HOME/sheba/state.lock`, alongside existing `v1/ledg
   - `profile_name = "codex-work"` -> `profile_key = "prof-8ba94df433282cb8"`
   - `(clone_id="0123456789abcdef0123456789abcdef", common_dir_realpath="/home/user/repos/my-repo/.git", dev=2049, ino=12345678)` -> `namespace_dir = "g-abdbb2c07470ba2b"`
   - `selection_digest` = `038d5f2172a4f6a005c6a4a4c4b42f2f3e2c9044171dcd302acf202dc8fe5f17`
-- **Codex `0.174.0` Rendered `native/config.toml` (`renderer_format_version = 1` for `corp-tickets` above)**:
+- **Codex `0.179.0` Rendered `native/config.toml` (`renderer_format_version = 1` for `corp-tickets` above)**:
   - Exact raw UTF-8 bytes (113 bytes): `"[mcp_servers.corp-tickets]\nurl = \"https://mcp.corp.example.invalid/mcp\"\nbearer_token_env_var = \"CORP_JIRA_TOKEN\"\n"`
   - SHA-256: `395b0ee3ebfd1b415730573487bfa5b324116a4898493e43a3f1d98e667dde0d`
 - **`skill` (`SkillSnapshot.tree_sha256` for `corp-runbook` above — end-to-end reproducible raw UTF-8 fixture bytes, nested paths, non-ASCII UTF-8 `notes/résumé.md`, `LICENSE`, `SKILL.md` with `skill_index_bytes = 61` / `skill_body_bytes = 43`, mixed `exec_bits` `0` / `64` sorted by `relpath.encode("utf-8")`)**:

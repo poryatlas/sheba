@@ -100,9 +100,7 @@ from sheba.types import (
 )
 
 _CONFIG_PATH = "config.toml"
-_LEGACY_VERSION = "0.172.0"
-_RESOURCE_VERSION = "0.174.0"
-_LAUNCH_VERSIONS = (_LEGACY_VERSION, _RESOURCE_VERSION)
+_PINNED_VERSION = "0.179.0"
 _CONFIG_SOURCE = "CODEX_HOME/config.toml"
 _PROJECT_CONFIG_PATH = ".codex/config.toml"
 _DEFAULT_NATIVE_PROVIDER = "openai"
@@ -129,6 +127,7 @@ _RESOURCE_DISCOVERY_KEYS = frozenset(
         "project_doc_fallback_filenames",
     }
 )
+_MCP_OAUTH_STORE_KEY = "mcp_oauth_credentials_store"
 _PROJECTED_STATE_KEYS = frozenset({"sqlite_home", "log_dir"})
 _VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.+-]+)?")
 # Native --profile values name V2 overlays. CODEX_NATIVE_PROFILE_RE validates
@@ -172,8 +171,17 @@ _SHORT_VALUE_OPTIONS = {
     "-a": "--ask-for-approval",
 }
 _MANAGED_VALUE_OPTIONS = {"--profile", "--model", "--config", "--cd"}
+_PROVIDER_API_ENDPOINT_FIELDS = ("base_url", "usage_url")
 _ENDPOINT_OVERRIDE_ROOTS = {"model_providers", "openai_base_url"}
 _UNVERIFIED_BACKEND_OPTIONS = {"--remote", "--code-mode-host", "--worktree"}
+_ISOLATION_OVERRIDE_OPTIONS = {
+    "--cloud",
+    "--cloud-skills-snapshot",
+    "--env",
+    "--log-dir",
+    "--startup-oauth",
+    "--startup-sign-out",
+}
 _FEATURE_VALUE_OPTIONS = {"--disable", "--enable"}
 _GLOBAL_VALUE_OPTIONS = {"--config"} | _FEATURE_VALUE_OPTIONS
 _REMOTE_VALUE_OPTIONS = {"--remote", "--remote-auth-token-env"}
@@ -411,7 +419,7 @@ _APPROVAL_OPTION_CONFLICTS = (
     {"--approve-for-me", "--ask-for-approval"},
     {"--dangerously-bypass-approvals-and-sandbox", "--ask-for-approval"},
 )
-# Pinned Codex rust-v0.172.0 registry from codex-rs/features/src/lib.rs.
+# Pinned Codex rust-v0.179.0 registry from codex-rs/features/src/lib.rs.
 _CLI_FEATURE_NAMES = {
     "agent_message_board",
     "agent_message_board_mcp",
@@ -436,27 +444,34 @@ _CLI_FEATURE_NAMES = {
     "browser_use_external",
     "browser_use_full_cdp_access",
     "catalog_apps_instructions",
+    "chatgpt_account_switching",
     "chronicle",
     "cli_daybreak",
     "cli_resume_account_check",
     "code_mode",
+    "code_mode_all_tools_schema",
     "code_mode_buffered_exec",
     "code_mode_host",
     "code_mode_host_grpc",
     "code_mode_host_output_truncation",
     "code_mode_interrupt",
+    "code_mode_mcp_result_dedup",
     "code_mode_only",
     "code_mode_only_strict_3p_tools",
     "code_mode_prewarm",
+    "code_mode_schema_composition",
     "code_mode_tool_description_first",
     "code_mode_tool_search",
     "codex_apps_mcp_2026_07_28",
     "codex_git_commit",
     "collaboration_modes",
     "command_sessions_world_state",
+    "compact_filesystem_context",
     "compaction_image_budget",
+    "compress_skill_paths",
     "computer_use",
     "concurrent_reasoning_summaries",
+    "config_tools",
     "connector_tool_result_passthrough",
     "content_item_kinds",
     "context_management",
@@ -465,8 +480,14 @@ _CLI_FEATURE_NAMES = {
     "current_time_reminder",
     "cwd_relative_turn_diffs",
     "daemon_auto_start",
+    "daemon_updates",
     "daybreak_program_propagation",
     "default_mode_request_user_input",
+    "defer_async_user_messaging",
+    "defer_current_time_tool",
+    "defer_environment_context",
+    "defer_goal_tools",
+    "defer_image_generation",
     "defer_mailbox_preemption",
     "deferred_executor",
     "deferred_tool_world_state",
@@ -487,11 +508,13 @@ _CLI_FEATURE_NAMES = {
     "gcp_setup_wizard",
     "goals",
     "guardian_approval",
+    "guardian_audio_transcription",
     "guardian_conversation_history_tools",
     "guardian_denial_reconsideration",
     "guardian_enhanced_node_repl_transcripts",
     "guardian_ext",
     "guardian_include_additional_context",
+    "guardian_native_action_framing",
     "guardian_native_multi_agent_history",
     "guardian_nested_approval_context",
     "guardian_node_repl_transcript_images",
@@ -503,8 +526,10 @@ _CLI_FEATURE_NAMES = {
     "guardianv2.thread_context",
     "guardianv2_decisions_comparison",
     "guardianv3",
+    "guardianv3.shadow_enabled",
+    "hide_model_catalog_in_context",
     "hooks",
-    "hosted_search_policy",
+    "host_skills_read",
     "image_detail_original",
     "image_generation",
     "image_generation_animation",
@@ -531,11 +556,13 @@ _CLI_FEATURE_NAMES = {
     "mcp_connection_sharing",
     "mcp_lazy_stdio_startup",
     "mcp_oauth_refresh_coordination",
+    "mcp_refresh_reason_telemetry",
     "mcp_shared_repl_cwd",
     "mcp_tool_list_changed",
     "memories",
     "mentions_v2",
     "model_catalog_in_context",
+    "model_catalog_lookup",
     "multi_agent",
     "multi_agent_mode",
     "multi_agent_v2",
@@ -547,9 +574,13 @@ _CLI_FEATURE_NAMES = {
     "nonfatal_clock_read_errors",
     "omit_app_server_notification_media",
     "omit_skill_descriptions",
+    "omit_tool_namespace_descriptions",
     "output_token_replay",
+    "pathless_host_skills",
     "per_environment_context",
     "personality",
+    "pets",
+    "pets_creation",
     "plugin_discovery_prefetch",
     "plugin_hooks",
     "plugin_sharing",
@@ -557,6 +588,7 @@ _CLI_FEATURE_NAMES = {
     "powershell_shell_version",
     "prediction_preserve_parent_tools",
     "prefer_mxc",
+    "prefer_search_mcp",
     "prevent_idle_sleep",
     "psp",
     "realtime_conversation",
@@ -576,6 +608,7 @@ _CLI_FEATURE_NAMES = {
     "restored_history_prewarm",
     "retain_client_developer_messages",
     "retain_client_tool_outputs",
+    "reuse_executor_config_for_mcp",
     "rollout_budget",
     "runtime_agent_instances",
     "runtime_metrics",
@@ -598,6 +631,7 @@ _CLI_FEATURE_NAMES = {
     "sqlite",
     "stable_environment_tools",
     "standalone_web_search",
+    "statsig_gates",
     "steer",
     "step_model_switching",
     "subagent_default_context_limits",
@@ -613,6 +647,7 @@ _CLI_FEATURE_NAMES = {
     "tool_suggest",
     "transcript_v2",
     "tui_app_server",
+    "tui_dots",
     "tui_extensions_statusline",
     "tui_multi_backend",
     "tui_workspace",
@@ -633,6 +668,7 @@ _CLI_FEATURE_NAMES = {
     "view_image",
     "wake_on_agent_messages",
     "web_search_cached",
+    "web_search_indexed_default",
     "web_search_request",
     "windows_sandbox_service",
     "workspace_dependencies",
@@ -785,7 +821,7 @@ def _valid_policy_port(value: object) -> bool:
     return type(value) is int and 0 <= value <= 65535
 
 
-# Shapes for the policy-bearing keys in the pinned Codex 0.172.0 schemas.
+# Shapes for the policy-bearing keys in the pinned Codex 0.179.0 schemas.
 # A list describes array items, a tuple describes alternatives, and "*" describes table entries.
 type _PolicyShape = (
     type
@@ -1234,6 +1270,7 @@ _MODEL_PROVIDER_CAPABILITIES = {
 _MODEL_PROVIDER_POLICY = {
     "name": str,
     "base_url": str,
+    "usage_url": str,
     "env_key": str,
     "env_key_instructions": str,
     "experimental_bearer_token": str,
@@ -1707,7 +1744,7 @@ _OTEL_TRANSPORT = {
     "tls": {"ca-certificate": str, "client-certificate": str, "client-private-key": str},
 }
 _OTEL_EXPORTER = (
-    {"none", "statsig"},
+    {"none", "statsig", "gateway"},
     _required_policy_fields(
         {
             "otlp-http": _required_policy_fields(
@@ -1922,7 +1959,7 @@ _TUI_KEYMAP = {
         "chat": (
             "decrease_reasoning_effort edit_queued_message increase_reasoning_effort "
             "interrupt_turn next_permission_mode open_presets previous_permission_mode "
-            "prompt_stack_back skip_question toggle_voice toggle_voice_mute"
+            "prompt_stack_back scroll_down scroll_up skip_question toggle_voice toggle_voice_mute"
         ),
         "composer": (
             "history_search_next history_search_previous queue redo submit toggle_shortcuts undo"
@@ -1935,8 +1972,9 @@ _TUI_KEYMAP = {
         "global": (
             "change_host choose_cloud_environment clear_terminal close_sidebar_tab copy "
             "equalize_pane_widths find_transcript focus_activity focus_main_composer "
-            "focus_pane_left focus_pane_right focus_sidebar_content focus_sidebar_tabs hide_pane "
-            "leader maximize_pane_width minimize_pane_width move_divider_left move_divider_right "
+            "focus_pane_left focus_pane_right focus_sidebar_content focus_sidebar_tabs "
+            "hide_all_sidebars hide_pane leader maximize_pane_width minimize_pane_width "
+            "move_divider_left move_divider_right "
             "open_agents open_external_editor open_transcript queue resize_panes "
             "select_transcript sidebar_down sidebar_up submit toggle_fast_mode toggle_pane_zoom "
             "toggle_raw_output toggle_shortcuts toggle_side_conversation toggle_vim_mode"
@@ -1951,12 +1989,13 @@ _TUI_KEYMAP = {
         ),
         "vim_normal": (
             "append_after_cursor append_line_end cancel_operator change_to_line_end delete_char "
-            "delete_to_line_end enter_insert enter_replace_mode find_backward find_forward "
-            "insert_line_start jump_bottom jump_top move_down move_left move_line_end "
-            "move_line_start move_right move_up move_word_backward move_word_end "
-            "move_word_forward open_line_above open_line_below paste_after redo "
+            "delete_char_backward delete_to_line_end enter_insert enter_replace_mode "
+            "find_backward find_forward insert_line_start jump_bottom jump_top move_down move_left "
+            "move_line_end move_line_start move_right move_up move_word_backward move_word_end "
+            "move_word_forward open_line_above open_line_below paste_after paste_before redo "
             "repeat_last_change replace_char start_change_operator start_delete_operator "
-            "start_yank_operator substitute_char till_backward till_forward undo yank_line"
+            "start_yank_operator substitute_char substitute_line till_backward till_forward "
+            "undo yank_line"
         ),
         "vim_operator": (
             "cancel delete_line motion_down motion_find_backward motion_find_forward "
@@ -1976,9 +2015,11 @@ _TUI_POLICY = {
     "alternate_screen": {"auto", "always", "never"},
     "animations": bool,
     "auto_recap": bool,
+    "close_command_center_on_chat_switch": bool,
     "collapse_turn_details": bool,
     "copy_on_select": {"auto", "always", "never"},
     "copy_on_select_clear_selection": bool,
+    "default_cloud_environments": {"*": _TEXT_MAP},
     "default_hosts": {"*": _TEXT_MAP},
     "disable_paste_burst": bool,
     "effects": {
@@ -1991,6 +2032,7 @@ _TUI_POLICY = {
     },
     "fullscreen_transcript": bool,
     "keymap": _TUI_KEYMAP,
+    "max_conversation_width": _policy_int_range(20, 65535),
     "model_availability_nux": {"*": lambda value: type(value) is int and 0 <= value < 2**32},
     "mouse_scroll_speed": lambda value: type(value) in (int, float) and 0 < value < float("inf"),
     "notification_condition": {"unfocused", "always"},
@@ -2001,6 +2043,7 @@ _TUI_POLICY = {
     "presets": {"*": _required_policy_fields({"input": str, "label": str}, "input")},
     "question_esc_back": bool,
     "raw_output_mode": bool,
+    "recap_2026_seen": bool,
     "rendering": {"lists": bool, "math": bool, "mermaid": bool, "tables": bool},
     "resume_cwd": {"current", "session"},
     "right_click_paste": {"auto", "on", "off"},
@@ -2090,19 +2133,28 @@ _MANAGED_FEATURE_CONFIGS = {
     "guardianv3": _FEATURE_TOGGLE
     | {
         "housekeeper": {
+            "batch_limit": _required_policy_fields(
+                {"mode": {"tokens", "messages"}, "limit": _policy_int_range(1, 2**32 - 1)},
+                "mode",
+                "limit",
+            ),
             "batch_timeout_ms": _policy_int_range(1, 2**32 - 1),
             "routing_instructions": str,
         },
         "max_instruction_tokens": _U64,
         "message_board_in_memory": bool,
         "reviewer": {"retrieval_instructions": str},
+        "shadow_board_limit_mib": _policy_int_range(1, 2**32 - 1),
+        "shadow_enabled": bool,
     },
     "multi_agent_v2": _FEATURE_TOGGLE
     | {
         "default_wait_timeout_ms": _AGENT_WAIT_TIMEOUT_MS,
         "disable_direct_message": bool,
         "disable_native_tools": bool,
+        "expose_spawn_agent_environment_ids": bool,
         "expose_spawn_agent_model_overrides": bool,
+        "expose_spawn_agent_service_tier": bool,
         "hide_spawn_agent_metadata": bool,
         "interrupt_at_item_boundary": bool,
         "max_concurrent_threads_per_session": _NONZERO_U64,
@@ -2290,7 +2342,7 @@ _MANAGED_POLICY_TYPES = _SHARED_POLICY_TYPES | {
     ),
     "mcp_oauth_callback_port": _valid_policy_port,
     "mcp_oauth_callback_url": str,
-    "mcp_oauth_credentials_store": {"auto", "file", "keyring"},
+    _MCP_OAUTH_STORE_KEY: {"auto", "file", "keyring", "disabled"},
     "mcp_optional_startup_grace_ms": _U64,
     "memories": {
         "consolidation_model": str,
@@ -2403,6 +2455,7 @@ _MANAGED_POLICY_TYPES = _SHARED_POLICY_TYPES | {
     "show_raw_agent_reasoning": bool,
     "skills": {
         "bundled": _FEATURE_TOGGLE,
+        "catalog_layout": {"legacy", "descriptions", "descriptions_and_names"},
         "config": [_required_policy_fields({"enabled": bool, "name": str, "path": str}, "enabled")],
         "include_instructions": bool,
         "max_context_tokens": _NONZERO_U64,
@@ -2688,7 +2741,7 @@ _ORDINARY_OTEL_TRANSPORT = (
     | {"tls": _OTEL_TRANSPORT["tls"] | _IGNORE_UNKNOWN_FIELDS}
 )
 _ORDINARY_OTEL_EXPORTER = (
-    _native_enum({"none", "statsig"}),
+    _native_enum({"none", "statsig", "gateway"}),
     _required_policy_fields(
         {
             "otlp-http": _required_policy_fields(
@@ -2837,8 +2890,9 @@ _ORDINARY_APPS = {
 }
 _ORDINARY_PLUGIN_MCP_SERVER = _native_struct(
     {
+        # Omission inherits the plugin manifest; only explicit booleans override it.
         "enabled": bool,
-        "ema_auth": lambda _: True,
+        "ema_auth": lambda _: True,  # Serde consumes any value and disables the server.
         "default_tools_approval_mode": _TOOL_APPROVAL,
         "enabled_tools": _TEXT_LIST,
         "disabled_tools": _TEXT_LIST,
@@ -3027,7 +3081,7 @@ _NATIVE_STARTUP_TYPES = (
             "log_dir",
             "mcp_oauth_callback_port",
             "mcp_oauth_callback_url",
-            "mcp_oauth_credentials_store",
+            _MCP_OAUTH_STORE_KEY,
             "mcp_optional_startup_grace_ms",
             "model_auto_compact_token_limit",
             "model_auto_compact_token_limit_scope",
@@ -3165,6 +3219,7 @@ _NATIVE_STARTUP_TYPES = (
         "shell_environment_policy": _ORDINARY_SHELL_POLICY,
         "skills": _startup_struct(
             {
+                "catalog_layout": _MANAGED_POLICY_TYPES["skills"]["catalog_layout"],
                 "bundled": _native_struct(_FEATURE_TOGGLE),
                 "include_instructions": bool,
                 "max_context_tokens": _NONZERO_U64,
@@ -4226,10 +4281,10 @@ def _config_value(value: str) -> object:
 def _discovery_override_fields(key: str, value: str) -> Iterator[tuple[str, object]]:
     parts = tuple(part.strip(" \"'") for part in key.split("."))
     if parts[0] != "profiles":
-        if parts[0] in _RESOURCE_DISCOVERY_KEYS | _PROJECTED_STATE_KEYS:
+        if parts[0] in _RESOURCE_DISCOVERY_KEYS | _PROJECTED_STATE_KEYS | {_MCP_OAUTH_STORE_KEY}:
             yield parts[0], _config_value(value)
     elif len(parts) >= 3:
-        if parts[2] in _RESOURCE_DISCOVERY_KEYS | _PROJECTED_STATE_KEYS:
+        if parts[2] in _RESOURCE_DISCOVERY_KEYS | _PROJECTED_STATE_KEYS | {_MCP_OAUTH_STORE_KEY}:
             yield parts[2], _config_value(value)
     elif isinstance(table := _config_value(value), dict):
         profiles = table.values() if len(parts) == 1 else (table,)
@@ -4255,6 +4310,20 @@ def _deny_projected_state_override() -> ConflictOrDeniedError:
         "Codex SQLite and log directories must stay inside the disposable home",
         code="projected_state_override",
     )
+
+
+def _deny_projected_mcp_oauth_store_override() -> ConflictOrDeniedError:
+    return ConflictOrDeniedError(
+        "Codex MCP OAuth credential storage must stay disabled in the disposable home",
+        code="projected_state_override",
+    )
+
+
+def _check_projected_managed_state(layers: Sequence[Mapping[str, object]]) -> None:
+    if any(_PROJECTED_STATE_KEYS & layer.keys() for layer in layers):
+        raise _deny_projected_state_override()
+    if any(layer.get(_MCP_OAUTH_STORE_KEY, "disabled") != "disabled" for layer in layers):
+        raise _deny_projected_mcp_oauth_store_override()
 
 
 def _native_endpoint(config: dict[str, object], provider_id: str, field: str) -> object:
@@ -4305,7 +4374,8 @@ def _cli_provider_registration(
         entry = value.copy()
 
     if (
-        entry.keys() - {"name", "base_url", "wire_api", "env_key", "requires_openai_auth"}
+        entry.keys()
+        - {"name", "base_url", "usage_url", "wire_api", "env_key", "requires_openai_auth"}
         or provider.base_url is None
         or entry.get("base_url", provider.base_url) != provider.base_url
         or ("env_key" in entry and entry["env_key"] != provider.env_var)
@@ -4315,6 +4385,17 @@ def _cli_provider_registration(
     entry["base_url"] = provider.base_url
     if not _valid_model_providers_policy({provider.id: entry}, is_requirements=False):
         return None
+    if isinstance(usage_url := entry.get("usage_url"), str):
+        try:
+            allowed = provider.allowed_origins or (normalize_origin(provider.base_url),)
+            usage_allowed = normalize_origin(usage_url) in allowed
+        except InvalidInputError:
+            usage_allowed = False
+        if not usage_allowed:
+            raise InvalidInputError(
+                "caller Codex usage endpoint violates allowed_origins",
+                code="endpoint_lock_violation",
+            )
     return entry
 
 
@@ -4353,7 +4434,7 @@ def _check_endpoint_overrides(
         provider_endpoint = (
             root == "model_providers"
             and bool(provider_id)
-            and field in {"base_url", "model_catalog_url"}
+            and field in {*_PROVIDER_API_ENDPOINT_FIELDS, "model_catalog_url"}
             and (field != "base_url" or provider_id != _DEFAULT_NATIVE_PROVIDER)
         )
         endpoint = _config_value(value)
@@ -4406,11 +4487,11 @@ def _locked_endpoint_override(
             code="endpoint_lock_violation",
         )
 
+    has_base_url = isinstance(route, dict) and "base_url" in route
     api_endpoints = []
     catalog_endpoints = []
     if isinstance(route, dict):
-        if "base_url" in route:
-            api_endpoints.append(route["base_url"])
+        api_endpoints.extend(route[key] for key in _PROVIDER_API_ENDPOINT_FIELDS if key in route)
         if "model_catalog_url" in route:
             catalog_endpoints.append(route["model_catalog_url"])
     if builtin_openai and "openai_base_url" in config:
@@ -4434,7 +4515,7 @@ def _locked_endpoint_override(
 
     if (
         not builtin_openai
-        and not api_endpoints
+        and not has_base_url
         and any(
             isinstance(definitions := layer.get("model_providers"), dict)
             and provider.id in definitions
@@ -4446,7 +4527,7 @@ def _locked_endpoint_override(
             "cannot establish verified managed Codex endpoint origin",
             code="endpoint_lock_violation",
         )
-    if provider.base_url is None and api_endpoints:
+    if provider.base_url is None and (has_base_url or builtin_openai and api_endpoints):
         return None
     base_url = provider.base_url
     if base_url is None and builtin_openai:
@@ -4496,6 +4577,15 @@ def _directories_overlap(first: str, second: str) -> bool:
                 "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
             ) from None
         raise
+
+
+def _non_public_codex_plugin_refs(config: LoadedConfig) -> set[str]:
+    return {
+        ref
+        for plugin in config.plugins.values()
+        if plugin.host is HostId.CODEX and plugin.visibility is not Visibility.PUBLIC
+        for ref in (plugin.native_ref, plugin.native_ref.partition("@")[0])
+    }
 
 
 def _validate_public_codex_home(
@@ -4570,12 +4660,7 @@ def _validate_public_codex_home(
             "Codex public discovery config could not be verified",
             code="codex_public_config_unverified",
         ) from None
-    private_plugins = {
-        ref
-        for plugin in loaded_config.plugins.values()
-        if plugin.host is HostId.CODEX and plugin.visibility is not Visibility.PUBLIC
-        for ref in (plugin.native_ref, plugin.native_ref.partition("@")[0])
-    }
+    private_plugins = _non_public_codex_plugin_refs(loaded_config)
     try:
         managed_layers = _load_managed_policy_layers(
             codex_home, base_layers=(system_config, public_config), denied_roots=denied_roots
@@ -4827,9 +4912,9 @@ def _check_public_config(
             or not private_providers.isdisjoint(providers)
             or any(
                 not isinstance(route, dict)
-                or (
-                    "base_url" in route
-                    and not _is_public_endpoint(route["base_url"], private_origins)
+                or any(
+                    key in route and not _is_public_endpoint(route[key], private_origins)
+                    for key in _PROVIDER_API_ENDPOINT_FIELDS
                 )
                 or (
                     "model_catalog_url" in route
@@ -5012,6 +5097,8 @@ def _render_codex_resources(
     args = (
         "-c",
         f"sqlite_home={_toml_str(native_home)}",
+        "-c",
+        f'{_MCP_OAUTH_STORE_KEY}="disabled"',
         "-c",
         f"log_dir={_toml_str(os.path.join(native_home, 'log'))}",
     )
@@ -5657,29 +5744,19 @@ class CodexAdapter(HostAdapter):
         return validate_host_adapter_capability(
             HostAdapterCapability(
                 host=self.host_id,
-                pinned_version=_LEGACY_VERSION,
-                accepted_launch_versions=_LAUNCH_VERSIONS,
+                pinned_version=_PINNED_VERSION,
+                accepted_launch_versions=(_PINNED_VERSION,),
                 renderer_format_version=1,
                 discovery_tree_read_only={},
                 version_resource_capabilities={
-                    (version, mode): (
-                        {
-                            ResourceKind.SKILL: CapabilityState.PASSED,
-                            ResourceKind.RULE: CapabilityState.PASSED,
-                        }
-                        if version == _RESOURCE_VERSION
-                        else {}
-                    )
-                    for version in _LAUNCH_VERSIONS
+                    (_PINNED_VERSION, mode): {
+                        ResourceKind.SKILL: CapabilityState.PASSED,
+                        ResourceKind.RULE: CapabilityState.PASSED,
+                    }
                     for mode in HOST_ENTRY_MODES[self.host_id]
                 },
                 version_mcp_transport_capabilities={
-                    (version, mode, transport): (
-                        CapabilityState.PASSED
-                        if version == _RESOURCE_VERSION
-                        else CapabilityState.UNVERIFIED
-                    )
-                    for version in _LAUNCH_VERSIONS
+                    (_PINNED_VERSION, mode, transport): CapabilityState.PASSED
                     for mode in HOST_ENTRY_MODES[self.host_id]
                     for transport in McpTransport
                 },
@@ -5739,7 +5816,12 @@ class CodexAdapter(HostAdapter):
         )
         for key, value in parsed.caller_overrides:
             for field, config_value in _discovery_override_fields(key, value):
-                if field in {"instructions", "developer_instructions", *_PROJECTED_STATE_KEYS}:
+                if field in {
+                    "instructions",
+                    "developer_instructions",
+                    *_PROJECTED_STATE_KEYS,
+                    _MCP_OAUTH_STORE_KEY,
+                }:
                     continue  # Literal prompt text or state redirection, not discovery.
                 bases = (
                     (cwd, *cwd.parents)
@@ -6268,6 +6350,11 @@ class CodexAdapter(HostAdapter):
             value_options, unit_options = _SCOPED_OPTIONS.get(scope, (_VALUE_OPTIONS, {"--help"}))
             scope_options_seen = options_by_scope.setdefault(scope, set())
             option, attached = _split_option(arg)
+            if option in _ISOLATION_OVERRIDE_OPTIONS:
+                raise ConflictOrDeniedError(
+                    f"{option} can override Codex launch isolation",
+                    code="resource_discovery_override",
+                )
             if option == "--full-auto" and not displays_metadata:
                 raise InvalidInputError(
                     "Codex no longer accepts --full-auto", code="invalid_arguments"
@@ -6554,6 +6641,17 @@ class CodexAdapter(HostAdapter):
             )
         ):
             raise _deny_projected_state_override()
+        if (
+            isolated_home
+            and isinstance(parsed_args, _ParsedCodexArgs)
+            and any(
+                field == _MCP_OAUTH_STORE_KEY
+                and (key != _MCP_OAUTH_STORE_KEY or config_value != "disabled")
+                for key, value in parsed_args.caller_overrides
+                for field, config_value in _discovery_override_fields(key, value)
+            )
+        ):
+            raise _deny_projected_mcp_oauth_store_override()
         if isolated_home and env.get("CODEX_SQLITE_HOME"):
             raise _deny_projected_state_override()
         if (
@@ -6597,17 +6695,57 @@ class CodexAdapter(HostAdapter):
             public_instance = (
                 loaded_config.instances.get((self.host_id, "public")) if loaded_config else None
             )
-            if public_instance is None:
-                if not (
-                    resolution.skills_enabled or resolution.mcps_enabled or resolution.rules_enabled
-                ):
-                    raise ConflictOrDeniedError(
-                        "reused Codex app-server requires configured "
-                        "[hosts.codex.public].codex_home",
-                        code="missing_public_codex_home",
-                    )
-                self.native_config_root(parsed_args.effective_cwd, env, loaded_config)
+            instances = loaded_config.instances.values() if loaded_config is not None else ()
+            denied_roots = denied_private_instance_roots(instances, authorized_instance=instance)
+            if loaded_config is not None:
+                extra_scrub_vars = _non_public_env_vars(loaded_config)
+            if isolated_home:
+                assert loaded_config is not None
                 codex_home = None
+                if public_instance is None:
+                    self.native_config_root(parsed_args.effective_cwd, env, loaded_config)
+                # The disposable home starts without the public/ambient home config.
+                _check_system_policy_root(denied_roots)
+                try:
+                    system_config = _read_optional_toml(_SYSTEM_POLICY_DIR, _CONFIG_PATH)
+                    managed_layers = _load_managed_policy_layers(
+                        None, base_layers=(system_config,), denied_roots=denied_roots
+                    )
+                    _check_projected_managed_state(managed_layers)
+                    if extra_scrub_vars and any(
+                        _references_env(layer, extra_scrub_vars) for layer in managed_layers
+                    ):
+                        raise ConflictOrDeniedError(
+                            "public Codex managed policy references a non-public "
+                            "environment variable",
+                            code="reused_daemon_requires_public",
+                        )
+                    private_plugins = _non_public_codex_plugin_refs(loaded_config)
+                    overrides = _native_default_overrides(resolution)
+                    for layers in _managed_policy_views(managed_layers):
+                        effective = _merge_managed_policy(system_config | overrides, layers)
+                        effective_id = _effective_native_provider_id(effective)
+                        _check_public_config(
+                            effective,
+                            loaded_config,
+                            resolution,
+                            private_plugins,
+                            effective_provider=effective_id,
+                            requirements=_enforced_requirements(layers),
+                        )
+                        matched = _matching_native_providers(loaded_config, effective_id)
+                        native_defaults.append((effective, matched, layers))
+                except (PathError, ValueError, RecursionError, OSError) as exc:
+                    reraise_if_io_error(exc)
+                    raise ConflictOrDeniedError(
+                        "native Codex defaults could not be verified",
+                        code="native_default_denied",
+                    ) from None
+            elif public_instance is None:
+                raise ConflictOrDeniedError(
+                    "reused Codex app-server requires configured [hosts.codex.public].codex_home",
+                    code="missing_public_codex_home",
+                )
             else:
                 if public_instance.visibility is not Visibility.PUBLIC:
                     raise ConflictOrDeniedError(
@@ -6620,8 +6758,6 @@ class CodexAdapter(HostAdapter):
                         codex_home, parsed_args.effective_cwd, loaded_config, env, resolution
                     )
                 )
-            instances = loaded_config.instances.values() if loaded_config is not None else ()
-            denied_roots = denied_private_instance_roots(instances, authorized_instance=instance)
             if denied_roots:
                 _trusted_project_codex_configs(
                     parsed_args.effective_cwd,
@@ -6629,7 +6765,6 @@ class CodexAdapter(HostAdapter):
                     denied_roots=denied_roots,
                     read_configs=False,
                 )
-            extra_scrub_vars = _non_public_env_vars(loaded_config)
         else:
             codex_home = _codex_home_override(env, loaded_config, instance)
             native_home = self.native_config_root(
@@ -6666,10 +6801,8 @@ class CodexAdapter(HostAdapter):
                     base_layers=(system_config, user_config),
                     denied_roots=denied_roots,
                 )
-                if isolated_home and any(
-                    _PROJECTED_STATE_KEYS & layer.keys() for layer in managed_layers
-                ):
-                    raise _deny_projected_state_override()
+                if isolated_home:
+                    _check_projected_managed_state(managed_layers)
                 check_defaults = check_defaults or (
                     loaded_config is not None and (bool(system_config) or any(managed_layers))
                 )
@@ -6727,29 +6860,10 @@ class CodexAdapter(HostAdapter):
         if native_defaults:
             # The last view represents the policy layers loaded by the pinned host.
             registry_config, _, layers = native_defaults[-1]
-            if reused:
-                if isolated_home and any(_PROJECTED_STATE_KEYS & layer.keys() for layer in layers):
-                    raise _deny_projected_state_override()
-                base_registry = (
-                    _read_optional_toml(_SYSTEM_POLICY_DIR, _CONFIG_PATH)
-                    if isolated_home
-                    else registry_config
-                )
+            if reused and not isolated_home:
                 registry_config = _merge_managed_policy(
-                    base_registry | _native_default_overrides(resolution), layers
+                    registry_config | _native_default_overrides(resolution), layers
                 )
-        elif isolated_home and reused:
-            _check_system_policy_root(denied_roots)
-            system_config = _read_optional_toml(_SYSTEM_POLICY_DIR, _CONFIG_PATH)
-            managed_layers = _load_managed_policy_layers(
-                None, base_layers=(system_config, {}), denied_roots=denied_roots
-            )
-            if any(_PROJECTED_STATE_KEYS & layer.keys() for layer in managed_layers):
-                raise _deny_projected_state_override()
-            layers = _managed_policy_views(managed_layers)[-1]
-            registry_config = _merge_managed_policy(
-                system_config | _native_default_overrides(resolution), layers
-            )
 
         missing_provider = None
         registration = None
@@ -6871,7 +6985,7 @@ class CodexAdapter(HostAdapter):
                 for plugin in unauthorized_host_plugins(loaded_config, resolution)
             )
         if plugin_states:
-            # Codex 0.172.0 splits dotted override keys literally. An inline table preserves
+            # Codex 0.179.0 splits dotted override keys literally. An inline table preserves
             # complete plugin IDs, and Codex merges its entries with the native plugin table.
             entries = ", ".join(
                 f"{_toml_str(ref)}={{enabled={str(enabled).lower()}}}"

@@ -2645,8 +2645,9 @@ def _sync_projection_step(
     profile: str | None,
     prune_retired_tombstones: bool,
 ) -> dict[str, int]:
-    from sheba.config import load_machine_config
+    from sheba.config import load_machine_config, resolve_machine_config_path
     from sheba.policy import resolve_effective
+    from sheba.presets.consent import reconcile_retirements, retirement_candidates
     from sheba.resources.projections import (
         ProjectionPruning,
         collect_projection_inputs,
@@ -2659,7 +2660,10 @@ def _sync_projection_step(
         selection_digest,
         worktree_key,
     )
+    from sheba.safeio import machine_guard
     from sheba.types import ProjectionNamespaceKind
+
+    machine_path = resolve_machine_config_path(env)
 
     def grants():
         machine, _ = load_machine_config(env, validate_references=False)
@@ -2707,9 +2711,7 @@ def _sync_projection_step(
             )
         return ProjectionPruning(host, scope, selected_profile, config, selected)
 
-    with projection_state_lock(state_dir) as lock:
-        if lock is None:
-            return projection_reconciliation_counts(None)
+    def projections_locked() -> dict[str, int]:
         return projection_reconciliation_counts(
             reconcile_projections_locked(
                 state_dir,
@@ -2720,6 +2722,21 @@ def _sync_projection_step(
                 prune_retired_tombstones=prune_retired_tombstones,
             )
         )
+
+    def reconcile_locked() -> dict[str, int]:
+        if not retirement_candidates(state_dir, machine_path):
+            return projections_locked()
+        with machine_guard(machine_path.parent):
+            reconcile_retirements(state_dir, machine_path, grants())
+            return projections_locked()
+
+    with projection_state_lock(state_dir) as lock:
+        if lock is not None:
+            return reconcile_locked()
+        if not retirement_candidates(state_dir, machine_path):
+            return projection_reconciliation_counts(None)
+    with acquire_state_lock(state_dir):
+        return reconcile_locked()
 
 
 def _target_result(

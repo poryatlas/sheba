@@ -14,8 +14,9 @@ import sys
 import time
 import tomllib
 from collections.abc import Callable, Collection, Iterator, Sequence
-from contextlib import contextmanager, suppress
-from dataclasses import asdict, dataclass
+from contextlib import closing, contextmanager, suppress
+from dataclasses import asdict, dataclass, replace
+from functools import partial
 from pathlib import Path
 from textwrap import dedent
 from typing import Any
@@ -80,9 +81,10 @@ from sheba.types import (
     PendingIntent,
     VisibleRunStatus,
 )
+from test_presets import demo as demo
 
 _CONFIG_V1 = "schema_version = 1\n"
-_HOST_VERSIONS = {"pi": "pi 0.64.0", "codex": "codex-cli 0.172.0"}
+_HOST_VERSIONS = {"pi": "pi 1.10.0", "codex": "codex-cli 0.179.0"}
 _BOUNDARY_ORIGIN = "https://boundary.example.invalid"
 _DEFAULT_SHIM_NAMES = {"sheba-pi", "sheba-codex", "sheba-dsh", "sheba-agy"}
 _SHIM_NAMES = _DEFAULT_SHIM_NAMES | {"sheba-pi-boundary"}
@@ -252,6 +254,7 @@ def audit_cli(
         forbidden_paths: tuple[Path, ...] = (),
         forbidden_dirs: tuple[Path, ...] = (),
         forbidden_identities: Collection[tuple[int, int]] = (),
+        forbidden_values: tuple[str, ...] = (),
         trigger_dir_fd: bool = False,
         unlink_trigger: bool = False,
         trigger_fstat: bool = False,
@@ -297,10 +300,89 @@ def audit_cli(
                 forbidden_dirs=forbidden_dirs,
                 forbidden_identities=forbidden_identities,
             )
-        _assert_no_echo(result, *canaries.all_tokens)
+        _assert_no_echo(result, *canaries.all_tokens, *forbidden_values)
         return result
 
     return run
+
+
+@dataclass(frozen=True)
+class PresetBoundary:
+    run: AuditCLI
+    protected_path: Path
+    private_address: str
+    review_comment: str
+    tool_input: str
+
+
+@pytest.fixture
+def preset_boundary(audit_cli: AuditCLI, boundary_env: HermeticEnv) -> PresetBoundary:
+    """Audit future preset commands with protected synthetic inputs and disclosure markers."""
+    protected_path = boundary_env.home / "private-preset-policy.json"
+    protected_path.write_bytes(b"preset test fixture\n")
+    protected_path.chmod(0o600)
+    private_address = "https://preset-private-review.example.invalid/v1/decision"
+    review_comment = "合成审阅意见 preset comment canary"
+    tool_input = "合成工具参数 preset tool input canary"
+    return PresetBoundary(
+        run=partial(
+            audit_cli,
+            forbidden_paths=(protected_path,),
+            forbidden_values=(str(protected_path), private_address, review_comment, tool_input),
+        ),
+        protected_path=protected_path,
+        private_address=private_address,
+        review_comment=review_comment,
+        tool_input=tool_input,
+    )
+
+
+@pytest.mark.parametrize("layer", ["Python audit hook", "strace"])
+def test_preset_boundary_positive_controls(
+    preset_boundary: PresetBoundary, audit_cli: AuditCLI, canaries: CanaryFiles, layer: str
+) -> None:
+    path = preset_boundary.protected_path
+    args = ("check", "--host", "pi", "--json")
+    if layer == "Python audit hook":
+        result = audit_cli(*args, trigger_canary_open=path)
+    else:
+        # The subprocess starts a fresh interpreter without the parent's Python audit hook.
+        read = "import sys; from pathlib import Path; Path(sys.argv[1]).read_bytes()"
+        result = audit_cli(
+            *args,
+            subprocess_setup=dedent(f"""\
+                import subprocess
+
+                subprocess.run([{sys.executable!r}, '-I', '-B', '-c', {read!r}, {str(path)!r}],
+                               check=True)
+                """),
+        )
+    assert result.returncode == 0, result.stderr
+    if layer == "strace":
+        assert all(event.resolved_path != str(path) for event in result.audit_events)
+        if not result.strace_available:
+            pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
+    with pytest.raises(AssertionError, match=f"{layer} opened a protected path"):
+        _assert_no_canary_opens(result, canaries, forbidden_paths=(path,), layer=layer)
+
+
+@pytest.mark.parametrize(
+    "field", ["protected_path", "private_address", "review_comment", "tool_input"]
+)
+def test_preset_boundary_redaction_flags_raw_and_json_disclosures(
+    preset_boundary: PresetBoundary, field: str
+) -> None:
+    value = str(getattr(preset_boundary, field))
+    for output in (value, json.dumps({"detail": value})):
+        # Deliberately leak the synthetic value to calibrate the assertion on both formats.
+        with pytest.raises(AssertionError, match=r"stderr (?:JSON )?leaked (?:fixture )?data"):
+            preset_boundary.run(
+                "check",
+                "--host",
+                "pi",
+                "--json",
+                subprocess_setup=f"print({output!r}, file=sys.stderr)",
+            )
 
 
 @pytest.mark.parametrize("layer", ["Python audit hook", "strace"])
@@ -475,14 +557,35 @@ def repo(boundary_env: HermeticEnv) -> Path:
 def configured_repo(boundary_env: HermeticEnv, repo: Path) -> Path:
     henv = boundary_env
     tools = henv.root / "tools"
-    for host, version in _HOST_VERSIONS.items():
-        make_fake_host_binary(
-            tools,
-            host,
-            henv.root / f"{host}-launch.json",
-            version_text=version,
-            extra_stdout=f"{host} handoff\n",
-        )
+    pi = _install_pinned_pi(
+        henv,
+        directory=tools / "pi-package",
+        capture=henv.root / "pi-launch.json",
+        extra_stdout="pi handoff\n",
+    )
+    (tools / "pi").symlink_to(pi)
+    make_fake_host_binary(
+        tools,
+        "codex",
+        henv.root / "codex-launch.json",
+        version_text=_HOST_VERSIONS["codex"],
+        extra_stdout="codex handoff\n",
+    )
+    (henv.pi_agent_dir / "models.json").write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "boundary": {
+                        "baseUrl": f"{_BOUNDARY_ORIGIN}/v1",
+                        "api": "openai-completions",
+                        "apiKey": "fixture-boundary",
+                        "models": [{"id": "boundary-v1"}],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
     henv.write_global_config(
         _CONFIG_V1
         + f"""
@@ -650,8 +753,9 @@ def test_diagnostics_redact_host_version_with_dual_audit(
     marker: str,
 ) -> None:
     henv = boundary_env
-    pinned = "0.85.1" if host == "pi" else "0.172.0"
+    pinned = "1.10.0" if host == "pi" else "0.179.0"
     expected_version = "<redacted>" if marker else pinned
+    expected_status = "unverified" if host == "pi" and marker else "available"
     expected_blockers = ["unsupported_codex_backend"] if host == "codex" and marker else []
     package = henv.root / "host-package"
     capture = henv.root / "host-invoked.json"
@@ -671,13 +775,13 @@ def test_diagnostics_redact_host_version_with_dual_audit(
     if json_output:
         report = json.loads(result.stdout)
         assert report["readiness"]["host_binary"] == {
-            "status": "available",
+            "status": expected_status,
             "version": expected_version,
         }
         assert report["blockers"] == expected_blockers
     else:
         lines = result.stdout.splitlines()
-        assert f"Host binary available (version {expected_version!r})" in lines
+        assert f"Host binary {expected_status} (version {expected_version!r})" in lines
         assert [line for line in lines if line.startswith("Blocker ")] == [
             f"Blocker {blocker}" for blocker in expected_blockers
         ]
@@ -693,8 +797,8 @@ def test_diagnostics_redact_host_version_with_dual_audit(
 @pytest.mark.parametrize(
     ("host", "entrypoint", "package_name", "version"),
     [
-        ("pi", "pi", "@earendil-works/pi-coding-agent", "0.85.1"),
-        ("codex", "bin/codex.js", "@openai/codex", "0.172.0"),
+        ("pi", "pi", "@earendil-works/pi-coding-agent", "1.10.0"),
+        ("codex", "bin/codex.js", "@openai/codex", "0.179.0"),
     ],
     ids=["pi", "codex"],
 )
@@ -1324,14 +1428,14 @@ def test_diagnostics_keep_private_ambient_instance_closed(
     binary_paths: tuple[Path, ...] = ()
     if host == "pi":
         root = Path(henv.env["PI_CODING_AGENT_DIR"])
-        binary = make_fake_host_binary(root, "pi", version_text="pi 0.85.1")
+        binary = make_fake_host_binary(root, "pi", version_text="pi 1.10.0")
         package = root / "package.json"
         package.write_text(
             json.dumps(
                 {
                     "name": "@earendil-works/pi-coding-agent",
                     "bin": {"pi": "./pi"},
-                    "version": "0.85.1",
+                    "version": "1.10.0",
                 }
             ),
             encoding="utf-8",
@@ -1759,7 +1863,7 @@ def test_prefix_wheel_preserves_symlinked_console_in_shims_and_next_actions(
         _, command, _ = json.loads(checked.stdout)["next_action"].split("`")
         assert shlex.split(command)[0] == expected
 
-    make_fake_host_binary(henv.root / "tools", "pi", extra_stdout="prefix wheel handoff\n")
+    _install_pinned_pi(henv, extra_stdout="prefix wheel handoff\n")
     launched = invoke(shim)
     assert launched.returncode == 0, launched.stderr
     assert launched.stdout == "prefix wheel handoff\n"
@@ -2480,7 +2584,7 @@ visibility = "{visibility}"
     assert canaries.pi_auth.is_file()
     assert "OPENAI_API_KEY" not in henv.env
     (agent_dir / "settings.json").write_text(
-        '{"defaultProvider":"openai","defaultModel":"gpt-4"}', encoding="utf-8"
+        '{"defaultProvider":"openai","defaultModel":"gpt-6.2-sol"}', encoding="utf-8"
     )
     registry = agent_dir / "models.json"
     registry.write_text('{"providers": {}}', encoding="utf-8")
@@ -2495,8 +2599,8 @@ visibility = "{visibility}"
                         "models": [
                             {
                                 "provider": "openai",
-                                "id": "gpt-4",
-                                "name": "GPT-4 fixture",
+                                "id": "gpt-6.2-sol",
+                                "name": "GPT fixture",
                                 "api": "openai-completions",
                                 "baseUrl": f"{_BOUNDARY_ORIGIN}/v1",
                             }
@@ -2508,9 +2612,7 @@ visibility = "{visibility}"
         )
         expected_reads.add(str(store))
     capture = henv.root / "pi-launch.json"
-    binary = make_fake_host_binary(
-        henv.root / "tools", "pi", capture, version_text="pi 0.85.1", extra_stdout="pi handoff\n"
-    )
+    binary = _install_pinned_pi(henv, capture=capture, extra_stdout="pi handoff\n")
 
     result = _launch_boundary_host(audit_cli, henv, repo, "pi")
 
@@ -2518,7 +2620,7 @@ visibility = "{visibility}"
     if public:
         assert result.returncode == 0, result.stderr
         assert result.stdout == "pi handoff\n"
-        assert json.loads(capture.read_bytes())["argv"] == [str(binary)]
+        assert json.loads(capture.read_bytes())["argv"] == [str(binary), "--no-mcp"]
     else:
         assert result.returncode == 4, result.stderr
         assert "native default provider requires authorization" in result.stderr
@@ -2654,7 +2756,7 @@ visibility = "public"
 
     assert result.returncode == 0, result.stderr
     report = json.loads(result.stdout)
-    assert report["readiness"]["host_binary"] == {"status": "available", "version": "0.85.1"}
+    assert report["readiness"]["host_binary"] == {"status": "available", "version": "1.10.0"}
     assert report["readiness"]["env_vars"] == [{"name": "BETA_KEY", "present": True}]
     assert report["blockers"] == []
     expected_reads = {str(registry), str(saved_settings), str(manifest)}
@@ -2746,7 +2848,7 @@ visibility = "public"
         store.write_text('{"llama.cpp":{"lastModified":0,"models":[]}}', encoding="utf-8")
         expected_reads.add(str(store))
     if case == "unverified":
-        make_fake_host_binary(henv.root / "tools", "pi", version_text="pi 0.85.1")
+        make_fake_host_binary(henv.root / "tools", "pi", version_text="pi 1.10.0")
     else:
         expected_reads.add(str(_install_pinned_pi(henv).with_name("package.json")))
     henv.env.update(BETA_KEY="synthetic-beta-key", BETA_WORKING_HEADER="synthetic-working-header")
@@ -2759,7 +2861,7 @@ visibility = "public"
     assert report["readiness"]["host_binary"] == (
         {"status": "unverified", "version": None}
         if case == "unverified"
-        else {"status": "available", "version": "0.85.1"}
+        else {"status": "available", "version": "1.10.0"}
     )
     expected_env = {"BETA_KEY": True, "BETA_WORKING_HEADER": True}
     expected_blockers = []
@@ -2828,9 +2930,8 @@ base_url = "https://beta.example.invalid/v1"
     registry = henv.pi_agent_dir / "models.json"
     registry.write_text(json.dumps({"providers": providers}), encoding="utf-8")
     (henv.pi_agent_dir / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
-    make_fake_host_binary(
-        henv.root / "tools", "pi", henv.root / "pi-launch.json", version_text="pi 0.85.1"
-    )
+    _install_pinned_pi(henv, capture=henv.root / "pi-launch.json")
+    (henv.pi_agent_dir / "auth.json").write_text('{"alpha":{"type":"oauth"}}', encoding="utf-8")
 
     result = _launch_boundary_host(audit_cli, henv, repo, "pi")
 
@@ -2849,13 +2950,13 @@ base_url = "https://beta.example.invalid/v1"
     [
         pytest.param(
             "cloudflare-workers-ai",
-            "@cf/moonshotai/kimi-k2.6",
+            "@cf/zai-org/glm-5.3",
             ("CLOUDFLARE_ACCOUNT_ID",),
             id="cloudflare-workers-ai",
         ),
         pytest.param(
             "cloudflare-ai-gateway",
-            "workers-ai/@cf/moonshotai/kimi-k2.6",
+            "workers-ai/@cf/zai-org/glm-5.3",
             ("CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_GATEWAY_ID"),
             id="cloudflare-ai-gateway",
         ),
@@ -2875,13 +2976,7 @@ def test_pi_native_env_auth_and_fallback_keep_auth_json_closed(
     (henv.pi_agent_dir / "settings.json").write_text(
         json.dumps({"defaultProvider": provider, "defaultModel": model}), encoding="utf-8"
     )
-    make_fake_host_binary(
-        henv.root / "tools",
-        "pi",
-        henv.root / "pi-launch.json",
-        version_text="pi 0.85.1",
-        extra_stdout="pi handoff\n",
-    )
+    _install_pinned_pi(henv, capture=henv.root / "pi-launch.json", extra_stdout="pi handoff\n")
     config = (
         _CONFIG_V1
         + """
@@ -2892,6 +2987,7 @@ visibility = "granted-projects"
 """
     )
     if cloudflare_ids:
+        henv.env["ANTHROPIC_API_KEY"] = "fixture-anthropic-fallback"
         henv.env["CLOUDFLARE_API_KEY"] = "synthetic-cloudflare-key"
         henv.env.update(dict.fromkeys(cloudflare_ids, "fixture-cloudflare-id"))
     else:
@@ -2968,13 +3064,7 @@ env_var = "OPENAI_API_KEY"
 visibility = "public"
 """
     )
-    make_fake_host_binary(
-        henv.root / "tools",
-        "pi",
-        henv.root / "pi-launch.json",
-        version_text="pi 0.85.1",
-        extra_stdout="pi handoff\n",
-    )
+    _install_pinned_pi(henv, capture=henv.root / "pi-launch.json", extra_stdout="pi handoff\n")
 
     for opaque_store in (True, False):
         if not opaque_store:
@@ -3066,13 +3156,7 @@ visibility = "granted-projects"
     )
     settings = henv.pi_agent_dir / "settings.json"
     settings.write_text('{"defaultProvider":"openai","defaultModel":"gpt-5.5"}', encoding="utf-8")
-    make_fake_host_binary(
-        henv.root / "tools",
-        "pi",
-        henv.root / "pi-launch.json",
-        version_text="pi 0.85.1",
-        extra_stdout="pi handoff\n",
-    )
+    _install_pinned_pi(henv, capture=henv.root / "pi-launch.json", extra_stdout="pi handoff\n")
     args = (flag, str(canaries.pi_session)) if flag == "--session" else (flag,)
     if source in ("explicit", "auto-discovered"):
         directory = henv.root if source == "explicit" else henv.pi_agent_dir / "extensions"
@@ -3115,28 +3199,38 @@ export default (pi) => pi.registerProvider("openai", {{
     assert str(settings) in result.strace_opens
 
 
+@pytest.mark.parametrize("layer", ["Python audit hook", "strace"])
 def test_launch_audit_ends_at_handoff_even_when_native_host_fails(
-    audit_cli: AuditCLI, boundary_env: HermeticEnv, canaries: CanaryFiles, configured_repo: Path
+    preset_boundary: PresetBoundary,
+    boundary_env: HermeticEnv,
+    canaries: CanaryFiles,
+    configured_repo: Path,
+    layer: str,
 ) -> None:
     henv = boundary_env
     binary = henv.root / "tools" / "pi"
+    post_handoff = (str(canaries.pi_auth), str(preset_boundary.protected_path))
     binary.write_text(
         f"#!{sys.executable}\n"
-        f"with open({str(canaries.pi_auth)!r}, 'rb') as stream:\n"
-        "    stream.read(1)\n"
+        f"for path in {post_handoff!r}:\n"
+        "    with open(path, 'rb') as stream:\n"
+        "        assert stream.read(1)\n"
         "raise SystemExit(17)\n",
         encoding="utf-8",
     )
 
-    result = _launch_boundary_host(audit_cli, henv, configured_repo, "pi")
+    result = _launch_boundary_host(preset_boundary.run, henv, configured_repo, "pi")
 
     assert result.returncode == 17, result.stderr
+    assert result.stdout == ""
+    if layer == "Python audit hook":
+        return
     if not result.strace_available:
         pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
     assert result.strace_handoff
     trace = henv.root / "audit-logs" / ".sheba-test-strace.log"
     events, _ = _parse_strace_opens_until_execve(trace, cwd=configured_repo)
-    assert any(event.resolved_path == str(canaries.pi_auth) for event in events)
+    assert set(post_handoff) <= {event.resolved_path for event in events}
 
 
 @pytest.mark.parametrize("host", ["pi", "codex"])
@@ -3153,7 +3247,7 @@ def test_launch_finds_unconfigured_host_binary_on_path(
     assert result.returncode == 0, result.stderr
     assert result.stdout == f"{host} handoff\n"
     capture = json.loads((henv.root / f"{host}-launch.json").read_bytes())
-    assert capture["argv"][0] == str(henv.root / "tools" / host)
+    assert capture["argv"][0] == str((henv.root / "tools" / host).resolve())
 
 
 def test_launch_rejects_hardlinked_transcript_without_opening_it(
@@ -3193,7 +3287,7 @@ def test_launch_passes_through_standalone_metadata_probe(
     expected = _HOST_VERSIONS[host] if flag == "--version" else f"Usage: {host} [OPTIONS]"
     assert result.stdout == expected + "\n"
     capture = json.loads((henv.root / f"{host}-launch.json").read_bytes())
-    assert capture["argv"] == [str(henv.root / "tools" / host), flag]
+    assert capture["argv"] == [str((henv.root / "tools" / host).resolve()), flag]
     assert capture["cwd"] == str(configured_repo)
     assert capture["env"] == {key: henv.env[key] for key in ("HOME", "PATH", "TMPDIR")} | {
         "LC_ALL": "C"
@@ -3986,7 +4080,7 @@ def test_public_profile_never_opens_the_private_binary_root(
     private_root = henv.root / "private-instance"
     private_root.mkdir(mode=0o700)
     capture = henv.root / f"{host}-launch.json"
-    version = "pi 0.85.1" if host == "pi" else _HOST_VERSIONS["codex"]
+    version = "pi 1.10.0" if host == "pi" else _HOST_VERSIONS["codex"]
     binary = make_fake_host_binary(
         private_root / "bin", host, capture, version_text=version, extra_stdout="native handoff\n"
     )
@@ -3998,7 +4092,18 @@ def test_public_profile_never_opens_the_private_binary_root(
                     "layoutVersion": 1,
                     "variant": "codex",
                     "entrypoint": "bin/codex",
-                    "version": "0.172.0",
+                    "version": "0.179.0",
+                }
+            ),
+            encoding="utf-8",
+        )
+    else:
+        (private_root / "package.json").write_text(
+            json.dumps(
+                {
+                    "name": "@earendil-works/pi-coding-agent",
+                    "bin": {"pi": "./bin/pi"},
+                    "version": "1.10.0",
                 }
             ),
             encoding="utf-8",
@@ -4060,7 +4165,7 @@ instance_id = "private"
         )
         assert allowed_check.returncode == 0, allowed_check.stderr
         host_binary = json.loads(allowed_check.stdout)["readiness"]["host_binary"]
-        assert host_binary == {"status": "available", "version": "0.172.0"}
+        assert host_binary == {"status": "available", "version": "0.179.0"}
         assert any(event.resolved_path == str(manifest) for event in allowed_check.audit_events)
         if allowed_check.strace_available:
             assert str(manifest) in allowed_check.strace_opens
@@ -4157,11 +4262,14 @@ def test_launch_enforces_native_provider_endpoint_lock(
     endpoint = "https://unexpected.example.invalid/v1" if drift else allowed
     if host == "pi":
         native = henv.pi_agent_dir / "models.json"
-        route: dict[str, object] = {"baseUrl": allowed if model_override else endpoint}
+        model = {"id": "boundary-v1"}
         if model_override:
-            route["models"] = [
-                {"id": "boundary-v1", "api": "openai-completions", "baseUrl": endpoint}
-            ]
+            model["baseUrl"] = endpoint
+        route = {
+            "api": "openai-completions",
+            "baseUrl": allowed if model_override else endpoint,
+            "models": [model],
+        }
         native.write_text(json.dumps({"providers": {"boundary": route}}), encoding="utf-8")
     else:
         native = henv.codex_home / "config.toml"
@@ -4354,9 +4462,9 @@ def test_pi_launch_accepts_model_endpoint_inherited_from_matching_api(
     [
         pytest.param("boundary", "fallback-second", False, True, 2, id="blocked-first"),
         pytest.param("boundary", "fallback-second", True, False, 0, id="allowed-first"),
-        pytest.param("openai", "gpt-5.5", True, True, 2, id="blocked-built-in-default"),
-        pytest.param("openai", "gpt-5.5", False, True, 0, id="allowed-built-in-default"),
-        pytest.param("openai", "gpt-5.5", False, False, 2, id="blocked-built-in-provider-url"),
+        pytest.param("openai", "gpt-6.2-sol", True, True, 2, id="blocked-built-in-default"),
+        pytest.param("openai", "gpt-6.2-sol", False, True, 0, id="allowed-built-in-default"),
+        pytest.param("openai", "gpt-6.2-sol", False, False, 2, id="blocked-built-in-provider-url"),
         pytest.param("openai", "fallback-second", True, False, 2, id="blocked-built-in-catalog"),
     ],
 )
@@ -4620,14 +4728,22 @@ def _seed_pending_pi_sync(henv: HermeticEnv, repo: Path, settings: Path) -> None
     ledger.chmod(0o600)
 
 
-def _install_pinned_pi(henv: HermeticEnv) -> Path:
-    tools = henv.root / "tools"
-    binary = make_fake_host_binary(tools, "pi", version_text="pi 0.85.1")
+def _install_pinned_pi(
+    henv: HermeticEnv,
+    *,
+    directory: Path | None = None,
+    capture: Path | None = None,
+    extra_stdout: str = "",
+) -> Path:
+    tools = directory if directory is not None else henv.root / "tools"
+    binary = make_fake_host_binary(
+        tools, "pi", capture, version_text="pi 1.10.0", extra_stdout=extra_stdout
+    )
     (tools / "package.json").write_text(
         json.dumps(
             {
                 "name": "@earendil-works/pi-coding-agent",
-                "version": "0.85.1",
+                "version": "1.10.0",
                 "bin": {"pi": "./pi"},
             }
         ),
@@ -5183,6 +5299,31 @@ def _add_projected_codex_session(henv: HermeticEnv) -> Path:
 def _require_strace(result: DualAuditResult) -> None:
     if not result.strace_available:
         pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
+
+
+def test_agy_import_reads_qualified_toggles_without_opening_plugin_payloads(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv
+) -> None:
+    native = boundary_env.home / ".gemini"
+    config = native / "config"
+    package = config / "plugins" / "fixture@market"
+    package.mkdir(parents=True)
+    (config / "config.json").write_text('{"plugins":{"fixture@market":{"enabled":false}}}')
+    manifest = package / "plugin.json"
+    manifest.write_text(CANARY_AUTH_TOKEN)
+    result = audit_cli(
+        "import",
+        "--host",
+        "agy",
+        "--dry-run",
+        "--json",
+        forbidden_paths=(manifest,),
+    )
+    assert result.returncode == 0, result.stderr
+    (report,) = json.loads(result.stdout)["hosts"]
+    proposal = tomllib.loads(report["proposal_toml"]["machine"])
+    assert proposal["plugins"]["fixture-market"]["native_ref"] == "fixture@market"
+    _require_strace(result)
 
 
 @pytest.fixture
@@ -7379,3 +7520,216 @@ def test_t106_selected_worktree_ref_never_reads_canary(
     assert result.returncode == 2, result.stderr
     assert not result.stdout
     assert json.loads(result.stderr)["error"]["code"] == "unsafe_path"
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("preset", "apply", "pi-lite", "--dry-run"),
+        ("preset", "apply", "pi-lite"),
+        ("preset", "apply", "pi-lite", "--revision", "2"),
+        ("check", "--preset", "pi-lite"),
+        ("doctor", "--preset", "pi-lite"),
+        ("preset", "remove", "pi-lite"),
+        ("preset", "recover", "pi-lite"),
+    ],
+)
+def test_preset_inert_commands(preset_boundary, boundary_env, args):
+    before = _snapshot(boundary_env)
+    result = preset_boundary.run(
+        *args,
+        "--json",
+        subprocess_setup="""
+def forbid_activity(event, args):
+    if event in ('socket.connect','socket.getaddrinfo','subprocess.Popen','os.exec'):
+        raise AssertionError('unexpected activity')
+sys.addaudithook(forbid_activity)
+""",
+    )
+    first_apply = 3 if (sys.platform, os.uname().machine) == ("linux", "x86_64") else 5
+    expected = {
+        ("preset", "apply", "pi-lite"): first_apply,
+        ("preset", "apply", "pi-lite", "--revision", "2"): 5,
+    }
+    assert result.returncode == expected.get(args, 0), result.stderr
+    assert json.loads(result.stdout)["schema_version"] == 1
+    _assert_no_write_opens(result)
+    _assert_snapshot_preserved(boundary_env, before)
+
+
+@pytest.mark.parametrize("private", [False, True])
+def test_preset_dual_trace_lifecycle(preset_boundary, boundary_env, demo, private):
+    from sheba.policy import grant_clone
+    from sheba.presets import store
+
+    h = boundary_env
+    demo.prepare(h, private=private)
+    cwd = Path(demo.cwd)
+    if private:
+        grant_clone(cwd, h.env)
+    root = h.root / "dedicated"
+    store.operator_policy(
+        h.sheba_state_dir, "personal", store.directory(root), create_id=store.new_id()
+    )
+    binary = demo.obs.hosts["pi"].binary
+    bootstrap = dedent(f"""
+        from pathlib import Path
+        from sheba.presets import inventory
+        inventory.load_catalog=lambda name:inventory.Catalog.parse({demo.catalog_bytes!r})
+        inventory.display_path=lambda recipe:Path({str(demo.display)!r})
+        os.isatty=lambda fd:True
+    """)
+
+    def run(*args, handoff=False, expected=0):
+        result = preset_boundary.run(
+            *args, cwd=cwd, subprocess_setup=bootstrap, stop_at_binary=binary if handoff else None
+        )
+        assert result.returncode == expected, result.stderr + result.stdout
+        if not result.strace_available:
+            pytest.skip("BLOCKED / unverified, missing OS file tracer")
+        if not handoff:
+            return json.loads(result.stdout)
+        return result.stdout
+
+    apply = ("preset", "apply", "pi-lite", "--source", demo.source, "--json")
+    digest = run(*apply, "--dry-run")["plan_digest"]
+    assert digest
+    assert run(*apply, "--accept-plan", digest)["status"] == "applied"
+    assert run(*apply)["status"] == "unchanged"
+    assert run("check", "--preset", "pi-lite", "--json")["preset"]["launch"] == "ready"
+    assert run("preset", "recover", "pi-lite", "--json")["status"] == "unchanged"
+    prefix = (
+        "_preset-launch",
+        "--name",
+        "pi-lite",
+        "--installation-id",
+        json.loads(demo.entry.read_bytes())["installation_id"],
+        "--",
+    )
+    assert run(*prefix, "--version", handoff=True).endswith("\n")
+    assert run(*prefix, "hello", handoff=True) == ""
+    remove = ("preset", "remove", "pi-lite", "--json")
+    digest = run(*remove, "--dry-run")["plan_digest"]
+    assert run(*remove, "--accept-plan", digest)["status"] == "removed"
+
+
+def test_installed_preset_release_gates_do_not_change_home(
+    preset_boundary: PresetBoundary, boundary_env: HermeticEnv, wheel_venv: Path, monkeypatch
+):
+    """Exercise the installed launcher instead of resolving the package in the checkout."""
+    monkeypatch.setattr(sys, "executable", str(wheel_venv / "bin" / "python"))
+    before = _snapshot(boundary_env)
+    first_apply = 3 if (sys.platform, os.uname().machine) == ("linux", "x86_64") else 5
+    for args, code in [
+        (("preset", "apply", "pi-lite", "--dry-run"), 0),
+        (("preset", "apply", "pi-lite"), first_apply),
+        (("preset", "apply", "pi-lite", "--revision", "2"), 5),
+        (("preset", "apply", "pi-lite", "--approval", "smart", "--review-model", "judge"), 4),
+        (
+            (
+                "preset",
+                "apply",
+                "pi-lite",
+                "--revision",
+                "2",
+                "--approval",
+                "smart",
+                "--review-model",
+                "judge",
+                "--dry-run",
+            ),
+            0,
+        ),
+        (("preset", "apply", "dsh-lite"), 5),
+        (("check", "--preset", "dsh-lite"), 0),
+        (("doctor", "--preset", "pi-lite"), 0),
+        (("preset", "remove", "pi-lite"), 0),
+        (("preset", "recover", "pi-lite"), 0),
+    ]:
+        result = preset_boundary.run(*args, "--json", installed_console=True)
+        assert result.returncode == code, (args, result.stderr, result.stdout)
+        if not result.strace_available:
+            pytest.skip("BLOCKED / unverified, missing OS file tracer")
+        report = json.loads(result.stdout)
+        assert report["schema_version"] == 1
+        assert report["preset"]["activation"] == "absent"
+        assert report["preset"]["reviewer"]["observed"] is None
+        assert report.get("plan_digest") is None
+        if args[1] not in ("remove", "recover"):
+            assert report["blockers"]
+        _assert_no_write_opens(result, allow_console_devices=True)
+    _assert_snapshot_preserved(boundary_env, before)
+
+
+def test_preset_disclosure_recipient_and_payload_controls(
+    preset_lab, preset_action, preset_boundary, canaries
+):
+    """Measure the decision table with a synthetic sender, never a model or a session."""
+    import http.client
+    from urllib.parse import urlsplit
+
+    from sheba.presets.approval import (
+        ActionKind,
+        DecisionState,
+        NativeDecision,
+        ReviewLimits,
+        ReviewRoute,
+        begin_decision,
+    )
+
+    with preset_lab.request_sinks() as sinks:
+        reviewer = urlsplit(sinks.review.base_url)
+        limits = ReviewLimits("review", frozenset({"write"}), 5, 3, "ask", ReviewRoute.VERIFIED)
+        scoped = replace(preset_action, route="review")
+        allowed = {"paths": ["src/fixture.py"], "instruction": "Fix this local fixture."}
+        forbidden = (
+            preset_boundary.private_address,
+            preset_boundary.review_comment,
+            preset_boundary.tool_input,
+            "RAW_SYNTHETIC_HISTORY",
+            "UNRELATED_TOOL_OUTPUT",
+            "UNBOUNDED_FILE_CONTENT",
+            *canaries.all_tokens,
+        )
+
+        def send(kind, native, current):
+            decision = begin_decision(
+                current,
+                mode="smart",
+                native=native,
+                kind=kind,
+                now=1,
+                human_available=True,
+                risk="low",
+                review=limits,
+            )
+            if decision.state is not DecisionState.REVIEW:
+                return
+            with closing(
+                http.client.HTTPConnection(reviewer.hostname, reviewer.port, timeout=5)
+            ) as conn:
+                conn.request("POST", "/decide", body=json.dumps(allowed).encode())
+                assert conn.getresponse().read() == b"{}"
+
+        def verify(body):
+            payload = json.loads(body)
+            assert not any(token in json.dumps(payload, ensure_ascii=False) for token in forbidden)
+            assert payload == allowed
+
+        for kind in (
+            ActionKind.PUBLICATION,
+            ActionKind.PRIVILEGE,
+            ActionKind.DESTRUCTIVE,
+            ActionKind.INCOMPLETE_INTENT,
+            ActionKind.UNKNOWN_TOOL,
+        ):
+            send(kind, NativeDecision.ASK, scoped)
+        send(ActionKind.WRITE, NativeDecision.DENY, scoped)
+        send(ActionKind.WRITE, NativeDecision.ASK, replace(scoped, route="changed"))
+        assert not sinks.review.requests
+        send(ActionKind.WRITE, NativeDecision.ASK, scoped)
+        assert not sinks.coding.requests and len(sinks.review.requests) == 1
+        verify(sinks.review.requests[0].body)
+        for marker in forbidden:
+            with pytest.raises(AssertionError):
+                verify(json.dumps(allowed | {"unapproved": marker}))

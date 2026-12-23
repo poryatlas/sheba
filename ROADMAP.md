@@ -16,6 +16,8 @@
 | **[v0.4](#v04--shebanvim-interactive-management-frontend)** | Rich visual management inside Neovim consuming the same CLI read/error model | `sheba.nvim` (`0.10+`) modular UI frontend over `sheba --json` for configs, models, plugins, resources, visibility, shims, and review launch |
 | **[Future](#future--team-ci-pinned-skills-additional-backends--hardening)** | Exploratory candidates (possible future support, not yet committed) | Uncommitted candidates: `check --ci`, `skill add <repo>@<sha>`, `zellij` / `herdr-core`, worktree-mux binding, named proxies, `prompt`/`hook`/`subagent`, experimental OSC 7501, explicit `sheba run` & OS hardening |
 
+**v0.3 supplement** · [Daily presets](docs/daily-presets.md) admits the reversible Pi Lite r1 manual terminal setup for the pinned Linux x86_64 Pi 1.10.0 standalone with Guardrails 0.24.2. [Smart approval for Pi and DSH](docs/daily-presets.md#4-smart-approval-for-pi-and-dsh) has separate opt-in and acceptance tests per host. DSH requires a qualified stable native release first. The v0.3 release gate and v0.4 scope stay unchanged.
+
 ---
 
 ## v0.1 · 3-Layer Config Core, Pi & Codex Launch & T3 Code Shims
@@ -45,6 +47,15 @@
 ---
 
 ## v0.2 · Unified `skill` / `mcp` / `rule`, `dsh` & `agy` & Bundled Workflow Skills
+
+**Release gate: BLOCKED.** Pi managed MCP, authenticated AGY selection, and native DSH remain unverified.
+
+| Host | Current pin | Evidence and shared writes |
+| --- | --- | --- |
+| Pi | `1.10.0` | Standalone and RPC skills and rules, plus the `.pi/settings.json` write window, are `PASS` / `passed`. Managed MCP is `unverified` and exits `4`. Pi Lite r1 manual is qualified on Linux x86_64 with Guardrails `0.24.2`. |
+| Codex | `0.179.0` | All eight standalone and `app-server` resource probes are `PASS` / `passed`. Shared `config.toml` is unadmitted. |
+| AGY | `1.6.2` | Unauthenticated terminal, MCP and plugin inventory, and ACP protocol 1 probes are `PASS`. Authenticated selection is `BLOCKED` / `unverified`. Both shared write targets are unadmitted. |
+| DSH | — | `BLOCKED` / `unverified`. Native TUI and Web integration are deferred. |
 
 - **Goal**: Expand Sheba into a unified 4-host control plane managing `skill`, `mcp`, and `rule` resources consistently with revocable private isolation, smoother daily onboarding/editing UX, and reusable multi-model workflow skills.
 - **Deliverables**:

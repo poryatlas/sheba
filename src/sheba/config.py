@@ -95,7 +95,7 @@ from sheba.types import (
 type TomlTable = dict[str, object]
 
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
-AGY_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
+AGY_EFFORTS = frozenset({"none", "low", "medium", "high", "xhigh", "max"})
 AGY_MODES = frozenset({"accept-edits", "auto", "plan"})
 AGY_MANAGED_PLUGIN_PREFIXES = ("sheba-skill-", "sheba-rule-")
 _URL_USERINFO = re.compile(r"://[^/\s?#]*@")
@@ -784,6 +784,18 @@ def _models(
     return models
 
 
+def validate_agy_plugin_ref(ref: str) -> None:
+    name, separator, marketplace = ref.partition("@")
+    _identifier(name, "AGY plugin name")
+    if separator:
+        _identifier(marketplace, "AGY plugin marketplace")
+    if name.startswith(AGY_MANAGED_PLUGIN_PREFIXES):
+        raise InvalidInputError(
+            "AGY native_ref uses a reserved Sheba plugin prefix",
+            code="reserved_agy_plugin_ref",
+        )
+
+
 def _plugins(data: TomlTable, layer: SourceLayer) -> dict[str, PluginDeclaration]:
     plugins = {}
     keys = {"host", "native_ref", "visibility", "enabled_by_default"}
@@ -795,12 +807,7 @@ def _plugins(data: TomlTable, layer: SourceLayer) -> dict[str, PluginDeclaration
         if host is HostId.PI and "://" in ref:
             raise InvalidInputError("Pi native_ref must be a local path or identifier")
         if host is HostId.AGY:
-            _identifier(ref, "AGY native_ref")
-            if ref.startswith(AGY_MANAGED_PLUGIN_PREFIXES):
-                raise InvalidInputError(
-                    "AGY native_ref uses a reserved Sheba plugin prefix",
-                    code="reserved_agy_plugin_ref",
-                )
+            validate_agy_plugin_ref(ref)
         if layer is SourceLayer.GLOBAL and (
             Path(ref).is_absolute() or PureWindowsPath(ref).is_absolute()
         ):
@@ -982,13 +989,13 @@ def _same_codex_root(public_home: str, private_home: str) -> bool:
         raise PathError("cannot inspect Codex directory identity") from None
 
 
-def _host_binary(table: TomlTable) -> str | None:
-    if "binary" not in table:
+def _host_binary(table: TomlTable, field: str = "binary") -> str | None:
+    if field not in table:
         return None
-    path = table["binary"]
+    path = table[field]
     if not isinstance(path, str) or not path.startswith("/") or path.startswith("//"):
         raise InvalidInputError("host binary must be an absolute path", code="invalid_host_binary")
-    return _path(path, "binary")
+    return _path(path, field)
 
 
 def _machine_hosts(data: TomlTable) -> dict[HostId, HostHostConfig]:
@@ -996,7 +1003,7 @@ def _machine_hosts(data: TomlTable) -> dict[HostId, HostHostConfig]:
 
     hosts = {}
     host_fields = {
-        HostId.PI: {"agent_dir", "offline"},
+        HostId.PI: {"agent_dir", "offline", "preset_binary"},
         HostId.CODEX: {"codex_home", "public"},
         HostId.DSH: {"root_dir", "public"},
         HostId.AGY: {"root_dir", "public"},
@@ -1057,6 +1064,7 @@ def _machine_hosts(data: TomlTable) -> dict[HostId, HostHostConfig]:
             shared[target] = selected
         hosts[host] = HostHostConfig(
             binary=binary,
+            preset_binary=_host_binary(table, "preset_binary"),
             agent_dir=_optional_path(table, "agent_dir"),
             offline=_boolean(table.get("offline", True), "offline"),
             codex_home=codex_home,
@@ -1599,7 +1607,7 @@ def load_machine_host_settings(env: Mapping[str, str]) -> tuple[MachineConfig | 
 
 
 def load_machine_probe_settings(
-    env: Mapping[str, str], host: HostId
+    env: Mapping[str, str], host: HostId, *, preset: bool = False
 ) -> tuple[MachineConfig | None, Path | None]:
     """Read trusted binary settings and best-effort private roots for a standalone probe."""
     data, path = _read_machine_config(env)
@@ -1612,7 +1620,12 @@ def load_machine_probe_settings(
         host_settings = hosts.get(host_id.value) if isinstance(hosts, dict) else None
         if not isinstance(host_settings, dict):
             continue
-        binary = _host_binary(host_settings) if host_id is host else None
+        key = (
+            "preset_binary"
+            if preset and host_id is HostId.PI and "preset_binary" in host_settings
+            else "binary"
+        )
+        binary = _host_binary(host_settings, key) if host_id is host else None
         instances: dict[str, HostInstance] = {}
         raw_instances = host_settings.get("instances")
         if isinstance(raw_instances, dict):
@@ -2210,3 +2223,23 @@ def merge_preferences(
         explicit_cli_model=cli_model is not None,
         explicit_cli_profile=cli_profile is not None,
     )
+
+
+def preset_instance(
+    config: LoadedConfig | None, host: HostId, selector: str | None
+) -> HostInstance:
+    """Bind only an explicit instance or an unambiguous instance from the trusted catalogs."""
+    choices = (
+        []
+        if config is None
+        else [
+            item
+            for (kind, name), item in config.instances.items()
+            if kind == host and (selector is None or selector == name)
+        ]
+    )
+    if len(choices) != 1:
+        raise MissingBindingError(
+            "select a configured instance with --instance", code="preset_instance_required"
+        )
+    return choices[0]

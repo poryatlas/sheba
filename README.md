@@ -22,7 +22,7 @@
 
 ---
 
-> **Status.** The `v0.1` Launch Release Gate passed for Pi `0.85.1` and Codex `0.172.0`. The `v0.2` commands and four host adapters are implemented. The `v0.2` Release Gate is **BLOCKED** pending AGY runtime selection and pinned standalone `dsh` evidence.
+> **Status.** The `v0.1` Launch Release Gate passed. The current pins are Pi `1.10.0`, Codex `0.179.0`, and AGY `1.6.2`. The `v0.2` commands and four host adapters are implemented. The `v0.2` Release Gate is **BLOCKED** pending managed Pi MCP, authenticated AGY runtime selection, and pinned standalone DSH evidence.
 >
 > `v0.3` is implemented and verified on Linux for `MuxAdapter` with `rex` CLI and server `1.0.1` (`api_revision: 31`) and `tmux` `3.5a`, `ReviewBridge v1` with host-local Neovim `0.11.2`, the updated `ai-diff-review` skill, and static `completion`. The reserved `zellij` slot exits `5`. Live `zellij` and `herdr-core` evaluation, Darwin `posix_spawn` / `LOCAL_PEERCRED`, and Linux unprivileged forked-child `os_strace` remain **BLOCKED** / `unverified`.
 
@@ -125,12 +125,14 @@ uv pip install --offline --no-build --link-mode copy dist/sheba-*.whl
 
 | Host | Pinned version | Resource evidence |
 | --- | --- | --- |
-| Pi | `0.85.1` | Skills and rules are `PASS` / `passed` in standalone and RPC. Both MCP transports are `PASS` / `unmet`. An enabled Pi MCP request exits `5`. |
-| Codex | `0.174.0` | All eight resource probes are `PASS` / `passed` across standalone and `app-server`, including both MCP transports. |
-| AGY | `1.5.25` | `BLOCKED` / `unverified` in ACP and standalone. Isolated runtime selection requires native authentication. |
-| `dsh` | — | `BLOCKED` / `unverified`. An unmodified standalone binary is required. |
+| Pi | `1.10.0` | Skills and rules are `PASS` / `passed` in standalone and RPC. Managed stdio and streamable HTTP MCP projection remains `unverified`. An enabled Pi MCP request exits `4`. |
+| Codex | `0.179.0` | All eight resource probes are `PASS` / `passed` across standalone and `app-server`, including both MCP transports. |
+| AGY | `1.6.2` | Unauthenticated terminal login, MCP and plugin inventory, and ACP protocol 1 probes are `PASS`. Authenticated model, profile, plugin, and resource selection remains `BLOCKED` / `unverified`. |
+| `dsh` | — | `BLOCKED` / `unverified`. Deferred to later native TUI and Web integration. |
 
-Shared native writes are admitted per host version and target. Pi `0.85.1` `.pi/settings.json` is admitted. Pi `.pi/models.json`, Codex `0.174.0` `config.toml`, AGY `1.5.25` `user_mcp_config` and `user_plugins`, and `dsh` are unadmitted. [Phase 8 gate evidence](specs/002-v02-resources-hosts/tasks.md#final-gate-evidence-summary).
+Ordinary Pi sessions require Pi `1.10.0`. The shim admits the pinned Linux x86_64 standalone distribution and the recognized npm launcher layout at that version.
+
+Shared native writes are admitted per host version and target. Pi `1.10.0` `.pi/settings.json` is admitted. Native lock contention and stale-lock reclaim, followed by claim, sync, and RPC reload, passed on the pinned Linux x86_64 standalone distribution. Pi `.pi/models.json`, Codex `0.179.0` `config.toml`, AGY `1.6.2` `user_mcp_config` and `user_plugins`, and `dsh` are unadmitted. [Historical Phase 8 gate evidence](specs/002-v02-resources-hosts/tasks.md#final-gate-evidence-summary).
 
 ## v0.3 Multiplexer Bridge and AI Diff Review
 
@@ -155,6 +157,30 @@ The dual-layer zero-secret-open audit uses Python audit hooks and OS tracing acr
 The isolated Linux lifecycle tests verified pane creation, wait, and cleanup on both backends. Both backends met their warm pane median goals in all three final Phase 25 runs on an ordinary wheel installation. Rex took `159.60–169.70 ms` (goal `< 250 ms`) and tmux took `59.93–94.47 ms` (goal `< 100 ms`). The tmux p95 ranged from `127.04 to 172.16 ms`.
 
 Both backends also met their goals in all three runs on a separately precompiled installation of the same wheel. [Benchmark results and earlier misses](specs/003-v03-mux-review/mux-evaluation.md#phase-25-paired-wheel-runs) · [v0.3 Quickstart](specs/003-v03-mux-review/quickstart.md).
+
+## Daily presets after v0.3
+
+The [daily presets CLI](docs/daily-presets.md) can explain what is missing on this machine. These commands are read-only. Check `blockers` and `can_apply` even when a preview exits successfully.
+
+```sh
+sheba preset apply pi-lite --dry-run --json
+sheba check --preset pi-lite --json
+sheba doctor --preset dsh-lite --json
+```
+
+**Pi Lite revision 1 is qualified for manual interactive terminals on the pinned Linux x86_64 Pi 1.10.0 standalone with Guardrails 0.24.2.** Evidence comes from two isolated homes on one physical machine using the installed wheel and native L2 PTY trials. A second physical machine is optional and remains unverified. Pi r1 smart, both r2 modes and both DSH modes remain blocked.
+
+Use the [offline Pi preparation guide](specs/004-v03-daily-presets/quickstart.md#offline-pi-rehearsal) to restore a verified component tree to `SOURCE`. Configure the dedicated instance and set `hosts.pi.preset_binary` to the pinned executable if it differs from your native Pi binding. Confirm the instance permits optional assistance, then confirm installation separately. The dedicated instance may need a separate login.
+
+```sh
+sheba preset apply pi-lite --revision 1 --instance personal --source "$SOURCE"
+"${XDG_DATA_HOME:-$HOME/.local/share}/sheba/preset-bin/pi-lite"
+sheba preset remove pi-lite
+```
+
+Once `sheba/preset-bin` precedes any other `pi-lite` on `PATH` (check `path_precedence` in `sheba check --preset pi-lite --json`), you can invoke `pi-lite` directly. Ordinary edits proceed without per-write approval. An identical command may reuse a session allowance. Reload can remove protection, and native edit previews can read sensitive files. Jiti filesystem caching stays disabled with `JITI_FS_CACHE=0`. Use `sheba preset recover pi-lite --dry-run` to inspect an interrupted operation. Removal preserves native Pi and host data.
+
+Smart approval will require separate consent in each worktree. Stale consent blocks launch. Select `--approval manual` on the affected worktree to withdraw it. Stop older processes separately. For Codex, start a new task after withdrawing a skill to exclude its previous content from the next request.
 
 ## Delivery Plan
 

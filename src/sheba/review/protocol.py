@@ -13,6 +13,7 @@ from typing import Any, Never
 
 from sheba import safeio
 from sheba.types import (
+    HEX64_RE,
     MAX_REVIEW_ANNOTATIONS,
     MAX_REVIEW_COMMENTS,
     REVIEW_SESSION_ID_RE,
@@ -335,6 +336,99 @@ class ReviewResult:
             "invalid review comments",
             for_result=True,
         )
+
+
+@dataclass(frozen=True)
+class ReviewTargetSpan:
+    """A commentable range on one side of a verified diff, outside the v1 wire."""
+
+    path: str
+    start_line: int
+    end_line: int
+    side: ReviewSide
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "path", normalize_review_relpath(self.path))
+        _check_span(self.start_line, self.end_line)
+        _require(type(self.side) is ReviewSide, "invalid review target side")
+
+
+@dataclass(frozen=True)
+class ReviewSnapshot:
+    """Patch digest and anchors supplied by an authorized diff producer."""
+
+    repo_root: str
+    worktree_path: str
+    worktree_identity: tuple[int, int]
+    diff: ReviewDiffSpec
+    change_digest: str
+    spans: tuple[ReviewTargetSpan, ...]
+
+    def __post_init__(self) -> None:
+        _check_absolute_path(self.repo_root)
+        _check_absolute_path(self.worktree_path)
+        safeio.reject_secret_persisted_paths(self.repo_root, self.worktree_path)
+        _require(
+            type(self.worktree_identity) is tuple
+            and len(self.worktree_identity) == 2
+            and all(type(value) is int and value >= 0 for value in self.worktree_identity),
+            "invalid review worktree identity",
+        )
+        _require(type(self.diff) is ReviewDiffSpec, "invalid review snapshot diff")
+        if self.diff.mode is ReviewDiffMode.RANGE:
+            _require(
+                all(
+                    _GIT_SHA.fullmatch(ref or "")
+                    for ref in (self.diff.base_ref, self.diff.head_ref)
+                ),
+                "review snapshot requires immutable commit refs",
+            )
+        _require(
+            type(self.change_digest) is str and HEX64_RE.fullmatch(self.change_digest) is not None,
+            "invalid review change digest",
+        )
+        _require(
+            type(self.spans) is tuple
+            and all(type(span) is ReviewTargetSpan for span in self.spans),
+            "invalid review target spans",
+        )
+        if self.diff.paths:
+            _require(
+                all(
+                    any(
+                        span.path == path or span.path.startswith(f"{path}/")
+                        for path in self.diff.paths
+                    )
+                    for span in self.spans
+                ),
+                "review target is outside the selected diff paths",
+            )
+        spans = tuple(
+            sorted(
+                set(self.spans),
+                key=lambda span: (span.path, span.side, span.start_line, span.end_line),
+            )
+        )
+        object.__setattr__(self, "spans", spans)
+
+    def contains(self, item: ReviewAnnotation | ReviewComment) -> bool:
+        return any(
+            span.path == item.path
+            and span.side is item.side
+            and span.start_line <= item.start_line <= item.end_line <= span.end_line
+            for span in self.spans
+        )
+
+
+def full_review_feedback(result: ReviewResult, snapshot: ReviewSnapshot) -> ReviewResult:
+    """Return human feedback only for anchored lines, with a payload-free cancellation."""
+    if result.status is ReviewResultStatus.CANCELLED:
+        return replace(result, summary=None, comments=())
+    if any(not snapshot.contains(comment) for comment in result.comments):
+        raise StateIOError(
+            "review comment does not match a verified diff line", code="invalid_review_result"
+        )
+    return result
 
 
 def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:

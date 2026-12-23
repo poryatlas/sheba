@@ -16,7 +16,7 @@ _TARGET_IDS = (
 )
 _HELP = ("--help", "-h")
 _CWD_JSON = ("--cwd", "--json")
-_CHECK = ("--host", "--profile", "--model", "--entry", "--evidence", "-C", *_CWD_JSON)
+_CHECK = ("--host", "--profile", "--model", "--preset", "--entry", "--evidence", "-C", *_CWD_JSON)
 _NATIVE = ("--host", "--target", "-C", *_CWD_JSON)
 _MUX_STATUS = ("--backend", "--cwd", "-C", "--json")
 _MUX_OPEN = (*_MUX_STATUS, "--split", "--window", "--size", "--title", "--no-focus")
@@ -25,9 +25,24 @@ _MUX_OPTIONS = {
     "open": _MUX_OPEN,
     "run": (*_MUX_OPEN, "--wait"),
 }
+_PRESET_CHANGE = ("--dry-run", "--accept-plan", "--json")
+_PRESET_OPTIONS = {
+    "apply": (
+        "--revision",
+        "--instance",
+        "--source",
+        "--cwd",
+        "--approval",
+        "--review-model",
+        *_PRESET_CHANGE,
+    ),
+    "remove": _PRESET_CHANGE,
+    "recover": _PRESET_CHANGE,
+}
 _PUBLIC_OPTIONS = {
     "check": _CHECK,
     "doctor": _CHECK,
+    "preset": (),
     "init": _CWD_JSON,
     "grant": ("--revoke", "--scope", "-C", *_CWD_JSON),
     "export-bin": ("--bin-dir", "--dry-run", "--prune", "--force", "--json"),
@@ -62,6 +77,7 @@ _ENUMS = {
     "--evidence": ("-",),
     "--backend": ("rex", "tmux", "zellij"),
     "--split": ("right", "left", "above", "below"),
+    "--approval": ("manual", "smart"),
 }
 _FREE_FORM_OPTIONS = (
     "--bin-dir",
@@ -69,6 +85,12 @@ _FREE_FORM_OPTIONS = (
     "-C",
     "--profile",
     "--model",
+    "--preset",
+    "--revision",
+    "--instance",
+    "--source",
+    "--review-model",
+    "--accept-plan",
     "--entry",
     "--size",
     "--title",
@@ -88,13 +110,25 @@ def _bash_or_zsh(shell: str) -> str:
     options = "\n".join(
         f"      {command}) candidates='{' '.join((*options, *_HELP))}' ;;"
         for command, options in _PUBLIC_OPTIONS.items()
-        if command not in {"model", "mux", "completion"}
+        if command not in {"model", "mux", "preset", "completion"}
     )
-    mux_subcommands = " ".join((*_MUX_OPTIONS, *_HELP))
-    mux_options = "\n".join(
-        f"            {subcommand}) candidates='{' '.join((*options, *_HELP))}' ;;"
-        for subcommand, options in _MUX_OPTIONS.items()
-    )
+    nested = []
+    for command, choices in (("mux", _MUX_OPTIONS), ("preset", _PRESET_OPTIONS)):
+        subcommands = " ".join((*choices, *_HELP))
+        suboptions = "\n".join(
+            f"            {subcommand}) candidates='{' '.join((*flags, *_HELP))}' ;;"
+            for subcommand, flags in choices.items()
+        )
+        nested.append(f"""      {command})
+        if (( index == 2 )); then
+          candidates='{subcommands}'
+        else
+          case "$subcommand" in
+{suboptions}
+          esac
+        fi
+        ;;""")
+    nested_options = "\n".join(nested)
     enums = "\n".join(
         f"        {flag}) candidates='{' '.join(values)}' ;;"
         for flag, values in _ENUMS.items()
@@ -113,15 +147,7 @@ def _bash_or_zsh(shell: str) -> str:
           candidates='{" ".join((*_MODEL_SET, *_HELP))}'
         fi
         ;;
-      mux)
-        if (( index == 2 )); then
-          candidates='{mux_subcommands}'
-        else
-          case "$subcommand" in
-{mux_options}
-          esac
-        fi
-        ;;
+{nested_options}
     esac
     if [[ " $candidates " == *" $previous "* ]]; then
       case "$previous" in
@@ -215,7 +241,7 @@ def _fish() -> str:
         test (count $tokens) -ge 3
         and test "$tokens[2]" = "$argv[1]"
         and test "$tokens[3]" = "$argv[2]"
-    else if test "$argv[1]" = model; or test "$argv[1]" = mux
+    else if contains -- "$argv[1]" model mux preset
         test (count $tokens) -eq 2; and test "$tokens[2]" = "$argv[1]"
     else
         test (count $argv) -eq 1; and test "$tokens[2]" = "$argv[1]"
@@ -225,6 +251,7 @@ end""",
         f"complete -c sheba -n '__sheba_context root' -a '{' '.join(_PUBLIC_OPTIONS)}'",
         "complete -c sheba -n '__sheba_context model' -a set",
         f"complete -c sheba -n '__sheba_context mux' -a '{' '.join(_MUX_OPTIONS)}'",
+        f"complete -c sheba -n '__sheba_context preset' -a '{' '.join(_PRESET_OPTIONS)}'",
         f"complete -c sheba -n '__sheba_context completion' -a '{' '.join(SHELLS)}'",
     ]
     command_options = {
@@ -232,6 +259,7 @@ end""",
         **_PUBLIC_OPTIONS,
         "model set": _MODEL_SET,
         **{f"mux {subcommand}": options for subcommand, options in _MUX_OPTIONS.items()},
+        **{f"preset {subcommand}": options for subcommand, options in _PRESET_OPTIONS.items()},
     }
     for command, options in command_options.items():
         for flag in (*options, *_HELP):

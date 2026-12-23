@@ -1556,7 +1556,7 @@ def safe_read_text(
 
 
 def parse_native_toml(text: str) -> dict[str, object]:
-    """Read native TOML, including syntax used by Codex 0.172.0."""
+    """Read native TOML, including syntax used by Codex."""
     text = text.removeprefix("\ufeff")
     try:
         try:
@@ -2450,3 +2450,24 @@ def reject_path_interpolation(value: str) -> str:
     ):
         raise InvalidInputError("path contains traversal, interpolation, or control characters")
     return value
+
+
+@contextmanager
+def machine_guard(parent: Path, *, required: bool = True) -> Iterator[bool]:
+    """Coordinate cooperating grant writers in different XDG state roots, after state.lock."""
+    with open_publish_dir(parent, check_mode=False) as fd:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise LockBusyError("Machine configuration is busy") from None
+        except OSError as exc:
+            if exc.errno not in (errno.ENOSYS, errno.ENOTSUP, errno.EINVAL, errno.EBADF):
+                raise
+            if required:
+                raise ConflictOrDeniedError(
+                    "Machine coordination unavailable", code="machine_lock_unavailable"
+                ) from None
+            yield False
+            return
+        # open_publish_dir closes the descriptor at scope exit or exec. No child inherits it.
+        yield True

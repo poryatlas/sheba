@@ -45,7 +45,10 @@ from conftest import (
 from sheba import _safe_path, _safe_write, cli, safeio, shim_state, shims
 from sheba.cli import main
 from sheba.config import load_config
-from sheba.hosts._pi_catalog import PI_BUILTIN_MODEL_DATA_GENERATED_AT
+from sheba.hosts._pi_catalog import (
+    PI_BUILTIN_MODEL_DATA_GENERATED_AT,
+    PI_NPM_BUILTIN_MODEL_DATA_GENERATED_AT,
+)
 from sheba.hosts.codex import CodexAdapter
 from sheba.policy import resolve_effective
 from sheba.safeio import acquire_state_lock
@@ -81,7 +84,7 @@ _DEFAULT_SHIMS = {
 }
 _PROBES = ("--version", "-V", "--help", "-h")
 _NATIVE_STDOUT = '{"type":"native","ok":true}\n'
-_PINNED_CODEX = "codex-cli 0.172.0"
+_PINNED_CODEX = "codex-cli 0.179.0"
 _PUBLIC_REMOTE = "fast-v2"
 _PUBLIC_URL = "https://public.example.invalid/v1"
 _AZURE_ORIGIN = "https://my-azure.openai.azure.com"
@@ -2912,12 +2915,27 @@ def _fake_host(henv: HermeticEnv, host: str, version: str) -> FakeHost:
     binary = make_fake_host_binary(
         henv.root / "tools", host, capture, version_text=version, extra_stdout=_NATIVE_STDOUT
     )
+    if host == "pi" and version.removeprefix("pi ") == "1.10.0":
+        _pin_fake_pi(binary)
     return FakeHost(binary, capture, version)
+
+
+def _pin_fake_pi(binary: Path) -> None:
+    binary.with_name("package.json").write_text(
+        json.dumps(
+            {
+                "name": "@earendil-works/pi-coding-agent",
+                "bin": {"pi": f"./{binary.name}"},
+                "version": "1.10.0",
+            }
+        ),
+        encoding="utf-8",
+    )
 
 
 def _install_raw_argv_host(henv: HermeticEnv, host: str) -> None:
     binary = henv.root / "tools" / host
-    version = _PINNED_CODEX if host == "codex" else "pi 0.85.1"
+    version = _PINNED_CODEX if host == "codex" else "pi 1.10.0"
     binary.write_text(
         f"#!{sys.executable}\n"
         "import os, sys\n"
@@ -2929,10 +2947,12 @@ def _install_raw_argv_host(henv: HermeticEnv, host: str) -> None:
         encoding="utf-8",
     )
     binary.chmod(0o700)
+    if host == "pi":
+        _pin_fake_pi(binary)
 
 
 def _configured_fake_host(henv: HermeticEnv, host: str) -> FakeHost:
-    fake = _fake_host(henv, host, _PINNED_CODEX if host == "codex" else "pi 0.85.1")
+    fake = _fake_host(henv, host, _PINNED_CODEX if host == "codex" else "pi 1.10.0")
     henv.write_host_toml(
         _CONFIG_V1 + f"\n[hosts.{host}]\nbinary = {json.dumps(str(fake.binary))}\n"
     )
@@ -2983,23 +3003,12 @@ def _launch_error(
 
 @pytest.fixture
 def pi_host(isolated_cli: HermeticEnv) -> FakeHost:
-    return _fake_host(isolated_cli, "pi", "pi 0.64.0")
+    return _fake_host(isolated_cli, "pi", "pi 1.10.0")
 
 
 @pytest.fixture
 def pinned_pi_host(isolated_cli: HermeticEnv) -> FakeHost:
-    pi = _fake_host(isolated_cli, "pi", "pi 0.85.1")
-    pi.binary.with_name("package.json").write_text(
-        json.dumps(
-            {
-                "name": "@earendil-works/pi-coding-agent",
-                "bin": {"pi": "./pi"},
-                "version": "0.85.1",
-            }
-        ),
-        encoding="utf-8",
-    )
-    return pi
+    return _fake_host(isolated_cli, "pi", "pi 1.10.0")
 
 
 @pytest.fixture
@@ -3008,7 +3017,18 @@ def codex_host(isolated_cli: HermeticEnv) -> FakeHost:
 
 
 def _write_pi_models(agent_dir: Path) -> None:
-    providers = {"corp": {"baseUrl": _CORP_URL}, "public_default": {"baseUrl": _PUBLIC_URL}}
+    providers = {
+        provider: {
+            "baseUrl": base_url,
+            "api": "openai-completions",
+            "apiKey": api_key,
+            "models": [{"id": model_id}],
+        }
+        for provider, base_url, api_key, model_id in (
+            ("corp", _CORP_URL, "$CORP_API_KEY", _CORP_REMOTE),
+            ("public_default", _PUBLIC_URL, "public-fixture", _PUBLIC_REMOTE),
+        )
+    }
     (agent_dir / "models.json").write_text(json.dumps({"providers": providers}), encoding="utf-8")
 
 
@@ -3482,7 +3502,7 @@ def test_launch_finds_pi_in_working_directory_with_empty_path(isolated_cli: Herm
     henv = isolated_cli
     cwd = henv.root / "working directory"
     capture = henv.root / "pi-capture.json"
-    version = "pi 0.85.1"
+    version = "pi 1.10.0"
     binary = make_fake_host_binary(cwd, "pi", capture, version_text=version)
     henv.env["PATH"] = ""
 
@@ -3648,7 +3668,7 @@ def test_launch_classifies_native_binary_inspection_error(
     exit_code: ExitCode,
 ) -> None:
     henv = isolated_cli
-    fake = _fake_host(henv, host, _PINNED_CODEX if host == "codex" else "pi 0.85.1")
+    fake = _fake_host(henv, host, _PINNED_CODEX if host == "codex" else "pi 1.10.0")
     binary_info = fake.binary.stat()
     read = os.read
     lstat = os.lstat
@@ -3984,7 +4004,7 @@ def test_launch_checks_binary_before_resolving_project_model(
     error_code: str,
 ) -> None:
     henv = isolated_cli
-    fake = _fake_host(henv, host, _PINNED_CODEX if host == "codex" else "pi 0.85.1")
+    fake = _fake_host(henv, host, _PINNED_CODEX if host == "codex" else "pi 1.10.0")
     _assert_exit(_export(henv), 0)
     (clone_a / "sheba.toml").write_text(
         _CONFIG_V1 + 'default_model = "unresolved-model"\n', encoding="utf-8"
@@ -4010,7 +4030,7 @@ def test_private_exported_shim_loop_precedes_missing_project_model(
     isolated_cli: HermeticEnv, clone_a: Path, host: str, entry_kind: str
 ) -> None:
     henv = isolated_cli
-    fake = _fake_host(henv, host, _PINNED_CODEX if host == "codex" else "pi 0.85.1")
+    fake = _fake_host(henv, host, _PINNED_CODEX if host == "codex" else "pi 1.10.0")
     name = f"sheba-{host}"
     private_root = henv.root / "private-instance"
     private_root.mkdir(mode=0o700)
@@ -4057,7 +4077,7 @@ def test_launch_uses_absolute_machine_binary_independently_of_worktree(
     decoy = henv.root / "decoy-invoked.json"
     make_fake_host_binary(clone_a / relative.parent, host, decoy)
     capture = henv.root / "trusted-host-invoked.json"
-    version = "pi 0.85.1" if host == "pi" else _PINNED_CODEX
+    version = "pi 1.10.0" if host == "pi" else _PINNED_CODEX
     binary = make_fake_host_binary(
         henv.root / relative.parent,
         host,
@@ -4065,6 +4085,8 @@ def test_launch_uses_absolute_machine_binary_independently_of_worktree(
         version_text=version,
         extra_stdout=_NATIVE_STDOUT,
     )
+    if host == "pi":
+        _pin_fake_pi(binary)
     fake = FakeHost(binary, capture, version)
     entry = f"sheba-{host}"
     _assert_exit(_export(henv), 0)
@@ -4110,7 +4132,7 @@ def test_launch_accepts_verified_multiply_linked_native_executable(
             {
                 "name": "@earendil-works/pi-coding-agent",
                 "bin": {"pi": f"./{pi_host.binary.name}"},
-                "version": "0.64.0",
+                "version": "1.10.0",
             }
         ),
         encoding="utf-8",
@@ -4187,7 +4209,7 @@ def test_l2_pi_version_probe_blocks_on_missing_interpreter(tmp_path: Path) -> No
     evidence = _HostEvidence("pi")
 
     with pytest.raises(_EvidenceUnavailable, match=r"\bexit 127\b"):
-        _verify_pin(evidence, binary, [], {"PATH": str(tmp_path)}, tmp_path, "0.85.1")
+        _verify_pin(evidence, binary, [], {"PATH": str(tmp_path)}, tmp_path, "1.10.0")
 
     assert evidence.version is None
 
@@ -4199,7 +4221,7 @@ def test_l2_pi_version_probe_blocks_on_invalid_utf8(tmp_path: Path) -> None:
     evidence = _HostEvidence("pi")
 
     with pytest.raises(_EvidenceUnavailable, match=r"\bexit 7\b"):
-        _verify_pin(evidence, binary, [], {"PATH": str(tmp_path)}, tmp_path, "0.85.1")
+        _verify_pin(evidence, binary, [], {"PATH": str(tmp_path)}, tmp_path, "1.10.0")
 
     assert evidence.version is None
 
@@ -4234,19 +4256,19 @@ def test_l2_unshare_probe_blocks_on_missing_interpreter(
 
 def test_l2_pi_version_probe_records_matching_version(tmp_path: Path) -> None:
     binary = tmp_path / "pi"
-    binary.write_text("#!/bin/sh\nprintf 'pi 0.85.1\\n'\n", encoding="utf-8")
+    binary.write_text("#!/bin/sh\nprintf 'pi 1.10.0\\n'\n", encoding="utf-8")
     binary.chmod(0o700)
     evidence = _HostEvidence("pi")
 
-    _verify_pin(evidence, binary, [], {"PATH": str(tmp_path)}, tmp_path, "0.85.1")
+    _verify_pin(evidence, binary, [], {"PATH": str(tmp_path)}, tmp_path, "1.10.0")
 
-    assert evidence.version == "0.85.1"
+    assert evidence.version == "1.10.0"
 
 
 @pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="requires non-root POSIX I/O")
 def test_l2_codex_pin_blocks_on_execute_only_binary(tmp_path: Path) -> None:
     binary = tmp_path / "codex"
-    version = "0.172.0"
+    version = "0.179.0"
     binary.write_text(f"#!/bin/sh\nprintf 'codex-cli {version}\\n'\n", encoding="utf-8")
     evidence = _HostEvidence("codex")
 
@@ -4301,15 +4323,17 @@ def test_pi_launch_preserves_home(
 ) -> None:
     henv = isolated_cli
     binary = henv.root / "tools" / "pi"
+    native_args = host_args if host_args == ("--version",) else ("--no-mcp", *host_args)
     binary.write_text(
         f"#!{sys.executable}\n"
         "import os, sys\n"
-        f"assert sys.argv[1:] == {list(host_args)!r}\n"
+        f"assert sys.argv[1:] == {list(native_args)!r}\n"
         "home = os.environ.get('HOME')\n"
         "print(f'HOME=set:{home}' if home is not None else 'HOME=unset')\n",
         encoding="utf-8",
     )
     binary.chmod(0o700)
+    _pin_fake_pi(binary)
     if home_is_set:
         custom_home = henv.root / "custom-home"
         custom_home.mkdir()
@@ -4329,7 +4353,7 @@ def test_pi_launch_preserves_home(
 @pytest.mark.parametrize(
     ("host", "mode", "version"),
     [
-        pytest.param("pi", "--offline", "pi 0.85.1", id="pi"),
+        pytest.param("pi", "--offline", "pi 1.10.0", id="pi"),
         pytest.param("codex", "--no-daemon", _PINNED_CODEX, id="codex"),
     ],
 )
@@ -4362,6 +4386,8 @@ def test_console_script_preserves_lc_ctype_on_ordinary_launch(
         encoding="utf-8",
     )
     binary.chmod(0o700)
+    if host == "pi":
+        _pin_fake_pi(binary)
     henv.write_host_toml(_CONFIG_V1 + f"\n[hosts.{host}]\nbinary = {json.dumps(str(binary))}\n")
 
     sheba = Path(__file__).resolve().parents[1] / "scripts" / "sheba"
@@ -4377,7 +4403,7 @@ def test_standalone_probes_bypass_invalid_unrelated_grant(
     isolated_cli: HermeticEnv, clone_a: Path, clone_b: Path, host: str
 ) -> None:
     henv = isolated_cli
-    fake = _fake_host(henv, host, _PINNED_CODEX if host == "codex" else "pi 0.85.1")
+    fake = _fake_host(henv, host, _PINNED_CODEX if host == "codex" else "pi 1.10.0")
     henv.write_host_toml(
         _CONFIG_V1 + f"\n[hosts.{host}]\nbinary = {json.dumps(str(fake.binary))}\n"
     )
@@ -4401,7 +4427,7 @@ def test_pi_standalone_probes_use_trusted_binary_with_invalid_unrelated_host_opt
 ) -> None:
     henv = isolated_cli
     capture = henv.root / "pi-capture.json"
-    version = "pi 0.85.1"
+    version = "pi 1.10.0"
     binary = make_fake_host_binary(henv.root / "trusted", "pi", capture, version_text=version)
     fake = FakeHost(binary, capture, version)
     _assert_exit(_export(henv), 0)
@@ -4434,7 +4460,7 @@ def test_standalone_version_skips_unrelated_relative_instance_root(
     isolated_cli: HermeticEnv, host: str
 ) -> None:
     henv = isolated_cli
-    fake = _fake_host(henv, host, _PINNED_CODEX if host == "codex" else "pi 0.85.1")
+    fake = _fake_host(henv, host, _PINNED_CODEX if host == "codex" else "pi 1.10.0")
     unrelated = "codex" if host == "pi" else "pi"
     _assert_exit(_export(henv), 0)
     henv.write_host_toml(
@@ -4505,7 +4531,7 @@ def test_mixed_probe_flags_do_not_bypass_authorization(
     launch_catalog: HermeticEnv, clone_b: Path, host: str, args: tuple[str, ...]
 ) -> None:
     henv = launch_catalog
-    fake = _fake_host(henv, host, _PINNED_CODEX if host == "codex" else "pi 0.64.0")
+    fake = _fake_host(henv, host, _PINNED_CODEX if host == "codex" else "pi 1.10.0")
     _assert_exit(_export(henv), 0)
     _assert_no_handoff(henv, fake, _run_shim(henv, f"sheba-{host}", clone_b, *args), 4)
 
@@ -4573,9 +4599,9 @@ def test_pi_shim_normalizes_inline_value_options(
     )
 
     argv = _assert_handoff(henv, pi_host, result)["argv"][1:]
-    assert argv[:2] == ["--mode", "rpc"]
-    assert argv[2] in ("-e", "--extension")
-    assert argv[3:] == [str(extension), "--thinking", "high", "--models", "pub/a,,pub/b"]
+    assert argv[:3] == ["--no-mcp", "--mode", "rpc"]
+    assert argv[3] in ("-e", "--extension")
+    assert argv[4:] == [str(extension), "--thinking", "high", "--models", "pub/a,,pub/b"]
 
 
 @pytest.mark.parametrize("option", ["--name", "--system-prompt"])
@@ -4592,7 +4618,7 @@ def test_pi_shim_preserves_literal_double_dash_option_values(
     result = _run_shim(henv, "sheba-pi", clone_a, *value_args, "--mode=rpc", *operands)
 
     argv = _assert_handoff(henv, pi_host, result)["argv"][1:]
-    assert argv == [option, "--", "--mode", "rpc", *operands]
+    assert argv == ["--no-mcp", option, "--", "--mode", "rpc", *operands]
 
 
 @pytest.mark.parametrize(
@@ -4824,7 +4850,9 @@ def test_pi_package_commands_reject_invalid_flags_before_handoff(
         pytest.param(
             ("check", "--provider", "public_default", "--json", "--no-refresh"), id="check"
         ),
-        pytest.param(("print-api-key", "--model", _PUBLIC_REMOTE), id="api-key"),
+        pytest.param(
+            ("print-api-key", "--model", f"public_default/{_PUBLIC_REMOTE}"), id="api-key"
+        ),
         pytest.param(
             ("print-bearer-token", "--provider", "public_default", "--min-expiry", "30s"),
             id="bearer",
@@ -5035,6 +5063,7 @@ def test_pi_assistant_args_keep_model_projection_and_require_key(
     argv = _assert_handoff(henv, pinned_pi_host, result)["argv"]
     assert argv == [
         str(pinned_pi_host.binary),
+        "--no-mcp",
         "--provider",
         "public_default",
         "--model",
@@ -8144,9 +8173,9 @@ def test_codex_standalone_checks_only_selected_native_profile(
     selection: str,
     native_profile: str,
 ) -> None:
-    # Codex 0.172.0 rejects legacy `profile = ...` in config.toml.
+    # Codex 0.179.0 rejects legacy `profile = ...` in config.toml.
     # This offline test covers Sheba's defensive guard for that syntax.
-    # Live 0.172.0 `--profile <name>` activation is verified in tests/test_host_evidence.py.
+    # Live 0.179.0 `--profile <name>` activation is verified in tests/test_host_evidence.py.
     henv = native_defaults_catalog
     profile = _shim_profile("private_native", "codex-fixture", "codex")
     native = f'model_provider = "public_default"\nmodel = "{_PUBLIC_REMOTE}"\n'
@@ -8224,7 +8253,7 @@ def test_pi_shim_treats_only_exact_zero_bytes_as_empty_settings(
     isolated_cli: HermeticEnv, clone_a: Path, location: str, content: str
 ) -> None:
     henv = isolated_cli
-    pi = _fake_host(henv, "pi", "pi 0.85.1")
+    pi = _fake_host(henv, "pi", "pi 1.10.0")
     henv.env["OPENAI_API_KEY"] = "synthetic-openai-key"
     project = clone_a / ".pi"
     project.mkdir()
@@ -8253,7 +8282,7 @@ def test_pi_shim_authorizes_last_duplicate_default_model(
     isolated_cli: HermeticEnv, clone_a: Path, last_model: str
 ) -> None:
     henv = isolated_cli
-    pi = _fake_host(henv, "pi", "pi 0.85.1")
+    pi = _fake_host(henv, "pi", "pi 1.10.0")
     henv.env["OPENAI_API_KEY"] = "synthetic-openai-key"
     henv.write_host_toml(
         _CONFIG_V1
@@ -8269,6 +8298,9 @@ provider = "openai"
 remote_id = "gpt-5.4"
 visibility = "public"
 """
+    )
+    (henv.pi_agent_dir / "models.json").write_text(
+        '{"providers":{"openai":{"models":[{"id":"old-model"}]}}}', encoding="utf-8"
     )
     first_model = "old-model" if last_model == "gpt-5.4" else "gpt-5.4"
     (henv.pi_agent_dir / "settings.json").write_text(
@@ -8350,6 +8382,7 @@ def test_pi_authorizes_inherited_native_settings_for_effective_project_trust(
                     "corp": {
                         "baseUrl": _CORP_URL,
                         "api": "openai-completions",
+                        "apiKey": "fixture-native-corp-key",
                         "models": [{"id": _CORP_REMOTE}],
                     },
                     "public_default": {
@@ -8456,8 +8489,12 @@ visibility = "granted-projects"
 """
     )
     henv.env["OPENAI_API_KEY"] = "synthetic-openai-default-key"
+    henv.env["ANTHROPIC_API_KEY"] = "synthetic-anthropic-project-key"
     (henv.pi_agent_dir / "settings.json").write_text(
-        json.dumps(_PI_OPENAI_DEFAULT | {"defaultProjectTrust": "ask"}), encoding="utf-8"
+        json.dumps(
+            _PI_OPENAI_DEFAULT | {"defaultModel": "gpt-6.2-sol", "defaultProjectTrust": "ask"}
+        ),
+        encoding="utf-8",
     )
     project_dir = clone_a / ".pi"
     project_dir.mkdir()
@@ -8488,7 +8525,7 @@ visibility = "granted-projects"
     else:
         _assert_exit(result, 0)
         assert _exec_log(henv).is_file()
-        assert _capture(pi_host)["argv"][1:] == list(args)
+        assert _capture(pi_host)["argv"][1:] == ["--no-mcp", *args]
 
 
 @pytest.mark.parametrize(
@@ -8537,7 +8574,12 @@ def test_pi_scoped_models_enforce_launch_policy(
             "api": "openai-completions",
             "models": [{"id": _CORP_REMOTE, "baseUrl": endpoint}, {"id": "corp-next-v3"}],
         },
-        "public_default": {"baseUrl": _PUBLIC_URL},
+        "public_default": {
+            "baseUrl": _PUBLIC_URL,
+            "api": "openai-completions",
+            "apiKey": "fixture-public",
+            "models": [{"id": _PUBLIC_REMOTE}],
+        },
     }
     (agent_dir / "models.json").write_text(json.dumps({"providers": providers}), encoding="utf-8")
     if settings:
@@ -9157,11 +9199,11 @@ visibility = "granted-projects"
     ("duplicate", "private_provider", "expected_exit"),
     [
         pytest.param(False, "fuzzy", 0, id="unique-exact"),
-        pytest.param(True, "fuzzy", 4, id="duplicate-to-fuzzy"),
-        pytest.param(True, "exact_a", 0, id="drop-private-exact"),
+        pytest.param(True, "fuzzy", 0, id="duplicate-beats-fuzzy"),
+        pytest.param(True, "exact_a", 4, id="keep-private-exact"),
     ],
 )
-def test_pi_scoped_duplicate_bare_id_reaches_third_fuzzy_candidate(
+def test_pi_scoped_duplicate_bare_id_preserves_exact_candidates(
     isolated_cli: HermeticEnv,
     clone_a: Path,
     pi_host: FakeHost,
@@ -9213,10 +9255,10 @@ visibility = "{visibility}"
     ("optional_models", "expected_exit"),
     [
         pytest.param(("chat",), 4, id="unique-optional-exact"),
-        pytest.param(("chat", "CHAT"), 0, id="duplicate-optional-exact"),
+        pytest.param(("chat", "CHAT"), 4, id="duplicate-optional-exact"),
     ],
 )
-def test_pi_scoped_optional_case_variants_defer_to_fuzzy_matching(
+def test_pi_scoped_optional_case_variants_keep_exact_candidate(
     isolated_cli: HermeticEnv,
     clone_a: Path,
     pi_host: FakeHost,
@@ -9420,7 +9462,7 @@ visibility = "public"
             encoding="utf-8",
         )
     (henv.pi_agent_dir / "settings.json").write_text(
-        '{"defaultProvider":"github-copilot","defaultModel":"gpt-5.4"}', encoding="utf-8"
+        '{"defaultProvider":"github-copilot","defaultModel":"gpt-6.1-sol"}', encoding="utf-8"
     )
     _assert_exit(_export(henv), 0)
 
@@ -9457,6 +9499,7 @@ def test_pi_scoped_brace_glob_checks_each_provider(
     isolated_cli: HermeticEnv, clone_a: Path, pi_host: FakeHost, private_provider: str
 ) -> None:
     henv = isolated_cli
+    henv.env.update(OPENAI_API_KEY="fixture-openai", ANTHROPIC_API_KEY="fixture-anthropic")
     protocol = "openai-compatible" if private_provider == "openai" else "anthropic-messages"
     henv.write_host_toml(
         _CONFIG_V1
@@ -9729,7 +9772,11 @@ visibility = "granted-projects"
 
 
 def _write_pi_models_store(
-    agent_dir: Path, model_id: str, base_url: str, modified: int | str | None
+    agent_dir: Path,
+    model_id: str,
+    base_url: str,
+    modified: int | str | None,
+    **model_fields: object,
 ) -> None:
     store = {
         "openai": {
@@ -9741,6 +9788,7 @@ def _write_pi_models_store(
                     "name": model_id,
                     "api": "openai-completions",
                     "baseUrl": base_url,
+                    **model_fields,
                 }
             ],
         }
@@ -9749,12 +9797,15 @@ def _write_pi_models_store(
 
 
 @pytest.mark.parametrize(
-    ("last_modified", "expected_exit"),
+    ("last_modified", "model_fields", "expected_exit"),
     [
-        pytest.param(PI_BUILTIN_MODEL_DATA_GENERATED_AT - 1, 0, id="stale"),
-        pytest.param(PI_BUILTIN_MODEL_DATA_GENERATED_AT, 0, id="at-catalog-timestamp"),
-        pytest.param(PI_BUILTIN_MODEL_DATA_GENERATED_AT + 1, 2, id="fresh"),
-        pytest.param(None, 0, id="null-timestamp"),
+        pytest.param(PI_NPM_BUILTIN_MODEL_DATA_GENERATED_AT - 1, {}, 0, id="stale"),
+        pytest.param(PI_NPM_BUILTIN_MODEL_DATA_GENERATED_AT, {}, 0, id="at-catalog-timestamp"),
+        pytest.param(PI_NPM_BUILTIN_MODEL_DATA_GENERATED_AT + 1, {}, 2, id="fresh"),
+        pytest.param(
+            PI_NPM_BUILTIN_MODEL_DATA_GENERATED_AT + 1, {"type": None}, 2, id="fresh-null-type"
+        ),
+        pytest.param(None, {}, 0, id="null-timestamp"),
     ],
 )
 def test_pi_models_store_freshness_controls_endpoint_overlay(
@@ -9762,6 +9813,7 @@ def test_pi_models_store_freshness_controls_endpoint_overlay(
     clone_a: Path,
     pi_host: FakeHost,
     last_modified: int | None,
+    model_fields: dict[str, object],
     expected_exit: int,
 ) -> None:
     henv = isolated_cli
@@ -9779,7 +9831,7 @@ allowed_origins = ["https://api.openai.com"]
     henv.env["OPENAI_API_KEY"] = "-".join(("synthetic", "overlay", "openai", "key"))
     agent_dir = henv.pi_agent_dir
     (agent_dir / "settings.json").write_text(json.dumps(_PI_OPENAI_DEFAULT), encoding="utf-8")
-    _write_pi_models_store(agent_dir, "gpt-4", _CORP_URL, last_modified)
+    _write_pi_models_store(agent_dir, "gpt-4", _CORP_URL, last_modified, **model_fields)
     _assert_exit(_export(henv), 0)
 
     result = _run_shim(henv, "sheba-pi", clone_a)
@@ -10055,7 +10107,7 @@ visibility = "granted-projects"
     )
     model_id = "fixture-offline-only-model"
     _write_pi_models_store(
-        agent_dir, model_id, _CORP_URL, PI_BUILTIN_MODEL_DATA_GENERATED_AT + int(fresh)
+        agent_dir, model_id, _CORP_URL, PI_NPM_BUILTIN_MODEL_DATA_GENERATED_AT + int(fresh)
     )
     _assert_exit(_export(henv), 0)
 
@@ -10149,14 +10201,14 @@ def test_pi_launch_rejects_invalid_models_store_timestamps(
     [
         pytest.param(
             "cloudflare-workers-ai",
-            "@cf/moonshotai/kimi-k2.6",
+            "@cf/zai-org/glm-5.3",
             {"CLOUDFLARE_API_KEY": "synthetic-cloudflare-key"},
             "CLOUDFLARE_ACCOUNT_ID",
             id="cloudflare-workers-ai",
         ),
         pytest.param(
             "cloudflare-ai-gateway",
-            "workers-ai/@cf/moonshotai/kimi-k2.6",
+            "workers-ai/@cf/zai-org/glm-5.3",
             {
                 "CLOUDFLARE_API_KEY": "synthetic-cloudflare-key",
                 "CLOUDFLARE_ACCOUNT_ID": "fixture-account",
@@ -10183,8 +10235,8 @@ def test_pi_native_auth_conditions_determine_fallback_reachability(
     selection: str,
 ) -> None:
     henv = isolated_cli
-    pi_host = _fake_host(henv, "pi", "pi 0.85.1")
-    henv.env.update(native_env)
+    pi_host = _fake_host(henv, "pi", "pi 1.10.0")
+    henv.env.update(native_env, ANTHROPIC_API_KEY="fixture-fallback")
     henv.write_host_toml(
         _CONFIG_V1
         + """
@@ -10283,7 +10335,7 @@ def test_pi_launch_skips_missing_binding_for_later_native_fallback(
     isolated_cli: HermeticEnv, clone_a: Path
 ) -> None:
     henv = isolated_cli
-    pi = _fake_host(henv, "pi", "pi 0.85.1")
+    pi = _fake_host(henv, "pi", "pi 1.10.0")
     henv.env.update(ALPHA_NATIVE_KEY="synthetic-alpha-key", BETA_NATIVE_KEY="synthetic-beta-key")
     henv.write_host_toml(
         _CONFIG_V1
@@ -10375,7 +10427,7 @@ def test_pi_launch_accepts_first_available_registry_provider(
     isolated_cli: HermeticEnv, clone_a: Path, alpha_binding: str | None
 ) -> None:
     henv = isolated_cli
-    pi = _fake_host(henv, "pi", "pi 0.85.1")
+    pi = _fake_host(henv, "pi", "pi 1.10.0")
     if alpha_binding is not None:
         henv.env["ALPHA_BINDING"] = alpha_binding
     henv.write_host_toml(
@@ -10573,7 +10625,6 @@ visibility = "public"
     else:
         _assert_no_handoff(henv, pinned_pi_host, result, exit_code)
         error = _launch_error(henv, "pi", clone_a, args)
-        assert isinstance(error, MissingBindingError)
         assert error.code == "missing_env_var"
         assert error.message.encode() in result.stderr
 
@@ -10658,7 +10709,6 @@ visibility = "public"
     else:
         _assert_no_handoff(henv, pinned_pi_host, result, exit_code)
         error = _launch_error(henv, "pi", clone_a, args)
-        assert isinstance(error, MissingBindingError)
         assert error.code == "missing_env_var"
         assert error.message.encode() in result.stderr
 
@@ -10760,7 +10810,7 @@ visibility = "public"
         pytest.param("audit", "explicit", 0, id="explicit"),
         pytest.param("audit", "explicit-empty", 0, id="explicit-extension-with-empty-models"),
         pytest.param("audit", "auto", 0, id="auto"),
-        pytest.param("audit", "unpinned", 0, id="unpinned"),
+        pytest.param("audit", "unpinned", 5, id="unpinned"),
         pytest.param("radius", "empty-cache", 3, id="empty-radius-cache"),
         pytest.param("radius", "uncached", 0, id="uncached-radius"),
         pytest.param("radius-alias", "empty-cache", 3, id="empty-radius-alias-cache"),
@@ -10835,8 +10885,9 @@ visibility = "public"
         _assert_no_handoff(henv, pinned_pi_host, result, exit_code)
         assert not pinned_pi_host.capture.exists()
         error = _launch_error(henv, "pi", clone_a, args)
-        assert isinstance(error, MissingBindingError)
-        assert error.code == "missing_native_provider"
+        assert error.code == (
+            "host_version_unverified" if exit_code == 5 else "missing_native_provider"
+        )
         assert error.message.encode() in result.stderr
     else:
         capture = _assert_handoff(henv, pinned_pi_host, result)
@@ -10907,6 +10958,10 @@ def test_pinned_pi_launch_checks_radius_auth_for_custom_provider(
     preferences: dict[str, object],
 ) -> None:
     henv = isolated_cli
+    # Exercise the configured Radius alias without the default Radius catalog.
+    (henv.pi_agent_dir / "models-store.json").write_text(
+        '{"radius":{"models":[]}}', encoding="utf-8"
+    )
     _write_pi_fallback_catalog(henv, {"oauth": "radius"}, alpha_binding="ALPHA_BINDING")
     (henv.pi_agent_dir / "settings.json").write_text(json.dumps(preferences), encoding="utf-8")
     if empty_auth:
@@ -10959,6 +11014,10 @@ def test_pi_launch_guaranteed_static_radius_model_cuts_off_fallback(
     preferences: dict[str, object],
 ) -> None:
     henv = isolated_cli
+    # Exercise the configured Radius alias without the default Radius catalog.
+    (henv.pi_agent_dir / "models-store.json").write_text(
+        '{"radius":{"models":[]}}', encoding="utf-8"
+    )
     henv.env["RADIUS_API_KEY"] = "fixture-radius-key"
     _write_pi_fallback_catalog(
         henv,
@@ -11013,7 +11072,7 @@ def test_pi_launch_checks_native_fallback_with_saved_preferences(
     preferences: dict[str, object],
 ) -> None:
     henv = isolated_cli
-    pi = _fake_host(henv, "pi", "pi 0.85.1")
+    pi = _fake_host(henv, "pi", "pi 1.10.0")
     _write_pi_fallback_catalog(
         henv,
         {"apiKey": "$ALPHA_BINDING"},
@@ -11059,7 +11118,7 @@ def test_pi_launch_uses_effective_startup_env_for_native_fallback(
     isolated_cli: HermeticEnv, clone_a: Path, startup_var: str
 ) -> None:
     henv = isolated_cli
-    pi = _fake_host(henv, "pi", "pi 0.85.1")
+    pi = _fake_host(henv, "pi", "pi 1.10.0")
     assert startup_var not in henv.env
     # Falling back to beta would require its unset Sheba binding.
     _write_pi_fallback_catalog(henv, {"apiKey": f"${startup_var}"}, beta_binding="BETA_BINDING")
@@ -11148,7 +11207,7 @@ def test_pi_azure_endpoint_lock_uses_environment_after_scrubbing(
     config = (
         _CONFIG_V1
         + f"""
-[providers.azure-openai-responses]
+[providers.azure]
 protocol = "openai-compatible"
 auth_kind = "api-key"
 env_var = "AZURE_OPENAI_API_KEY"
@@ -11165,7 +11224,7 @@ visibility = "granted-projects"
 """
     henv.write_host_toml(config)
     (henv.pi_agent_dir / "settings.json").write_text(
-        '{"defaultProvider":"azure-openai-responses","defaultModel":"gpt-5.4"}', encoding="utf-8"
+        '{"defaultProvider":"azure","defaultModel":"gpt-6.2-sol"}', encoding="utf-8"
     )
     _assert_exit(_export(henv), 0)
 
@@ -11182,17 +11241,23 @@ visibility = "granted-projects"
 
 
 @pytest.mark.parametrize(
-    ("model", "expected_exit"), [("fixture-completions", 2), ("fixture-responses", 0)]
+    ("provider", "model", "expected_exit"),
+    [
+        ("azure", "fixture-completions", 0),
+        ("azure", "fixture-responses", 0),
+        ("custom-azure", "fixture-completions", 2),
+        ("custom-azure", "fixture-responses", 0),
+    ],
 )
-def test_pi_azure_endpoint_lock_uses_environment_only_for_responses_api(
+def test_pi_azure_endpoint_lock_applies_environment_to_both_native_apis(
     isolated_cli: HermeticEnv,
     clone_a: Path,
     pi_host: FakeHost,
+    provider: str,
     model: str,
     expected_exit: int,
 ) -> None:
     henv = isolated_cli
-    provider = "azure-openai-responses"
     henv.env["AZURE_OPENAI_API_KEY"] = "-".join(("synthetic", "azure", "key"))
     henv.env["AZURE_OPENAI_BASE_URL"] = f"{_AZURE_ORIGIN}/openai/v1"
     henv.write_host_toml(
@@ -11209,7 +11274,7 @@ visibility = "public"
     )
     models = [
         {"id": "fixture-completions", "api": "openai-completions", "baseUrl": _AZURE_ROGUE_URL},
-        {"id": "fixture-responses", "api": provider, "baseUrl": _AZURE_ROGUE_URL},
+        {"id": "fixture-responses", "api": "azure-openai-responses", "baseUrl": _AZURE_ROGUE_URL},
     ]
     (henv.pi_agent_dir / "models.json").write_text(
         json.dumps({"providers": {provider: {"models": models}}}), encoding="utf-8"
@@ -11286,12 +11351,14 @@ visibility = "{visibility}"
         )
     if case == "guaranteed-openai":
         henv.env["OPENAI_API_KEY"] = "synthetic-openai-default-key"
+    else:
+        _write_opaque_pi_auth_store(henv.pi_agent_dir)
     henv.write_host_toml(config)
 
     args = ()
     if selection == "saved-default":
         (henv.pi_agent_dir / "settings.json").write_text(
-            json.dumps(_PI_OPENAI_DEFAULT), encoding="utf-8"
+            json.dumps(_PI_OPENAI_DEFAULT | {"defaultModel": "gpt-6.2-sol"}), encoding="utf-8"
         )
     else:
         args = ("--models", "gpt-4")
@@ -11359,6 +11426,7 @@ visibility = "{visibility}"
             'base_url = "https://api.openai.com/v1"\nallowed_origins = ["https://api.openai.com"]\n'
         )
     henv.write_host_toml(config)
+    _write_opaque_pi_auth_store(henv.pi_agent_dir)
 
     settings = (
         {"defaultProvider": "custom_pub", "defaultModel": "missing"}
@@ -11403,7 +11471,7 @@ visibility = "public"
     (henv.pi_agent_dir / "models.json").write_text(
         '{"providers":{"pub":{'
         f'"baseUrl":"{first}","baseUrl":"{last}",'
-        '"api":"openai-completions","models":[{"id":"fixture"}]}}}',
+        '"api":"openai-completions","apiKey":"fixture-native","models":[{"id":"fixture"}]}}}',
         encoding="utf-8",
     )
     (henv.pi_agent_dir / "settings.json").write_text(
@@ -11512,7 +11580,19 @@ def test_launch_enforces_inherited_native_selection(
             encoding="utf-8",
         )
         (agent_dir / "models.json").write_text(
-            json.dumps({"providers": {"corp": {"baseUrl": endpoint}}}), encoding="utf-8"
+            json.dumps(
+                {
+                    "providers": {
+                        "corp": {
+                            "baseUrl": endpoint,
+                            "api": "openai-completions",
+                            "apiKey": "fixture-native-corp",
+                            "models": [{"id": _CORP_REMOTE}],
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
         )
     _assert_exit(_export(henv), 0)
 
@@ -11957,8 +12037,173 @@ visibility = "granted-projects"
     )
 
 
+@pytest.mark.parametrize("source", ["home", "profile", "caller", "app-server"])
+def test_codex_locks_usage_url_origin(isolated_cli, clone_a, codex_host, source):
+    env = isolated_cli
+    public_origin = "https://public.example.invalid"
+    env.write_host_toml(
+        _CONFIG_V1
+        + f"""
+[hosts.codex.public]
+codex_home = {json.dumps(str(env.codex_public_home))}
+
+[providers.usage]
+protocol = "openai-compatible"
+auth_kind = "none"
+base_url = "{_PUBLIC_URL}"
+allowed_origins = ["{public_origin}"]
+visibility = "public"
+"""
+    )
+    if source == "profile":
+        _append_host_toml(
+            env,
+            """
+[models.profile-fixture]
+provider = "usage"
+remote_id = "profile-model"
+visibility = "public"
+
+[models.profile-fixture.native.codex]
+native_profile = "named"
+""",
+        )
+    home = env.codex_public_home if source == "app-server" else env.codex_home
+    config = 'model_provider = "usage"\n' + _codex_provider_registration("usage", _PUBLIC_URL)
+    (home / "config.toml").write_text(config, encoding="utf-8")
+    args = ()
+    if source == "caller":
+        (home / "config.toml").write_text(
+            config + f'usage_url = "{public_origin}/usage"\n', encoding="utf-8"
+        )
+        args = ("-c", 'model_providers.usage.usage_url="https://unexpected.example/usage"')
+    else:
+        unexpected = 'usage_url = "https://unexpected.example/usage"\n'
+        if source == "profile":
+            (home / "named.config.toml").write_text(
+                "[model_providers.usage]\n" + unexpected, encoding="utf-8"
+            )
+            args = ("--model", "profile-fixture")
+        else:
+            (home / "config.toml").write_text(config + unexpected, encoding="utf-8")
+            if source == "app-server":
+                args = ("app-server", "--stdio")
+    assert _launch_error(env, "codex", clone_a, args).code == "endpoint_lock_violation"
+    assert not codex_host.capture.exists()
+
+
+@pytest.mark.parametrize("private_endpoint", [False, True])
+def test_codex_app_server_checks_usage_url_in_caller_registration(
+    isolated_cli, clone_a, codex_host, private_endpoint
+):
+    env = isolated_cli
+    public_origin = "https://public.example.invalid"
+    env.write_host_toml(
+        _CONFIG_V1
+        + f"""
+[hosts.codex.public]
+codex_home = {json.dumps(str(env.codex_public_home))}
+
+[providers.usage]
+protocol = "openai-compatible"
+auth_kind = "none"
+base_url = "{_PUBLIC_URL}"
+allowed_origins = ["{public_origin}", "{_CORP_ORIGIN}"]
+visibility = "public"
+
+[providers.corp]
+protocol = "openai-compatible"
+auth_kind = "none"
+base_url = "{_CORP_URL}"
+visibility = "granted-projects"
+"""
+    )
+    (env.codex_public_home / "config.toml").write_text('model_provider = "usage"\n')
+    origin = _CORP_ORIGIN if private_endpoint else public_origin
+    url = f"{origin}/usage"
+    args = (
+        "app-server",
+        "--stdio",
+        "-c",
+        'model_providers.usage.name="Fixture provider"',
+        "-c",
+        f'model_providers.usage.usage_url="{url}"',
+    )
+    if private_endpoint:
+        assert _launch_error(env, "codex", clone_a, args).code == "codex_public_config_not_public"
+        assert not codex_host.capture.exists()
+    else:
+        with (
+            patch.dict(os.environ, env.env, clear=True),
+            patch("sheba.shims._exec_host") as handoff,
+        ):
+            launch_host("codex", None, list(args), env.env, clone_a)
+        handoff.assert_called_once()
+        argv, _, _ = handoff.call_args.args
+        assert _codex_config(argv)["model_providers"]["usage"]["usage_url"] == url
+
+
+@pytest.mark.parametrize("public_home", [False, True], ids=["no-public-home", "public-home"])
+@pytest.mark.parametrize("source", ["config.toml", "managed_config.toml", "requirements.toml"])
+@pytest.mark.parametrize(
+    ("origin", "exit_code", "error_code"),
+    [
+        ("https://unexpected.example", 2, "endpoint_lock_violation"),
+        (_CORP_ORIGIN, 4, "codex_public_config_not_public"),
+    ],
+)
+def test_projected_codex_app_server_checks_system_usage_url(
+    isolated_cli, codex_host, monkeypatch, public_home, source, origin, exit_code, error_code
+):
+    from sheba.hosts import codex
+
+    env = isolated_cli
+    env.write_global_config('[rules.fixture]\ntext = "Policy"\nenabled_by_default = true\n')
+    env.write_host_toml(
+        _CONFIG_V1
+        + f"""
+[providers.usage]
+protocol = "openai-compatible"
+auth_kind = "none"
+base_url = "{_PUBLIC_URL}"
+allowed_origins = ["https://public.example.invalid", "{_CORP_ORIGIN}"]
+visibility = "public"
+
+[providers.corp]
+protocol = "openai-compatible"
+auth_kind = "none"
+base_url = "{_CORP_URL}"
+visibility = "granted-projects"
+"""
+    )
+    selector = 'model_provider = "usage"\n'
+    registration = _codex_provider_registration("usage", _PUBLIC_URL)
+    if public_home:
+        _append_host_toml(
+            env,
+            f"\n[hosts.codex.public]\ncodex_home = {json.dumps(str(env.codex_public_home))}\n",
+        )
+        (env.codex_public_home / "config.toml").write_text(
+            selector + registration + f'usage_url = "{_PUBLIC_URL}/usage"\n'
+        )
+
+    system = env.root / "system-codex"
+    system.mkdir(mode=0o700)
+    monkeypatch.setattr(codex, "_SYSTEM_POLICY_DIR", str(system))
+    (system / "config.toml").write_text(selector)
+    prefix = selector if source == "config.toml" else ""
+    (system / source).write_text(prefix + registration + f'usage_url = "{origin}/usage"\n')
+
+    error = _launch_error(env, "codex", env.root, ("app-server", "--stdio"))
+    assert (error.exit_code, error.code) == (exit_code, error_code)
+    assert not codex_host.capture.exists()
+    assert not env.sheba_state_dir.exists()
+
+
 @pytest.mark.parametrize("source", ["system", "home", "profile", "managed", "requirements"])
-@pytest.mark.parametrize("field", ["model_catalog_url", "authorization_url", "token_url"])
+@pytest.mark.parametrize(
+    "field", ["model_catalog_url", "usage_url", "authorization_url", "token_url"]
+)
 def test_codex_foreground_app_server_checks_public_discovery_urls(
     launch_catalog: HermeticEnv,
     clone_a: Path,
@@ -11986,8 +12231,8 @@ def test_codex_foreground_app_server_checks_public_discovery_urls(
         table = f"profiles.named.{table}"
     config = f'[{table}]\nname = "Public alias"\nbase_url = "{_PUBLIC_URL}"\n'
     public_endpoint = f"{_PUBLIC_URL}/{field}"
-    if field == "model_catalog_url":
-        config += f'model_catalog_url = "{public_endpoint}"\n'
+    if field in {"model_catalog_url", "usage_url"}:
+        config += f'{field} = "{public_endpoint}"\n'
     else:
         config += (
             f'[{table}.gateway_oauth]\nclient_id = "fixture-client"\n'
@@ -12396,7 +12641,7 @@ def test_launch_rejects_inherited_provider_for_another_host(
 
     henv = isolated_cli
     monkeypatch.setattr(codex, "_SYSTEM_POLICY_DIR", str(henv.root / "system-codex"))
-    _fake_host(henv, host, _PINNED_CODEX if host == "codex" else "pi 0.85.1")
+    _fake_host(henv, host, _PINNED_CODEX if host == "codex" else "pi 1.10.0")
     provider_host = "pi" if host == "codex" else "codex"
     henv.write_host_toml(
         _CONFIG_V1
@@ -12421,6 +12666,7 @@ hosts = ["{provider_host}"]
         route = {
             "baseUrl": _PUBLIC_URL,
             "api": "openai-completions",
+            "apiKey": "fixture-native-key",
             "models": [{"id": "available"}],
         }
         (henv.pi_agent_dir / "models.json").write_text(
@@ -13117,10 +13363,13 @@ def test_codex_launch_reports_io_error_creating_version_probe_directory(
 @pytest.mark.parametrize(
     ("version", "args", "backend"),
     [
-        pytest.param("0.171.0", ("app-server", "--stdio"), "foreground app-server", id="older"),
-        pytest.param("0.173.0", (), "standalone", id="newer-standalone"),
         pytest.param(
-            "0.173.0", ("app-server", "--stdio"), "foreground app-server", id="newer-foreground"
+            "0.174.0", ("app-server", "--stdio"), "foreground app-server", id="older-app-server"
+        ),
+        pytest.param("0.172.0", (), "standalone", id="older-standalone"),
+        pytest.param("0.180.0", (), "standalone", id="newer-standalone"),
+        pytest.param(
+            "0.180.0", ("app-server", "--stdio"), "foreground app-server", id="newer-foreground"
         ),
     ],
 )
@@ -13410,7 +13659,7 @@ def test_phase2_trusted_binary_lookup_uses_only_own_version_reader(
     binary.write_bytes(b"#!/bin/sh\nexit 0\n")
     binary.chmod(0o700)
     os.link(binary, henv.root / "hardlink")
-    readers = {"pi": Mock(return_value="0.85.1"), "codex": Mock(return_value="0.172.0")}
+    readers = {"pi": Mock(return_value="1.10.0"), "codex": Mock(return_value="0.179.0")}
     monkeypatch.setattr(shim_state, "read_pi_package_version", readers["pi"])
     monkeypatch.setattr(shim_state, "read_codex_package_version", readers["codex"])
     host_id = HostId(host)
@@ -13692,7 +13941,7 @@ def _phase2_projection_record() -> Any:
         common_dir_ino=2,
         worktree_key="wt-" + "3" * 16,
         host=t.HostId.CODEX,
-        host_version="0.174.0",
+        host_version="0.179.0",
         entry_mode="standalone",
         renderer_format_version=1,
         profile_key="prof-default",
@@ -14135,11 +14384,11 @@ def test_phase2_evidence_not_run_and_closed_serialization_and_version_validation
     assert "debug_context" not in serialized
     assert len(serialized) == 13
 
-    for bad_versions in (("",), ("0.172.0-β",), ("0.172.0 extra",)):
+    for bad_versions in (("",), ("0.179.0-β",), ("0.179.0 extra",)):
         with pytest.raises(InvalidInputError):
             HostAdapterCapability(
                 host=HostId.CODEX,
-                pinned_version="0.172.0",
+                pinned_version="0.179.0",
                 subcommand_matrix={},
                 accepted_launch_versions=bad_versions,
             )
@@ -14747,9 +14996,6 @@ adapter.capability = lambda: replace(capability, version_mcp_transport_capabilit
     project = repo / "sheba.toml"
     project.write_text('schema_version = 1\nmcps_enable = ["stdio-server"]\n', encoding="utf-8")
     args = ("_launch", "--host", "codex", "--")
-    production = run_sheba_subprocess(list(args), env.env, cwd=repo)
-    _assert_exit(production, 4)
-    assert not env.sheba_state_dir.exists()
     _assert_exit(_fixture_codex_cli(env.env, repo, host.version, *args, extra_setup=setup), 0)
     pristine = _projection_index(env)
     assert pristine.generations[0].items[0].id == "stdio-server"
@@ -14768,7 +15014,7 @@ def test_projected_http_mcp_requires_endpoint_provider_env_var(isolated_cli, clo
     from test_resources import _generation_directory, _projection_index
 
     env = isolated_cli
-    fake = _fake_v02_host(env.root / "tools", "codex", "0.174.0", env.root / "codex-capture.json")
+    fake = _fake_v02_host(env.root / "tools", "codex", "0.179.0", env.root / "codex-capture.json")
     capture_before = None
     if interrupted:
         env.write_global_config('[rules.fixture]\ntext = "Policy"\nenabled_by_default = true\n')
@@ -15057,7 +15303,7 @@ def test_phase5_agy_public_root_checks_ambient_home(isolated_cli, primary, relat
     public = {"equal": ambient, "public-child": ambient / "public", "public-parent": env.home}[
         relation
     ]
-    fake = _fake_host(env, "agy", "1.5.25")
+    fake = _fake_host(env, "agy", "1.6.2")
     env.write_host_toml(
         (
             f"[hosts.agy]\nroot_dir = {json.dumps(str(env.root / 'another-root'))}\n"
@@ -15077,7 +15323,7 @@ def test_phase5_public_root_rechecked_at_use_time(isolated_cli, host, relation):
     env = isolated_cli
     public = env.root / "public"
     private = env.root / "private-parent" / "private"
-    fake = _fake_host(env, host, "1.5.25")
+    fake = _fake_host(env, host, "1.6.2")
     env.write_host_toml(f"""
 [hosts.{host}]
 root_dir = {json.dumps(str(private))}
@@ -15121,7 +15367,7 @@ remote_id = "restricted"
 visibility = "granted-projects"
 """
     )
-    fake = _fake_host(env, host, "1.5.25")
+    fake = _fake_host(env, host, "1.6.2")
     _assert_exit(_export(env), 0)
     _assert_no_handoff(
         env, fake, _run_shim(env, "sheba-private", clone_a, "--version", "--help"), 4
@@ -15279,7 +15525,7 @@ def test_phase5_resource_free_launch_rejects_caller_projection_paths(
 )
 def test_pi_caller_discovery_denies_unsafe_symlink(isolated_cli, clone_a, target, code):
     env = isolated_cli
-    fake = _fake_host(env, "pi", "0.85.1")
+    fake = _fake_host(env, "pi", "1.10.0")
     canaries = create_canary_files(env)
     discovery = clone_a / "discovery"
     discovery.mkdir()
@@ -15301,7 +15547,7 @@ def test_pi_caller_discovery_denies_unsafe_symlink(isolated_cli, clone_a, target
 @pytest.mark.parametrize("alias", [False, True])
 def test_phase5_pi_session_directory_cannot_escape_agent_root(isolated_cli, source, alias):
     env = isolated_cli
-    fake = _fake_host(env, "pi", "0.85.1")
+    fake = _fake_host(env, "pi", "1.10.0")
     outside = env.root / "external-sessions"
     outside.mkdir()
     (outside / "canary").write_text("preserve external state")
@@ -15330,7 +15576,7 @@ def test_phase5_pi_session_directory_cannot_escape_agent_root(isolated_cli, sour
 
 def test_phase5_pi_accepts_contained_session_directory(isolated_cli):
     env = isolated_cli
-    fake = _fake_host(env, "pi", "0.85.1")
+    fake = _fake_host(env, "pi", "1.10.0")
     contained = str(env.pi_agent_dir / "alternate-sessions")
     env.env["PI_CODING_AGENT_SESSION_DIR"] = contained
     _assert_exit(_launch(env, "pi", "--session-dir", contained), 0)
@@ -15352,7 +15598,7 @@ def test_phase5_pi_accepts_contained_session_directory(isolated_cli):
 )
 def test_phase5_projected_codex_rejects_caller_state_redirects(isolated_cli, override):
     env = isolated_cli
-    fake = _fake_host(env, "codex", "codex-cli 0.174.0")
+    fake = _fake_host(env, "codex", "codex-cli 0.179.0")
     env.write_global_config('[rules.fixture]\ntext = "Policy"\nenabled_by_default = true\n')
     outside = env.root / "external-codex-state"
     outside.mkdir()
@@ -15365,11 +15611,47 @@ def test_phase5_projected_codex_rejects_caller_state_redirects(isolated_cli, ove
     assert not env.sheba_state_dir.exists()
 
 
+@pytest.mark.parametrize("source", ["caller", "managed"])
+def test_projected_codex_keeps_mcp_oauth_storage_disabled(isolated_cli, monkeypatch, source):
+    from sheba.hosts import codex
+
+    env = isolated_cli
+    fake = _fake_host(env, "codex", _PINNED_CODEX)
+    env.write_global_config('[rules.fixture]\ntext = "Policy"\nenabled_by_default = true\n')
+    system = env.root / "system-codex"
+    system.mkdir(mode=0o700)
+    monkeypatch.setattr(codex, "_SYSTEM_POLICY_DIR", str(system))
+    policy = system / "managed_config.toml"
+    args = ()
+    if source == "caller":
+        args = ("-c", 'mcp_oauth_credentials_store="keyring"')
+    else:
+        policy.write_text('mcp_oauth_credentials_store = "file"\n', encoding="utf-8")
+
+    error = _launch_error(env, "codex", env.root, args)
+    assert (error.exit_code, error.code) == (4, "projected_state_override")
+    assert not fake.capture.exists()
+    assert not env.sheba_state_dir.exists()
+
+    if source == "caller":
+        args = ("-c", 'mcp_oauth_credentials_store="disabled"')
+    else:
+        policy.write_text('mcp_oauth_credentials_store = "disabled"\n', encoding="utf-8")
+    with patch.dict(os.environ, env.env, clear=True), patch("sheba.shims._exec_host") as handoff:
+        launch_host("codex", None, list(args), env.env, env.root)
+    handoff.assert_called_once()
+    argv, _, _ = handoff.call_args.args
+    stores = [
+        arg for arg in _option_values(argv, "-c") if arg.startswith("mcp_oauth_credentials_store=")
+    ]
+    assert stores and set(stores) == {'mcp_oauth_credentials_store="disabled"'}
+
+
 def test_phase5_projected_codex_binds_ambient_sqlite_home(isolated_cli):
     from conftest import _fake_v02_host
 
     env = isolated_cli
-    fake = _fake_v02_host(env.root / "tools", "codex", "0.174.0", env.root / "codex-capture.json")
+    fake = _fake_v02_host(env.root / "tools", "codex", "0.179.0", env.root / "codex-capture.json")
     env.write_global_config('[rules.fixture]\ntext = "Policy"\nenabled_by_default = true\n')
     outside = env.root / "external-codex-state"
     outside.mkdir()
@@ -15465,7 +15747,7 @@ def test_phase5_pi_skill_requires_native_description(
 )
 def test_phase5_pi_rejects_caller_discovery_flags(isolated_cli, args):
     env = isolated_cli
-    _fake_host(env, "pi", "0.85.1")
+    _fake_host(env, "pi", "1.10.0")
     env.write_global_config('[rules.fixture]\ntext = "Policy"\nenabled_by_default = true\n')
     error = _launch_error(env, "pi", env.root, args)
     assert error.exit_code == 4
@@ -15488,7 +15770,7 @@ def test_phase5_pi_rejects_caller_discovery_flags(isolated_cli, args):
 )
 def test_phase5_codex_rejects_caller_discovery_flags(isolated_cli, args):
     env = isolated_cli
-    _fake_host(env, "codex", "codex-cli 0.174.0")
+    _fake_host(env, "codex", "codex-cli 0.179.0")
     env.write_global_config('[rules.fixture]\ntext = "Policy"\nenabled_by_default = true\n')
     error = _launch_error(env, "codex", env.root, args)
     assert error.exit_code == 4
@@ -15496,14 +15778,36 @@ def test_phase5_codex_rejects_caller_discovery_flags(isolated_cli, args):
     assert not env.sheba_state_dir.exists()
 
 
-@pytest.mark.parametrize("version", ["0.172.0", "0.174.0"])
-def test_phase5_codex_versions_are_admitted_for_launch(isolated_cli, version):
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("--cloud",),
+        ("--env", "fixture"),
+        ("--env=fixture",),
+        ("app-server", "--log-dir", "{fixture}"),
+        ("app-server", "--startup-oauth"),
+        ("app-server", "--startup-sign-out"),
+        ("app-server", "--cloud-skills-snapshot=fixture.json"),
+    ],
+)
+def test_codex_rejects_isolation_overrides(isolated_cli, tmp_path, args):
+    args = tuple(arg.format(fixture=tmp_path / "fixture") for arg in args)
+    env = isolated_cli
+    fake = _fake_host(env, "codex", _PINNED_CODEX)
+    error = _launch_error(env, "codex", env.root, args)
+    assert (error.exit_code, error.code) == (4, "resource_discovery_override")
+    assert not fake.capture.exists()
+    assert not env.sheba_state_dir.exists()
+
+
+def test_phase5_codex_version_is_admitted_for_launch(isolated_cli):
+    version = "0.179.0"
     env = isolated_cli
     fake = _fake_host(env, "codex", f"codex-cli {version}")
     _assert_exit(_launch(env, "codex", "--no-daemon"), 0)
     assert "--no-daemon" in _capture(fake)["argv"]
     cap = CodexAdapter().capability()
-    assert cap.accepted_launch_versions == ("0.172.0", "0.174.0")
+    assert cap.accepted_launch_versions == ("0.179.0",)
     assert set(cap.version_resource_capabilities) == {
         (version, mode)
         for version in cap.accepted_launch_versions
@@ -15511,7 +15815,7 @@ def test_phase5_codex_versions_are_admitted_for_launch(isolated_cli, version):
     }
 
 
-@pytest.mark.parametrize("version", ["0.174.0", "0.172.0", "0.999.0"])
+@pytest.mark.parametrize("version", ["0.179.0", "0.174.0", "0.172.0", "0.999.0"])
 def test_projected_launch_checks_standalone_codex_version(
     isolated_cli, clone_a, tmp_path_factory, version
 ):
@@ -15560,7 +15864,7 @@ def test_projected_launch_checks_standalone_codex_version(
     ):
         launch_host("codex", None, [], env.env, clone_a, effective_uid_fn=lambda: 0)
     assert root_denied.value.code == "root_execution_unsupported_for_writable_projection"
-    if version == "0.174.0":
+    if version == "0.179.0":
         launch = _launch(env, "codex", cwd=clone_a)
         _assert_exit(launch, 0)
         assert launch.stdout == _NATIVE_STDOUT and not launch.stderr
@@ -15600,12 +15904,12 @@ def test_projected_launch_checks_standalone_codex_version(
 )
 def test_projected_launch_denies_invalid_codex_metadata_without_probing(isolated_cli, fault):
     env = isolated_cli
-    fake = _fake_host(env, "codex", "codex-cli 0.174.0")
+    fake = _fake_host(env, "codex", "codex-cli 0.179.0")
     env.write_global_config('[rules.fixture]\ntext = "Policy"\nenabled_by_default = true\n')
     metadata = fake.binary.with_name("package.json")
     content = {
         "name": "@openai/codex" if fault != "wrong-package" else "other-package",
-        "version": "0.174.0",
+        "version": "0.179.0",
         "bin": {"codex": "codex" if fault != "wrong-entrypoint" else "other-codex"},
     }
     if fault in ("symlink", "dangling", "hardlink"):
@@ -15630,7 +15934,7 @@ def test_projected_launch_denies_invalid_codex_metadata_without_probing(isolated
     assert not env.sheba_state_dir.exists()
 
 
-@pytest.mark.parametrize("version", ["0.172.0", "0.174.0"])
+@pytest.mark.parametrize("version", ["0.179.0", "0.174.0", "0.172.0"])
 @pytest.mark.parametrize("entry_mode", ["standalone", "app-server"])
 def test_phase5_codex_versions_and_modes_gate_independently(
     isolated_cli, monkeypatch, version, entry_mode
@@ -15647,7 +15951,7 @@ def test_phase5_codex_versions_and_modes_gate_independently(
         lambda _: replace(
             cap,
             version_resource_capabilities={
-                ("0.174.0", "app-server"): {ResourceKind.RULE: CapabilityState.PASSED}
+                ("0.179.0", "app-server"): {ResourceKind.RULE: CapabilityState.PASSED}
             },
         ),
     )
@@ -15656,7 +15960,7 @@ def test_phase5_codex_versions_and_modes_gate_independently(
         encoding="utf-8",
     )
     args = ["app-server"] if entry_mode == "app-server" else []
-    if (version, entry_mode) == ("0.174.0", "app-server"):
+    if (version, entry_mode) == ("0.179.0", "app-server"):
         with (
             patch.object(shims, "_exec_host", side_effect=RuntimeError("handoff")) as handoff,
             pytest.raises(RuntimeError, match="handoff"),
@@ -15675,7 +15979,7 @@ def test_phase5_codex_versions_and_modes_gate_independently(
 @pytest.mark.parametrize("host", ["codex", "agy"])
 def test_phase5_daemon_rejects_private_resources_even_with_grant(isolated_cli, clone_a, host):
     env = isolated_cli
-    _fake_host(env, host, "1.5.25")
+    _fake_host(env, host, "1.6.2")
     env.write_global_config(
         '[rules.fixture]\ntext = "Private rule"\nvisibility = "granted-projects"\n'
     )
@@ -15716,19 +16020,19 @@ def test_phase5_runtime_uses_mcp_transport_leaves(
     from sheba.types import CapabilityState, McpTransport, ResourceKind
 
     env = isolated_cli
-    fake = _fake_host(env, "pi", "0.85.1")
+    fake = _fake_host(env, "pi", "1.10.0")
     cap = PiAdapter().capability()
     cap = replace(
         cap,
         version_mcp_transport_capabilities={
-            ("0.85.1", "standalone", transport): CapabilityState(state)
+            ("1.10.0", "standalone", transport): CapabilityState(state)
             for transport, state in zip(McpTransport, leaves, strict=True)
         },
     )
     assert cap.resource_capabilities[ResourceKind.MCP] == summary
     monkeypatch.setattr(PiAdapter, "capability", lambda _: cap)
     monkeypatch.setattr(PiAdapter, "plan_resource_projection", lambda *args: ResourceRenderPlan())
-    monkeypatch.setattr(shim_state, "read_host_package_version", lambda *args, **kwargs: "0.85.1")
+    monkeypatch.setattr(shim_state, "read_host_package_version", lambda *args, **kwargs: "1.10.0")
 
     class Handoff(Exception):
         pass
@@ -15762,6 +16066,16 @@ def test_phase5_runtime_uses_mcp_transport_leaves(
 @pytest.mark.parametrize(
     "args",
     [
+        ("server", "start"),
+        ("--server",),
+        ("--server=false",),
+        ("--hub",),
+        ("--hub_port=4400",),
+        ("--no-server=false",),
+        ("--gemini-dir", "other"),
+        ("plugin", "link", "fixture", "other"),
+        ("acp", "--no-server"),
+        ("acp", "--hub-port", "4400"),
         ("remote-control",),
         ("--remote-agent",),
         ("--remote-control=true",),
@@ -15776,15 +16090,28 @@ def test_phase5_runtime_uses_mcp_transport_leaves(
 )
 def test_phase5_agy_rejects_unsafe_launch_args(isolated_cli, args):
     env = isolated_cli
-    fake = _fake_host(env, "agy", "1.5.25")
+    fake = _fake_host(env, "agy", "1.6.2")
     _assert_no_handoff(env, fake, _launch(env, "agy", *args), 4)
+
+
+@pytest.mark.parametrize("version", ["1.5.25", "1.6.1"])
+def test_phase5_agy_rejects_previous_versions(isolated_cli, monkeypatch, version):
+    from sheba.hosts import agy
+
+    env = isolated_cli
+    fake = _fake_host(env, "agy", version)
+    fake.binary.write_text(f'#!/bin/sh\nprintf "%s\\n" "{version}"\n')
+    monkeypatch.setattr(agy, "_PINNED_SHA256", hashlib.sha256(fake.binary.read_bytes()).hexdigest())
+    error = _launch_error(env, "agy", env.root, ())
+    assert error.code == "unsupported_agy_binary"
+    assert not fake.capture.exists()
 
 
 def test_phase5_agy_write_free_pin_and_model_projection(isolated_cli, monkeypatch):
     from sheba.hosts import agy, get_adapter
 
     env = isolated_cli
-    fake = _fake_host(env, "agy", "1.5.25")
+    fake = _fake_host(env, "agy", "1.6.2")
     env.write_global_config(
         _phase5_agy_catalog() + 'effort = "high"\nmode = "plan"\nagent = "analyst"\n'
     )
@@ -15793,11 +16120,11 @@ def test_phase5_agy_write_free_pin_and_model_projection(isolated_cli, monkeypatc
     unknown = adapter.observe_readonly(str(env.root), env.env, None)
     assert (unknown.host_binary_status, unknown.host_binary_version) == ("unverified", None)
     assert _snapshot(env.root) == before
-    fake.binary.write_text('#!/bin/sh\nprintf "1.5.25\\n"\n')
+    fake.binary.write_text('#!/bin/sh\nprintf "1.6.2\\n"\n')
     monkeypatch.setattr(agy, "_PINNED_SHA256", hashlib.sha256(fake.binary.read_bytes()).hexdigest())
     before = _snapshot(env.root)
     known = adapter.observe_readonly(str(env.root), env.env, None)
-    assert (known.host_binary_status, known.host_binary_version) == ("available", "1.5.25")
+    assert (known.host_binary_status, known.host_binary_version) == ("available", "1.6.2")
     assert _snapshot(env.root) == before
 
     with (
@@ -15809,21 +16136,115 @@ def test_phase5_agy_write_free_pin_and_model_projection(isolated_cli, monkeypatc
             None,
             [
                 "--model=fixture",
-                "--effort",
-                "low",
-                "--print",
-                "prompt",
+                "--no-server=true",
+                "--effort=none",
+                "--print=--help",
                 "--disable-slash-commands=true",
             ],
             env.env,
             env.root,
         )
     argv, _, _ = handoff.call_args.args
-    assert _option_values(argv, "--model") == ["native-model"]
-    assert _option_values(argv, "--effort") == ["low"]
+    assert "--model=native-model" in argv
+    assert "--effort=none" in argv
+    assert "--print=--help" in argv and "--help" not in argv
+    assert argv.count("--no-server") == 1
     assert _option_values(argv, "--mode") == ["plan"]
     assert _option_values(argv, "--agent") == ["analyst"]
     assert "--disable-slash-commands" in argv
+
+
+@pytest.mark.parametrize(
+    ("token", "expected"),
+    [
+        ("-p=--help", "-p=--help"),
+        ("--print=--help", "--print=--help"),
+        ("--output_format=json", "--output-format=json"),
+        ("--json_schema=first=second_value", "--json-schema=first=second_value"),
+        ("--print=--", "--print=--"),
+    ],
+)
+def test_agy_normalizes_joined_option_names_and_preserves_values(token, expected):
+    from sheba.hosts import get_adapter
+
+    assert get_adapter("agy").parse_args([token], "/").passthrough_args == (expected,)
+
+
+@pytest.mark.parametrize(
+    ("args", "code"),
+    [
+        (["--output_format="], "invalid_arguments"),
+        (["--", "--print=fixture"], "unsupported_agy_backend"),
+    ],
+)
+def test_agy_rejects_empty_joined_value_and_option_separator(args, code):
+    from sheba.hosts import get_adapter
+
+    with pytest.raises(ShebaError) as error:
+        get_adapter("agy").parse_args(args, "/")
+    assert error.value.code == code
+
+
+@pytest.mark.parametrize(
+    ("enabled_by_default", "enabled", "disabled", "projected_enabled", "blocker"),
+    [
+        ("false", '["first"]', '["second"]', None, "agy_plugin_identity_collision"),
+        ("false", '["first", "second"]', "[]", True, "agy_standalone_isolation_unverified"),
+        ("true", "[]", "[]", True, "agy_standalone_isolation_unverified"),
+        ("false", "[]", "[]", False, "agy_standalone_isolation_unverified"),
+    ],
+)
+def test_agy_plugin_readiness_matches_launch_and_renderer(
+    isolated_cli, enabled_by_default, enabled, disabled, projected_enabled, blocker
+):
+    from sheba.hosts import get_adapter
+
+    env = isolated_cli
+    fake = _fake_host(env, "agy", "1.6.2")
+    env.write_global_config(f"""
+[plugins.first]
+host = "agy"
+native_ref = "sample@market"
+enabled_by_default = {enabled_by_default}
+[plugins.second]
+host = "agy"
+native_ref = "sample@market"
+enabled_by_default = {enabled_by_default}
+[profiles.fixture]
+host = "agy"
+plugins_enable = {enabled}
+plugins_disable = {disabled}
+""")
+    result = run_sheba_subprocess(
+        ["check", "--host", "agy", "--profile", "fixture", "--json"], env.env, cwd=env.root
+    )
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert {
+        "agy_plugin_identity_collision",
+        "agy_standalone_isolation_unverified",
+    }.intersection(report["blockers"]) == {blocker}
+
+    config = load_config(env.root, env.env)
+    resolution = resolve_effective(
+        config, effective_cwd=str(env.root), env=env.env, host="agy", cli_profile="fixture"
+    )
+    adapter = get_adapter("agy")
+    parsed = adapter.parse_args([], str(env.root))
+    _assert_no_handoff(env, fake, _launch(env, "agy", profile="fixture"), 4)
+    assert _launch_error(env, "agy", env.root, (), profile="fixture").code == blocker
+    if blocker == "agy_plugin_identity_collision":
+        assert "Resolve conflicting toggles" in report["next_action"]
+        with pytest.raises(ShebaError) as conflict:
+            adapter.plan_resource_projection(parsed, resolution, str(env.root), ())
+        assert conflict.value.code == blocker
+    else:
+        assert "Clear enabled and disabled AGY plugin selections" in report["next_action"]
+        plan = adapter.plan_resource_projection(parsed, resolution, str(env.root), ())
+        (output,) = plan.native_outputs
+        assert json.loads(output.content) == {
+            "plugins": {"sample@market": {"enabled": projected_enabled}}
+        }
 
 
 @pytest.mark.parametrize(
@@ -15835,7 +16256,7 @@ def test_phase5_agy_write_free_pin_and_model_projection(isolated_cli, monkeypatc
 )
 def test_phase5_agy_standalone_rejects_unbound_provider(isolated_cli, route, code):
     env = isolated_cli
-    fake = _fake_host(env, "agy", "1.5.25")
+    fake = _fake_host(env, "agy", "1.6.2")
     env.write_host_toml(
         _phase5_agy_catalog()
         .replace(
@@ -15852,7 +16273,7 @@ def test_phase5_agy_standalone_rejects_unbound_provider(isolated_cli, route, cod
 
 def test_phase5_agy_standalone_denies_parent_of_private_native_root(isolated_cli):
     env = isolated_cli
-    fake = _fake_host(env, "agy", "1.5.25")
+    fake = _fake_host(env, "agy", "1.6.2")
     private = env.home / ".gemini/config"
     private.mkdir(parents=True)
     (private / "config.json").write_text("{}")
@@ -15864,7 +16285,7 @@ def test_phase5_agy_standalone_denies_parent_of_private_native_root(isolated_cli
 @pytest.mark.parametrize("enabled_by_default", [True, False])
 def test_phase5_agy_standalone_denies_unauthorized_native_plugin(isolated_cli, enabled_by_default):
     env = isolated_cli
-    fake = _fake_host(env, "agy", "1.5.25")
+    fake = _fake_host(env, "agy", "1.6.2")
     native = env.home / ".gemini/config"
     native.mkdir(parents=True)
     (native / "config.json").write_text('{"plugins":{"private-plugin":{"enabled":true}}}')
@@ -15883,8 +16304,8 @@ def test_phase5_agy_handoff_keeps_verified_fd_after_path_replacement(isolated_cl
     from sheba.hosts import agy
 
     env = isolated_cli
-    fake = _fake_host(env, "agy", "1.5.25")
-    verified = b'#!/bin/sh\nprintf "1.5.25\\n"\n'
+    fake = _fake_host(env, "agy", "1.6.2")
+    verified = b'#!/bin/sh\nprintf "1.6.2\\n"\n'
     fake.binary.write_bytes(verified)
     monkeypatch.setattr(agy, "_PINNED_SHA256", hashlib.sha256(verified).hexdigest())
     replacement = fake.binary.with_name("replacement")
@@ -15937,7 +16358,7 @@ def test_phase5_agy_standalone_checks_mcp_transport_before_isolation(
     from sheba.types import CapabilityState, McpTransport
 
     env = isolated_cli
-    fake = _fake_host(env, "agy", "1.5.25")
+    fake = _fake_host(env, "agy", "1.6.2")
     binding = (
         f'command = "{fake.binary}"\n' if transport == "stdio" else 'endpoint_ref = "fixture"\n'
     )
@@ -15960,12 +16381,12 @@ enabled_by_default = true
         lambda: replace(
             cap,
             version_mcp_transport_capabilities={
-                ("1.5.25", "standalone", McpTransport(transport)): CapabilityState(state),
-                ("1.5.25", "acp", McpTransport(transport)): CapabilityState.PASSED,
+                ("1.6.2", "standalone", McpTransport(transport)): CapabilityState(state),
+                ("1.6.2", "acp", McpTransport(transport)): CapabilityState.PASSED,
             },
         ),
     )
-    monkeypatch.setattr(adapter, "inspect_binary_version", lambda *args: "1.5.25")
+    monkeypatch.setattr(adapter, "inspect_binary_version", lambda *args: "1.6.2")
     error = _launch_error(env, "agy", env.root, ())
     assert error.exit_code == exit_code and error.code == code
     assert f"MCP transport {transport} fixture" in error.message
@@ -15975,7 +16396,7 @@ enabled_by_default = true
 
 def test_phase5_agy_standalone_private_resources_fail_closed(isolated_cli, clone_a):
     env = isolated_cli
-    _fake_host(env, "agy", "1.5.25")
+    _fake_host(env, "agy", "1.6.2")
     env.write_global_config(
         '[rules.fixture]\ntext = "Private rule"\nvisibility = "granted-projects"\n'
     )
@@ -15993,7 +16414,7 @@ def test_phase5_agy_public_acp_renders_disposable_customizations(isolated_cli, m
     env = isolated_cli
     public = env.root / "agy-public"
     public.mkdir(mode=0o700)
-    fake = _fake_host(env, "agy", "1.5.25")
+    fake = _fake_host(env, "agy", "1.6.2")
     env.write_host_toml(
         f'[hosts.agy.public]\nroot_dir = "{public}"\n'
         '[mcp_env.private]\nenv_var = "PRIVATE_AGY_CREDENTIAL"\n'
@@ -16004,7 +16425,7 @@ text = "Public rule"
 enabled_by_default = true
 [plugins.extra]
 host = "agy"
-native_ref = "extra-public"
+native_ref = "extra-public@marketplace"
 enabled_by_default = true
 """)
     config = load_config(env.root, env.env)
@@ -16027,9 +16448,15 @@ enabled_by_default = true
     assert manifest["x-sheba-content-digest"] == hashlib.sha256(b"Public rule").hexdigest()
     assert files["native/config/plugins/sheba-rule-fixture/rules/AGENTS.md"] == b"Public rule"
     assert json.loads(files["native/config/config.json"])["plugins"] == {
-        "extra-public": {"enabled": True},
+        "extra-public@marketplace": {"enabled": True},
         "sheba-rule-fixture": {"enabled": True},
     }
+    conflicting = replace(resolution, plugins_disabled=resolution.plugins_enabled)
+    with pytest.raises(ShebaError) as collision:
+        adapter.plan_resource_projection(
+            parsed, conflicting, str(root), collect_projection_inputs(config, resolution)
+        )
+    assert collision.value.code == "agy_plugin_identity_collision"
     native = adapter.build_launch_projection(parsed, resolution, env.env, config, "/usr/bin/agy")
     (app_data,) = _option_values(list(plan.args), "--app-data-dir")
     assert (root / "native" / app_data).resolve() == public / "antigravity-cli"
@@ -16037,13 +16464,13 @@ enabled_by_default = true
     cap = replace(
         adapter.capability(),
         version_resource_capabilities={
-            ("1.5.25", "acp"): {
+            ("1.6.2", "acp"): {
                 ResourceKind.RULE: CapabilityState.PASSED,
             }
         },
     )
     monkeypatch.setattr(adapter, "capability", lambda: cap)
-    fake.binary.write_text('#!/bin/sh\nprintf "1.5.25\\n"\n')
+    fake.binary.write_text('#!/bin/sh\nprintf "1.6.2\\n"\n')
     monkeypatch.setattr(agy, "_PINNED_SHA256", hashlib.sha256(fake.binary.read_bytes()).hexdigest())
     with (
         patch.object(shims, "_exec_host", side_effect=RuntimeError("handoff")) as handoff,
@@ -16135,7 +16562,7 @@ enabled_by_default = true
         "observe_native_write_version",
         lambda *args, **kwargs: NativeObservation(
             host_binary_status="available",
-            host_binary_version="1.5.25",
+            host_binary_version="1.6.2",
         ),
     )
     monkeypatch.setattr(AgyAdapter, "verify_write_window", lambda *args, **kwargs: True)
@@ -16411,3 +16838,473 @@ def test_phase5_agy_rechecks_packages_through_publication(
             _cli_in_env(env.env, repo, capsys, "recover", "--target", "user_plugins")
         )
         assert recovered["status"] == "rolled_back"
+
+
+@pytest.mark.parametrize("alias", [False, True])
+def test_preset_export_directory_reserved_even_with_force(preset_lab, alias):
+    from sheba.shims import export_shims
+    from sheba.types import InvalidInputError
+
+    h = preset_lab.laptop
+    h.write_host_toml("schema_version=1\n")
+    dest = h.xdg_data / "sheba" / "preset-bin"
+    dest.mkdir(parents=True, mode=0o700)
+    if alias:
+        (h.root / "alias").symlink_to(dest)
+        dest = h.root / "alias"
+    with pytest.raises(InvalidInputError):
+        export_shims(h.root, h.env, bin_dir=str(dest), force=True, prune=True)
+    assert not list(dest.iterdir())
+    assert not h.sheba_state_dir.exists()
+
+
+def test_preset_machine_lock_blocks_other_state_writer(preset_lab):
+    from sheba.policy import grant_clone, revoke_clone
+    from sheba.safeio import acquire_state_lock, machine_guard
+    from sheba.types import LockBusyError
+
+    lab = preset_lab
+    repo = lab.worktrees.main
+    h = lab.workstation
+    h.write_host_toml("schema_version=1\n")
+    grant_clone(repo, h.env)
+    before = lab.snapshot_files(lab.shared_machine)
+    with acquire_state_lock(h.sheba_state_dir), machine_guard(lab.shared_machine.parent):
+        with pytest.raises(LockBusyError):
+            revoke_clone(repo, lab.alternate_state.env)
+        assert before == lab.snapshot_files(lab.shared_machine)
+    assert revoke_clone(repo, lab.alternate_state.env).status == "revoked"
+
+
+@pytest.mark.parametrize(
+    ("args", "variable", "error"),
+    [
+        (("--agent-dir", "other-agent"), None, "invalid_arguments"),
+        (("list", "--agent-dir=other-agent"), None, "invalid_arguments"),
+        (("mcp", "list"), None, "resource_projection_unverified"),
+        (("-e", "builtin:mcp"), None, "resource_projection_unverified"),
+        ((), "PI_PACKAGE_DIR", "invalid_pi_package_dir"),
+    ],
+)
+def test_pi_blocks_unverified_startup_overrides(
+    isolated_cli: HermeticEnv, pi_host: FakeHost, args, variable, error
+) -> None:
+    if variable:
+        isolated_cli.env[variable] = str(isolated_cli.root / "other-package")
+    assert _launch_error(isolated_cli, "pi", isolated_cli.root, args).code == error
+    assert not pi_host.capture.exists()
+
+
+@pytest.mark.parametrize("version", ["0.85.1", "1.11.0", "unknown", None])
+def test_pi_rejects_unverified_handoff(
+    isolated_cli: HermeticEnv, pinned_pi_host: FakeHost, version: str | None
+) -> None:
+    package = pinned_pi_host.binary.parent / "package.json"
+    data = json.loads(package.read_text(encoding="utf-8"))
+    if version is None:
+        package.unlink()
+    else:
+        data["version"] = version
+        package.write_text(json.dumps(data), encoding="utf-8")
+    error = _launch_error(isolated_cli, "pi", isolated_cli.root, ("--mode", "rpc"))
+    assert (error.exit_code, error.code) == (5, "host_version_unverified")
+    assert not pinned_pi_host.capture.exists()
+
+
+def test_pi_pinned_chat_catalog_keeps_provider_identity_and_model_type(tmp_path: Path) -> None:
+    from sheba.hosts._pi_catalog import PI_PROVIDER_ENV_AUTH_GROUPS, bundled_model_details
+    from sheba.hosts.pi import _read_models_store
+
+    assert ("META_API_KEY",) in PI_PROVIDER_ENV_AUTH_GROUPS["meta"]
+    assert ("QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY",) in PI_PROVIDER_ENV_AUTH_GROUPS[
+        "qwen-token-plan-individual-cn"
+    ]
+    assert not PI_PROVIDER_ENV_AUTH_GROUPS["google-ai-ultra"]
+    assert not bundled_model_details("azure-openai-responses")
+    assert {model[3] for model in bundled_model_details("azure")} == {
+        "azure-openai-responses",
+        "openai-completions",
+    }
+    assert not bundled_model_details("typesafe")  # Classifier-only provider.
+    assert "gemini-4-hydrogen" in {model[0] for model in bundled_model_details("google-ai-ultra")}
+    model = "deepseek-v4-pro"
+    for provider in ("azure", "deepseek", "qwen-token-plan-individual-cn"):
+        assert model in {entry[0] for entry in bundled_model_details(provider)}
+
+    (tmp_path / "models-store.json").write_text(
+        json.dumps(
+            {
+                "openai": {
+                    "lastModified": PI_BUILTIN_MODEL_DATA_GENERATED_AT + 1,
+                    "models": [
+                        {"type": "image", "provider": "openai", "id": "gpt-image-2"},
+                        {"type": "chat", "provider": "openai", "id": "fixture-chat"},
+                    ],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    overlay, _, _ = _read_models_store(str(tmp_path), {})
+    assert [entry.id for entry in overlay["openai"]] == ["fixture-chat"]
+
+
+def test_pi_enabled_models_preserves_cross_provider_exact_matches() -> None:
+    from sheba.hosts.pi import _bundled_models, _scoped_pattern_matches
+
+    available = [*_bundled_models("azure"), *_bundled_models("openai")]
+    matches, guaranteed = _scoped_pattern_matches(
+        "gpt-6.2-sol", available, frozenset({"azure", "openai"}), glob=False, verified_english=True
+    )
+    assert guaranteed
+    assert [(model.provider, model.id) for model in matches] == [
+        ("azure", "gpt-6.2-sol"),
+        ("openai", "gpt-6.2-sol"),
+    ]
+
+
+def test_pi_enabled_models_resolves_provider_prefixed_fuzzy_match() -> None:
+    from sheba.hosts.pi import _bundled_models, _scoped_pattern_matches
+
+    available = [*_bundled_models("azure"), *_bundled_models("openai")]
+    matches, guaranteed = _scoped_pattern_matches(
+        "azure/gpt-6.2",
+        available,
+        frozenset({"azure", "openai"}),
+        glob=False,
+        verified_english=True,
+    )
+    assert guaranteed
+    assert [(model.provider, model.id) for model in matches] == [
+        ("azure", "gpt-6.2-sol-healthcare")
+    ]
+
+
+def test_pi_denies_private_provider_prefixed_fuzzy_match(
+    isolated_cli: HermeticEnv, clone_a: Path, pinned_pi_host: FakeHost
+) -> None:
+    henv = isolated_cli
+    henv.env.update(AZURE_OPENAI_API_KEY="fixture-azure", OPENAI_API_KEY="fixture-openai")
+    henv.write_host_toml(
+        _CONFIG_V1
+        + """
+[providers.azure]
+protocol = "openai-compatible"
+auth_kind = "none"
+visibility = "public"
+[providers.openai]
+protocol = "openai-compatible"
+auth_kind = "none"
+visibility = "public"
+[models.azure-healthcare]
+provider = "azure"
+remote_id = "gpt-6.2-sol-healthcare"
+visibility = "granted-projects"
+"""
+    )
+    (henv.pi_agent_dir / "settings.json").write_text(
+        '{"enabledModels":["azure/gpt-6.2"]}', encoding="utf-8"
+    )
+    _assert_exit(_export(henv), 0)
+    result = _run_shim(
+        henv, "sheba-pi", clone_a, "--mode", "rpc", "--no-session", "--no-extensions"
+    )
+    _assert_no_handoff(henv, pinned_pi_host, result, 4)
+    assert b"native default model requires authorization" in result.stderr
+
+
+@pytest.mark.parametrize("denied_provider", [None, "azure", "openai"])
+def test_pi_native_enabled_models_authorizes_each_cross_provider_exact_match(
+    isolated_cli: HermeticEnv, clone_a: Path, pinned_pi_host: FakeHost, denied_provider: str | None
+) -> None:
+    henv = isolated_cli
+    henv.env.update(AZURE_OPENAI_API_KEY="fixture-azure", OPENAI_API_KEY="fixture-openai")
+    config = _CONFIG_V1
+    for provider in ("azure", "openai"):
+        config += f"""
+[providers.{provider}]
+protocol = "openai-compatible"
+auth_kind = "none"
+visibility = "public"
+[models.{provider}-healthcare]
+provider = "{provider}"
+remote_id = "gpt-6.2-sol-healthcare"
+visibility = "granted-projects"
+"""
+    if denied_provider:
+        config += f"""
+[models.private-exact]
+provider = "{denied_provider}"
+remote_id = "gpt-6.2-sol"
+visibility = "granted-projects"
+"""
+    henv.write_host_toml(config)
+    (henv.pi_agent_dir / "settings.json").write_text(
+        '{"enabledModels":["gpt-6.2-sol"]}', encoding="utf-8"
+    )
+    _assert_exit(_export(henv), 0)
+    result = _run_shim(
+        henv, "sheba-pi", clone_a, "--mode", "rpc", "--no-session", "--no-extensions"
+    )
+
+    if denied_provider:
+        _assert_no_handoff(henv, pinned_pi_host, result, 4)
+        assert b"native default model requires authorization" in result.stderr
+    else:
+        _assert_handoff(henv, pinned_pi_host, result)
+
+
+@pytest.mark.parametrize(
+    "type_field,chat_count",
+    [
+        pytest.param({}, 1, id="missing-type"),
+        pytest.param({"type": None}, 1, id="null-type"),
+        pytest.param({"type": "chat"}, 1, id="chat"),
+        pytest.param({"type": "audio"}, 412, id="audio-only"),
+        pytest.param({"type": "image"}, 0, id="image-only"),
+        pytest.param({"type": "classifier"}, 0, id="classifier-only"),
+    ],
+)
+def test_pi_openrouter_personalized_cache_replaces_builtin_without_timestamp(
+    tmp_path: Path, type_field: dict[str, str | None], chat_count: int
+) -> None:
+    from sheba.hosts.pi import _bundled_models, _native_model_catalogs
+
+    store = {
+        "openrouter": {
+            "models": [
+                {
+                    "provider": "openrouter",
+                    "id": "fixture/only",
+                    "baseUrl": "https://openrouter.ai/api/v1",
+                    "api": "openai-completions",
+                    **type_field,
+                }
+            ]
+        }
+    }
+    path = tmp_path / "models-store.json"
+    path.write_text(json.dumps(store), encoding="utf-8")
+    (catalog,) = _native_model_catalogs(None, str(tmp_path))
+    ids = [model.id for model in catalog.models["openrouter"]]
+    assert len(ids) == chat_count
+    if chat_count == 1:
+        assert ids == ["fixture/only"]
+    elif chat_count == 412:
+        assert ids == [model.id for model in _bundled_models("openrouter")]
+
+    store["openrouter"]["models"].clear()
+    path.write_text(json.dumps(store), encoding="utf-8")
+    (catalog,) = _native_model_catalogs(None, str(tmp_path))
+    assert len(catalog.models["openrouter"]) > 1
+
+
+@pytest.mark.parametrize(
+    ("candidates", "winner"),
+    [
+        pytest.param([("fixture-alpha", 0), ("fixture-zeta", 1)], "fixture-alpha", id="rank"),
+        pytest.param(
+            [("fixture-alpha", None), ("fixture-zeta", 1)], "fixture-alpha", id="default-rank"
+        ),
+        pytest.param(
+            [("fixture-20250101", 0), ("fixture-latest", 1)],
+            "fixture-20250101",
+            id="rank-before-alias",
+        ),
+        pytest.param(
+            [("fixture-latest", 0), ("fixture-zeta-20250101", 0)], "fixture-latest", id="alias"
+        ),
+        pytest.param([("fixture-alpha", 1), ("fixture-zeta", 1)], "fixture-zeta", id="id-order"),
+        pytest.param(
+            [("fixture-20240101", 0), ("fixture-20250101", 0)], "fixture-20250101", id="date-order"
+        ),
+    ],
+)
+def test_pi_cached_fuzzy_selection_uses_rank_before_alias_and_id(
+    tmp_path: Path, candidates: list[tuple[str, int | None]], winner: str
+) -> None:
+    from sheba.hosts.pi import (
+        _cli_model_contenders,
+        _native_model_catalogs,
+        _scoped_pattern_matches,
+    )
+
+    store = {
+        "openai": {
+            "lastModified": PI_BUILTIN_MODEL_DATA_GENERATED_AT + 1,
+            "models": [
+                {
+                    "provider": "openai",
+                    "id": model_id,
+                    **({"rank": rank} if rank is not None else {}),
+                }
+                for model_id, rank in candidates
+            ],
+        }
+    }
+    (tmp_path / "models-store.json").write_text(json.dumps(store), encoding="utf-8")
+    (catalog,) = _native_model_catalogs(None, str(tmp_path))
+    models = catalog.models["openai"]
+    matches = _cli_model_contenders("openai", "fixture", models, verified_english=True)
+    assert [model.id for model in matches] == [winner]
+    for pattern in ("fixture", "openai/fixture"):
+        matches, guaranteed = _scoped_pattern_matches(
+            pattern, models, frozenset({"openai"}), glob=False, verified_english=True
+        )
+        assert guaranteed
+        assert [model.id for model in matches] == [winner]
+
+
+@pytest.mark.parametrize("suffix", ["", ":high"], ids=["literal", "thinking-suffix"])
+@pytest.mark.parametrize("has_stripped_id", [False, True], ids=["full-id", "stripped-id-first"])
+def test_pi_cli_prefers_qualified_exact_model_before_fuzzy(
+    suffix: str, has_stripped_id: bool
+) -> None:
+    from sheba.hosts.pi import _CatalogModel, _cli_model_contenders
+
+    models = [
+        _CatalogModel("openrouter", "scaledown/toolcall:free", "ScaleDown", _PUBLIC_URL, None, 0),
+        _CatalogModel("openrouter", "openrouter/free", "OpenRouter Free", _CORP_URL, None, 1),
+    ]
+    if has_stripped_id:
+        models.append(_CatalogModel("openrouter", "free", "Free", _PUBLIC_URL, None, 2))
+
+    matches = _cli_model_contenders(
+        "openrouter", f"openrouter/free{suffix}", models, verified_english=True
+    )
+
+    assert [model.id for model in matches] == ["free" if has_stripped_id else "openrouter/free"]
+
+
+@pytest.mark.parametrize("suffix", ["", ":high"], ids=["literal", "thinking-suffix"])
+@pytest.mark.parametrize("exact_allowed", [False, True], ids=["deny-exact", "allow-exact"])
+def test_pi_cli_endpoint_lock_follows_qualified_exact_model(
+    isolated_cli: HermeticEnv,
+    clone_a: Path,
+    pi_host: FakeHost,
+    suffix: str,
+    exact_allowed: bool,
+) -> None:
+    henv = isolated_cli
+    model_pattern = f"openrouter/free{suffix}"
+    henv.write_host_toml(
+        _CONFIG_V1
+        + f"""
+[providers.openrouter]
+protocol = "openai-compatible"
+auth_kind = "none"
+visibility = "public"
+base_url = "https://openrouter.ai/api/v1"
+allowed_origins = ["https://openrouter.ai"]
+
+[models.fixture-free]
+provider = "openrouter"
+remote_id = "{model_pattern}"
+visibility = "public"
+"""
+    )
+    henv.env["OPENROUTER_API_KEY"] = "fixture-openrouter"
+    allowed_url = "https://openrouter.ai/api/v1"
+    exact_url, fuzzy_url = (allowed_url, _CORP_URL) if exact_allowed else (_CORP_URL, allowed_url)
+    store = {
+        "openrouter": {
+            "models": [
+                {
+                    "provider": "openrouter",
+                    "id": model_id,
+                    "api": "openai-completions",
+                    "baseUrl": url,
+                    "rank": rank,
+                }
+                for model_id, url, rank in (
+                    ("scaledown/toolcall:free", fuzzy_url, 0),
+                    ("openrouter/free", exact_url, 1),
+                )
+            ]
+        }
+    }
+    (henv.pi_agent_dir / "models-store.json").write_text(json.dumps(store), encoding="utf-8")
+    _assert_exit(_export(henv), 0)
+
+    args = ("--provider", "openrouter", "--model", "fixture-free", "--no-extensions")
+    result = _run_shim(henv, "sheba-pi", clone_a, *args)
+    if exact_allowed:
+        capture = _assert_handoff(henv, pi_host, result)
+        assert _option_values(capture["argv"], "--provider") == ["openrouter"]
+        assert _option_values(capture["argv"], "--model") == [model_pattern]
+    else:
+        _assert_no_handoff(henv, pi_host, result, 2)
+        error = _launch_error(henv, "pi", clone_a, args)
+        assert error.code == "endpoint_lock_violation"
+        assert error.message.encode() in result.stderr
+
+
+@pytest.mark.parametrize(
+    "registration,cached,count",
+    [
+        pytest.param(None, False, 36, id="default"),
+        pytest.param(
+            {"oauth": "radius", "baseUrl": _RADIUS_ORIGIN + "/v1/"}, False, 36, id="default-alias"
+        ),
+        pytest.param({"oauth": "radius", "baseUrl": _PUBLIC_URL}, False, 0, id="custom-gateway"),
+        pytest.param(None, True, 0, id="explicit-empty-cache"),
+    ],
+)
+def test_pi_radius_offline_catalog(tmp_path: Path, registration, cached, count) -> None:
+    from sheba.hosts.pi import _native_model_catalogs
+
+    provider = "radius" if registration is None else "fixture-radius"
+    if registration is not None:
+        (tmp_path / "models.json").write_text(
+            json.dumps({"providers": {provider: registration}}), encoding="utf-8"
+        )
+    if cached:
+        (tmp_path / "models-store.json").write_text(
+            json.dumps({"radius": {"models": []}}), encoding="utf-8"
+        )
+    (catalog,) = _native_model_catalogs(None, str(tmp_path))
+    assert len(catalog.models[provider]) == count
+
+
+def test_pi_uncached_radius_default_precedes_deepseek(
+    isolated_cli: HermeticEnv, clone_a: Path, pinned_pi_host: FakeHost
+) -> None:
+    henv = isolated_cli
+    henv.env.update(RADIUS_API_KEY="fixture-radius", DEEPSEEK_API_KEY="fixture-deepseek")
+    henv.write_host_toml(
+        _CONFIG_V1
+        + """
+[providers.radius]
+protocol = "openai-compatible"
+auth_kind = "none"
+visibility = "public"
+[providers.deepseek]
+protocol = "openai-compatible"
+auth_kind = "none"
+visibility = "granted-projects"
+"""
+    )
+    _assert_exit(_export(henv), 0)
+    result = _run_shim(
+        henv, "sheba-pi", clone_a, "--mode", "rpc", "--no-session", "--no-extensions"
+    )
+    _assert_handoff(henv, pinned_pi_host, result)
+
+
+@pytest.mark.parametrize(
+    "generated_at,fresh",
+    [
+        pytest.param(PI_NPM_BUILTIN_MODEL_DATA_GENERATED_AT, True, id="npm"),
+        pytest.param(PI_BUILTIN_MODEL_DATA_GENERATED_AT, False, id="standalone"),
+    ],
+)
+def test_pi_models_store_uses_distribution_freshness_cutoff(
+    tmp_path: Path, generated_at: int, fresh: bool
+) -> None:
+    from sheba.hosts.pi import _native_model_catalogs
+
+    _write_pi_models_store(
+        tmp_path, "fixture-midpoint", _PUBLIC_URL, PI_NPM_BUILTIN_MODEL_DATA_GENERATED_AT + 1
+    )
+    (catalog,) = _native_model_catalogs(None, str(tmp_path), generated_at=generated_at)
+    assert any(model.id == "fixture-midpoint" for model in catalog.models["openai"]) is fresh

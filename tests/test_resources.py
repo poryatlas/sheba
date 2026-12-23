@@ -859,7 +859,7 @@ endpoint_ref = "endpoint"
 enabled_by_default = true
 """)
     adapter = get_adapter("codex")
-    version = "0.174.0"
+    version = "0.179.0"
     cap = replace(
         adapter.capability(),
         version_resource_capabilities={},
@@ -1925,6 +1925,213 @@ def test_wiped_state_and_cross_state_revoke_use_the_current_grant(
     assert not current.exists()
 
 
+@pytest.mark.parametrize("checkpoint", ["before_fence", "after_fence", "after_witness"])
+def test_preset_alternate_state_sync_retirement_interrupted_across_grant_restore(
+    preset_lab, monkeypatch, checkpoint
+):
+    from sheba import policy, safeio, state
+    from sheba.config import load_machine_config
+    from sheba.presets import consent, store
+
+    lab = preset_lab
+    repo = lab.worktrees.main
+    active, alternate = lab.workstation, lab.alternate_state
+    machine = lab.shared_machine
+    applied = policy.grant_clone(repo, active.env, raw_scopes=["model:fixture"])
+    config, _ = load_machine_config(active.env)
+    grant = config.grants[applied.clone_id]
+    with safeio.acquire_state_lock(active.sheba_state_dir), safeio.machine_guard(machine.parent):
+        generation = consent.current_generation(active.sheba_state_dir, machine, grant, create=True)
+    assert generation
+    witness = machine.parent / "preset-grants" / f"{grant.clone_id}.json"
+    fence = machine.parent / f".sheba-retired-{grant.clone_id}"
+    old_bytes, old_info = machine.read_bytes(), machine.stat()
+    changed_bytes = old_bytes.replace(b"model:fixture", b"model:changed")
+    assert changed_bytes != old_bytes
+    machine.write_bytes(changed_bytes)
+    os.utime(machine, ns=(old_info.st_atime_ns, old_info.st_mtime_ns))
+    assert os.path.samestat(machine.stat(), old_info)
+    config, _ = load_machine_config(active.env)
+    changed = config.grants[applied.clone_id]
+    assert consent.current_generation(active.sheba_state_dir, machine, changed) is None
+    assert not alternate.sheba_state_dir.exists()
+
+    class Interrupted(BaseException):
+        pass
+
+    save = store.save_record
+    unlink = consent._unlink_record
+
+    def interrupt_fence(path, *args, **kwargs):
+        if path == fence:
+            raise Interrupted
+        return save(path, *args, **kwargs)
+
+    def interrupt_witness(path, *args, **kwargs):
+        if path == witness:
+            if checkpoint == "after_witness":
+                unlink(path, *args, **kwargs)
+            raise Interrupted
+        return unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as paused:
+        if checkpoint == "before_fence":
+            paused.setattr(store, "save_record", interrupt_fence)
+        else:
+            paused.setattr(consent, "_unlink_record", interrupt_witness)
+        with pytest.raises(Interrupted):
+            state.sync_target(repo, alternate.env, host="pi")
+    assert fence.exists() == (checkpoint != "before_fence")
+    assert witness.exists() == (checkpoint != "after_witness")
+    assert not (alternate.sheba_state_dir / "projected").exists()
+
+    machine.write_bytes(old_bytes)
+    os.utime(machine, ns=(old_info.st_atime_ns, old_info.st_mtime_ns))
+    assert os.path.samestat(machine.stat(), old_info)
+    config, _ = load_machine_config(active.env)
+    restored = config.grants[applied.clone_id]
+    assert restored == grant
+    observed = consent.current_generation(active.sheba_state_dir, machine, restored)
+    if checkpoint == "before_fence":
+        # Reversion before the first durable invalidation cannot be inferred on restart.
+        assert observed == generation
+        machine.write_bytes(changed_bytes)
+        state.sync_target(repo, alternate.env, host="pi")
+        machine.write_bytes(old_bytes)
+    else:
+        assert observed is None
+        state.sync_target(repo, alternate.env, host="pi")
+    assert not witness.exists() and not fence.exists()
+    assert consent.current_generation(active.sheba_state_dir, machine, restored) is None
+
+
+@pytest.mark.parametrize("failures", ["fence", "witness", "both"])
+def test_preset_revoke_attempts_independent_invalidations_and_retains_unproven_fence(
+    preset_lab, monkeypatch, failures
+):
+    from sheba import policy, safeio
+    from sheba.config import load_machine_config
+    from sheba.presets import consent, store
+    from sheba.types import ConflictOrDeniedError
+
+    lab = preset_lab
+    repo = lab.worktrees.main
+    active, alternate = lab.workstation, lab.alternate_state
+    machine = lab.shared_machine
+    granted = policy.grant_clone(repo, active.env, raw_scopes=["model:fixture"])
+    config, _ = load_machine_config(active.env)
+    grant = config.grants[granted.clone_id]
+    with safeio.acquire_state_lock(active.sheba_state_dir), safeio.machine_guard(machine.parent):
+        assert consent.current_generation(active.sheba_state_dir, machine, grant, create=True)
+    witness = machine.parent / "preset-grants" / f"{grant.clone_id}.json"
+    fence = machine.parent / f".sheba-retired-{grant.clone_id}"
+    save, unlink = store.save_record, consent._unlink_record
+    attempted = []
+
+    def save_fence(path, *args, **kwargs):
+        if path == fence:
+            attempted.append("fence")
+            if failures in {"fence", "both"}:
+                raise OSError("fixture fence failure")
+        return save(path, *args, **kwargs)
+
+    def remove_witness(path, *args, **kwargs):
+        if path == witness:
+            attempted.append("witness")
+            if failures in {"witness", "both"}:
+                raise OSError("fixture witness failure")
+        return unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(store, "save_record", save_fence)
+        fault.setattr(consent, "_unlink_record", remove_witness)
+        result = policy.revoke_clone(repo, alternate.env)
+        assert attempted[:2] == ["fence", "witness"]
+        assert result.status == "revoked"
+        assert result.preset_retirement == ("retired" if failures == "fence" else "incomplete")
+        config, _ = load_machine_config(active.env)
+        assert grant.clone_id not in config.grants
+        assert witness.exists() == (failures != "fence")
+        assert fence.exists() == (failures == "witness")
+        if failures != "fence":
+            with pytest.raises(ConflictOrDeniedError, match="retirement is incomplete"):
+                policy.grant_clone(repo, alternate.env, raw_scopes=["model:fixture"])
+
+    if failures != "fence":
+        retry = policy.revoke_clone(repo, alternate.env)
+        assert retry.status == "already_ungranted" and retry.preset_retirement == "retired"
+    assert not witness.exists() and not fence.exists()
+
+
+def test_preset_machine_contention_keeps_cross_state_grant_and_witness_intact(preset_lab):
+    from sheba import policy, safeio
+    from sheba.config import load_machine_config
+    from sheba.presets import consent
+    from sheba.types import LockBusyError
+
+    lab = preset_lab
+    repo = lab.worktrees.main
+    active, alternate = lab.workstation, lab.alternate_state
+    machine = lab.shared_machine
+    granted = policy.grant_clone(repo, active.env, raw_scopes=["model:fixture"])
+    config, _ = load_machine_config(active.env)
+    grant = config.grants[granted.clone_id]
+    with safeio.acquire_state_lock(active.sheba_state_dir), safeio.machine_guard(machine.parent):
+        generation = consent.current_generation(active.sheba_state_dir, machine, grant, create=True)
+        assert generation
+        before = machine.read_bytes()
+        with pytest.raises(LockBusyError):
+            policy.revoke_clone(repo, alternate.env)
+        assert machine.read_bytes() == before
+        assert consent.current_generation(active.sheba_state_dir, machine, grant) == generation
+    assert policy.revoke_clone(repo, alternate.env).status == "revoked"
+    assert consent.current_generation(active.sheba_state_dir, machine, grant) is None
+
+
+@pytest.mark.parametrize("point", ["before_machine_replace", "after_machine_replace"])
+def test_preset_revoke_preserves_retired_authority_across_interrupted_machine_commit(
+    preset_lab, monkeypatch, point
+):
+    from sheba import policy, safeio, tomledit
+    from sheba.config import load_machine_config
+    from sheba.presets import consent
+
+    lab = preset_lab
+    active, alternate = lab.workstation, lab.alternate_state
+    repo = lab.worktrees.main
+    machine = lab.shared_machine
+    result = policy.grant_clone(repo, active.env, raw_scopes=["model:fixture"])
+    config, _ = load_machine_config(active.env)
+    grant = config.grants[result.clone_id]
+    with safeio.acquire_state_lock(active.sheba_state_dir), safeio.machine_guard(machine.parent):
+        assert consent.current_generation(active.sheba_state_dir, machine, grant, create=True)
+    old = machine.read_bytes()
+    fence = machine.parent / f".sheba-retired-{grant.clone_id}"
+    witness = machine.parent / "preset-grants" / f"{grant.clone_id}.json"
+
+    class Interrupted(BaseException):
+        pass
+
+    commit = tomledit.commit_host_toml_edits
+
+    def interrupt_commit(*args, **kwargs):
+        if point == "after_machine_replace":
+            commit(*args, **kwargs)
+        raise Interrupted
+
+    with monkeypatch.context() as fault:
+        fault.setattr(tomledit, "commit_host_toml_edits", interrupt_commit)
+        with pytest.raises(Interrupted):
+            policy.revoke_clone(repo, alternate.env)
+    assert fence.exists() and not witness.exists()
+    assert (machine.read_bytes() == old) == (point == "before_machine_replace")
+    machine.write_bytes(old)
+    assert consent.current_generation(active.sheba_state_dir, machine, grant) is None
+    retry = policy.revoke_clone(repo, alternate.env)
+    assert retry.status == "revoked" and retry.preset_retirement == "retired"
+    assert not fence.exists() and not witness.exists()
+
+
 def test_check_and_doctor_report_only_complete_live_generations(
     v02_env,
     worktree_fixtures,
@@ -2541,7 +2748,7 @@ def test_phase4_f8_multi_target_claim_and_release_emit_sorted_results_and_exit_p
         def capability(self):
             return HostAdapterCapability(
                 host=HostId.AGY,
-                pinned_version="1.5.25",
+                pinned_version="1.6.2",
                 subcommand_matrix={},
                 write_targets={},
             )
@@ -2550,7 +2757,7 @@ def test_phase4_f8_multi_target_claim_and_release_emit_sorted_results_and_exit_p
             return str(env.home / ".gemini")
 
         def observe_readonly(self, *_a, **_kw):
-            return NativeObservation(host_binary_status="available", host_binary_version="1.5.25")
+            return NativeObservation(host_binary_status="available", host_binary_version="1.6.2")
 
         def managed_fields(self, *_a, **_kw):
             return ()
@@ -2707,8 +2914,19 @@ def test_phase6_completion_is_static_and_public(v02_env, monkeypatch, capsys, sh
             options = [line for line in lines if f"__sheba_context {command}'" in line]
             assert all(any(f"-l {flag}" in line for line in options) for flag in required)
         else:
-            [options] = [line for line in lines if line.lstrip().startswith(f"{command}) ")]
+            # The top-level and preset verbs both include recover. Inspect each
+            # case in its own command context so their options cannot leak across.
+            top_level, _, nested = script.partition('case "$subcommand"')
+            [options] = [
+                line for line in top_level.splitlines() if line.lstrip().startswith(f"{command}) ")
+            ]
             assert all(f"--{flag}" in options for flag in required)
+            if command == "recover":
+                [preset] = [
+                    line for line in nested.splitlines() if line.lstrip().startswith("recover) ")
+                ]
+                assert "--target" not in preset and "--accept-plan" not in options
+                assert "--dry-run" in preset and "--accept-plan" in preset
     for choice in ("project", "pi", "codex", "dsh", "agy", "zsh", "bash", "fish"):
         assert choice in script
     assert "_launch" not in script and "internal-only-profile" not in script
@@ -3271,22 +3489,35 @@ def test_phase6_import_agy_settings_plugins_and_http_credentials(
     root = config.parent.parent
     settings = root / "antigravity-cli" / "settings.json"
     settings.parent.mkdir()
-    settings.write_text(json.dumps({"model": "gemini-example", "effort": "high", "mode": "plan"}))
+    settings.write_text(json.dumps({"model": "gemini-example", "effort": "none", "mode": "plan"}))
     (config.parent / "config.json").write_text(
         json.dumps(
             {
-                "plugins": {"custom": {"enabled": True}, "sheba-rule-imported": {"enabled": True}},
+                "plugins": {
+                    "custom": {"enabled": True},
+                    "custom@market": {"enabled": False},
+                    "custom-market": {"enabled": True},
+                    "custom@@invalid": {"enabled": True},
+                    "sheba-rule-imported@market": {"enabled": True},
+                },
             }
         )
     )
     result = _phase6_import(v02_env, monkeypatch, capsys, "agy")
     row = _phase6_proposal(*result, "agy")
     machine = tomllib.loads(row["proposal_toml"]["machine"])
-    assert set(machine["mcps"]) == {"corp"} and set(machine["plugins"]) == {"custom"}
+    assert set(machine["mcps"]) == {"corp"}
+    assert {
+        item["native_ref"]: item["enabled_by_default"] for item in machine["plugins"].values()
+    } == {
+        "custom": True,
+        "custom@market": False,
+        "custom-market": True,
+    }
     endpoint = machine["mcps"]["corp"]["endpoint_ref"]
     assert machine["providers"][endpoint]["env_var"] == "IMPORTED_AGY_1_TOKEN"
     assert machine["models"]["gemini-example"]["native"]["agy"] == {
-        "effort": "high",
+        "effort": "none",
         "mode": "plan",
     }
     assert all(
@@ -3787,3 +4018,75 @@ def test_phase6_import_screens_runner_token_url_and_keeps_benign_mcp_env(
     )
     assert "leaky_provider" not in machine["providers"]
     assert any(entry["reason"] == "omitted_unsafe_endpoint" for entry in codex["redactions"])
+
+
+def test_optional_skill_qualification_tracks_source_and_invocation(skill_tree_factory):
+    from sheba.presets.inventory import SkillObservation, verify_skill_trial
+    from sheba.resources.collect import collect_skill
+
+    package = skill_tree_factory.corp_runbook()
+    snapshot = collect_skill(_skill(package))
+    target = package / "SKILL.md"
+    selection = (target, snapshot.tree_sha256)
+    observed = SkillObservation(
+        available=(selection,),
+        implicit=(),
+        explicit=selection,
+        after_withdrawal=(),
+        fresh_task=(),
+    )
+    expected = dict(
+        opted_in=True,
+        expected_id=snapshot.skill_id,
+        expected_tree=snapshot.tree_sha256,
+        target=target,
+        invocation="explicit",
+        notices=None,
+    )
+    # A local original can be qualified without claiming redistribution.
+    verify_skill_trial(snapshot, observed, **expected)
+    notices = {item.relpath: item.sha256 for item in snapshot.entries if item.is_license}
+    verify_skill_trial(snapshot, observed, **(expected | {"notices": notices}))
+    verify_skill_trial(
+        snapshot,
+        replace(observed, implicit=(selection,)),
+        **(expected | {"invocation": "discoverable"}),
+    )
+    for invalid in (
+        {"opted_in": False},
+        {"expected_id": "other"},
+        {"expected_tree": "0" * 64},
+        {"notices": {}},
+        {"notices": {"LICENSE": "0" * 64}},
+        {"invocation": "discoverable"},
+    ):
+        with pytest.raises(ShebaError, match="optional skill"):
+            verify_skill_trial(snapshot, observed, **(expected | invalid))
+    duplicate = (package.parent / "elsewhere" / "SKILL.md", snapshot.tree_sha256)
+    for invalid in (
+        {"available": ()},
+        {"available": (selection, duplicate)},
+        {"implicit": (selection,)},
+        {"explicit": None},
+        {"explicit": duplicate},
+        {"explicit": (target, "f" * 64)},
+        {"after_withdrawal": (selection,)},
+        {"fresh_task": (selection,)},
+        {"fresh_task": (duplicate,)},
+        {"after_withdrawal": None},
+    ):
+        with pytest.raises(ShebaError, match="optional skill"):
+            verify_skill_trial(snapshot, replace(observed, **invalid), **expected)
+
+    # A matching workflow description alone is not evidence of independent work.
+    with pytest.raises(ShebaError, match="independent execution"):
+        verify_skill_trial(snapshot, observed, **expected, require_collaboration=True)
+    same_worker = replace(observed, completed_by=("first", "first"))
+    with pytest.raises(ShebaError, match="independent execution"):
+        verify_skill_trial(snapshot, same_worker, **expected, require_collaboration=True)
+    verify_skill_trial(
+        snapshot,
+        replace(observed, completed_by=("first", "second")),
+        **expected,
+        require_collaboration=True,
+    )

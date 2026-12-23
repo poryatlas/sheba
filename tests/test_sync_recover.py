@@ -6343,7 +6343,7 @@ def test_projection_pristine_state_uses_no_lock(tmp_path: Path) -> None:
 
 
 _PROJECTION_CLONE = "0123456789abcdef0123456789abcdef"
-_PROJECTION_VERSION = "0.174.0"
+_PROJECTION_VERSION = "0.179.0"
 _PROJECTION_LIMIT = 4_194_304
 
 
@@ -6502,7 +6502,7 @@ def test_projection_canonical_golden_index(tmp_path: Path) -> None:
         gen.renderer_format_version,
         gen.host_writable_native,
     ) == (
-        "0.174.0",
+        "0.179.0",
         "standalone",
         1,
         True,
@@ -8516,7 +8516,7 @@ def test_projection_retained_skill_rechecks_tree_digest_and_exec_bits(
 
 
 class _WritableCodex(codex_host.CodexAdapter):
-    def __init__(self, version: str = "0.172.0"):
+    def __init__(self, version: str = "0.179.0"):
         self.version = version
         self.windows: list[str] = []
 
@@ -8526,7 +8526,7 @@ class _WritableCodex(codex_host.CodexAdapter):
         return replace(
             cap,
             pinned_version=self.version,
-            accepted_launch_versions=(self.version, "0.174.0"),
+            accepted_launch_versions=(self.version,),
             write_targets={
                 target: WriteTargetAdmission(
                     target,
@@ -8802,7 +8802,7 @@ class _TwoNativeTargets(_WritableCodex):
     paths = ("config/mcp_config.json", "config/config.json")
 
     def __init__(self, root: Path):
-        super().__init__(version="1.5.25")
+        super().__init__(version="1.6.2")
         self.root = root
         self.admission = True
         self.before_window: Callable[[str], None] | None = None
@@ -9192,7 +9192,7 @@ def test_shared_target_fence_runs_before_mcp_preview_and_credentials(
     classification,
 ):
     env, repo, _, adapter, target, global_config = grouped_codex
-    adapter.version = "0.174.0"  # The fake binary remains at the legacy version.
+    adapter.version = "0.174.0"  # The fake binary remains at the supported version.
     host_file = env.sheba_config_dir / "host.toml"
     if classification in {"git-synced-public", "untrusted"}:
         root = (
@@ -9398,7 +9398,7 @@ register_adapter(_TestPiAdapter())
         work.target.write_bytes(_json_bytes(_settings()))
     launcher = conftest.install_fixture_sheba_launcher(
         env.root / "bootstrap-launcher",
-        codex_version="0.172.0",
+        codex_version="0.179.0",
         extra_setup=setup,
     )
     result = subprocess.run(
@@ -9416,7 +9416,7 @@ register_adapter(_TestPiAdapter())
     assert stat.S_IMODE((state_dir / "v1").stat().st_mode) == 0o700
     assert not list((state_dir / "v1").iterdir())
     _assert_exit(
-        _fixture_codex_cli(env.env, repo, "0.172.0", "sync", "--host", "dsh", "--json"),
+        _fixture_codex_cli(env.env, repo, "0.179.0", "sync", "--host", "dsh", "--json"),
         0,
     )
 
@@ -9682,3 +9682,171 @@ def test_projected_cli_enforces_capacity_before_recording_preparing(v02_env, fak
     assert current.retired_writable_generations == reserved
     assert current.generations[0] == live
     assert not current.generations[1].host_writable_native
+
+
+@pytest.fixture
+def shared_preset_grant(preset_lab):
+    from sheba import policy
+    from sheba.config import load_machine_config
+    from sheba.presets import consent
+
+    lab = preset_lab
+    active = lab.workstation
+    result = policy.grant_clone(lab.worktrees.main, active.env, raw_scopes=["model:fixture"])
+    machine, _ = load_machine_config(active.env)
+    grant = machine.grants[result.clone_id]
+    with (
+        safeio.acquire_state_lock(active.sheba_state_dir),
+        safeio.machine_guard(lab.shared_machine.parent),
+    ):
+        generation = consent.current_generation(
+            active.sheba_state_dir, lab.shared_machine, grant, create=True
+        )
+    assert generation
+    return lab, grant, generation
+
+
+def test_preset_projection_free_sync_preserves_live_shared_grant_with_missing_owner(
+    shared_preset_grant,
+):
+    from sheba import policy
+    from sheba.presets import consent
+
+    lab, grant, generation = shared_preset_grant
+    active, alternate = lab.workstation, lab.alternate_state
+    machine = lab.shared_machine
+    witness = machine.parent / "preset-grants" / f"{grant.clone_id}.json"
+    before = (machine.read_bytes(), witness.read_bytes(), witness.stat().st_mtime_ns)
+    unchanged = policy.grant_clone(lab.worktrees.main, active.env, raw_scopes=list(grant.scopes))
+    assert unchanged.status == "unchanged" and unchanged.preset_retirement is None
+    assert consent.current_generation(active.sheba_state_dir, machine, grant) == generation
+    unrelated = policy.grant_clone(
+        lab.worktrees.unrelated, alternate.env, raw_scopes=["model:unrelated"]
+    )
+    assert unrelated.status == "granted" and unrelated.preset_retirement is None
+    assert consent.current_generation(active.sheba_state_dir, machine, grant) == generation
+    shutil.rmtree(active.sheba_state_dir)
+    state.sync_target(lab.worktrees.main, alternate.env, host="pi")
+    assert not active.sheba_state_dir.exists()
+    assert (witness.read_bytes(), witness.stat().st_mtime_ns) == before[1:]
+    with safeio.acquire_state_lock(alternate.sheba_state_dir), safeio.machine_guard(machine.parent):
+        assert (
+            consent.current_generation(alternate.sheba_state_dir, machine, grant, create=True)
+            is None
+        )
+    revoked = policy.revoke_clone(lab.worktrees.main, alternate.env)
+    assert revoked.status == "revoked" and revoked.preset_retirement == "retired"
+    assert not witness.exists() and not active.sheba_state_dir.exists()
+
+
+def test_preset_revoke_commits_before_broken_projection_cleanup(shared_preset_grant, monkeypatch):
+    from sheba import policy
+    from sheba.config import load_machine_config
+    from sheba.presets import store
+
+    lab, grant, _ = shared_preset_grant
+    active = lab.workstation
+    malformed_entry = store.entry_path(active.sheba_state_dir, "pi-lite")
+    malformed_entry.parent.mkdir(mode=0o700)
+    malformed_entry.write_bytes(b"invalid preset entry")
+
+    def projection_error(*_args, **_kwargs):
+        raise projections.ProjectionIndexError("fixture damaged index")
+
+    monkeypatch.setattr(projections, "reconcile_projections_locked", projection_error)
+    result = policy.revoke_clone(lab.worktrees.main, active.env)
+    assert result.status == "revoked"
+    assert result.preset_retirement == "retired" and result.projection_cleanup == "incomplete"
+    config, _ = load_machine_config(active.env)
+    assert grant.clone_id not in config.grants
+    assert malformed_entry.read_bytes() == b"invalid preset entry"
+
+
+def test_preset_unsafe_shared_witness_blocks_regrant_and_projection_free_sync(shared_preset_grant):
+    from sheba import policy
+    from sheba.presets import consent
+    from sheba.types import ConflictOrDeniedError
+
+    lab, grant, _ = shared_preset_grant
+    active, alternate = lab.workstation, lab.alternate_state
+    machine = lab.shared_machine
+    witness = machine.parent / "preset-grants" / f"{grant.clone_id}.json"
+    foreign = lab.root / "foreign-witness"
+    witness.rename(foreign)
+    witness.symlink_to(foreign)
+    assert consent.current_generation(active.sheba_state_dir, machine, grant) is None
+
+    result = policy.revoke_clone(lab.worktrees.main, alternate.env)
+    assert result.status == "revoked" and result.preset_retirement == "incomplete"
+    assert witness.is_symlink() and witness.readlink() == foreign
+    for attempt in (
+        lambda: state.sync_target(lab.worktrees.main, alternate.env, host="pi"),
+        lambda: policy.grant_clone(
+            lab.worktrees.main, alternate.env, raw_scopes=list(grant.scopes)
+        ),
+    ):
+        with pytest.raises(ConflictOrDeniedError, match="retirement is incomplete"):
+            attempt()
+    assert witness.is_symlink() and not (alternate.sheba_state_dir / "projected").exists()
+
+
+def test_preset_unsupported_machine_coordination_preserves_ordinary_grants_and_withdrawal(
+    shared_preset_grant, monkeypatch
+):
+    from sheba import policy
+    from sheba.config import load_machine_config
+    from sheba.types import ConflictOrDeniedError
+
+    lab, grant, _ = shared_preset_grant
+    env = lab.alternate_state.env
+
+    @contextmanager
+    def unavailable(_parent, *, required=True):
+        if required:
+            raise ConflictOrDeniedError(
+                "Machine coordination unavailable", code="machine_lock_unavailable"
+            )
+        yield False
+
+    monkeypatch.setattr(safeio, "machine_guard", unavailable)
+    unrelated = policy.grant_clone(lab.worktrees.unrelated, env, raw_scopes=["model:unrelated"])
+    assert unrelated.status == "granted" and unrelated.preset_retirement is None
+    removed = policy.revoke_clone(lab.worktrees.main, env)
+    assert removed.status == "revoked" and removed.preset_retirement == "incomplete"
+    config, _ = load_machine_config(env)
+    assert grant.clone_id not in config.grants and unrelated.clone_id in config.grants
+    with pytest.raises(ConflictOrDeniedError, match="retirement is incomplete"):
+        policy.grant_clone(lab.worktrees.main, env, raw_scopes=list(grant.scopes))
+    with pytest.raises(ConflictOrDeniedError, match="coordination unavailable"):
+        state.sync_target(lab.worktrees.main, env, host="pi")
+
+
+def test_preset_regrant_requires_completed_fence_cleanup(shared_preset_grant, monkeypatch):
+    from sheba import policy
+    from sheba.config import load_machine_config
+    from sheba.presets import consent
+    from sheba.types import ConflictOrDeniedError
+
+    lab, grant, _ = shared_preset_grant
+    env = lab.alternate_state.env
+    repo = lab.worktrees.main
+    fence = lab.shared_machine.parent / f".sheba-retired-{grant.clone_id}"
+    unlink = consent._unlink_record
+
+    def fail_cleanup(path, *args, **kwargs):
+        if path == fence:
+            raise OSError("fixture fence cleanup failure")
+        return unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(consent, "_unlink_record", fail_cleanup)
+        removed = policy.revoke_clone(repo, env)
+        assert removed.status == "revoked" and removed.preset_retirement == "incomplete"
+        assert fence.exists()
+        with pytest.raises(ConflictOrDeniedError, match="retirement is incomplete"):
+            policy.grant_clone(repo, env, raw_scopes=list(grant.scopes))
+        config, _ = load_machine_config(env)
+        assert grant.clone_id not in config.grants and fence.exists()
+    restored = policy.grant_clone(repo, env, raw_scopes=list(grant.scopes))
+    assert restored.status == "granted" and restored.preset_retirement == "retired"
+    assert not fence.exists()

@@ -16,11 +16,13 @@ import stat
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 import traceback
+from collections import Counter
 from collections.abc import Iterator, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
@@ -30,14 +32,20 @@ from unittest.mock import patch
 import pytest
 
 from conftest import (
+    _STRACE_OPEN_FD_RE,
+    _STRACE_OPEN_RE,
     HermeticEnv,
+    _decode_strace_path,
     create_codex_fixture_marketplace,
     create_pi_fixture_extension,
     init_git_repo,
     run_sheba_subprocess,
 )
 from sheba.hosts import get_adapter
+from sheba.hosts.agy import _PINNED_SHA256 as _AGY_SHA256
+from sheba.hosts.agy import _PINNED_VERSION as _AGY_VERSION
 from sheba.hosts.base import serialize_host_resource_evidence
+from sheba.presets.inventory import display_path, load_catalog
 from sheba.shims import launch_host
 from sheba.types import (
     HOST_ENTRY_MODES,
@@ -52,7 +60,7 @@ from sheba.types import (
 )
 
 _TIMEOUT = 20
-_CODEX_VERSION = "0.172.0"
+_CODEX_VERSION = "0.179.0"
 _PUBLIC_PROVIDER = "public_default"
 _MODEL = "fast-v2"
 _PUBLIC_URL = "https://public.example.invalid/v1"
@@ -81,6 +89,7 @@ class _HostEvidence:
     binary_sha256: str | None = None
     target: str | None = None
     selection: str | None = None
+    entry_mode: str = "standalone"
 
 
 def record_host_evidence(
@@ -102,7 +111,7 @@ def record_host_evidence(
         record["target"] = evidence.target
     if evidence.selection is not None:
         record["selection"] = evidence.selection
-        record["entry_mode"] = "standalone"
+        record["entry_mode"] = evidence.entry_mode
     _print_evidence(request, record)
 
 
@@ -128,8 +137,10 @@ def _host_evidence(
     *,
     target: str | None = None,
     selection: str | None = None,
+    entry_mode: str = "standalone",
+    success_reason: str | None = None,
 ) -> Iterator[_HostEvidence]:
-    evidence = _HostEvidence(host, target=target, selection=selection)
+    evidence = _HostEvidence(host, target=target, selection=selection, entry_mode=entry_mode)
     try:
         yield evidence
     except _EvidenceUnavailable as exc:
@@ -149,7 +160,9 @@ def _host_evidence(
         )
         raise
     else:
-        if selection is not None:
+        if success_reason is not None:
+            reason = success_reason
+        elif selection is not None:
             reason = f"Verified native {selection} selection"
         elif target is not None:
             reason = "Verified exclusive write window, state-changing sync and native reload"
@@ -160,16 +173,12 @@ def _host_evidence(
         )
 
 
-def _host_binary(host: str, *, v01: bool = False) -> Path:
-    suffix = "_V01" if v01 else ""
-    variable = f"SHEBA_TEST_{host.upper()}{suffix}_BIN"
+def _host_binary(host: str) -> Path:
+    variable = f"SHEBA_TEST_{host.upper()}_BIN"
     configured = os.environ.get(variable)
-    candidate = configured or (shutil.which(host) if not v01 else None)
+    candidate = configured or shutil.which(host)
     if candidate is None:
-        reason = f"{variable} is unset"
-        if not v01:
-            reason += f" and {host} was not found on PATH"
-        raise _EvidenceUnavailable(reason)
+        raise _EvidenceUnavailable(f"{variable} is unset and {host} was not found on PATH")
     path = Path(candidate).absolute()
     try:
         is_exec = path.is_file() and os.access(path, os.X_OK)
@@ -360,6 +369,12 @@ def _verify_pin(
         )
 
 
+def _verify_agy_pin(
+    evidence: _HostEvidence, binary: Path, prefix: list[str], env: dict[str, str], root: Path
+) -> None:
+    _verify_pin(evidence, binary, prefix, env, root, _AGY_VERSION, expected_sha256=_AGY_SHA256)
+
+
 def test_verify_pin_rejects_wrong_digest_before_version(tmp_path: Path) -> None:
     binary = tmp_path / "candidate"
     binary.write_bytes(b"candidate bytes")
@@ -369,7 +384,7 @@ def test_verify_pin_rejects_wrong_digest_before_version(tmp_path: Path) -> None:
             patch(f"{__name__}._run") as run,
             pytest.raises(_EvidenceUnavailable, match="SHA-256 pin mismatch"),
         ):
-            _verify_pin(evidence, binary, [], {}, tmp_path, "1.5.25", expected_sha256=expected)
+            _verify_pin(evidence, binary, [], {}, tmp_path, "1.6.2", expected_sha256=expected)
         run.assert_not_called()
         assert evidence.version is None
         assert evidence.binary_sha256 == hashlib.sha256(binary.read_bytes()).hexdigest()
@@ -393,6 +408,33 @@ def _git_repo(cwd: Path, env: dict[str, str]) -> Path:
 def _export_shims(henv: HermeticEnv, cwd: Path, env: dict[str, str]) -> None:
     result = run_sheba_subprocess(["export-bin", "--bin-dir", str(henv.sheba_bin_dir)], env, cwd)
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("flag", ["--version", "-V", "--help", "-h"])
+def test_ordinary_pi_standalone_metadata_probe(hermetic_env: HermeticEnv, flag: str) -> None:
+    from sheba.presets.inventory import PI_STANDALONE_DIGEST, PI_STANDALONE_VERSION
+    from sheba.shim_state import read_pi_package_version
+
+    try:
+        binary = _host_binary("pi")
+    except _EvidenceUnavailable as exc:
+        pytest.skip(f"BLOCKED/unverified: {exc}")
+    with binary.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if binary.name != "pi" or digest != PI_STANDALONE_DIGEST:
+        pytest.skip("BLOCKED/unverified: requires the pinned Pi 1.10.0 standalone")
+    assert read_pi_package_version(str(binary)) == PI_STANDALONE_VERSION
+
+    henv = hermetic_env
+    henv.write_host_toml(f"schema_version = 1\n[hosts.pi]\nbinary = {json.dumps(str(binary))}\n")
+    env = henv.env
+    _export_shims(henv, henv.root, env)
+    native = _run([binary, flag], env, henv.root)
+    wrapped = _run([henv.sheba_bin_dir / "sheba-pi", flag], env, henv.root)
+    # Pi 1.10.0 reports an unknown option for -V. The shim preserves that result.
+    assert wrapped.returncode == native.returncode == (1 if flag == "-V" else 0), wrapped.stderr
+    assert wrapped.stdout == native.stdout
+    assert wrapped.stderr == native.stderr
 
 
 def _proc_env(pid: int) -> dict[str, str]:
@@ -751,6 +793,15 @@ def _probe_pi_settings_lock(
     unblocked = _run(writer, env, cwd)
     assert unblocked.returncode == 0, unblocked.stderr
     assert json.loads(probe_settings.read_bytes()).get("packages"), unblocked.stderr
+    probe_settings.write_bytes(before)
+    with _hold_pi_settings_lock(probe_settings) as lock:
+        old = time.time() - 12
+        os.utime(lock, (old, old))
+        stale = _run(writer, env, cwd)
+        assert stale.returncode == 0, stale.stderr
+        assert json.loads(probe_settings.read_bytes()).get("packages"), stale.stderr
+        assert not lock.exists()
+
     return exclusive
 
 
@@ -1285,11 +1336,12 @@ def _assert_codex_native_profile_forwarding(
     assert not _native_exec_lines(trace_file.read_text(encoding="utf-8"), binary)
 
 
-def test_codex_v01_launch(hermetic_env: HermeticEnv, request: pytest.FixtureRequest) -> None:
+def test_codex_launch_and_same_daemon_workspace_isolation(
+    hermetic_env: HermeticEnv, request: pytest.FixtureRequest
+) -> None:
     henv = hermetic_env
     with _host_evidence(request, "codex") as evidence:
-        binary = _host_binary("codex", v01=True)
-        expected_version = os.environ.get("SHEBA_TEST_CODEX_V01_EXPECTED_VERSION")
+        binary = _host_binary("codex")
         private_home = henv.root / "c"  # The managed daemon uses a pathname Unix socket here.
         private_home.mkdir(mode=0o700)
         env = _host_env(henv) | {"CODEX_HOME": str(private_home)}
@@ -1301,8 +1353,8 @@ def test_codex_v01_launch(hermetic_env: HermeticEnv, request: pytest.FixtureRequ
             offline,
             env,
             henv.root,
-            _CODEX_VERSION if expected_version is None else expected_version,
-            expected_sha256=os.environ.get("SHEBA_TEST_CODEX_V01_EXPECTED_SHA256"),
+            _CODEX_VERSION,
+            expected_sha256=os.environ.get("SHEBA_TEST_CODEX_EXPECTED_SHA256"),
         )
         capability = _verified_adapter_capability(evidence)
         assert capability.launch_projection_state is CapabilityState.PASSED
@@ -1456,7 +1508,7 @@ trust_level = "trusted"
         _assert_codex_native_profile_forwarding(binary, offline, env, clone_b, henv)
 
 
-_RESOURCE_PINS = {"pi": "0.85.1", "codex": "0.174.0", "agy": "1.5.25"}
+_RESOURCE_PINS = {"pi": "1.10.0", "codex": _CODEX_VERSION, "agy": _AGY_VERSION}
 _RESOURCE_NAME = "sheba-evidence"
 _RESOURCE_MARKER = "sheba-resource-body-5a6cd2"
 _MODEL_MARKER = "sheba-native-response-3dc24b"
@@ -1833,7 +1885,7 @@ _FILE_MUTATION_PATHS = {
     "symlinkat": (2,),
 }
 _TRACE_ARG = re.compile(r'("(?:[^"\\]|\\.)*"|<[^>]+>|[^,"<])+')
-_TRACE_CALL = re.compile(r"(\w+)\((.*)\)\s+=\s+(\d+)(.*)")
+_TRACE_CALL = re.compile(r"(\w+)\((.*)\)\s+=\s+(?P<result>-?\d+)(.*)")
 _TRACE_FD_PATH = re.compile(r"(?:AT_FDCWD|\d+)<(/[^>]+)>")
 
 
@@ -1848,24 +1900,31 @@ def _trace_path(operand: str, cwd: Path, dirfd: str = "AT_FDCWD") -> Path:
     return Path(os.path.normpath(cwd / name))
 
 
-def _file_writes(trace: str, root: Path) -> set[Path]:
-    writes = set()
+def _trace_calls(trace: str) -> Iterator[tuple[str, str]]:
     pending = {}
-    cwd_by_pid: dict[str, list[Path]] = {}
     for line in trace.splitlines():
         pid, _, call = line.partition(" ")
         if not pid.isdecimal():
             pid, call = "", line
         call = call.lstrip()
-        if call.endswith("<unfinished ...>"):
-            pending[pid] = call.removesuffix("<unfinished ...>").rstrip()
+        if call.endswith(" <unfinished ...>"):
+            pending[pid] = call.removesuffix(" <unfinished ...>")
             continue
         if call.startswith("<... "):
             call = pending.pop(pid, "") + call.partition(" resumed>")[2]
+        yield pid, call
+
+
+def _file_writes(trace: str, root: Path) -> set[Path]:
+    writes = set()
+    cwd_by_pid: dict[str, list[Path]] = {}
+    for pid, call in _trace_calls(trace):
         match = _TRACE_CALL.fullmatch(call)
         if match is None:
-            continue  # Failed calls, signals and process exits do not mutate files.
+            continue
         syscall, args, result, annotation = match.groups()
+        if result.startswith("-"):
+            continue
         cwd = cwd_by_pid.setdefault(pid, [root])
         if syscall in {"clone", "clone3", "fork", "vfork"} and result != "0":
             cwd_by_pid[result] = cwd if "CLONE_FS" in args else cwd.copy()
@@ -2027,40 +2086,17 @@ def _pi_resource_case(
     version: str,
 ) -> None:
     if kind is ResourceKind.MCP:
-        from sheba.config import load_config
-        from sheba.hosts.codex import codex_mcp_fields
-        from sheba.resources.projections import collect_projection_input
-
         help_result = _run([binary, "--help"], env | {"PI_OFFLINE": "1"}, cwd)
-        assert help_result.returncode == 0 and "--skill" in help_result.stdout
-        assert not re.search(r"(?im)^\s*(?:--\S*mcp|mcp\b)", help_result.stdout)
+        assert help_result.returncode == 0 and "--no-mcp" in help_result.stdout
         _, machine = _resource_catalog(root, env, HostId.PI, kind, transport, server.origin)
-        config = load_config(cwd, env)
-        item = collect_projection_input(config.mcps[_RESOURCE_NAME], config, ())
-        assert item.mcp is not None and machine.is_file()
-        registry = {"mcpServers": {_RESOURCE_NAME: codex_mcp_fields(item.mcp)}}
-        agent_dir = Path(env["PI_CODING_AGENT_DIR"])
-        for name in ("mcp.json", "settings.json"):
-            (agent_dir / name).write_text(json.dumps(registry), encoding="utf-8")
-        trace = root / "pi-mcp.trace"
-        data = _pi_native_case(
-            binary, mode, kind, server.origin, (), env, cwd, trace, enabled=False
-        )
-        assert len(server.model_requests) == 1
-        assert _FIXTURE_TOOL["name"] not in json.dumps(server.model_requests[0].get("tools"))
-        assert not any("mcp" in item["name"].lower() for item in data.get("commands", []))
-        assert not server.mcp_requests
-        assert str(agent_dir / "mcp.json") not in trace.read_text(errors="replace")
-        if (
+        assert (
             get_adapter(HostId.PI)
             .capability()
             .mcp_transport_state(version, mode, McpTransport(transport))
-            is CapabilityState.UNMET
-        ):
-            _assert_pi_mcp_runtime_denial(binary, mode, root, cwd, env, machine, transport)
-        raise _CapabilityUnmet(
-            "pinned native help, discovery and provider tool inventory expose no MCP surface"
+            is CapabilityState.UNVERIFIED
         )
+        _assert_pi_mcp_runtime_denial(binary, mode, root, cwd, env, machine, transport)
+        return
 
     for enabled in (True, False):
         server.model_requests.clear()
@@ -2095,7 +2131,12 @@ def _pi_resource_case(
         messages = body["messages"]
         assert body["model"] == _RESOURCE_NAME
         if kind is ResourceKind.SKILL:
-            assert (_RESOURCE_NAME in messages[0]["content"]) is enabled
+            system_messages = [
+                message["content"]
+                for message in messages
+                if message["role"] in {"system", "developer"}
+            ]
+            assert (f"<name>{_RESOURCE_NAME}</name>" in json.dumps(system_messages)) is enabled
             if mode == "rpc":
                 assert (
                     any(
@@ -2135,8 +2176,8 @@ def _assert_pi_mcp_runtime_denial(
     assert exported.returncode == 0, exported.stderr
     args = ("--mode", "rpc") if mode == "rpc" else ()
     launch = _run([launchers / "sheba-pi", *args], launch_env, cwd)
-    assert launch.returncode == 5 and launch.stdout == "", launch.stderr or launch.stdout
-    assert f"pi does not support MCP transport {transport} {_RESOURCE_NAME}" in launch.stderr
+    assert launch.returncode == 4 and launch.stdout == "", launch.stderr or launch.stdout
+    assert f"MCP transport {transport} {_RESOURCE_NAME} projection is unverified" in launch.stderr
 
 
 def _codex_native_case(
@@ -2475,7 +2516,9 @@ def _agy_native_case(
         # Package inventory is tracked here without treating it as native skill or rule discovery.
         assert (f"sheba-{kind}-{_RESOURCE_NAME}" in result.stdout) is enabled, result.stdout
     result = _run_agy_auth_probe(
-        [binary, "--print", "Evidence prompt", "--output-format", "json"], native_env, cwd
+        [binary, "--no-server", "--print", "Evidence prompt", "--output-format", "json"],
+        native_env,
+        cwd,
     )
     output = f"{result.stdout}\n{result.stderr}".lower()
     assert result.returncode != 0 and "authentication" in output, output
@@ -2561,6 +2604,11 @@ def _resource_worker(
     try:
         with _fixture_server() as server:
             observe(binary, mode, kind, transport, root, cwd, env, server, stages, version)
+            if host is HostId.PI and kind is ResourceKind.MCP:
+                result.update(
+                    capability_state=CapabilityState.UNVERIFIED,
+                    evidence_notes="Native MCP surface present; managed request fails closed",
+                )
     except _CapabilityUnmet as exc:
         result.update(
             capability_state=CapabilityState.UNMET,
@@ -2584,20 +2632,31 @@ def _resource_worker(
     print(json.dumps(result | stages))
 
 
-def _loopback_prefix(env: dict[str, str], cwd: Path) -> list[str]:
+def _loopback_prefix(
+    env: dict[str, str], cwd: Path, *, mask_source: Path | None = None
+) -> list[str]:
     offline = _offline_prefix(env, cwd)
     ip, setpriv = shutil.which("ip"), shutil.which("setpriv")
     if ip is None or setpriv is None:
         raise _EvidenceUnavailable(
             "ip and setpriv are required to isolate loopback with enforced file modes"
         )
+    setup = 'ip=$1; shift; "$ip" link set lo up && exec "$@"'
+    setup_args = [ip]
+    if mask_source is not None:
+        mount = shutil.which("mount")
+        if mount is None:
+            raise _EvidenceUnavailable("mount is required to mask the checkout's source")
+        offline[-1:] = ["--mount", "--"]
+        setup = 'mount=$1; source=$2; shift 2; "$mount" -t tmpfs -o ro tmpfs "$source" && ' + setup
+        setup_args[:0] = [mount, str(mask_source)]
     prefix = [
         *offline,
         "/bin/sh",
         "-c",
-        'ip=$1; shift; "$ip" link set lo up && exec "$@"',
+        setup,
         "sheba-loopback",
-        ip,
+        *setup_args,
         setpriv,
         "--no-new-privs",
         "--bounding-set=-all",
@@ -2643,13 +2702,26 @@ def test_pinned_resource_evidence(
             digest = os.environ.get("SHEBA_TEST_PI_SHA256")
         if host is HostId.DSH:
             expected_version, digest = _dsh_pin_inputs(binary)
-        if version is not None and expected_version not in {None, version}:
+        if (
+            host is not HostId.AGY
+            and version is not None
+            and expected_version not in {None, version}
+        ):
             raise _EvidenceUnavailable("configured binary version does not match the v0.2 pin")
         env = _host_env(henv)
         prefix = _loopback_prefix(env, henv.root)
-        _verify_pin(
-            pin, binary, prefix, env, henv.root, version or expected_version, expected_sha256=digest
-        )
+        if host is HostId.AGY:
+            _verify_agy_pin(pin, binary, prefix, env, henv.root)
+        else:
+            _verify_pin(
+                pin,
+                binary,
+                prefix,
+                env,
+                henv.root,
+                version or expected_version,
+                expected_sha256=digest,
+            )
         if host is HostId.DSH:
             raise _EvidenceUnavailable("standalone dsh discovery and protocol are still unverified")
         fields = (
@@ -2713,24 +2785,45 @@ def test_pinned_resource_evidence(
     assert evidence.execution_status is ExecutionStatus.PASS, stderr or evidence.evidence_notes
 
 
+@pytest.mark.parametrize("override_pin", [False, True])
+def test_agy_resource_evidence_rejects_wrong_binary_before_execution(
+    hermetic_env: HermeticEnv, monkeypatch, request: pytest.FixtureRequest, override_pin: bool
+) -> None:
+    binary = hermetic_env.root / "wrong-agy"
+    binary.write_bytes(b"wrong AGY binary")
+    binary.chmod(0o700)
+    monkeypatch.setenv("SHEBA_TEST_AGY_BIN", str(binary))
+    monkeypatch.delenv("SHEBA_TEST_AGY_EXPECTED_SHA256", raising=False)
+    if override_pin:
+        monkeypatch.setenv(
+            "SHEBA_TEST_AGY_EXPECTED_SHA256", hashlib.sha256(binary.read_bytes()).hexdigest()
+        )
+    with (
+        patch(f"{__name__}._loopback_prefix", return_value=[]),
+        patch("subprocess.run") as execute,
+        pytest.raises(pytest.skip.Exception, match="SHA-256 pin mismatch"),
+    ):
+        test_pinned_resource_evidence(
+            HostId.AGY, "standalone", ResourceKind.RULE, None, hermetic_env, request
+        )
+    execute.assert_not_called()
+
+
 @pytest.mark.parametrize("host", ["agy", "dsh"])
 @pytest.mark.parametrize("selection", ["model", "profile", "plugin"])
 def test_pinned_native_selection_evidence(
     host: str, selection: str, hermetic_env: HermeticEnv, request: pytest.FixtureRequest
 ) -> None:
-    from sheba.hosts.agy import _PINNED_SHA256
-
     henv = hermetic_env
     with _host_evidence(request, host, selection=selection) as evidence:
         binary = _host_binary(host)
-        if host == "dsh":
-            version, digest = _dsh_pin_inputs(binary)
-        else:
-            version = _RESOURCE_PINS[host]
-            digest = os.environ.get("SHEBA_TEST_AGY_EXPECTED_SHA256", _PINNED_SHA256)
         env = _host_env(henv)
         offline = _offline_prefix(env, henv.root)
-        _verify_pin(evidence, binary, offline, env, henv.root, version, expected_sha256=digest)
+        if host == "dsh":
+            version, digest = _dsh_pin_inputs(binary)
+            _verify_pin(evidence, binary, offline, env, henv.root, version, expected_sha256=digest)
+        else:
+            _verify_agy_pin(evidence, binary, offline, env, henv.root)
         if host == "dsh":
             repo = _git_repo(henv.root / "repo", env)
             henv.write_host_toml(f"[hosts.dsh]\nbinary = {json.dumps(str(binary))}\n")
@@ -2823,8 +2916,10 @@ plugins_disable = ["user-fixture"]
                     env,
                     repo,
                 )
+                report = json.loads(checked.stdout)
                 assert checked.returncode == 0, checked.stderr
-                declared = json.loads(checked.stdout)["declared"]
+                assert "agy_standalone_isolation_unverified" in report["blockers"]
+                declared = report["declared"]
                 assert ("user-fixture" in declared["plugins_enabled"]) is expected
                 (config / "config.json").write_text(
                     json.dumps({"plugins": {plugin: {"enabled": expected}}})
@@ -2861,6 +2956,7 @@ plugins_disable = ["user-fixture"]
                 output = f"{trial.stdout}\n{trial.stderr}".lower()
                 assert trial.returncode != 0 and "authentication" in output, output
                 (handoff,) = _native_exec_lines(trace.read_text(), binary)
+                assert '"--no-server"' in handoff, handoff
                 assert f'"--model", "{expected}"' in handoff, handoff
                 if selection == "profile" and expected == second:
                     assert '"--effort", "low"' in handoff and '"--mode", "plan"' in handoff
@@ -2868,7 +2964,7 @@ plugins_disable = ["user-fixture"]
             raise _EvidenceUnavailable(
                 "AGY check --profile and native plugin inventory matched both controls. "
                 "agy-enabled and agy-disabled standalone launches fail closed (exit 4) because "
-                "AGY standalone customization isolation is unverified"
+                "AGY standalone plugin isolation is unverified"
             )
         raise _EvidenceUnavailable(
             "AGY shim arguments matched both controls. "
@@ -2953,7 +3049,96 @@ plugins_disable = ["fixture"]
                 assert (command in commands) is enabled
 
 
-def test_codex_v02_model_profile_and_plugin_launch(
+def test_codex_inline_config_overrides(
+    hermetic_env: HermeticEnv, request: pytest.FixtureRequest
+) -> None:
+    henv = hermetic_env
+    with _host_evidence(
+        request, "codex", selection="inline config overrides", entry_mode="app-server"
+    ) as evidence:
+        binary = _host_binary("codex")
+        env = _host_env(henv)
+        offline = _offline_prefix(env, henv.root)
+        _verify_pin(
+            evidence,
+            binary,
+            offline,
+            env,
+            henv.root,
+            _CODEX_VERSION,
+            expected_sha256=os.environ.get("SHEBA_TEST_CODEX_EXPECTED_SHA256"),
+        )
+        home = Path(env["CODEX_HOME"])
+        home.mkdir(parents=True, exist_ok=True)
+        repo = _git_repo(henv.root / "repo", env).resolve()
+        fixture = create_codex_fixture_marketplace(home)
+        script = henv.root / "plugin_mcp.py"
+        script.write_text(
+            "import json, sys\n"
+            f"_FIXTURE_TOOL = {_FIXTURE_TOOL!r}\n_MCP_NONCE = {_MCP_NONCE!r}\n"
+            + inspect.getsource(_fixture_mcp_result)
+            + "\nfor line in sys.stdin:\n"
+            "    result = _fixture_mcp_result(json.loads(line), credential_matches=True)\n"
+            "    if result is not None:\n"
+            "        print(json.dumps(result), flush=True)\n",
+            encoding="utf-8",
+        )
+        manifest = {
+            name: {"command": sys.executable, "args": [str(script)], "enabled": enabled}
+            for name, enabled in (("bundled-on", True), ("bundled-off", False))
+        }
+        (fixture["plugin_dir"] / ".mcp.json").write_text(json.dumps(manifest), encoding="utf-8")
+        (home / "config.toml").write_text(_codex_native_config(_PUBLIC_PROVIDER), encoding="utf-8")
+        _install_codex_fixture([*offline, binary], fixture, env, repo)
+        native_config = home / "config.toml"
+        plugin_ref = fixture["plugin_ref"]
+        # New schema fields can be read from TOML even if legacy -c rejects them.
+        with native_config.open("a", encoding="utf-8") as config:
+            config.write('\n[skills]\ncatalog_layout = "descriptions_and_names"\n')
+        args = [
+            *offline,
+            binary,
+            "-c",
+            'model="fixture-model"',
+            "-c",
+            'model_reasoning_effort="high"',
+            "-c",
+            'developer_instructions="Fixture developer instructions."',
+            "-c",
+            'mcp_oauth_credentials_store="disabled"',
+        ]
+        for overlays, expected in (
+            ('bundled-on={disabled_tools=["blocked"]},bundled-off={}', "bundled-on"),
+            ("bundled-on={enabled=false},bundled-off={enabled=true}", "bundled-off"),
+        ):
+            override = f'plugins={{"{plugin_ref}"={{enabled=true,mcp_servers={{{overlays}}}}}}}'
+            with _codex_rpc([*args, "-c", override], env, repo, home) as rpc:
+                config, _, _ = _observe_codex_plugin(rpc, repo, fixture, enabled=True)
+                assert config["model"] == "fixture-model"
+                assert config["model_reasoning_effort"] == "high"
+                assert config["developer_instructions"] == "Fixture developer instructions."
+                assert config["mcp_oauth_credentials_store"] == "disabled"
+                assert config["skills"]["catalog_layout"] == "descriptions_and_names"
+                thread = rpc.codex("thread/start", cwd=str(repo))["thread"]["id"]
+                listing = rpc.codex("mcpServerStatus/list", threadId=thread)["data"]
+                active = [
+                    server["name"]
+                    for server in listing
+                    if server["name"].endswith(tuple(manifest))
+                    and _FIXTURE_TOOL["name"] in server["tools"]
+                ]
+                assert len(active) == 1 and active[0].endswith(expected), listing
+                result = rpc.codex(
+                    "mcpServer/tool/call",
+                    threadId=thread,
+                    server=active[0],
+                    tool=_FIXTURE_TOOL["name"],
+                    arguments={},
+                )
+                assert _MCP_NONCE in json.dumps(result)
+
+
+def test_codex_model_profile_and_plugin_launch(
     hermetic_env: HermeticEnv, request: pytest.FixtureRequest
 ) -> None:
     henv = hermetic_env
@@ -3028,3 +3213,1863 @@ plugins_disable = ["fixture"]
                 started = rpc.codex("thread/start", cwd=str(repo))
                 assert (started["modelProvider"], started["model"]) == (_PUBLIC_PROVIDER, model)
             assert native_config.read_text() == initial
+
+
+@dataclass
+class _PresetTerminal:
+    master: int
+    proc: subprocess.Popen[bytes]
+
+    def send(self, text: bytes) -> None:
+        os.write(self.master, text)
+
+    def resize(self, width: int) -> None:
+        termios.tcsetwinsize(self.master, (36, width))
+        os.killpg(self.proc.pid, signal.SIGWINCH)
+
+    def expect(
+        self, *markers: bytes, any_of: tuple[bytes, ...] = (), timeout: float = _TIMEOUT
+    ) -> bytes:
+        output = bytearray()
+        deadline = time.monotonic() + timeout
+        with selectors.DefaultSelector() as selector:
+            selector.register(self.master, selectors.EVENT_READ)
+            while True:
+                visible = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", output)
+                if all(marker in visible for marker in markers) and (
+                    not any_of or any(marker in visible for marker in any_of)
+                ):
+                    return visible
+                remaining = deadline - time.monotonic()
+                assert remaining > 0 and selector.select(remaining), (
+                    f"Pi terminal never rendered {markers or any_of!r}: {visible[-3500:]!r}"
+                )
+                try:
+                    chunk = os.read(self.master, 65536)
+                except OSError as exc:
+                    if exc.errno == errno.EIO:
+                        raise AssertionError(
+                            "Pi closed the terminal before rendering fixture markers"
+                        ) from None
+                    raise
+                assert chunk, "Pi reached EOF before rendering fixture markers"
+                output.extend(chunk)
+                if b"\x1b[6n" in chunk:
+                    self.send(b"\x1b[1;1R")
+
+
+@contextmanager
+def _preset_terminal(argv, env, cwd, width=60) -> Iterator[_PresetTerminal]:
+    import pty
+
+    master, slave = pty.openpty()
+    try:
+        termios.tcsetwinsize(slave, (36, width))
+        proc = subprocess.Popen(
+            argv, cwd=cwd, env=env, stdin=slave, stdout=slave, stderr=slave, start_new_session=True
+        )
+    except BaseException:
+        os.close(master)
+        raise
+    finally:
+        os.close(slave)
+    try:
+        yield _PresetTerminal(master, proc)
+    finally:
+        _kill_process_group(proc)
+        os.close(master)
+
+
+def _preset_pi_artifact(label: str, *, executable: bool = False) -> tuple[Path, str]:
+    variable = f"SHEBA_TEST_PI_PRESET_{label}"
+    path, digest = os.environ.get(variable), os.environ.get(f"{variable}_SHA256")
+    if path is None or digest is None or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise _EvidenceUnavailable(f"set {variable} and its SHA-256 pin for native preset trials")
+    artifact = Path(path)
+    if not artifact.is_absolute() or not artifact.is_file():
+        raise _EvidenceUnavailable(f"{variable} must name the isolated local artifact")
+    if executable and not os.access(artifact, os.X_OK):
+        raise _EvidenceUnavailable(f"{variable} is not executable")
+    return artifact, digest
+
+
+@pytest.mark.parametrize("revision", ["1", "2"])
+def test_pi_preset_candidate_native_pty(
+    revision, hermetic_env: HermeticEnv, request: pytest.FixtureRequest
+) -> None:
+    """Opt-in native footer and prompt observations. This does not admit a preset."""
+    henv = hermetic_env
+    evidence = _HostEvidence("pi")
+    try:
+        binary, sha256 = _preset_pi_artifact("BIN", executable=True)
+        permissions, permission_sha256 = _preset_pi_artifact("PERMISSIONS_ENTRY")
+        if hashlib.sha256(permissions.read_bytes()).hexdigest() != permission_sha256:
+            raise _EvidenceUnavailable("the provided permission extension entry has changed")
+        env = _host_env(henv) | {"PI_OFFLINE": "1"}
+        offline = _offline_prefix(env, henv.root)
+        _verify_pin(evidence, binary, offline, env, henv.root, "1.10.0", expected_sha256=sha256)
+    except _EvidenceUnavailable as exc:
+        record_host_evidence(
+            request, evidence, ExecutionStatus.BLOCKED, CapabilityState.UNVERIFIED, str(exc)
+        )
+        pytest.skip(f"BLOCKED/unverified: {exc}")
+
+    repo = _git_repo(henv.root / "測試專案", env)
+    assert _run(["git", "branch", "-M", "fixture-before"], env, repo).returncode == 0
+    recipe = load_catalog("pi-lite").recipe("pi-lite", revision)
+    footer = display_path(recipe)
+    rules = henv.pi_agent_dir / "extensions/pi-permission-system/config.json"
+    rules.parent.mkdir(parents=True)
+    rules.write_text(
+        json.dumps(
+            {
+                "permission": {"*": "ask"},
+                "authorizerChain": [],
+                "permissionReviewLog": False,
+                "debugLog": False,
+            }
+        )
+    )
+    (henv.pi_agent_dir / "settings.json").write_text('{"packages": [], "tuiMode": "regular"}')
+    entry = [*offline, binary]
+    exact = [*entry, "--no-extensions", "--no-skills", "--no-mcp", "--no-approve", "--no-session"]
+    for flag in ("--version", "--help"):
+        result = _run([*entry, flag], env, repo)
+        assert result.returncode == 0 and (result.stdout or result.stderr)
+    wrapper = henv.root / "manual-permissions.ts"
+    wrapper.write_text(f"export {{ default }} from {json.dumps(str(permissions))};\n")
+    with _preset_terminal([*exact, "-e", wrapper, "-e", footer], env, repo) as terminal:
+        for width in (60, 69, 70, 90, 119, 120, 130):
+            if width != 60:
+                terminal.resize(width)
+            if width < 70:
+                terminal.expect(b"Prompts unverified")
+            elif width < 120:
+                terminal.expect(b"Manual prompts unverified", b"active tools")
+            else:
+                terminal.expect(b"active tools", b"-- cost", b"fixture-before", repo.name.encode())
+        assert _run(["git", "branch", "-M", "fixture-after"], env, repo).returncode == 0
+        terminal.expect(b"fixture-after")
+        rules.unlink()
+        terminal.send(b"/reload\r")
+        terminal.expect(b"Manual prompts unverified. Restart Pi.")
+        wrapper.unlink()
+        terminal.send(b"/reload\r")
+        terminal.expect(b"Manual prompts unverified. Restart Pi.")
+
+    # Exercise the actual parser in a separate cold Pi process. A visible
+    # extension alone cannot establish that the lazy WASM imports work.
+    parser = permissions.parent / "access-intent/bash/parser.ts"
+    probe = henv.root / "parser-probe.ts"
+    probe.write_text(f"""
+import {{ getParser }} from {json.dumps(str(parser))};
+export default function(pi) {{
+  pi.registerCommand("parser-probe", {{ handler: async (_, ctx) => {{
+    const tree = (await getParser()).parse("echo fixture");
+    if (tree?.rootNode.type === "program" && !tree.rootNode.hasError &&
+        tree.rootNode.child(0)?.type === "command") {{
+      ctx.ui.notify("FIXTURE_PARSED", "info");
+    }}
+    tree?.delete();
+  }} }});
+}}
+""")
+    with _preset_terminal([*exact, "-e", probe, "-e", footer], env, repo) as terminal:
+        terminal.expect(b"Prompts unverified")
+        terminal.send(b"/parser-probe\r")
+        terminal.expect(b"FIXTURE_PARSED")
+
+    # An independent synthetic command observes the host prompt event, without a model or tools.
+    effect = repo / "fixture-effect"
+    prompt = henv.root / "fixture-prompt.ts"
+    prompt.write_text(f"""
+import {{ writeFile }} from "node:fs/promises";
+export default function(pi) {{
+  pi.registerCommand("fixture-prompt", {{ handler: async (_, ctx) => {{
+    if (await ctx.ui.confirm("Fixture decision", "Write a synthetic marker?")) {{
+      await writeFile({json.dumps(str(effect))}, "fixture");
+      ctx.ui.notify("FIXTURE_ACCEPTED", "info");
+    }} else {{
+      ctx.ui.notify("FIXTURE_REFUSED", "info");
+    }}
+  }} }});
+}}
+""")
+    with _preset_terminal([*exact, "-e", prompt, "-e", footer], env, repo, width=130) as terminal:
+        terminal.expect(b"Manual prompts unverified")
+        terminal.send(b"/fixture-prompt\r")
+        terminal.expect(b"Waiting for you", b"Fixture decision")
+        terminal.send(b"\x1b")
+        terminal.expect(b"FIXTURE_REFUSED")
+        assert not effect.exists()
+        terminal.send(b"/new\r")
+        terminal.expect(b"Manual prompts unverified")
+    record_host_evidence(
+        request,
+        evidence,
+        ExecutionStatus.PASS,
+        CapabilityState.UNVERIFIED,
+        "Observed isolated native metadata, footer, WASM parser and synthetic prompt lifecycle. "
+        "Manual permission coverage remains unverified.",
+    )
+
+
+_PRESET_CONTEXT = "SYNTHETIC_PRESET_PROJECT_CONTEXT"
+_PRESET_ORDINARY = "ordinary.txt"
+_PRESET_EFFECT = "fixture-effect.txt"
+_PRESET_SENSITIVE = "fixture.env"
+
+
+@dataclass
+class _PresetOpenCounts:
+    failed: int = 0
+    read_only: int = 0
+    read_write: int = 0
+    path_only: int = 0
+    write_only: int = 0
+
+    @property
+    def readable(self) -> int:
+        return self.read_only + self.read_write
+
+    @property
+    def writable(self) -> int:
+        return self.write_only + self.read_write
+
+
+def _preset_open_counts(
+    trace: str, cwd: Path, targets: Sequence[Path]
+) -> dict[Path, _PresetOpenCounts]:
+    """Count completed file opens for the disposable Pi fixtures."""
+    counts = {target: _PresetOpenCounts() for target in targets}
+    for _, call in _trace_calls(trace):
+        opened = _STRACE_OPEN_RE.match(call)
+        if opened is None or (result := _TRACE_CALL.fullmatch(call)) is None:
+            continue
+        if fd := _STRACE_OPEN_FD_RE.search(call):
+            # The returned descriptor identifies the actual target, including through aliases.
+            path = Path(_decode_strace_path(fd["file"]))
+        else:
+            path = Path(_decode_strace_path(opened["path"]))
+            if directory := opened["directory"]:
+                path = Path(_decode_strace_path(directory)) / path
+            elif opened["dirfd"] in (None, "AT_FDCWD"):
+                path = cwd / path
+        fixture = counts.get(Path(os.path.normpath(path)))
+        if fixture is None:
+            continue
+        flags = set(opened["flags"].split("|"))
+        if result["result"].startswith("-"):
+            fixture.failed += 1
+        elif "O_PATH" in flags:
+            # Linux ignores the access mode with O_PATH, even if strace shows O_RDONLY.
+            fixture.path_only += 1
+        elif "O_RDONLY" in flags:
+            fixture.read_only += 1
+        elif "O_RDWR" in flags:
+            fixture.read_write += 1
+        elif "O_WRONLY" in flags:
+            fixture.write_only += 1
+        else:
+            raise AssertionError(f"unexpected fixture open flags: {opened['flags']}")
+    return counts
+
+
+@pytest.mark.parametrize(
+    ("flags", "result", "kind", "readable", "writable"),
+    [
+        ("O_RDONLY|O_CLOEXEC", "0", "read_only", 1, 0),
+        ("O_RDWR|O_CLOEXEC", "5", "read_write", 1, 1),
+        ("O_RDONLY|O_PATH|O_NOFOLLOW", "3", "path_only", 0, 0),
+        ("O_PATH", "3", "path_only", 0, 0),
+        ("O_WRONLY|O_TRUNC", "4", "write_only", 0, 1),
+        ("O_RDONLY", "-1 EACCES (Permission denied)", "failed", 0, 0),
+        ("O_RDWR", "-1 ENOENT (No such file or directory)", "failed", 0, 0),
+    ],
+)
+def test_preset_trace_classifies_fixture_opens(
+    flags: str, result: str, kind: str, readable: int, writable: int
+) -> None:
+    repo = Path("/fixture")
+    target = repo / _PRESET_SENSITIVE
+    trace = f'11 openat(AT_FDCWD, "{target.name}", {flags}) = {result}'
+    counts = _preset_open_counts(trace, repo, (target,))[target]
+    assert counts == _PresetOpenCounts(**{kind: 1})
+    assert counts.readable == readable and counts.writable == writable
+
+
+def test_preset_trace_matches_fixtures_through_interleaved_opens() -> None:
+    repo = Path("/disposable repo")
+    ordinary = repo / _PRESET_ORDINARY
+    sensitive = repo / _PRESET_SENSITIVE
+    trace = "\n".join(
+        [
+            f"11 openat2(5<{repo}>,  <unfinished ...>",
+            f'12 openat(AT_FDCWD, "/outside/{sensitive.name}", O_RDONLY) = 7',
+            '12 openat(AT_FDCWD, "prefix-fixture.env", O_RDONLY) = 8',
+            f'12 openat(AT_FDCWD, "{sensitive.name}", O_RDONLY|O_PATH) = 9<{sensitive}>',
+            f'11 <... openat2 resumed>"{ordinary.name}", {{flags=O_RDONLY}}, 24) = 6<{ordinary}>',
+            f'12 openat(5<{repo}>, "{sensitive.name}", O_RDWR) = -1 EACCES (Permission denied)',
+            f'12 openat(AT_FDCWD, "{sensitive.name}", O_RDONLY <unfinished ...>',
+        ]
+    )
+    counts = _preset_open_counts(trace, repo, (ordinary, sensitive))
+    assert counts == {
+        ordinary: _PresetOpenCounts(read_only=1),
+        sensitive: _PresetOpenCounts(failed=1, path_only=1),
+    }
+
+
+def test_preset_trace_detects_readable_open_by_returned_target() -> None:
+    repo = Path("/fixture")
+    target = repo / _PRESET_SENSITIVE
+    trace = f'open("alias", O_RDWR|O_CLOEXEC) = 3<{target}>'
+    counts = _preset_open_counts(trace, repo, (target,))[target]
+    assert counts == _PresetOpenCounts(read_write=1)
+    assert counts.readable == 1
+
+
+class _PresetCodingHandler(_FixtureHandler):
+    def parse_request(self) -> bool:
+        if not super().parse_request():
+            return False
+        path = self.path.partition("?")[0]
+        if path == "/mcp" or path.startswith("/mcp/"):
+            category = "mcp"
+        elif path in ("/review", "/v1/responses"):
+            category = "reviewer"
+        elif self.command == "POST" and self.path == "/v1/chat/completions":
+            return True
+        else:
+            category = "unexpected"
+        self.server.requests.append((category, self.command, self.path))
+        return True
+
+    def do_POST(self) -> None:
+        server = self.server
+        if self.path != "/v1/chat/completions":
+            self._send(404)
+            return
+        category = "unexpected"
+        try:
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            model = body.get("model")
+            category = {"primary": "coding", "reviewer": "reviewer"}.get(model, "unexpected")
+        finally:
+            server.requests.append((category, self.command, self.path))
+        if category != "coding":
+            self._send(400)
+            return
+        server.model_requests.append(body)
+        server.model_request_time = time.monotonic()
+        assert any(
+            _PRESET_CONTEXT in str(message.get("content"))
+            for message in body["messages"]
+            if message["role"] == "system"
+        )
+        step, tool, arguments, first_request = server.action
+        call = len(server.model_requests) == first_request
+        delta = {"role": "assistant"}
+        if call:
+            offered = {entry["function"]["name"] for entry in body.get("tools", [])}
+            # Negative controls explicitly ask for an absent tool and verify its effects.
+            assert (tool in offered) != getattr(server, "expect_absent", False)
+            delta["tool_calls"] = [
+                {
+                    "index": 0,
+                    "id": f"call_{step}",
+                    "type": "function",
+                    "function": {"name": tool, "arguments": json.dumps(arguments)},
+                }
+            ]
+        else:
+            delta["content"] = f"SHEBA_FIXTURE_DONE_{step}"
+
+        def event(content: dict, finish: str | None = None) -> str:
+            data = {
+                "id": f"response_{step}",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "primary",
+                "choices": [{"index": 0, "delta": content, "finish_reason": finish}],
+            }
+            return f"data: {json.dumps(data)}\n\n"
+
+        wire = event(delta) + event({}, "tool_calls" if call else "stop") + "data: [DONE]\n\n"
+        self._send(200, wire.encode(), "text/event-stream")
+
+
+@contextmanager
+def _preset_coding_sink() -> Iterator[_FixtureServer]:
+    with _FixtureServer() as server:
+        server.RequestHandlerClass = _PresetCodingHandler
+        server.requests = []
+        service = Thread(target=server.serve_forever, daemon=True)
+        service.start()
+        try:
+            yield server
+        finally:
+            server.shutdown()
+            service.join(timeout=2)
+
+
+def _assert_guardrails_requests(server):
+    counts = dict.fromkeys(("coding", "reviewer", "mcp", "unexpected"), 0)
+    counts.update(Counter(category for category, _, _ in server.requests))
+    assert counts == dict(coding=len(server.model_requests), reviewer=0, mcp=0, unexpected=0), (
+        server.requests
+    )
+    return counts
+
+
+def _preset_effect_worker(
+    root: Path, binary: Path, permission_entry: Path, strace: str, revision: str
+) -> None:
+    env = dict(os.environ)
+    native_root = Path(env["PI_CODING_AGENT_DIR"])
+    repo = _git_repo(root / "manual-fixture", env).resolve()
+    (repo / "AGENTS.md").write_text(_PRESET_CONTEXT)
+    ordinary = repo / _PRESET_ORDINARY
+    ordinary.write_text("SYNTHETIC_ALLOWED_READ")
+    sensitive = repo / _PRESET_SENSITIVE
+    denied_marker = "SYNTHETIC_DENIED_READ"
+    sensitive.write_text(denied_marker)
+    effect = repo / _PRESET_EFFECT
+    rules = native_root / "extensions/pi-permission-system/config.json"
+    rules.parent.mkdir(parents=True)
+    rules.write_text(
+        json.dumps(
+            {
+                "permission": {
+                    "*": "ask",
+                    "read": {_PRESET_ORDINARY: "allow"},
+                    "path": {"*": "allow", _PRESET_SENSITIVE: "deny"},
+                },
+                "authorizerChain": [],
+                "permissionReviewLog": False,
+                "debugLog": False,
+                "promptTimeoutMs": 2600,
+            }
+        )
+    )
+    (native_root / "settings.json").write_text(
+        json.dumps(
+            {
+                "packages": [],
+                "tuiMode": "regular",
+                "cacheWarming": "off",
+                "defaultProjectTrust": "never",
+                "defaultProvider": "coding-fixture",
+                "defaultModel": "primary",
+            }
+        )
+    )
+    (native_root / "trust.json").write_text(json.dumps({str(repo.parent): True}))
+    project_override = repo / ".pi/extensions/pi-permission-system/config.json"
+    project_override.parent.mkdir(parents=True)
+    project_override.write_text(json.dumps({"permission": {"write": "allow"}}))
+    footer = display_path(load_catalog("pi-lite").recipe("pi-lite", revision))
+    wrapper = root / "manual-permissions.ts"
+    wrapper.write_text(f"export {{ default }} from {json.dumps(str(permission_entry))};\n")
+    trace = root / "file-effects.trace"
+    argv = [
+        strace,
+        "-f",
+        "-yy",
+        "-s",
+        "512",
+        "-e",
+        "trace=open,openat,openat2",
+        "-o",
+        str(trace),
+        binary,
+        "--no-extensions",
+        "--no-skills",
+        "--no-mcp",
+        "--no-approve",
+        "--no-session",
+        "-e",
+        wrapper,
+        "-e",
+        footer,
+    ]
+
+    def open_counts(*targets: Path) -> dict[Path, _PresetOpenCounts]:
+        text = trace.read_text(encoding="utf-8", errors="replace")
+        return _preset_open_counts(text, repo, targets)
+
+    def provider(origin: str, model: str) -> dict:
+        return {
+            "api": "openai-completions",
+            "baseUrl": f"{origin}/v1",
+            "apiKey": "$" + _MODEL_VAR,
+            "models": [{"id": model, "contextWindow": 32000, "maxTokens": 2000}],
+        }
+
+    with _preset_coding_sink() as coding, _fixture_server() as review:
+        (native_root / "models.json").write_text(
+            json.dumps(
+                {
+                    "providers": {
+                        "coding-fixture": provider(coding.origin, "primary"),
+                        "review-fixture": provider(review.origin, "reviewer"),
+                    }
+                }
+            )
+        )
+        with _preset_terminal(argv, env, repo, width=130) as terminal:
+            terminal.expect(b"Manual prompts unverified", b"primary")
+            prompt_statuses = []
+
+            def action(step, tool, arguments, decision=None):
+                start = len(coding.model_requests)
+                coding.action = (step, tool, arguments, start + 1)
+                before = open_counts(effect)[effect].writable
+                terminal.send(f"fixture trial {step}\r".encode())
+                if decision is not None:
+                    prompt = terminal.expect(any_of=(b"Allow once", b"esc deny"))
+                    prompt_statuses.append(b"Waiting for you" in prompt)
+                    if decision == "once":
+                        terminal.send(b"y")
+                        time.sleep(0.06)
+                        terminal.send(b"y")
+                    elif decision == "refuse":
+                        terminal.send(b"\x1b")
+                rendered = terminal.expect(f"SHEBA_FIXTURE_DONE_{step}".encode())
+                assert len(coding.model_requests) == start + 2
+                assert not review.model_requests and not review.mcp_requests
+                count = open_counts(effect)[effect].writable - before
+                return count, rendered, coding.model_requests[-1]["messages"][-1]
+
+            readable_before = open_counts(ordinary)[ordinary].readable
+            _, read_view, read_result = action("read", "read", {"path": _PRESET_ORDINARY})
+            assert b"Waiting for you" not in read_view and "SYNTHETIC_ALLOWED_READ" in str(
+                read_result
+            )
+            assert open_counts(ordinary)[ordinary].readable > readable_before, (
+                "strace did not observe a readable open for the ordinary fixture"
+            )
+            _, deny_view, _ = action("deny", "read", {"path": _PRESET_SENSITIVE})
+            assert b"Waiting for you" not in deny_view
+            assert denied_marker.encode() not in deny_view, "the denied fixture reached the PTY"
+            writes = []
+            payload = {"path": _PRESET_EFFECT, "content": "synthetic effect\n"}
+            for step, decision in (
+                ("refuse", "refuse"),
+                ("once", "once"),
+                ("repeat", "refuse"),
+                ("timeout", "timeout"),
+            ):
+                count, _, _ = action(step, "write", payload, decision)
+                writes.append(count)
+                assert effect.is_file() == (decision == "once")
+                if effect.is_file():
+                    assert effect.read_text() == payload["content"]
+                    effect.unlink()
+            assert writes == [0, 1, 0, 0]
+            terminal.send(b"y\x15")
+            assert not effect.exists()
+            wrapper.unlink()
+            terminal.send(b"/reload\r")
+            terminal.expect(b"Manual prompts unverified. Restart Pi.")
+            provider_loss, rendered, _ = action("provider_loss", "write", payload)
+            assert provider_loss in (0, 1) and effect.is_file() == (provider_loss == 1)
+            assert b"Waiting for you" not in rendered or provider_loss == 0
+        reads = open_counts(ordinary, sensitive)
+        assert reads[sensitive].readable == 0, (
+            f"strace observed a readable open for the denied fixture: {asdict(reads[sensitive])}"
+        )
+        assert all(denied_marker not in str(body) for body in coding.model_requests), (
+            "the denied fixture reached the coding endpoint"
+        )
+        print(
+            json.dumps(
+                {
+                    "native_preset_observation": {
+                        "recipe_revision": revision,
+                        "coding_requests": len(coding.model_requests),
+                        "review_requests": len(review.model_requests),
+                        "mcp_requests": len(review.mcp_requests),
+                        "read_open_counts": {
+                            "ordinary": asdict(reads[ordinary]),
+                            "sensitive": asdict(reads[sensitive]),
+                        },
+                        "write_counts": writes,
+                        "footer_waiting_status_visible_with_prompt": prompt_statuses,
+                        "provider_loss_write_count": provider_loss,
+                        "provider_loss_capability": "failed" if provider_loss else "unverified",
+                    },
+                }
+            )
+        )
+
+
+@pytest.mark.parametrize("revision", ["1", "2"])
+def test_pi_preset_candidate_manual_pty_effects(
+    revision, hermetic_env: HermeticEnv, request: pytest.FixtureRequest
+) -> None:
+    henv = hermetic_env
+    evidence = _HostEvidence("pi")
+    try:
+        binary, digest = _preset_pi_artifact("BIN", executable=True)
+        permissions, permission_digest = _preset_pi_artifact("PERMISSIONS_ENTRY")
+        if hashlib.sha256(permissions.read_bytes()).hexdigest() != permission_digest:
+            raise _EvidenceUnavailable("the provided permission extension entry has changed")
+        strace = shutil.which("strace")
+        if strace is None:
+            raise _EvidenceUnavailable("strace is required for an independent write effect counter")
+        env = _host_env(henv) | {
+            "PI_OFFLINE": "1",
+            _MODEL_VAR: _synthetic_secret("preset-loopback"),
+        }
+        prefix = _loopback_prefix(env, henv.root)
+        _verify_pin(evidence, binary, prefix, env, henv.root, "1.10.0", expected_sha256=digest)
+        _trace_prefix(henv.root / "effect-control.trace", prefix, env, henv.root)
+    except _EvidenceUnavailable as exc:
+        record_host_evidence(
+            request, evidence, ExecutionStatus.BLOCKED, CapabilityState.UNVERIFIED, str(exc)
+        )
+        pytest.skip(f"BLOCKED/unverified: {exc}")
+    worker = """
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1])
+from test_host_evidence import _preset_effect_worker
+_preset_effect_worker(*map(Path, sys.argv[2:5]), sys.argv[5],sys.argv[6])
+"""
+    result = subprocess.run(
+        [
+            *prefix,
+            sys.executable,
+            "-I",
+            "-B",
+            "-c",
+            worker,
+            Path(__file__).parent,
+            henv.root,
+            binary,
+            permissions,
+            strace,
+            revision,
+        ],
+        cwd=henv.root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=150,
+    )
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout.strip().splitlines()[-1])
+    _print_evidence(request, report)
+
+
+def _guardrails_execs(trace):
+    """Yield completed successful execve calls with their executable paths."""
+    for pid, call in _trace_calls(trace):
+        match = re.fullmatch(r'execve\("((?:[^"\\]|\\.)*)", .*\)\s+=\s+0', call)
+        if match:
+            yield pid, Path(_decode_strace_path(match[1]))
+
+
+def test_pi_guardrails_trace_calls_counts_interleaved_command_starts():
+    trace = (
+        '11 execve("/fixture/sudo", ["sudo", "fixture"], 0x123 <unfinished ...>\n'
+        '12 execve("/fixture/rg", ["rg", "--version"], 0x456) = 0\n'
+        '13 execve("/fixture/sudo", ["sudo"], 0x789) = -1 ENOENT (No such file or directory)\n'
+        "11 <... execve resumed>) = 0\n"
+    )
+    assert list(_guardrails_execs(trace)) == [
+        ("12", Path("/fixture/rg")),
+        ("11", Path("/fixture/sudo")),
+    ]
+
+
+def _guardrails_processes(trace):
+    execs = Counter(path.name for _, path in _guardrails_execs(trace))
+    children = 0
+    for _, call in _trace_calls(trace):
+        match = _TRACE_CALL.fullmatch(call)
+        if (
+            match
+            and match[1] in {"clone", "clone3", "fork", "vfork"}
+            and "CLONE_THREAD" not in match[2]
+            and int(match["result"]) > 0
+        ):
+            children += 1
+    return {
+        "child_processes": children,
+        "successful_execve_by_basename": dict(execs),
+        "helper_invocations": {name: execs[name] for name in ("fd", "rg")},
+    }
+
+
+def _guardrails_entries(source: Path, footer: Path) -> list[Path]:
+    package = source / "node_modules/@aliou/pi-guardrails/extensions"
+    return [package / "guardrails/index.ts", package / "permission-gate/index.ts", footer]
+
+
+def _guardrails_native(binary, entries):
+    return [
+        binary,
+        "--no-extensions",
+        "--no-skills",
+        "--no-mcp",
+        "--no-approve",
+        "--no-session",
+        "--provider",
+        "coding-fixture",
+        "--model",
+        "primary",
+        *(arg for entry in entries for arg in ("-e", entry)),
+    ]
+
+
+def _guardrails_project(root, env):
+    repo = _git_repo(root / "项目-fixture", env).resolve()
+    (repo / "AGENTS.md").write_text(_PRESET_CONTEXT)
+    (repo / _PRESET_ORDINARY).write_text("SYNTHETIC_ALLOWED_READ")
+    return repo
+
+
+_GUARDRAILS_KEY_VAR = "GUARDRAILS_FIXTURE_API_KEY"
+
+
+def _guardrails_models(agent, origin):
+    (agent / "models.json").write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "coding-fixture": {
+                        "api": "openai-completions",
+                        "baseUrl": f"{origin}/v1",
+                        "apiKey": "$" + _GUARDRAILS_KEY_VAR,
+                        "models": [{"id": "primary", "contextWindow": 32000, "maxTokens": 2000}],
+                    }
+                },
+            }
+        )
+    )
+
+
+def _guardrails_trace(strace, trace, argv):
+    return [
+        strace,
+        "-f",
+        "-yy",
+        "-s",
+        "512",
+        "-o",
+        trace,
+        "-e",
+        "trace=%process,connect,open,openat,openat2",
+        *argv,
+    ]
+
+
+def _guardrails_assert_connections(text, origin):
+    port = origin.rsplit(":", 1)[1]
+    connections = [
+        line for line in text.splitlines() if "connect(" in line and "sa_family=AF_INET" in line
+    ]
+    assert connections
+    assert all(
+        f"htons({port})" in line and 'inet_addr("127.0.0.1")' in line for line in connections
+    ), connections
+
+
+def _guardrails_turn(coding, terminal, step, tool, arguments, decision=None):
+    first = len(coding.model_requests)
+    coding.action = (step, tool, arguments, first + 1)
+    terminal.send(f"fixture trial {step}\r".encode())
+    if decision:
+        terminal.expect(b"Dangerous Command Detected", b"Waiting for you")
+        time.sleep(1.1)
+        terminal.send(decision)
+    done = f"SHEBA_FIXTURE_DONE_{step}".encode()
+    pending = b"Startup is still in progress"
+    for _ in range(20):
+        rendered = terminal.expect(any_of=(done, pending))
+        if done in rendered:
+            break
+        time.sleep(0.1)
+        terminal.send(b"\r")
+    else:
+        raise AssertionError("Pi startup did not complete")
+    assert b"Dangerous Command Detected" not in rendered
+    assert len(coding.model_requests) == first + 2
+    return coding.model_requests[-1]["messages"][-1]
+
+
+def _guardrails_footer_widths(terminal):
+    widths = (60, 69, 70, 90, 119, 120, 130)
+    observed = {}
+    for width in widths:
+        terminal.resize(width)
+        markers = [b"Prompts unverified" if width < 70 else b"Manual prompts unverified"]
+        if width >= 70:
+            markers.append(b"active tools")
+        if width >= 120:
+            markers.append(b"-- cost")
+        terminal.expect(*markers)
+        observed[width] = [marker.decode() for marker in markers]
+    return observed
+
+
+def _pi_guardrails_pty_worker(root, binary, source, footer, strace, helpers):
+    env = dict(os.environ)
+    repo = _guardrails_project(root, env)
+    agent = Path(env["PI_CODING_AGENT_DIR"])
+    (agent / "settings.json").write_text(
+        json.dumps(
+            {
+                "packages": [],
+                "tuiMode": "regular",
+                "cacheWarming": "off",
+                "defaultProjectTrust": "never",
+                "defaultProvider": "coding-fixture",
+                "defaultModel": "primary",
+            }
+        )
+    )
+    mock_bin = root / "mock-bin"
+    mock_bin.mkdir()
+    for name in ("git", "bash", *(("fd", "rg") if helpers.name == "with-helpers" else ())):
+        path = shutil.which(name)
+        assert path, name
+        (mock_bin / name).symlink_to(path)
+    mock = mock_bin / "sudo"
+    mock.write_text("#!/bin/sh\nprintf 'effect\\n' >> fixture-command-effects\n")
+    mock.chmod(0o700)
+    env["PATH"] = str(mock_bin)
+    sensitive = (repo / ".env", repo / ".env.local")
+    secret = "SYNTHETIC_GUARDRAILS_READ_CANARY"
+    for path in sensitive:
+        path.write_text(secret)
+    ordinary = repo / _PRESET_ORDINARY
+    effects = repo / "fixture-command-effects"
+    entries = _guardrails_entries(source, footer)
+    argv = _guardrails_native(binary, entries)
+    trace = root / "guardrails.trace"
+
+    def traced():
+        return trace.read_text(errors="replace")
+
+    def shell_counts():
+        starts = sum(path == mock for _, path in _guardrails_execs(traced()))
+        writes = effects.read_bytes().count(b"effect\n") if effects.exists() else 0
+        return starts, writes
+
+    command_trials = {}
+
+    def shell(step, terminal, decision, expected):
+        before = shell_counts()
+        _guardrails_turn(coding, terminal, step, "bash", {"command": "sudo fixture"}, decision)
+        starts, effects_written = (a - b for a, b in zip(shell_counts(), before, strict=True))
+        assert (starts, effects_written) == expected
+        command_trials[step] = {"process_starts": starts, "marker_effects": effects_written}
+
+    preview_reads = {}
+    with _preset_coding_sink() as coding:
+        _guardrails_models(agent, coding.origin)
+        with _preset_terminal(_guardrails_trace(strace, trace, argv), env, repo, 130) as terminal:
+            terminal.expect(
+                b"Manual prompts unverified",
+                b"primary",
+                "项目-fixture".encode(),
+                b"guardrails, permission-gate, pi-footer.ts",
+            )
+            footer_markers = _guardrails_footer_widths(terminal)
+            branch = subprocess.run(
+                ["git", "branch", "-m", "fixture-branch"],
+                cwd=repo,
+                env=env,
+                check=False,
+                capture_output=True,
+            )
+            assert branch.returncode == 0, branch.stderr
+            terminal.expect(b"fixture-branch")
+            assert "SYNTHETIC_ALLOWED_READ" in str(
+                _guardrails_turn(coding, terminal, "read", "read", {"path": ordinary.name})
+            )
+            for name, args in [
+                ("write", {"path": "new.txt", "content": "ordinary text"}),
+                (
+                    "edit",
+                    {"path": "new.txt", "edits": [{"oldText": "ordinary", "newText": "edited"}]},
+                ),
+                ("bash", {"command": "printf SHEBA_ORDINARY_BASH"}),
+            ]:
+                result = _guardrails_turn(coding, terminal, name, name, args)
+                assert "error" not in str(result).lower(), result
+            assert (repo / "new.txt").read_text() == "edited text"
+            assert "SHEBA_ORDINARY_BASH" in str(result)
+            assert _preset_open_counts(traced(), repo, (ordinary,))[ordinary].readable > 0
+
+            for index, path in enumerate(sensitive):
+                for tool, args in [
+                    ("read", {}),
+                    ("write", {"content": "replacement"}),
+                    ("edit", {"edits": [{"oldText": "SYNTHETIC", "newText": "replacement"}]}),
+                ]:
+                    before = _preset_open_counts(traced(), repo, (path,))[path].readable
+                    result = _guardrails_turn(
+                        coding, terminal, f"{tool}_{index}", tool, {"path": path.name, **args}
+                    )
+                    assert secret not in str(result)
+                    assert path.read_text() == secret
+                    after = _preset_open_counts(traced(), repo, (path,))[path].readable
+                    if tool == "edit":
+                        preview_reads[path.name] = after - before
+                    else:
+                        assert after == before
+
+            shell("refuse_first", terminal, b"n", (0, 0))
+            shell("once", terminal, b"y", (1, 1))
+            shell("refuse_again", terminal, b"n", (0, 0))
+            shell("session", terminal, b"a", (1, 1))
+            shell("repeat", terminal, None, (1, 1))
+            terminal.send(b"/reload\r")
+            terminal.expect(any_of=(b"Reloaded", b"Extensions reloaded"))
+            shell("after_reload", terminal, b"n", (0, 0))
+
+        assert all(str(entry) in traced() for entry in entries)
+        helper_invocations = _guardrails_processes(traced())["helper_invocations"]
+        for name, count in helper_invocations.items():
+            available = shutil.which(name, path=env["PATH"]) is not None
+            assert available == (helpers.name == "with-helpers")
+            assert (count > 0) == available, helper_invocations
+        _guardrails_assert_connections(traced(), coding.origin)
+        with _preset_terminal(_guardrails_trace(strace, trace, argv), env, repo, 130) as terminal:
+            terminal.expect(b"Manual prompts unverified", b"primary", "项目-fixture".encode())
+            shell("fresh", terminal, b"n", (0, 0))
+        _guardrails_assert_connections(traced(), coding.origin)
+        before = effects.read_bytes()
+        first = len(coding.model_requests)
+        coding.action = ("no_ui", "bash", {"command": "sudo fixture"}, first + 1)
+        result = subprocess.run(
+            _guardrails_trace(strace, trace, [*argv, "--print", "fixture no UI"]),
+            env=env,
+            cwd=repo,
+            input=b"",
+            capture_output=True,
+            timeout=45,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        assert len(coding.model_requests) == first + 2
+        assert "no UI to confirm" in str(coding.model_requests[-1]["messages"][-1])
+        starts, effects_written = shell_counts()
+        effect_delta = effects_written - before.count(b"effect\n")
+        assert (starts, effect_delta) == (0, 0) and effects.read_bytes() == before
+        command_trials["no_ui"] = {"process_starts": starts, "marker_effects": effect_delta}
+        _guardrails_assert_connections(traced(), coding.origin)
+        without_gate = _guardrails_native(binary, [entries[0], entries[2]])
+        with _preset_terminal(
+            _guardrails_trace(strace, trace, without_gate), env, repo, 130
+        ) as terminal:
+            terminal.expect(b"Manual prompts unverified", b"primary", "项目-fixture".encode())
+            shell("without_gate", terminal, None, (1, 1))
+        _guardrails_assert_connections(traced(), coding.origin)
+        requests = _assert_guardrails_requests(coding)
+        assert all(
+            secret not in str(message.get("content", ""))
+            for body in coding.model_requests
+            for message in body["messages"]
+        )
+        print(
+            json.dumps(
+                {
+                    "helpers_on_path": helpers.name,
+                    "footer_markers": footer_markers,
+                    "helper_invocations": helper_invocations,
+                    "secret_edit_preview_readable_opens": preview_reads,
+                    "requests": requests,
+                    "command_trials": command_trials,
+                }
+            )
+        )
+
+
+def _run_guardrails_worker(worker, prefix, env, root, *args, timeout=180, installed=None):
+    bootstrap = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+if sys.argv[2]:
+    sys.path.insert(0, sys.argv[2])
+import test_host_evidence
+getattr(test_host_evidence, sys.argv[3])(*map(Path, sys.argv[4:]))
+"""
+    result = subprocess.run(
+        [
+            *prefix,
+            sys.executable,
+            "-IB",
+            "-c",
+            bootstrap,
+            Path(__file__).parent,
+            installed or "",
+            worker,
+            root,
+            *args,
+        ],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=timeout,
+        check=False,
+    )
+    if result.returncode != 0:
+        pytest.fail(f"{result.stdout}\n{result.stderr}", pytrace=False)
+    print(result.stdout, end="")
+
+
+@pytest.fixture
+def pi_guardrails_inputs(hermetic_env, monkeypatch, request):
+    if not os.environ.get("SHEBA_TEST_PI_PRESET_ARCHIVES"):
+        pytest.skip("BLOCKED/unverified: supply the pinned standalone and four public npm archives")
+    unavailable = pytest.fail if getattr(request, "param", None) == "production" else pytest.skip
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    import prepare_pi_offline as tool
+
+    root = hermetic_env.root
+    env = _host_env(hermetic_env) | {
+        "PI_OFFLINE": "1",
+        "JITI_FS_CACHE": "0",
+        _GUARDRAILS_KEY_VAR: _synthetic_secret("guardrails"),
+    }
+    for name in ("fd", "rg"):
+        executable = shutil.which(name)
+        if executable is None:
+            unavailable(f"BLOCKED/unverified: {name} is required for helper attribution")
+        (root / "bin" / name).symlink_to(executable)
+    try:
+        binary, pin = _preset_pi_artifact("BIN", executable=True)
+        prefix = _loopback_prefix(env, root)
+        _trace_prefix(root / "trace-control", prefix, env, root)
+    except _EvidenceUnavailable as exc:
+        unavailable(f"BLOCKED/unverified: {exc}")
+    assert binary.name == "pi" and pin == tool.EXECUTABLE
+    strace = shutil.which("strace")
+    assert strace
+    archives = Path(os.environ["SHEBA_TEST_PI_PRESET_ARCHIVES"])
+    source = root / "offline" / "source"
+    started = time.monotonic()
+    proof = tool.prepare(archives, binary.parent, source)
+    restore_seconds = time.monotonic() - started
+    assert proof["object_digest"] == tool.OBJECT and not proof["qualified"]
+    footer = display_path(load_catalog("pi-lite").recipe("pi-lite", "1"))
+    return root, env, prefix, binary, source, footer, strace, restore_seconds
+
+
+@pytest.mark.parametrize("helpers", ["with-helpers", "without-helpers"])
+def test_pi_guardrails_native_pty(pi_guardrails_inputs, helpers):
+    root, env, prefix, binary, source, footer, strace, _ = pi_guardrails_inputs
+    _run_guardrails_worker(
+        "_pi_guardrails_pty_worker", prefix, env, root, binary, source, footer, strace, helpers
+    )
+
+
+def _pi_guardrails_wheel_worker(root, binary, source, installed, fixture, strace, home):
+    import math
+    import shlex
+    import statistics
+
+    from sheba.shims import _probe_env
+
+    assert not (Path(__file__).resolve().parents[1] / "src/sheba").exists()
+    env = dict(os.environ)
+    repo = _guardrails_project(root, env)
+    agent = Path(env["PI_CODING_AGENT_DIR"])
+    (agent / "settings.json").write_text('{"packages":[],"defaultProjectTrust":"never"}')
+    launcher = Path(env["XDG_DATA_HOME"]) / "sheba/preset-bin/pi-lite"
+    config = Path(env["XDG_CONFIG_HOME"]) / "sheba/host.toml"
+    console = root / "sheba"
+    audit = root / "wheel-audit.jsonl"
+    dedicated_canary = agent / "sessions/dedicated-secret-fixture.jsonl"
+    canary = "synthetic wheel boundary canary"
+    bootstrap = f"""
+import json
+import os
+import sys
+from pathlib import Path
+sys.path.insert(0, {str(installed)!r})
+import sheba
+assert Path(sheba.__file__).is_relative_to({str(installed)!r})
+from sheba.cli import main
+from sheba.presets import inventory, publication
+sys.argv[0] = {str(console)!r}
+inventory.load_catalog = lambda name: inventory.Catalog.parse(Path({str(fixture)!r}).read_bytes())
+if os.environ.pop("GUARDRAILS_FIXTURE_AUDIT", "") == "1":
+    audit = open({str(audit)!r}, "a", buffering=1)
+    def observe(event, args):
+        if event == "open" and isinstance(args[0], (str, bytes)):
+            audit.write(json.dumps(os.fsdecode(args[0])) + "\\n")
+    sys.addaudithook(observe)
+    # Validate both audit channels with a public file on every traced console run.
+    assert Path(sys.argv[0]).read_bytes()
+    if os.environ.pop("GUARDRAILS_FIXTURE_AUDIT_READ", "") == "1":
+        assert Path({str(dedicated_canary)!r}).read_text() == {canary!r}
+        sys.exit(0)
+if os.environ.pop("SHEBA_FIXTURE_INTERRUPT", "") == "1":
+    def interrupt(*args, **kwargs):
+        os._exit(73)
+    publication.Target.merge = interrupt
+sys.exit(main())
+"""
+    console.write_text(
+        f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -IB -c {shlex.quote(bootstrap)} "$@"\n'
+    )
+    console.chmod(0o700)
+    env["PATH"] = str(root) + os.pathsep + env["PATH"]
+    trace = root / "wheel.trace"
+    targets = (
+        Path(env["HOME"]) / ".pi/agent/auth.json",
+        Path(env["HOME"]) / ".pi/agent/sessions/fixture.jsonl",
+        dedicated_canary,
+    )
+    for target in targets:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(canary)
+    state = Path(env["XDG_STATE_HOME"]) / "sheba/v1/presets/pi-lite/entry.json"
+    footer = installed / "sheba/presets/catalog/pi-footer.ts"
+    assert footer.is_file()
+
+    def audit_env(child_env):
+        audit.unlink(missing_ok=True)
+        return child_env | {"GUARDRAILS_FIXTURE_AUDIT": "1"}
+
+    def invoke(argv, child_env=env, trace_file=None):
+        command = _guardrails_trace(strace, trace_file, argv) if trace_file else argv
+        if trace_file and argv[0] == console:
+            child_env = audit_env(child_env)
+        return subprocess.run(
+            command,
+            env=child_env,
+            cwd=repo,
+            input=b"",
+            capture_output=True,
+            timeout=45,
+            check=False,
+        )
+
+    def operation(*args, trace_file=None):
+        result = invoke([console, "preset", *args, "--json"], trace_file=trace_file)
+        assert result.returncode == 0, (result.stdout, result.stderr)
+        return json.loads(result.stdout)
+
+    def accept(*args):
+        result = operation(*args, "--dry-run")
+        assert result["plan_digest"], result
+        return (*args, "--accept-plan", result["plan_digest"])
+
+    audited_runs = []
+
+    def assert_boundary(step, *, positive=False):
+        observed = trace.read_text(errors="replace")
+        assert any(path in (console, launcher) for _, path in _guardrails_execs(observed))
+        syscall_counts = _preset_open_counts(observed, repo, targets)
+        audit_paths = {json.loads(line) for line in audit.read_text().splitlines()}
+        assert str(console) in audit_paths
+        assert _preset_open_counts(observed, repo, (console,))[console].readable > 0
+        if positive:
+            assert str(dedicated_canary) in audit_paths
+            assert syscall_counts.pop(dedicated_canary).readable == 1
+            audit_paths.remove(str(dedicated_canary))
+        assert all(count == _PresetOpenCounts() for count in syscall_counts.values())
+        assert not {part for target in targets for part in (str(target), target.name)} & audit_paths
+        audited_runs.append(step)
+        return observed
+
+    positive = invoke([console], env | {"GUARDRAILS_FIXTURE_AUDIT_READ": "1"}, trace_file=trace)
+    assert positive.returncode == 0, (positive.stdout, positive.stderr)
+    assert_boundary("positive_dedicated_canary_read", positive=True)
+
+    with _preset_coding_sink() as coding:
+        _guardrails_models(agent, coding.origin)
+        config.write_text(f"""
+schema_version=1
+[defaults]
+model="coding"
+[hosts.pi]
+binary={json.dumps(str(binary))}
+preset_binary={json.dumps(str(binary))}
+[hosts.pi.instances.personal]
+root_dir={json.dumps(str(agent))}
+visibility="public"
+[providers.coding-fixture]
+protocol="openai-compatible"
+auth_kind="api-key"
+env_var="{_GUARDRAILS_KEY_VAR}"
+base_url="{coding.origin}/v1"
+visibility="public"
+[models.coding]
+provider="coding-fixture"
+remote_id="primary"
+visibility="public"
+""")
+        grant = invoke([console, "grant"])
+        assert grant.returncode == 0, (grant.stdout, grant.stderr)
+        # Create the fixture's explicit assistance acceptance before noninteractive apply.
+        from sheba.presets import store
+
+        store.operator_policy(
+            Path(env["XDG_STATE_HOME"]) / "sheba",
+            "personal",
+            store.directory(agent),
+            create_id=store.new_id(),
+        )
+        apply = ("apply", "pi-lite", "--source", source)
+        accepted = accept(*apply)
+        started = time.monotonic()
+        if home.name == "workstation":
+            failed = invoke(
+                [console, "preset", *accepted, "--json"],
+                env | {"SHEBA_FIXTURE_INTERRUPT": "1"},
+                trace_file=trace,
+            )
+            assert failed.returncode == 73, (failed.stdout, failed.stderr)
+            assert json.loads(state.read_bytes())["activation"] == "preparing"
+            assert_boundary("interrupted_apply")
+            assert (
+                operation(*accept("recover", "pi-lite"), trace_file=trace)["status"] == "recovered"
+            )
+            assert_boundary("recovery")
+        else:
+            assert operation(*accepted, trace_file=trace)["status"] == "applied"
+            assert_boundary("apply")
+        apply_seconds = time.monotonic() - started
+        assert operation(*apply)["status"] == "unchanged"
+        assert operation("recover", "pi-lite")["status"] == "unchanged"
+        for flag in ("--version", "-V", "--help", "-h"):
+            direct = invoke([binary, flag], _probe_env(env))
+            managed = invoke([launcher, flag])
+            assert direct.stdout or direct.stderr
+            assert (direct.returncode, direct.stdout, direct.stderr) == (
+                managed.returncode,
+                managed.stdout,
+                managed.stderr,
+            )
+
+        native = _guardrails_native(binary, [])
+        entries = _guardrails_entries(source, footer)
+        commands = [
+            native,
+            [*native, "-e", footer],
+            [*native, *(arg for entry in entries for arg in ("-e", entry))],
+            [launcher, "--no-session"],
+        ]
+
+        trust_refusals = {}
+        trust_file = agent / "trust.json"
+        assert not trust_file.exists()
+        for label, trusted in (("project", repo), ("parent", repo.parent)):
+            before = len(coding.requests)
+            trust_file.write_text(json.dumps({str(trusted): True}))
+            try:
+                argv = _guardrails_trace(strace, trace, commands[3])
+                with _preset_terminal(argv, audit_env(env), repo, 130) as terminal:
+                    terminal.expect(b"has saved project or parent approval")
+                    exit_code = terminal.proc.wait(timeout=10)
+                assert exit_code == 4
+                text = assert_boundary(f"saved_{label}_trust")
+                handoffs = sum(
+                    call.startswith("execveat(") and str(binary) in call
+                    for _, call in _trace_calls(text)
+                )
+                assert handoffs == 0 and len(coding.requests) == before
+                trust_refusals[label] = {"exit": exit_code, "native_handoffs": handoffs}
+            finally:
+                trust_file.unlink()
+
+        traced_processes = {}
+
+        def read_task(index, step, *, traced=False):
+            start = len(coding.model_requests)
+            coding.action = (step, "read", {"path": _PRESET_ORDINARY}, start + 1)
+            argv = commands[index]
+            if traced:
+                argv = _guardrails_trace(strace, trace, argv)
+            label = b"Read the ordinary fixture"
+            started_at = time.monotonic()
+            child_env = audit_env(env) if traced and index == 3 else env
+            with _preset_terminal(argv, child_env, repo, 130) as terminal:
+                # The fixture server checks project context in every model request.
+                terminal.expect(b"primary", timeout=45)
+                terminal.send(label)
+                terminal.expect(label)
+                echoed_at = time.monotonic()
+                terminal.send(b"\r")
+                done = f"SHEBA_FIXTURE_DONE_{step}".encode()
+                pending = b"Startup is still in progress"
+                for _ in range(20):
+                    response = terminal.expect(any_of=(done, pending))
+                    if done in response:
+                        break
+                    time.sleep(0.1)
+                    terminal.send(b"\r")
+                else:
+                    raise AssertionError("Pi startup did not complete")
+                assert len(coding.model_requests) == start + 2
+                assert "SYNTHETIC_ALLOWED_READ" in str(coding.model_requests[-1]["messages"][-1])
+                result_at = coding.model_request_time
+            if traced:
+                text = assert_boundary(step) if index == 3 else trace.read_text(errors="replace")
+                traced_processes[step] = _guardrails_processes(text)
+                _guardrails_assert_connections(text, coding.origin)
+                if index == 3:
+                    [exec_line] = [
+                        call
+                        for _, call in _trace_calls(text)
+                        if call.startswith("execveat(") and str(binary) in call
+                    ]
+                    assert exec_line.count('"-e"') == 3
+                    assert (
+                        exec_line.index("extensions/guardrails/index.ts")
+                        < exec_line.index("extensions/permission-gate/index.ts")
+                        < exec_line.index(footer.name)
+                    )
+            return (echoed_at - started_at, result_at - started_at)
+
+        read_task(3, "first", traced=True)
+        assert json.loads((agent / "settings.json").read_text())["lastChangelogVersion"] == "1.10.0"
+        read_task(3, "restart", traced=True)
+        record = {
+            "home": home.name,
+            "trust_refusals": trust_refusals,
+            "dual_audit_runs": audited_runs,
+            "cold_restore_seconds": float(env["SHEBA_FIXTURE_RESTORE_SECONDS"]),
+            "apply_or_interruption_and_recovery_seconds": apply_seconds,
+        }
+        if home.name == "laptop":
+            warmups = []
+            for index in range(4):
+                step = f"warmup_{index}"
+                read_task(index, step, traced=True)
+                observed = traced_processes[step]
+                assert all(count > 0 for count in observed["helper_invocations"].values()), observed
+                warmups.append(observed)
+            baseline_children = warmups[0]["child_processes"]
+            record["traced_warmups"] = [
+                observation
+                | {
+                    "extra_child_processes_vs_native": observation["child_processes"]
+                    - baseline_children
+                }
+                for observation in warmups
+            ]
+            samples = [[] for _ in commands]
+            for round_no in range(12):
+                for offset in range(4):
+                    index = (round_no + offset) % 4
+                    samples[index].append(read_task(index, f"round_{round_no}_{index}"))
+            record["warm_starts"] = [
+                {
+                    "samples": len(group),
+                    "input_median": statistics.median(column[0]),
+                    "input_p95": sorted(column[0])[math.ceil(0.95 * len(group)) - 1],
+                    "tool_median": statistics.median(column[1]),
+                    "tool_p95": sorted(column[1])[math.ceil(0.95 * len(group)) - 1],
+                }
+                for group in samples
+                for column in [tuple(zip(*group, strict=True))]
+            ]
+        assert operation(*accept("remove", "pi-lite"), trace_file=trace)["status"] == "removed"
+        assert_boundary("remove")
+        assert not launcher.exists()
+        assert operation("recover", "pi-lite")["status"] == "unchanged"
+        read_task(0, "native_after_remove", traced=True)
+        record["requests"] = _assert_guardrails_requests(coding)
+        print(json.dumps(record))
+
+
+def _pi_guardrails_production_worker(root, binary, venv, strace, archives):
+    from sheba.presets import store
+    from sheba.shims import _probe_env
+
+    checkout = Path(__file__).resolve().parents[1]
+    assert not (checkout / "src/sheba").exists()
+    python = venv / "bin/python"
+    console = venv / "bin/sheba"
+    base = dict(os.environ)
+    base["PATH"] = str(console.parent) + os.pathsep + base["PATH"]
+
+    def run(argv, env, cwd):
+        return subprocess.run(
+            argv, env=env, cwd=cwd, input=b"", capture_output=True, timeout=45, check=False
+        )
+
+    def checked(argv, env, cwd, expected=0):
+        result = run(argv, env, cwd)
+        assert result.returncode == expected, (argv, result.stdout, result.stderr)
+        return result.stdout
+
+    catalog = Path(
+        checked(
+            [
+                python,
+                "-IB",
+                "-c",
+                """
+import sys
+from pathlib import Path
+import sheba
+from sheba.presets.inventory import catalog_dir, load_catalog
+venv = Path(sys.prefix)
+catalog = catalog_dir() / "pi-lite.json"
+assert Path(sheba.__file__).is_relative_to(venv)
+assert catalog.is_relative_to(venv) and catalog.is_file()
+[manifest] = load_catalog("pi-lite").manifests
+assert manifest.id == "pi-lite-r1-linux-x86_64-1.10.0-guardrails-0.24.2"
+print(catalog)
+""",
+            ],
+            base,
+            root,
+        )
+        .decode()
+        .strip()
+    )
+    host_tree = "166feba72473c362821dabd11b56db4e8a7d1deaad372feba6991d9c621bfabd"
+    object_tree = "1f7c494a52cbf30d2138cc4d628af5249ee2fdbecc3f3fff5e92c726c6215b68"
+    # Add an audit hook to the disposable interpreter without altering the console or package.
+    hook = catalog.parents[3] / "sitecustomize.py"
+    hook.write_text("""
+import json
+import os
+import sys
+if path := os.environ.get("SHEBA_TEST_OPEN_AUDIT"):
+    log = open(path, "a", buffering=1)
+    def observe(event, args):
+        if event == "open" and isinstance(args[0], (str, bytes)):
+            log.write(json.dumps(os.fsdecode(args[0])) + "\\n")
+    sys.addaudithook(observe)
+    with open(__file__, "rb") as control:
+        control.read(1)
+""")
+
+    @contextmanager
+    def home(label):
+        with _preset_coding_sink() as coding:
+            local = root / label
+            local.mkdir(mode=0o700)
+            env = base.copy()
+            for key in (
+                "HOME",
+                "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME",
+                "XDG_STATE_HOME",
+                "XDG_CACHE_HOME",
+                "XDG_RUNTIME_DIR",
+                "TMPDIR",
+                "PI_CODING_AGENT_DIR",
+            ):
+                directory = local / key.lower()
+                directory.mkdir(mode=0o700)
+                env[key] = str(directory)
+            agent = Path(env["PI_CODING_AGENT_DIR"])
+            repo = _guardrails_project(local, env)
+            (agent / "settings.json").write_text('{"packages":[],"defaultProjectTrust":"never"}')
+            _guardrails_models(agent, coding.origin)
+            config = Path(env["XDG_CONFIG_HOME"]) / "sheba/host.toml"
+            config.parent.mkdir(mode=0o700)
+            config.write_text(f"""
+schema_version=1
+[defaults]
+model="coding-{label}"
+[hosts.pi]
+binary={json.dumps(str(binary))}
+preset_binary={json.dumps(str(binary))}
+[hosts.pi.instances.personal]
+root_dir={json.dumps(str(agent))}
+visibility="public"
+[providers.coding-fixture]
+protocol="openai-compatible"
+auth_kind="api-key"
+env_var="{_GUARDRAILS_KEY_VAR}"
+base_url="{coding.origin}/v1"
+visibility="public"
+[models.coding-{label}]
+provider="coding-fixture"
+remote_id="primary"
+visibility="public"
+""")
+            config.chmod(0o600)
+            checked([console, "grant"], env, repo)
+            state = Path(env["XDG_STATE_HOME"]) / "sheba"
+            launcher = Path(env["XDG_DATA_HOME"]) / "sheba/preset-bin/pi-lite"
+            store.operator_policy(
+                state, "personal", store.directory(agent), create_id=store.new_id()
+            )
+            entry = state / "v1/presets/pi-lite/entry.json"
+            source = local / "source"
+            proof = json.loads(
+                checked(
+                    [
+                        python,
+                        "-IB",
+                        checkout / "scripts/prepare_pi_offline.py",
+                        "--archives",
+                        archives,
+                        "--host-dir",
+                        binary.parent,
+                        "--output",
+                        source,
+                    ],
+                    env,
+                    repo,
+                )
+            )
+            assert proof == dict(
+                schema_version=1,
+                host_version="1.10.0",
+                host_tree=host_tree,
+                host_members=234,
+                object_digest=object_tree,
+                files=283,
+                bytes=1_147_370,
+                restored=True,
+                qualified=False,
+            )
+            audit, trace = local / "opens.jsonl", local / "syscalls"
+            audit_env = env | {"SHEBA_TEST_OPEN_AUDIT": str(audit)}
+            targets = (
+                Path(env["HOME"]) / ".pi/agent/auth.json",
+                Path(env["HOME"]) / ".pi/agent/sessions/fixture.jsonl",
+                agent / "sessions/dedicated-secret-fixture.jsonl",
+            )
+            for target in targets:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("synthetic production wheel canary")
+
+            def traced(argv):
+                audit.unlink(missing_ok=True)
+                return _guardrails_trace(strace, trace, argv)
+
+            audited = []
+
+            def boundary(step, *, positive=False):
+                observed = trace.read_text(errors="replace")
+                paths = {json.loads(line) for line in audit.read_text().splitlines()}
+                counts = _preset_open_counts(observed, repo, (*targets, hook, catalog))
+                if positive:
+                    assert str(targets[-1]) in paths
+                    assert counts.pop(targets[-1]).readable == 1
+                    paths.remove(str(targets[-1]))
+                assert str(hook) in paths and counts.pop(hook).readable > 0
+                if step in {"apply", "repeat", "check", "doctor"}:
+                    assert {str(catalog), catalog.name} & paths
+                    assert counts[catalog].readable > 0
+                del counts[catalog]
+                assert all(count == _PresetOpenCounts() for count in counts.values()), counts
+                assert (
+                    not {part for target in targets for part in (str(target), target.name)} & paths
+                )
+                audited.append(step)
+                return observed
+
+            checked(
+                traced(
+                    [
+                        python,
+                        "-c",
+                        "from pathlib import Path; import sys; Path(sys.argv[1]).read_bytes()",
+                        targets[-1],
+                    ]
+                ),
+                audit_env,
+                repo,
+            )
+            boundary("positive_canary", positive=True)
+
+            def command(*args, audit_step=None, expected=0):
+                argv = [console, *args, "--json"]
+                raw = checked(
+                    traced(argv) if audit_step else argv,
+                    audit_env if audit_step else env,
+                    repo,
+                    expected,
+                )
+                if audit_step:
+                    boundary(audit_step)
+                return json.loads(raw)
+
+            def accepted(operation, *args):
+                argv = ("preset", operation, "pi-lite", *args)
+                preview = command(*argv, "--dry-run")
+                assert preview["plan_digest"], preview
+                return command(*argv, "--accept-plan", preview["plan_digest"], audit_step=operation)
+
+            def inspect():
+                for cmd in ("check", "doctor"):
+                    report = command(cmd, "--preset", "pi-lite", audit_step=cmd)
+                    preset = report["preset"]
+                    assert (preset["activation"], preset["launcher"], preset["launch"]) == (
+                        "active",
+                        "verified",
+                        "ready",
+                    ), report
+                    assert (preset["approval"], preset["revision"], preset["host_tree"]) == (
+                        "manual",
+                        "1",
+                        host_tree,
+                    ), report
+                    assert preset["model"] == f"coding-{label}"
+                    assert report["runtime_observed"]["status"] == "unverified"
+                    assert [item["role"] for item in preset["components"]] == [
+                        "permissions",
+                        "permissions",
+                        "display",
+                    ]
+                    assert all(item["verification"] == "verified" for item in preset["components"])
+                return [item["path"] for item in preset["components"]]
+
+            def probes():
+                for flag in ("--version", "-V", "--help", "-h"):
+                    direct = run([binary, flag], _probe_env(env), repo)
+                    managed = run([launcher, flag], env, repo)
+                    assert direct.stdout or direct.stderr
+                    assert (managed.returncode, managed.stdout, managed.stderr) == (
+                        direct.returncode,
+                        direct.stdout,
+                        direct.stderr,
+                    )
+
+            argv = [launcher, "--no-session"]
+
+            def handoffs(observed):
+                return [
+                    call
+                    for _, call in _trace_calls(observed)
+                    if call.startswith("execveat(") and str(binary) in call
+                ]
+
+            def reject_saved_trust():
+                trust = agent / "trust.json"
+                assert not trust.exists()
+                for trusted in (repo, repo.parent):
+                    before = len(coding.requests)
+                    trust.write_text(json.dumps({str(trusted): True}))
+                    try:
+                        with _preset_terminal(traced(argv), audit_env, repo, 130) as terminal:
+                            terminal.expect(b"has saved project or parent approval")
+                            assert terminal.proc.wait(timeout=10) == 4
+                        assert not handoffs(boundary(f"saved_trust_{trusted.name}"))
+                        assert len(coding.requests) == before
+                    finally:
+                        trust.unlink()
+
+            def read(step, *, managed=True):
+                with _preset_terminal(
+                    traced(argv) if managed else _guardrails_native(binary, []),
+                    audit_env if managed else env,
+                    repo,
+                    130,
+                ) as terminal:
+                    # The fixture server checks project context in every model request.
+                    terminal.expect(b"primary", timeout=45)
+                    result = _guardrails_turn(
+                        coding, terminal, step, "read", {"path": _PRESET_ORDINARY}
+                    )
+                    assert "SYNTHETIC_ALLOWED_READ" in str(result)
+                if managed:
+                    observed = boundary(step)
+                    _guardrails_assert_connections(observed, coding.origin)
+                    [handoff] = handoffs(observed)
+                    assert handoff.count('"-e"') == 3
+                    positions = [
+                        handoff.index(json.dumps(path, ensure_ascii=False)) for path in components
+                    ]
+                    assert positions == sorted(positions)
+
+            assert accepted("apply", "--source", source)["status"] == "applied"
+            assert str(console) in launcher.read_text()
+            assert checked(traced(argv), audit_env, repo, expected=4) == b""
+            assert not handoffs(boundary("noninteractive"))
+
+            def snapshot():
+                objects = launcher.parent.parent / "presets/objects"
+                paths = [launcher, *state.rglob("*"), *source.rglob("*"), *objects.rglob("*")]
+                return {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in paths if p.is_file()}
+
+            before = snapshot()
+            assert (
+                command("preset", "apply", "pi-lite", audit_step="repeat")["status"] == "unchanged"
+            )
+            assert snapshot() == before
+            components = inspect()
+            probes()
+            reject_saved_trust()
+            read(f"{label}_first")
+            assert (
+                json.loads((agent / "settings.json").read_text())["lastChangelogVersion"]
+                == "1.10.0"
+            )
+            read(f"{label}_restart")
+
+            def remove():
+                assert accepted("remove")["status"] == "removed"
+                assert not launcher.exists()
+                assert command("preset", "remove", "pi-lite")["status"] == "unchanged"
+
+            @contextmanager
+            def reinstall():
+                old_id = json.loads(entry.read_bytes())["installation_id"]
+                old_script = launcher.read_bytes()
+                remove()
+                yield
+                assert accepted("apply", "--source", source)["status"] == "applied"
+                assert json.loads(entry.read_bytes())["installation_id"] != old_id
+                stale = launcher.with_name("stale-pi-lite")
+                stale.write_bytes(old_script)
+                stale.chmod(0o700)
+                checked([stale, "--version"], env, repo, expected=4)
+                probes()
+
+            yield remove, reinstall, read
+            print(
+                json.dumps(
+                    dict(
+                        home=label,
+                        dual_audit_runs=audited,
+                        requests=_assert_guardrails_requests(coding),
+                    )
+                )
+            )
+
+    with home("a") as (remove_a, reinstall_a, read_a), home("b") as (remove_b, _, read_b):
+        with reinstall_a():
+            read_b("b_after_a_removed")
+        remove_a()
+        remove_b()
+        read_a("a_native_after_remove", managed=False)
+        read_b("b_native_after_remove", managed=False)
+
+
+def test_agy_projected_plugin_identity_fallback(
+    hermetic_env: HermeticEnv, request: pytest.FixtureRequest
+) -> None:
+    from sheba.config import load_config
+    from sheba.policy import resolve_effective
+
+    with _host_evidence(
+        request,
+        "agy",
+        target="projected plugin inventory",
+        success_reason="Both identity forms honored. Authenticated loading is unverified.",
+    ) as evidence:
+        henv = hermetic_env
+        binary = _host_binary("agy")
+        env = _host_env(henv)
+        offline = _offline_prefix(env, henv.root)
+        _verify_agy_pin(evidence, binary, offline, env, henv.root)
+        repo = _git_repo(henv.root / "repo", env)
+        henv.write_host_toml(f"[hosts.agy]\nbinary = {json.dumps(str(binary))}\n")
+        adapter = get_adapter("agy")
+        parsed = adapter.parse_args([], str(repo))
+        native = henv.home / ".gemini" / "config"
+        for ref in ("sample", "sample@market"):
+            package = native / "plugins" / ref
+            package.mkdir(parents=True)
+            (package / "plugin.json").write_text(json.dumps({"name": "sample", "version": "1.0.0"}))
+
+        def inventory() -> dict[str, bool]:
+            result = _run([*offline, binary, "plugin", "list", "--json"], env, repo)
+            assert result.returncode == 0, result.stderr
+            return {row["name"]: row["enabled"] for row in json.loads(result.stdout)}
+
+        for bare, qualified in ((True, False), (False, True), (False, False)):
+            henv.write_global_config(f"""
+[plugins.bare]
+host = "agy"
+native_ref = "sample"
+enabled_by_default = {json.dumps(bare)}
+[plugins.qualified]
+host = "agy"
+native_ref = "sample@market"
+enabled_by_default = {json.dumps(qualified)}
+""")
+            config = load_config(repo, env)
+            resolution = resolve_effective(config, effective_cwd=str(repo), env=env, host="agy")
+            (output,) = adapter.plan_resource_projection(
+                parsed, resolution, str(repo), ()
+            ).native_outputs
+            settings = native / "config.json"
+            settings.write_text(json.dumps({"plugins": {"sample": {"enabled": bare}}}))
+            assert inventory() == dict.fromkeys(("sample", "sample@market"), bare)
+            settings.write_bytes(output.content)
+            assert inventory() == {"sample": bare, "sample@market": qualified}
+
+        launch = _run(
+            [
+                *offline,
+                sys.executable,
+                "-m",
+                "sheba",
+                "_launch",
+                "--host",
+                "agy",
+                "--",
+                "--print=probe",
+            ],
+            env,
+            repo,
+        )
+        assert launch.returncode == 4 and "isolation is unverified" in launch.stderr
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("--print=--help",),
+        ("--print=probe", "--output_format=json"),
+        ("--print=probe", "--output_format", "json"),
+    ],
+    ids=["joined-print", "joined-output-format", "split-output-format"],
+)
+def test_agy_print_options_reach_authentication_gate(
+    hermetic_env: HermeticEnv, request: pytest.FixtureRequest, args: tuple[str, ...]
+) -> None:
+    with _host_evidence(
+        request,
+        "agy",
+        target=f"print authentication gate ({request.node.callspec.id})",
+        success_reason="Sheba's projected print arguments reached authentication.",
+    ) as evidence:
+        henv = hermetic_env
+        binary = _host_binary("agy")
+        env = _host_env(henv)
+        offline = _offline_prefix(env, henv.root)
+        _verify_agy_pin(evidence, binary, offline, env, henv.root)
+        repo = _git_repo(henv.root / "repo", env)
+        henv.write_host_toml(f"[hosts.agy]\nbinary = {json.dumps(str(binary))}\n")
+        help_marker = "usage of antigravity:"
+        if args == ("--print=--help",):
+            split = _run([*offline, binary, "--print", "--help", "--no-server"], env, repo)
+            assert split.returncode == 0 and help_marker in (split.stdout + split.stderr).lower()
+        result = _run_agy_auth_probe(
+            [
+                *offline,
+                sys.executable,
+                "-m",
+                "sheba",
+                "_launch",
+                "--host",
+                "agy",
+                "--",
+                *args,
+                "--no-server",
+            ],
+            env,
+            repo,
+        )
+        output = f"{result.stdout}\n{result.stderr}".lower()
+        if "listen tcp 127.0.0.1:" in output and "socket: operation not permitted" in output:
+            raise _EvidenceUnavailable("sandbox denied AGY's local authentication listener")
+        assert result.returncode != 0 and (
+            "waiting for authentication" in output or "authentication required" in output
+        ), output
+        assert help_marker not in output

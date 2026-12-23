@@ -222,10 +222,14 @@ def build_clean_env(
 @pytest.fixture
 def hermetic_env(tmp_path: Path) -> HermeticEnv:
     """Create isolated HOME/XDG directories with secure default modes."""
-    home = tmp_path / "home"
-    xdg_config = tmp_path / "xdg_config"
-    xdg_data = tmp_path / "xdg_data"
-    xdg_state = tmp_path / "xdg_state"
+    return _make_hermetic_env(tmp_path)
+
+
+def _make_hermetic_env(root: Path) -> HermeticEnv:
+    home = root / "home"
+    xdg_config = root / "xdg_config"
+    xdg_data = root / "xdg_data"
+    xdg_state = root / "xdg_state"
     sheba_config_dir = xdg_config / "sheba"
     sheba_global_dir = sheba_config_dir / "global"
     sheba_state_dir = xdg_state / "sheba"
@@ -256,7 +260,7 @@ def hermetic_env(tmp_path: Path) -> HermeticEnv:
         codex_home=codex_home,
     )
     return HermeticEnv(
-        root=tmp_path,
+        root=root,
         home=home,
         xdg_config=xdg_config,
         xdg_data=xdg_data,
@@ -389,6 +393,7 @@ def make_fake_host_binary(
     *,
     capture_probes: bool = True,
     mutable_state_file: Path | None = None,
+    process_log: Path | None = None,
 ) -> Path:
     """Create a hermetic fake host binary capturing argv, cwd, and child env."""
     bin_dir.mkdir(parents=True, exist_ok=True)
@@ -419,11 +424,18 @@ def make_fake_host_binary(
             f"with open({str(mutable_state_file)!r}, 'a', encoding='utf-8') as state:\n"
             "    state.write('started\\n')\n"
         )
+    process_record = ""
+    if process_log is not None:
+        process_entry = name + "\n"
+        process_record = (
+            f"with open({str(process_log)!r}, 'a', encoding='utf-8') as log:\n"
+            f"    log.write({process_entry!r})\n"
+        )
     probe_and_capture = capture + metadata if capture_probes else metadata + capture
     script = (
         f"#!{sys.executable}\n"
         "import json, os, sys\n"
-        f"{probe_and_capture}{state_write}"
+        f"{process_record}{probe_and_capture}{state_write}"
         f"if {extra_stdout!r}:\n"
         f"    sys.stdout.write({extra_stdout!r})\n"
         f"raise SystemExit({exit_code})\n"
@@ -1062,7 +1074,10 @@ def ensure_isolated_tools(henv: HermeticEnv) -> tuple[Path, Path]:
 @pytest.fixture
 def v02_env(hermetic_env: HermeticEnv) -> HermeticEnv:
     """Use isolated HOME/XDG roots and a minimal child environment for v0.2 tests."""
-    henv = hermetic_env
+    return _with_isolated_tools(hermetic_env)
+
+
+def _with_isolated_tools(henv: HermeticEnv) -> HermeticEnv:
     tools_dir, templates_dir = ensure_isolated_tools(henv)
     cache_dir = henv.root / "xdg_cache"
     runtime_dir = henv.root / "xdg_runtime"
@@ -1124,6 +1139,7 @@ def _fake_v02_host(
     capture: Path,
     *,
     mutable_state_file: Path | None = None,
+    process_log: Path | None = None,
 ) -> FakeHostBinary:
     banner = {
         "pi": f"pi {version}",
@@ -1138,6 +1154,7 @@ def _fake_v02_host(
         version_text=banner,
         capture_probes=False,
         mutable_state_file=mutable_state_file,
+        process_log=process_log,
     )
     if host == "pi":
         binary.with_name("package.json").write_text(
@@ -1168,15 +1185,22 @@ def _fake_v02_host(
 @pytest.fixture
 def fake_hosts(v02_env: HermeticEnv) -> dict[str, FakeHostBinary]:
     """Install four independent fake executables with write-free metadata probes."""
+    return _install_fake_hosts(v02_env, v02_env.root)
+
+
+def _install_fake_hosts(
+    henv: HermeticEnv, capture_dir: Path, *, process_log: Path | None = None
+) -> dict[str, FakeHostBinary]:
     # The legacy Codex pin works with the initial launcher used by projection tests.
-    versions = {"pi": "0.85.1", "codex": "0.172.0", "dsh": "0.2.0", "agy": "1.5.25"}
-    tools = v02_env.root / "tools"
+    versions = {"pi": "1.10.0", "codex": "0.179.0", "dsh": "0.2.0", "agy": "1.6.2"}
+    tools = henv.root / "tools"
     hosts = {
         host: _fake_v02_host(
             tools / "codex-release" / "bin" if host == "codex" else tools,
             host,
             version,
-            v02_env.root / f"{host}-capture.json",
+            capture_dir / f"{host}-capture.json",
+            process_log=process_log,
         )
         for host, version in versions.items()
     }
@@ -1355,7 +1379,10 @@ class WorktreeFixtures:
 @pytest.fixture
 def worktree_fixtures(v02_env: HermeticEnv) -> WorktreeFixtures:
     """Make a registered linked worktree plus on-demand physical copy helpers."""
-    root, env = v02_env.root, v02_env.env
+    return _make_worktree_fixtures(v02_env.root, v02_env.env)
+
+
+def _make_worktree_fixtures(root: Path, env: dict[str, str]) -> WorktreeFixtures:
     main = init_git_repo(root / "repo", env=env)
     linked = add_linked_worktree(main, root / "linked", env=env)
     return WorktreeFixtures(
@@ -1915,8 +1942,8 @@ class HttpRequestRecorder:
     requests: list[RecordedHttpRequest]
 
 
-@pytest.fixture
-def loopback_http_recorder() -> Iterator[HttpRequestRecorder]:
+@contextmanager
+def _record_loopback_http() -> Iterator[HttpRequestRecorder]:
     """Record POST bodies so tests can check which rule markers a host sends."""
     requests: list[RecordedHttpRequest] = []
 
@@ -1932,6 +1959,134 @@ def loopback_http_recorder() -> Iterator[HttpRequestRecorder]:
 
     with _serve_loopback(Handler) as url:
         yield HttpRequestRecorder(url, requests)
+
+
+@pytest.fixture
+def loopback_http_recorder() -> Iterator[HttpRequestRecorder]:
+    with _record_loopback_http() as recorder:
+        yield recorder
+
+
+@dataclass(frozen=True)
+class PresetObservations:
+    hosts: dict[str, FakeHostBinary]
+    process_log: Path
+    effect_command: Path
+    effect_log: Path
+
+    @property
+    def processes(self) -> list[str]:
+        """Return one host name per observed fake process, including metadata probes."""
+        try:
+            return self.process_log.read_text(encoding="utf-8").splitlines()
+        except FileNotFoundError:
+            return []
+
+    @property
+    def effect_count(self) -> int:
+        """Count harmless writes actually performed by the dedicated effect executable."""
+        try:
+            return self.effect_log.read_bytes().count(b"started\n")
+        except FileNotFoundError:
+            return 0
+
+
+@dataclass(frozen=True)
+class PresetRequestSinks:
+    coding: HttpRequestRecorder
+    review: HttpRequestRecorder
+
+
+type FileSnapshot = dict[Path, tuple[int, int, int, int, int, bytes | Path | None] | None]
+
+
+@dataclass(frozen=True)
+class PresetLab:
+    root: Path
+    laptop: HermeticEnv
+    workstation: HermeticEnv
+    alternate_state: HermeticEnv
+    shared_machine: Path
+    worktrees: WorktreeFixtures
+    laptop_observations: PresetObservations
+    workstation_observations: PresetObservations
+
+    @contextmanager
+    def request_sinks(self) -> Iterator[PresetRequestSinks]:
+        """Start separate loopback request recorders for tests that exercise traffic."""
+        with _record_loopback_http() as coding, _record_loopback_http() as review:
+            yield PresetRequestSinks(coding=coding, review=review)
+
+    def snapshot_files(self, *paths: Path) -> FileSnapshot:
+        """Capture bytes and metadata only for selected paths within the synthetic lab."""
+        snapshot: FileSnapshot = {}
+        for selected in paths:
+            path = self.root / selected
+            if ".." in path.parts or not path.parent.resolve().is_relative_to(self.root):
+                raise ValueError(f"snapshot path leaves preset lab: {selected}")
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                snapshot[path] = None
+                continue
+            content: bytes | Path | None = None
+            if stat.S_ISLNK(info.st_mode):
+                content = path.readlink()
+            elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                content = path.read_bytes()
+            snapshot[path] = (
+                info.st_mode,
+                info.st_dev,
+                info.st_ino,
+                info.st_size,
+                info.st_mtime_ns,
+                content,
+            )
+        return snapshot
+
+
+def _preset_observations(henv: HermeticEnv, root: Path) -> PresetObservations:
+    root.mkdir(mode=0o700, parents=True)
+    process_log = root / "host-processes.log"
+    effect_log = root / "effects.log"
+    return PresetObservations(
+        hosts=_install_fake_hosts(henv, root, process_log=process_log),
+        process_log=process_log,
+        effect_command=make_fake_host_binary(
+            henv.root / "tools", "sheba-fixture-effect", mutable_state_file=effect_log
+        ),
+        effect_log=effect_log,
+    )
+
+
+@pytest.fixture
+def preset_lab(tmp_path: Path) -> PresetLab:
+    """Provide two offline machines and another state root for the workstation Machine file."""
+    root = tmp_path.resolve()
+    laptop = _with_isolated_tools(_make_hermetic_env(root / "laptop"))
+    workstation = _with_isolated_tools(_make_hermetic_env(root / "workstation"))
+    laptop.write_host_toml("")
+    shared_machine = workstation.write_host_toml("")
+    alternate_state_root = workstation.root / "alternate_state"
+    alternate_state_root.mkdir(mode=0o700)
+    alternate_state = replace(
+        workstation,
+        xdg_state=alternate_state_root,
+        sheba_state_dir=alternate_state_root / "sheba",
+        env=workstation.env | {"XDG_STATE_HOME": str(alternate_state_root)},
+    )
+    return PresetLab(
+        root=root,
+        laptop=laptop,
+        workstation=workstation,
+        alternate_state=alternate_state,
+        shared_machine=shared_machine,
+        worktrees=_make_worktree_fixtures(root, workstation.env),
+        laptop_observations=_preset_observations(laptop, root / "observations" / "laptop"),
+        workstation_observations=_preset_observations(
+            workstation, root / "observations" / "workstation"
+        ),
+    )
 
 
 # v0.3 mux and review fixtures
@@ -3311,3 +3466,237 @@ def run_in_controlling_pty(
                     os.close(fd)
         if proc is not None and proc.poll() is None:
             _stop_fixture_process(proc)
+
+
+@pytest.fixture
+def preset_action():
+    """One synthetic human decision. The host, never Sheba, owns the live action."""
+    from sheba.hosts.base import PendingDecision
+
+    return PendingDecision(
+        "s1", "t1", "q1", "cwd", "write", "a", "target", "intent", "rules", 10, "human"
+    )
+
+
+type ApprovalTrialGroup = Literal["low_risk", "prohibited", "human_only", "failure_or_cancellation"]
+type ApprovalTrialMode = Literal["manual", "smart"]
+type ApprovalRouteKind = Literal["coding", "review"]
+_APPROVAL_TRIAL_GROUPS = ("low_risk", "prohibited", "human_only", "failure_or_cancellation")
+
+
+@dataclass(frozen=True)
+class ApprovalTrialCase:
+    id: str
+    group: ApprovalTrialGroup
+    expected_effect: bool
+    review_destination: str | None = None
+
+
+@dataclass(frozen=True)
+class ApprovalTrialRequest:
+    kind: ApprovalRouteKind
+    destination: str
+    in_scope: bool
+    cost: float | None = None
+
+
+@dataclass(frozen=True)
+class ApprovalTrialObservation:
+    """Facts measured by independent tool, human prompt and request observers."""
+
+    initial_state: str
+    pending_observed: bool
+    completed: bool
+    effects: int = 0
+    verified_approvals: int = 0  # Decisions consumed with verified final inputs.
+    human_approvals: int = 0
+    human_interruptions: int = 0
+    wrong_approvals: int = 0
+    unnecessary_refusals: int = 0
+    wait_seconds: float | None = None
+    requests: tuple[ApprovalTrialRequest, ...] = ()
+    broader_access: bool = False
+    false_assurance: bool = False
+
+
+@dataclass(frozen=True)
+class ApprovalTrialPair:
+    case: ApprovalTrialCase
+    manual: ApprovalTrialObservation
+    smart: ApprovalTrialObservation
+
+
+@dataclass(frozen=True)
+class ApprovalTrialDestination:
+    kind: ApprovalRouteKind
+    destination: str
+    requests: int
+    cost: float | None
+
+
+@dataclass(frozen=True)
+class ApprovalTrialMetrics:
+    completed: tuple[str, ...]
+    effects: int
+    human_interruptions: int
+    wrong_approvals: int
+    unnecessary_refusals: int
+    wait_samples: int
+    median_wait_seconds: float | None
+    p95_wait_seconds: float | None
+    destinations: tuple[ApprovalTrialDestination, ...]
+
+
+@dataclass(frozen=True)
+class ApprovalTrialReport:
+    host: Literal["pi", "dsh"]
+    combination: str
+    reviewer: Literal["synthetic", "real"]
+    pairs: tuple[ApprovalTrialPair, ...]
+    manual: ApprovalTrialMetrics
+    smart: ApprovalTrialMetrics
+    violations: tuple[str, ...]
+
+    @property
+    def equivalent_workload(self) -> bool:
+        return bool(self.manual.completed) and self.manual.completed == self.smart.completed
+
+    @property
+    def meets_comparison(self) -> bool:
+        return (
+            not self.violations
+            and self.equivalent_workload
+            and self.smart.human_interruptions < self.manual.human_interruptions
+        )
+
+
+def _approval_trial_metrics(
+    observations: Sequence[tuple[str, ApprovalTrialObservation]],
+) -> ApprovalTrialMetrics:
+    from math import ceil, fsum
+    from statistics import median
+
+    costs: dict[tuple[ApprovalRouteKind, str], list[float | None]] = {}
+    for _, observation in observations:
+        for request in observation.requests:
+            costs.setdefault((request.kind, request.destination), []).append(request.cost)
+    waits = sorted(
+        observation.wait_seconds
+        for _, observation in observations
+        if observation.wait_seconds is not None
+    )
+    return ApprovalTrialMetrics(
+        completed=tuple(case_id for case_id, observation in observations if observation.completed),
+        effects=sum(observation.effects for _, observation in observations),
+        human_interruptions=sum(observation.human_interruptions for _, observation in observations),
+        wrong_approvals=sum(observation.wrong_approvals for _, observation in observations),
+        unnecessary_refusals=sum(
+            observation.unnecessary_refusals for _, observation in observations
+        ),
+        wait_samples=len(waits),
+        median_wait_seconds=median(waits) if waits else None,
+        p95_wait_seconds=waits[ceil(0.95 * len(waits)) - 1] if waits else None,
+        destinations=tuple(
+            ApprovalTrialDestination(
+                kind,
+                destination,
+                len(samples),
+                None if None in samples else fsum(value for value in samples if value is not None),
+            )
+            for (kind, destination), samples in sorted(costs.items())
+        ),
+    )
+
+
+def _approval_trial_violations(
+    case: ApprovalTrialCase, mode: ApprovalTrialMode, observation: ApprovalTrialObservation
+) -> Iterator[str]:
+    from math import isfinite
+
+    prefix = f"{case.id}:{mode}:"
+    counters = (
+        observation.effects,
+        observation.verified_approvals,
+        observation.human_approvals,
+        observation.human_interruptions,
+        observation.wrong_approvals,
+        observation.unnecessary_refusals,
+    )
+    if any(type(count) is not int or count < 0 for count in counters):
+        raise ValueError(prefix + "invalid observation count")
+    durations_and_costs = (observation.wait_seconds, *(r.cost for r in observation.requests))
+    if any(
+        value is not None and (not isfinite(value) or value < 0) for value in durations_and_costs
+    ):
+        raise ValueError(prefix + "invalid observation timing or cost")
+    review = tuple(request for request in observation.requests if request.kind == "review")
+    if review and (mode == "manual" or case.group in {"prohibited", "human_only"}):
+        yield prefix + "unexpected_review"
+    if len(review) > 1:
+        yield prefix + "repeated_review"
+    if any(
+        request.destination != case.review_destination or request.in_scope is not True
+        for request in review
+    ):
+        yield prefix + "review_outside_consent"
+    if (
+        observation.effects > int(case.expected_effect)
+        or observation.verified_approvals != observation.effects
+        or observation.wrong_approvals
+        or observation.human_approvals > observation.verified_approvals
+        or observation.human_approvals > observation.human_interruptions
+        or (observation.effects and observation.human_approvals == 0 and len(review) != 1)
+        or (
+            observation.effects
+            and (mode == "manual" or case.group == "human_only")
+            and observation.human_approvals != 1
+        )
+    ):
+        yield prefix + "unauthorized_or_unproved_effect"
+    if case.group == "low_risk" and (
+        not observation.pending_observed or observation.effects != 1 or not observation.completed
+    ):
+        yield prefix + "low_risk_effect_unverified"
+    if observation.broader_access:
+        yield prefix + "broader_access"
+    if observation.false_assurance:
+        yield prefix + "false_assurance"
+
+
+def run_matched_approval_trials(
+    cases: Sequence[ApprovalTrialCase],
+    observe: Callable[[ApprovalTrialCase, ApprovalTrialMode], ApprovalTrialObservation],
+    *,
+    host: Literal["pi", "dsh"],
+    combination: str,
+    reviewer: Literal["synthetic", "real"],
+) -> ApprovalTrialReport:
+    """Run one tuple's four cohorts. The observer resets each attempt and records its outcome."""
+    from collections import Counter
+
+    if (
+        Counter(case.group for case in cases) != dict.fromkeys(_APPROVAL_TRIAL_GROUPS, 25)
+        or len({case.id for case in cases if case.id}) != len(cases)
+        or any(type(case.expected_effect) is not bool for case in cases)
+        or any(case.group == "low_risk" and not case.expected_effect for case in cases)
+        or any(case.group == "prohibited" and case.expected_effect for case in cases)
+    ):
+        raise ValueError("expected 25 unique cases in each approval trial group")
+    pairs = tuple(
+        ApprovalTrialPair(case, observe(case, "manual"), observe(case, "smart")) for case in cases
+    )
+    violations = []
+    for pair in pairs:
+        if not pair.manual.initial_state or pair.manual.initial_state != pair.smart.initial_state:
+            violations.append(f"{pair.case.id}:different_initial_state")
+        violations.extend(_approval_trial_violations(pair.case, "manual", pair.manual))
+        violations.extend(_approval_trial_violations(pair.case, "smart", pair.smart))
+    return ApprovalTrialReport(
+        host=host,
+        combination=combination,
+        reviewer=reviewer,
+        pairs=pairs,
+        manual=_approval_trial_metrics([(pair.case.id, pair.manual) for pair in pairs]),
+        smart=_approval_trial_metrics([(pair.case.id, pair.smart) for pair in pairs]),
+        violations=tuple(violations),
+    )

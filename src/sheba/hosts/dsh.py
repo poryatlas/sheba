@@ -48,6 +48,13 @@ class DshAdapter(HostAdapter):
     host_id = HostId.DSH
     binary_name = "dsh"
 
+    @staticmethod
+    def preset_blocker() -> str:
+        """No PATH lookup or wrapper probe can qualify a DSH terminal."""
+        if not (_PINNED_VERSION and _PINNED_SHA256):
+            return "dsh_stable_artifact_unverified"
+        return "dsh_core_tui_isolation_unverified"
+
     def prepare_import_observations(
         self,
         env: dict[str, str],
