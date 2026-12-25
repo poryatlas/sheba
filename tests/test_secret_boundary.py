@@ -3588,6 +3588,266 @@ enabled_by_default = {json.dumps(enabled)}
     _assert_host_not_executed(result, henv, "pi")
 
 
+@pytest.mark.parametrize("action", ["check", "doctor", "run"])
+@pytest.mark.parametrize(
+    "discovery", ["explicit", "automatic", "named", "hardlink", "package-hardlink"]
+)
+def test_pi_rpc_never_opens_unauthorized_footer_sized_extension(
+    audit_cli: AuditCLI,
+    boundary_env: HermeticEnv,
+    configured_repo: Path,
+    action: str,
+    discovery: str,
+) -> None:
+    henv = boundary_env
+    extensions = henv.pi_agent_dir / "extensions"
+    extensions.mkdir(exist_ok=True)
+    blocked = (
+        extensions if discovery in {"automatic", "named"} else configured_repo
+    ) / "restricted.ts"
+    ref = "ext:restricted" if discovery == "named" else str(blocked)
+    if discovery == "package-hardlink":
+        package = configured_repo / "restricted"
+        package.mkdir()
+        blocked = package / "index.ts"
+        ref = str(package)
+    blocked.write_bytes(b"x" * 6588)
+    if discovery in {"hardlink", "package-hardlink"}:
+        (extensions / "copy.ts").hardlink_to(blocked)
+    info = blocked.stat()
+    with (henv.sheba_config_dir / "host.toml").open("a", encoding="utf-8") as machine:
+        machine.write(f"""
+[plugins.restricted]
+host = "pi"
+native_ref = {json.dumps(ref)}
+visibility = "granted-projects"
+enabled_by_default = true
+""")
+
+    args = (
+        ("run", "pi", "--", "--mode=rpc")
+        if action == "run"
+        else (action, "--host=pi", "--surface=t3-rpc", "--json")
+    )
+    result = audit_cli(
+        *args,
+        cwd=configured_repo,
+        stop_at_binary=(henv.root / "tools" / "pi").resolve() if action == "run" else None,
+        forbidden_paths=(blocked,),
+        forbidden_identities=((info.st_dev, info.st_ino),),
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("action", ["run", "_launch"])
+def test_private_instance_grant_error_omits_identifier(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, configured_repo: Path, action: str
+) -> None:
+    private_root = boundary_env.root / "instance"
+    private_root.mkdir(mode=0o700)
+    with (boundary_env.sheba_config_dir / "host.toml").open("a", encoding="utf-8") as machine:
+        machine.write(f"""
+[hosts.pi.instances.confidential]
+root_dir = {json.dumps(str(private_root))}
+visibility = "granted-projects"
+[profiles.pi-restricted]
+host = "pi"
+instance_id = "confidential"
+""")
+    host = "pi" if action == "run" else "--host=pi"
+    result = audit_cli(
+        action,
+        host,
+        "--profile=pi-restricted",
+        cwd=configured_repo,
+        forbidden_values=("confidential", "pi-restricted"),
+    )
+    assert result.returncode == 4 and not result.stdout
+    assert "grant" in result.stderr
+
+
+@pytest.mark.parametrize("command", ["check", "doctor"])
+@pytest.mark.parametrize("output_args", [(), ("--json",)], ids=["text", "json"])
+def test_surface_diagnostics_redact_identifiers_in_all_sections(
+    audit_cli: AuditCLI,
+    boundary_env: HermeticEnv,
+    configured_repo: Path,
+    command: str,
+    output_args: tuple[str, ...],
+) -> None:
+    root = boundary_env.root / "pi-key-sample"
+    root.mkdir(mode=0o700)
+    skill = boundary_env.sheba_config_dir / "redaction-fixture"
+    license_dir = skill / "pi-key-sample"
+    license_dir.mkdir(parents=True)
+    (skill / "SKILL.md").write_text(
+        "---\nname: redaction-fixture\ndescription: Fixture skill\n---\n"
+    )
+    (license_dir / "LICENSE").write_text("fixture license\n")
+    with (boundary_env.sheba_config_dir / "host.toml").open("a", encoding="utf-8") as machine:
+        machine.write(f"""
+[hosts.pi.instances.pi-key-sample]
+root_dir = {json.dumps(str(root))}
+visibility = "public"
+[plugins.key-sample]
+host = "pi"
+native_ref = "ext:disabled"
+visibility = "public"
+enabled_by_default = false
+[plugins.key-enabled]
+host = "pi"
+native_ref = "ext:enabled"
+visibility = "public"
+enabled_by_default = true
+[profiles.pi-key-sample]
+host = "pi"
+instance_id = "pi-key-sample"
+plugins_disable = ["key-sample"]
+[rules.pi-key-sample]
+text = "fixture rule"
+visibility = "public"
+enabled_by_default = true
+[skills.redaction-fixture]
+path = "redaction-fixture"
+visibility = "public"
+enabled_by_default = true
+""")
+    result = audit_cli(
+        command,
+        "--host=pi",
+        "--profile=pi-key-sample",
+        "--surface=t3-rpc",
+        *output_args,
+        cwd=configured_repo,
+        forbidden_values=("key-sample", "key-enabled"),
+    )
+    assert result.returncode == 0, result.stderr
+    if output_args:
+        report = json.loads(result.stdout)
+        assert report["profile"] == "<redacted>"
+        assert report["declared"]["plugins_enabled"] == ["<redacted>"]
+        assert report["declared"]["plugins_disabled"] == ["<redacted>"]
+        assert any(item["id"] == "<redacted>" for item in report["resources"]["effective"])
+        skill_report = next(
+            item for item in report["resources"]["effective"] if item["id"] == "redaction-fixture"
+        )
+        assert skill_report["footprint"]["license_files"] == ["<redacted>/LICENSE"]
+        assert any(path.endswith("/<redacted>") for path in report["on_disk"]["affected_instances"])
+
+
+def test_reused_daemon_private_instance_error_omits_identifier(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, configured_repo: Path
+) -> None:
+    private_root = boundary_env.root / "codex-confidential"
+    private_root.mkdir(mode=0o700)
+    with (boundary_env.sheba_config_dir / "host.toml").open("a", encoding="utf-8") as machine:
+        machine.write(f"""
+[hosts.codex.instances.confidential]
+root_dir = {json.dumps(str(private_root))}
+visibility = "granted-projects"
+[profiles.codex-restricted]
+host = "codex"
+instance_id = "confidential"
+""")
+    launch = audit_cli(
+        "run",
+        "codex",
+        "--profile=codex-restricted",
+        "--",
+        "app-server",
+        cwd=configured_repo,
+        forbidden_values=("confidential",),
+    )
+    assert launch.returncode == 4 and not launch.stdout
+    assert "reused_daemon_requires_public:instance:<redacted>" in launch.stderr
+
+    doctor = audit_cli(
+        "doctor",
+        "--host=codex",
+        "--profile=codex-restricted",
+        "--surface=codex-app-server",
+        "--json",
+        cwd=configured_repo,
+        forbidden_values=("confidential",),
+    )
+    assert doctor.returncode == 4
+    assert "reused_daemon_requires_public:instance:<redacted>" in doctor.stderr
+
+
+@pytest.mark.parametrize("output_args", [(), ("--json",)], ids=["text", "json"])
+def test_runtime_observed_evidence_redacts_credential_shaped_identifiers(
+    boundary_env: HermeticEnv,
+    output_args: tuple[str, ...],
+) -> None:
+    repo = init_git_repo(boundary_env.root / "pi-key-sample", env=boundary_env.env)
+    boundary_env.write_host_toml("""
+[providers.pi-key-sample]
+protocol = "openai-compatible"
+auth_kind = "none"
+base_url = "https://public.example.invalid/v1"
+visibility = "public"
+hosts = ["pi"]
+
+[models.pi-key-sample]
+provider = "pi-key-sample"
+remote_id = "pi-key-sample"
+visibility = "public"
+hosts = ["pi"]
+
+[rules.pi-key-sample]
+text = "fixture rule"
+visibility = "public"
+enabled_by_default = true
+hosts = ["pi"]
+""")
+    evidence = json.dumps(
+        {
+            "schema_version": 1,
+            "host": "pi",
+            "entry": "standalone",
+            "session_id": "sess-1",
+            "cwd": str(repo),
+            "provider": "pi-key-sample",
+            "model": "pi-key-sample",
+            "resources": [
+                {
+                    "kind": "rule",
+                    "id": "pi-key-sample",
+                    "projected": "passed",
+                    "enumerated": "passed",
+                    "selected": "passed",
+                }
+            ],
+        }
+    )
+    from conftest import run_sheba_subprocess
+
+    result = run_sheba_subprocess(
+        [
+            "check",
+            "--host=pi",
+            "--entry=standalone",
+            "--model=pi-key-sample",
+            "--surface=t3-rpc",
+            "--evidence",
+            "-",
+            *output_args,
+        ],
+        boundary_env.env,
+        cwd=repo,
+        stdin_text=evidence,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "key-sample" not in result.stdout + result.stderr
+    if output_args:
+        runtime = json.loads(result.stdout)["runtime_observed"]
+        assert runtime["evidence_received"] is True
+        assert runtime["provider"] == "<redacted>"
+        assert runtime["model"] == "<redacted>"
+        assert runtime["cwd"].endswith("/<redacted>")
+        assert runtime["resources"][0]["id"] == "<redacted>"
+
+
 @pytest.mark.parametrize(
     "manifest_kind", ["malformed", "unsafe-symlink", "extension-glob", "conditional-exports"]
 )
@@ -7838,6 +8098,52 @@ def test_setup_rejects_a_native_config_target_before_open(
     assert not boundary_env.sheba_state_dir.exists()
 
 
+@pytest.mark.parametrize("command", ["check", "doctor"])
+@pytest.mark.parametrize("installed", [False, True])
+def test_v031_surface_diagnostics_zero_open_and_write(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, command: str, installed: bool
+) -> None:
+    henv = boundary_env
+    excluded = henv.root / "excluded-rule.md"
+    excluded.write_text("Synthetic excluded content.\n")
+    selected = henv.root / "selected-pi"
+    selected.mkdir(mode=0o700)
+    unused = henv.root / "unused-pi"
+    unused.mkdir(mode=0o700)
+    (unused / "settings.json").write_text('{"defaultModel":"unselected"}')
+    henv.write_host_toml(f"""
+schema_version = 1
+[hosts.pi.instances.selected]
+root_dir = "{selected}"
+visibility = "public"
+[hosts.pi.instances.unused]
+root_dir = "{unused}"
+visibility = "granted-projects"
+[rules.excluded]
+path = "{excluded}"
+surfaces = ["terminal-tui"]
+enabled_by_default = true
+visibility = "public"
+""")
+    before = _snapshot(henv)
+    result = audit_cli(
+        command,
+        "--host=pi",
+        "--instance=selected",
+        "--surface=t3-rpc",
+        "--json",
+        installed_console=installed,
+        forbidden_paths=(excluded, unused / "settings.json"),
+    )
+    assert result.returncode == 0, result.stderr
+    launch = json.loads(result.stdout)["readiness"]["launch"]
+    assert launch["instance_scope"] == "managed" and launch["approval_owner"] == "rpc-client"
+    _assert_no_write_opens(result, allow_console_devices=installed)
+    _assert_snapshot_preserved(henv, before)
+    if not result.strace_available:
+        pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
+
+
 @pytest.mark.parametrize("installed", [False, True])
 def test_v031_surface_default_run_probe_keeps_project_and_instance_closed(
     audit_cli: AuditCLI, boundary_env: HermeticEnv, configured_repo: Path, installed: bool
@@ -7862,5 +8168,35 @@ def test_v031_surface_default_run_probe_keeps_project_and_instance_closed(
     )
     assert (result.returncode, result.stdout, result.stderr) == (0, "fixture-probe\n", "")
     _assert_no_write_opens(result, allow_console_devices=installed)
+    if not result.strace_available:
+        pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
+
+
+@pytest.mark.parametrize("installed", [False, True])
+def test_v031_surface_public_preview_avoids_standalone_native_config(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, installed: bool
+) -> None:
+    from test_surfaces import _reused_config
+
+    henv = boundary_env
+    personal = henv.codex_home / "config.toml"
+    personal.write_text('model = "standalone-only-model"\n')
+    profile, _ = _reused_config(henv, "codex")
+    before = _snapshot(henv)
+    result = audit_cli(
+        "doctor",
+        "--host=codex",
+        "--surface=codex-app-server",
+        "--profile",
+        profile,
+        "--json",
+        installed_console=installed,
+        forbidden_paths=(personal,),
+        forbidden_values=("standalone-only-model",),
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["readiness"]["launch"]["public_only"] is True
+    _assert_no_write_opens(result, allow_console_devices=installed)
+    _assert_snapshot_preserved(henv, before)
     if not result.strace_available:
         pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")

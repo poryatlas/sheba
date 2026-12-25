@@ -6,9 +6,170 @@ from collections.abc import Callable, Mapping
 from inspect import Parameter, signature
 
 from sheba import config, git_identity, policy
-from sheba.hosts.base import HostAdapter, NativeObservation
+from sheba.hosts import get_adapter
+from sheba.hosts.base import HostAdapter, NativeObservation, ParsedHostArgs
 from sheba.safeio import native_root_env_var
-from sheba.types import EffectiveResolution, HostId, LoadedConfig, WorktreeIdentity
+from sheba.surfaces import HOST_SURFACES, classify_surface
+from sheba.types import (
+    REUSED_DAEMON_ENTRY_MODES,
+    EffectiveResolution,
+    HostId,
+    InvalidInputError,
+    LoadedConfig,
+    ResourceDeclaration,
+    ResourceKind,
+    Surface,
+    SurfaceContext,
+    WorktreeIdentity,
+)
+
+_PREVIEW_ARGS: dict[tuple[HostId, Surface], tuple[str, ...]] = {
+    (HostId.PI, Surface.T3_RPC): ("--mode", "rpc"),
+    (HostId.PI, Surface.HEADLESS_JSON): ("--mode", "json"),
+    (HostId.PI, Surface.HEADLESS_PRINT): ("--print",),
+    (HostId.CODEX, Surface.CODEX_APP_SERVER): ("app-server",),
+    (HostId.CODEX, Surface.CODEX_EXEC): ("exec",),
+    (HostId.AGY, Surface.AGY_ACP): ("acp", "--stdio"),
+    (HostId.AGY, Surface.HEADLESS_PRINT): ("--print", "preview"),
+}
+_DAEMON_SURFACES = {Surface.CODEX_APP_SERVER, Surface.AGY_ACP}
+
+
+def resolve_check_inspection(
+    cwd: str,
+    env: dict[str, str],
+    *,
+    host: HostId | None,
+    profile: str | None,
+    model: str | None,
+    instance: str | None,
+    surface: str | None,
+    validate_config: Callable[[LoadedConfig | None, Mapping[str, str]], None],
+) -> tuple[
+    LoadedConfig | None, EffectiveResolution, tuple[WorktreeIdentity, str] | None, ParsedHostArgs
+]:
+    invalid_surface = InvalidInputError(
+        "invalid surface for the selected host", code="invalid_surface"
+    )
+    try:
+        requested = Surface(surface) if surface is not None else Surface.TERMINAL_TUI
+    except ValueError:
+        raise invalid_surface from None
+    if host is not None and requested not in HOST_SURFACES.get(host, (Surface.TERMINAL_TUI,)):
+        raise invalid_surface
+
+    worktree = git_identity.resolve_worktree_details(cwd)
+    identity = worktree[0] if worktree is not None else None
+    public_preview = requested in _DAEMON_SURFACES
+    config_options = {
+        "worktree_root": identity.worktree_root if identity is not None else None,
+        "defer_profile_defaults": True,
+    }
+    loaded_config = config.load_config(cwd, env, **config_options)
+    inferred_host = host is None
+    if host is None:
+        host = policy.select_configured_host(loaded_config, identity, profile)
+        if requested not in HOST_SURFACES.get(host, (Surface.TERMINAL_TUI,)):
+            raise invalid_surface
+
+    validate_config(loaded_config, env)
+    adapter = get_adapter(host)
+    parsed = adapter.parse_args(list(_PREVIEW_ARGS.get((host, requested), ())), cwd)
+    tty = requested is Surface.TERMINAL_TUI
+    context = (
+        SurfaceContext(host, requested, "standalone", False, tty, tty)
+        if host is HostId.DSH
+        else classify_surface(host, parsed, stdin_tty=tty, stdout_tty=tty)
+    )
+    resolution = policy.resolve_effective(
+        loaded_config,
+        effective_cwd=cwd,
+        env=env,
+        host=None if inferred_host and public_preview else host,
+        cli_profile=profile,
+        cli_model=model,
+        cli_instance_id=instance,
+        subcommand=parsed.subcommand,
+        surface_context=context,
+        reused_daemon_public_only=public_preview,
+        allow_short_profile=True,
+        strict_missing_when_unconfigured=True,
+        expected_host=host if inferred_host and public_preview else None,
+    )
+    if public_preview and loaded_config is not None and loaded_config.project_config is not None:
+        from dataclasses import replace
+
+        loaded_config = replace(loaded_config, project_config=None)
+    return loaded_config, resolution, worktree, parsed
+
+
+def launch_preview_report(
+    resolution: EffectiveResolution,
+    redact_label: Callable[[str], str],
+    component_blockers: Mapping[str, str],
+) -> dict[str, object]:
+    from sheba.provenance import redact_scoped_label
+
+    context = resolution.surface_context
+    assert context is not None
+    active = bool(resolution.skills_enabled or resolution.mcps_enabled or resolution.rules_enabled)
+    instance_scope = "native" if resolution.instance is None else "managed"
+    reused = REUSED_DAEMON_ENTRY_MODES.get(context.host)
+    if (
+        active
+        and context.entry_mode is not None
+        and (context.host is HostId.CODEX or context.entry_mode == "acp")
+    ):
+        instance_scope = "isolated-generation"
+    elif reused is not None and context.entry_mode == reused and resolution.instance is not None:
+        instance_scope = "dedicated-public"
+    approval_owner = (
+        "rpc-client"
+        if context.surface is Surface.T3_RPC
+        else "native"
+        if context.surface is Surface.TERMINAL_TUI
+        else "none"
+    )
+    report = {
+        "surface": context.surface,
+        "entry_mode": context.entry_mode,
+        "public_only": context.public_only,
+        "instance_scope": instance_scope,
+        "approval_owner": approval_owner,
+        "approval_verified": False,
+        "components": [
+            {
+                "scope": redact_label(redact_scoped_label(item.scope)),
+                "action": "blocked" if item.scope in component_blockers else item.action,
+                "reason": component_blockers.get(item.scope, item.reason),
+            }
+            for item in resolution.surface_decisions
+        ],
+    }
+    if resolution.instance_remapped:
+        report.update(instance_remapped=True, instance_source="profile")
+    return report
+
+
+def surface_suppressed_resources(
+    visible: tuple[ResourceDeclaration, ...],
+    config: LoadedConfig | None,
+    resolution: EffectiveResolution,
+) -> set[tuple[ResourceKind, str]]:
+    context = resolution.surface_context
+    if context is None:
+        return set()
+    masked_assets = policy._surface_masked_assets(config, context.surface) if config else []
+    suppressed = {
+        decision.scope for decision in resolution.surface_decisions if decision.action != "enabled"
+    }
+    return {
+        (item.kind, item.id)
+        for item in visible
+        if f"{item.kind}:{item.id}" in suppressed
+        or (item.surfaces is not None and context.surface not in item.surfaces)
+        or policy._overlaps_surface_mask(item, masked_assets)
+    }
 
 
 def resolve_inspection(
@@ -46,7 +207,11 @@ def observe_host(
     env: dict[str, str],
     loaded_config: LoadedConfig | None,
     resolution: EffectiveResolution,
+    *,
+    parsed: ParsedHostArgs | None = None,
 ) -> NativeObservation:
+    if parsed is not None and (launch_observe := getattr(adapter, "observe_launch_readonly", None)):
+        return launch_observe(cwd, env, loaded_config, resolution)
     observe = adapter.observe_readonly
     authorized_instance = resolution.instance
     host = resolution.host

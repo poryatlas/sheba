@@ -141,6 +141,7 @@ class DshAdapter(HostAdapter):
         env: dict[str, str],
         loaded_config: LoadedConfig | None,
         resolution: EffectiveResolution,
+        parsed: ParsedHostArgs | None = None,
     ) -> NativeReadiness:
         self._guard_roots(
             env,

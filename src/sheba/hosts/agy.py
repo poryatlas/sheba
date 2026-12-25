@@ -49,6 +49,7 @@ from sheba.types import (
     LoadedConfig,
     MachineConfig,
     McpTransport,
+    MissingBindingError,
     PathError,
     ProjectionGeneration,
     ResourceKind,
@@ -515,6 +516,40 @@ class AgyAdapter(HostAdapter):
             host_binary_version=version,
         )
 
+    def observe_launch_readonly(
+        self,
+        cwd: str,
+        env: dict[str, str],
+        loaded_config: LoadedConfig | None,
+        resolution: EffectiveResolution,
+    ) -> NativeObservation:
+        if not resolution.public_only:
+            self.native_config_root(
+                cwd, env, loaded_config, authorized_instance=resolution.instance
+            )
+        machine = loaded_config.machine_config if loaded_config is not None else None
+        try:
+            binary = resolve_trusted_host_binary(
+                self.host_id,
+                self.binary_name,
+                cwd,
+                env,
+                machine,
+                authorized_instance=resolution.instance,
+            )
+            with open_digest_pinned_binary(binary, _PINNED_SHA256) as fd:
+                if fd is not None:
+                    return NativeObservation(
+                        host_binary_status="available", host_binary_version=_PINNED_VERSION
+                    )
+        except HostUnavailableError:
+            return NativeObservation(host_binary_status="missing")
+        except (InvalidInputError, ConflictOrDeniedError) as exc:
+            return NativeObservation(blockers=(exc.code,))
+        except (PathError, OSError) as exc:
+            safeio.reraise_if_io_error(exc)
+        return NativeObservation()
+
     def observe_readonly(
         self,
         cwd: str,
@@ -573,7 +608,20 @@ class AgyAdapter(HostAdapter):
         env: dict[str, str],
         loaded_config: LoadedConfig | None,
         resolution: EffectiveResolution,
+        parsed: ParsedHostArgs | None = None,
     ) -> NativeReadiness:
+        if parsed is not None:
+            if resolution.public_only and resolution.instance is None:
+                return NativeReadiness(blockers=("missing_public_agy_root",))
+            try:
+                self.build_launch_projection(
+                    parsed, resolution, env, loaded_config, self.binary_name
+                )
+            except (ConflictOrDeniedError, InvalidInputError, MissingBindingError) as exc:
+                if exc.code == "projected_root_reuse_denied":
+                    raise
+                return NativeReadiness(blockers=(exc.code,))
+            return NativeReadiness()
         self.native_config_root(
             cwd,
             env,

@@ -12,7 +12,7 @@ import stat
 import sys
 import time
 import unicodedata
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -4787,15 +4787,22 @@ def _hard_limited_extension_discovery(
     *,
     limit_footer: bool,
     caller_references: Sequence[str] = (),
-) -> tuple[set[str], set[Path], set[Path]]:
+    blocked_plugin_refs: Collection[str] = (),
+) -> tuple[set[str], set[Path], list[_PackageEntry]]:
     """Identify known hard-limited extensions before replaying native discovery."""
     discovery_dirs = (Path(agent_dir), Path(cwd) / _PROJECT_DIR)
     candidates = set()
     automatic = set()
     configured = set()
+    caller_paths = set()
     blocked_refs = set()
     direct = set(references)
     caller_direct = set(caller_references)
+    blocked_paths = {
+        Path(realpath_preserving_io(path))
+        for ref in blocked_plugin_refs
+        if (path := _local_extension_path(ref, cwd, home)) is not None
+    }
     for directory in discovery_dirs:
         try:
             data, _ = _read_json_object(
@@ -4848,16 +4855,19 @@ def _hard_limited_extension_discovery(
         if path is not None:
             candidates.add(path)
             if ref in caller_direct:
-                configured.add(path)
+                caller_paths.add(path)
 
     guardrails_paths: set[Path] = set()
-    footer_paths: set[Path] = set()
     inspected: set[Path] = set()
-    fail_closed_candidates = automatic | configured
+    fail_closed_candidates = automatic | configured | caller_paths
+    digest_candidates: list[_PackageEntry] = []
     for candidate in sorted(candidates | automatic):
         path = Path(realpath_preserving_io(candidate))
-        if any(is_protected_segment(part) for part in path.parts) or path_uses_denied_instance_root(
-            (path,), denied_roots, check_overlap=True
+        if (
+            path in blocked_paths
+            or not blocked_paths.isdisjoint(path.parents)
+            or any(is_protected_segment(part) for part in path.parts)
+            or path_uses_denied_instance_root((path,), denied_roots, check_overlap=True)
         ):
             continue
         if limit_footer:
@@ -4873,11 +4883,16 @@ def _hard_limited_extension_discovery(
             except (PathError, OSError, ValueError, ConflictOrDeniedError) as exc:
                 reraise_if_io_error(exc)
                 if candidate in fail_closed_candidates:
+                    message = (
+                        exc.message
+                        if candidate in caller_paths and isinstance(exc, ConflictOrDeniedError)
+                        else "Pi extension discovery cannot be verified"
+                    )
                     raise ConflictOrDeniedError(
-                        "Pi extension discovery cannot be verified",
+                        message,
                         code="surface_suppression_unverified",
                     ) from None
-            footer_paths.update(file for file, info in entries if _matches_footer(file, info))
+            digest_candidates.extend(entries)
 
         roots = [path]
         if path.name == "extensions":
@@ -4926,7 +4941,7 @@ def _hard_limited_extension_discovery(
                     code="surface_suppression_unverified",
                 ) from None
             guardrails_paths.update(members)
-    return blocked_refs, guardrails_paths, footer_paths
+    return blocked_refs, guardrails_paths, digest_candidates
 
 
 def _project_extensions(
@@ -4953,23 +4968,26 @@ def _project_extensions(
             if plugin.host is HostId.PI and plugin.id not in authorized_ids
         )
     guardrails_paths = set()
+    digest_candidates = []
     footer_paths = set()
     hard_refs = set()
     context = resolution.surface_context
     if context is not None and context.entry_mode is not None:
-        hard_refs, guardrails_paths, footer_paths = _hard_limited_extension_discovery(
+        hard_refs, guardrails_paths, digest_candidates = _hard_limited_extension_discovery(
             parsed.effective_cwd,
             agent_dir,
             home,
             (
                 *parsed.caller_extensions,
                 *(plugin.native_ref for plugin in enabled),
-                *sorted(blocked_refs),
             ),
             denied_roots,
             limit_footer=context.surface not in PI_FOOTER.allowed_surfaces,
             caller_references=parsed.caller_extensions,
+            blocked_plugin_refs=blocked_refs,
         )
+    if not blocked_refs:
+        footer_paths.update(file for file, info in digest_candidates if _matches_footer(file, info))
     hard_paths = guardrails_paths | footer_paths
     if (
         not enabled
@@ -5123,6 +5141,21 @@ def _project_extensions(
         for _, info in extension_members(path, allow_empty=True)
         if info is not None
     }
+    if blocked_refs:
+        # Resolve disabled and unauthorized paths, package members and inode aliases
+        # before opening any extension for Footer digest matching.
+        for file, info in digest_candidates:
+            identity = (info.st_dev, info.st_ino)
+            if (
+                identity not in blocked_identities
+                and file not in blocked_paths
+                and blocked_paths.isdisjoint(file.parents)
+                and _matches_footer(file, info)
+            ):
+                footer_paths.add(file)
+                blocked_identities.add(identity)
+        hard_paths.update(footer_paths)
+        blocked_paths.update(footer_paths)
 
     def _is_blocked_extension(ref: str) -> bool:
         if (
@@ -5935,6 +5968,7 @@ class PiAdapter(HostAdapter):
         env: dict[str, str],
         loaded_config: LoadedConfig | None,
         resolution: EffectiveResolution,
+        parsed: ParsedHostArgs | None = None,
     ) -> NativeReadiness:
         instance = resolution.instance if resolution.authorization_verdict == "allowed" else None
         machine = loaded_config.machine_config if loaded_config is not None else None
@@ -6015,17 +6049,23 @@ class PiAdapter(HostAdapter):
                     blockers["endpoint_lock_violation"] = None
 
         inherited_providers = set()
+        if parsed is None:
+            parsed = self.parse_args([], cwd)
         try:
             groups = _project_extensions(
-                self.parse_args([], cwd),
+                parsed,
                 resolution,
                 loaded_config,
                 agent_dir,
                 home,
                 for_readiness=True,
+                denied_roots=denied_roots,
             )
             trust = _effective_project_trust(cwd, agent_dir, groups, home=home, for_readiness=True)
             agent_settings, candidates = _native_settings_candidates(cwd, agent_dir, trust)
+            _check_surface_resource_paths(
+                parsed, resolution, agent_dir, home, (agent_settings, *candidates)
+            )
             has_active_extensions = _has_active_extensions(
                 cwd, agent_dir, groups, trust, (agent_settings, *candidates)
             )

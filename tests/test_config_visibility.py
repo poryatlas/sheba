@@ -11268,10 +11268,10 @@ def test_check_propagates_project_discovery_realpath_eio_outside_git(
     _assert_exit(_diagnose(henv, outside_git, *args), 0)
     load_config = config.load_config
 
-    def load_config_with_fault(cwd, env, *, worktree_root):
+    def load_config_with_fault(cwd, env, *, worktree_root, **options):
         assert worktree_root is None
         with _inject_file_eio("realpath", outside_git):
-            return load_config(cwd, env, worktree_root=worktree_root)
+            return load_config(cwd, env, worktree_root=worktree_root, **options)
 
     with (
         patch.dict(os.environ, henv.env, clear=True),
@@ -14934,3 +14934,49 @@ visibility = "project-opt-in"
     )
     expected = "denied" if selector == "none" else "allowed"
     assert resolution.authorization_verdict == expected, resolution.denial_reason
+
+
+def test_v031_surface_preview_keeps_entry_as_evidence_label(v02_env):
+    result = run_sheba_subprocess(
+        ["doctor", "--host=pi", "--entry=t3:fixture", "--json"],
+        v02_env.env,
+        cwd=v02_env.root,
+    )
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["entry"] == "t3:fixture"
+    assert report["readiness"]["launch"]["surface"] == "terminal-tui"
+    assert report["readiness"]["launch"]["approval_owner"] == "native"
+    assert report["readiness"]["launch"]["approval_verified"] is False
+
+
+def test_v031_surface_preview_redacts_credentials_in_selection_and_replay(v02_env):
+    tag = "-".join(("sk", "fakesurfacecredential", "00000001234"))
+    work = v02_env.root / tag
+    work.mkdir()
+    v02_env.write_global_config(f"""
+schema_version = 1
+[profiles.{tag}]
+host = "pi"
+rules = ["sample-rule"]
+[rules.sample-rule]
+text = "fixture"
+surfaces = ["terminal-tui"]
+""")
+    for flags in ([], ["--json"]):
+        result = run_sheba_subprocess(
+            ["check", "--host=pi", "--surface=t3-rpc", "--profile", tag, "-C", str(work), *flags],
+            v02_env.env,
+            cwd=v02_env.root,
+        )
+        assert result.returncode == 0, result.stderr
+        assert tag not in result.stdout + result.stderr
+        if flags:
+            report = json.loads(result.stdout)
+            assert report["readiness"]["launch"]["components"][0]["scope"] == "rule:sample-rule"
+            assert (
+                next(
+                    item for item in report["resources"]["catalog"] if item["id"] == "sample-rule"
+                )["footprint"]
+                is None
+            )

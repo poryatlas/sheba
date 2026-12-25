@@ -17,7 +17,27 @@ _TARGET_IDS = (
 _HELP = ("--help", "-h")
 _CWD_JSON = ("--cwd", "--json")
 _RUN = ("--profile", "--instance")
-_CHECK = ("--host", "--profile", "--model", "--preset", "--entry", "--evidence", "-C", *_CWD_JSON)
+_CHECK = (
+    "--host",
+    "--profile",
+    "--model",
+    "--preset",
+    "--entry",
+    "--evidence",
+    "--surface",
+    "--instance",
+    "-C",
+    *_CWD_JSON,
+)
+_SURFACES = (
+    "terminal-tui",
+    "t3-rpc",
+    "headless-print",
+    "headless-json",
+    "codex-app-server",
+    "codex-exec",
+    "agy-acp",
+)
 _NATIVE = ("--host", "--target", "-C", *_CWD_JSON)
 _MUX_STATUS = ("--backend", "--cwd", "-C", "--json")
 _MUX_OPEN = (*_MUX_STATUS, "--split", "--window", "--size", "--title", "--no-focus")
@@ -100,6 +120,7 @@ _MODEL_OPTIONS = {
 _REVIEW_TARGETS = ("pane", "window", "direct")
 _ENUMS = {
     "--host": _HOST_IDS,
+    "--surface": _SURFACES,
     "--target": _TARGET_IDS,
     "--scope": ("project",),
     "--evidence": ("-",),
@@ -183,7 +204,7 @@ def _bash_or_zsh(shell: str) -> str:
     if [[ "$command" == bootstrap ]] && (( index == 2 )); then
       candidates='{" ".join((*_PUBLIC_OPTIONS["bootstrap"], *_HELP, *_BOOTSTRAP_HOSTS))}'
     fi
-    if [[ "$command" == run ]]; then
+    if [[ "$command" == run || "$command" == check || "$command" == doctor ]]; then
       local expect='' seen_host='' token
       for (( i = 2; i < index; i++ )); do
         token="${{arguments[i + offset]}}"
@@ -232,7 +253,7 @@ def _bash_or_zsh(shell: str) -> str:
         {"|".join(_FREE_FORM_OPTIONS)}) candidates='' ;;
       esac
     fi
-    if [[ "$command" == run ]]; then
+    if [[ "$command" == run || "$command" == check || "$command" == doctor ]]; then
       if [[ "$previous" == --profile ]]; then
         candidates='clean daily'
       elif [[ -n "$prefix" && " $candidates " == *" $previous "* ]]; then
@@ -374,7 +395,7 @@ end""",
             values = _ENUMS.get(flag)
             if command == "bootstrap" and flag in _BOOTSTRAP_ENUMS:
                 values = _BOOTSTRAP_ENUMS[flag]
-            elif command == "run" and flag == "--profile":
+            elif command in ("run", "check", "doctor") and flag == "--profile":
                 values = ("clean", "daily")
             elif command == "grant" and flag == "--scope":
                 values = None

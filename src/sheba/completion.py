@@ -33,8 +33,8 @@ _sheba_complete() {
   else
     case "$command" in
       run) candidates='--profile --instance --help -h' ;;
-      check) candidates='--host --profile --model --preset --entry --evidence -C --cwd --json --help -h' ;;
-      doctor) candidates='--host --profile --model --preset --entry --evidence -C --cwd --json --help -h' ;;
+      check) candidates='--host --profile --model --preset --entry --evidence --surface --instance -C --cwd --json --help -h' ;;
+      doctor) candidates='--host --profile --model --preset --entry --evidence --surface --instance -C --cwd --json --help -h' ;;
       init) candidates='--cwd --json --help -h' ;;
       bootstrap) candidates='--profile --instance --instance-name --model --guardrails --cwd --dry-run --yes --accept-plan --json --help -h' ;;
       grant) candidates='--revoke --scope -C --cwd --json --help -h' ;;
@@ -83,7 +83,7 @@ _sheba_complete() {
     if [[ "$command" == bootstrap ]] && (( index == 2 )); then
       candidates='--profile --instance --instance-name --model --guardrails --cwd --dry-run --yes --accept-plan --json --help -h pi codex agy'
     fi
-    if [[ "$command" == run ]]; then
+    if [[ "$command" == run || "$command" == check || "$command" == doctor ]]; then
       local expect='' seen_host='' token
       for (( i = 2; i < index; i++ )); do
         token="${arguments[i + offset]}"
@@ -95,7 +95,7 @@ _sheba_complete() {
           continue
         fi
         case "$token" in
-          --accept-plan|--annotations|--approval|--backend|--base|--bin-dir|--cwd|--entry|--evidence|--focus|--head|--host|--instance|--instance-name|--model|--path|--preset|--profile|--review-model|--revision|--scope|--size|--source|--split|--target|--title|-C) expect="$token" ;;
+          --accept-plan|--annotations|--approval|--backend|--base|--bin-dir|--cwd|--entry|--evidence|--focus|--head|--host|--instance|--instance-name|--model|--path|--preset|--profile|--review-model|--revision|--scope|--size|--source|--split|--surface|--target|--title|-C) expect="$token" ;;
           --*=*) ;;
           pi|codex|agy) seen_host="$token" ;;
         esac
@@ -116,6 +116,7 @@ _sheba_complete() {
     if [[ " $candidates " == *" $previous "* ]]; then
       case "$previous" in
         --host) candidates='pi codex dsh agy' ;;
+        --surface) candidates='terminal-tui t3-rpc headless-print headless-json codex-app-server codex-exec agy-acp' ;;
         --evidence) candidates='-' ;;
         --backend) candidates='rex tmux zellij' ;;
         --split) candidates='right left above below' ;;
@@ -136,7 +137,7 @@ _sheba_complete() {
         --bin-dir|--cwd|-C|--profile|--model|--preset|--revision|--instance|--instance-name|--source|--review-model|--accept-plan|--entry|--size|--title|--base|--head|--path|--focus|--annotations) candidates='' ;;
       esac
     fi
-    if [[ "$command" == run ]]; then
+    if [[ "$command" == run || "$command" == check || "$command" == doctor ]]; then
       if [[ "$previous" == --profile ]]; then
         candidates='clean daily'
       elif [[ -n "$prefix" && " $candidates " == *" $previous "* ]]; then
@@ -182,8 +183,8 @@ fi
   else
     case "$command" in
       run) candidates='--profile --instance --help -h' ;;
-      check) candidates='--host --profile --model --preset --entry --evidence -C --cwd --json --help -h' ;;
-      doctor) candidates='--host --profile --model --preset --entry --evidence -C --cwd --json --help -h' ;;
+      check) candidates='--host --profile --model --preset --entry --evidence --surface --instance -C --cwd --json --help -h' ;;
+      doctor) candidates='--host --profile --model --preset --entry --evidence --surface --instance -C --cwd --json --help -h' ;;
       init) candidates='--cwd --json --help -h' ;;
       bootstrap) candidates='--profile --instance --instance-name --model --guardrails --cwd --dry-run --yes --accept-plan --json --help -h' ;;
       grant) candidates='--revoke --scope -C --cwd --json --help -h' ;;
@@ -232,7 +233,7 @@ fi
     if [[ "$command" == bootstrap ]] && (( index == 2 )); then
       candidates='--profile --instance --instance-name --model --guardrails --cwd --dry-run --yes --accept-plan --json --help -h pi codex agy'
     fi
-    if [[ "$command" == run ]]; then
+    if [[ "$command" == run || "$command" == check || "$command" == doctor ]]; then
       local expect='' seen_host='' token
       for (( i = 2; i < index; i++ )); do
         token="${arguments[i + offset]}"
@@ -244,7 +245,7 @@ fi
           continue
         fi
         case "$token" in
-          --accept-plan|--annotations|--approval|--backend|--base|--bin-dir|--cwd|--entry|--evidence|--focus|--head|--host|--instance|--instance-name|--model|--path|--preset|--profile|--review-model|--revision|--scope|--size|--source|--split|--target|--title|-C) expect="$token" ;;
+          --accept-plan|--annotations|--approval|--backend|--base|--bin-dir|--cwd|--entry|--evidence|--focus|--head|--host|--instance|--instance-name|--model|--path|--preset|--profile|--review-model|--revision|--scope|--size|--source|--split|--surface|--target|--title|-C) expect="$token" ;;
           --*=*) ;;
           pi|codex|agy) seen_host="$token" ;;
         esac
@@ -265,6 +266,7 @@ fi
     if [[ " $candidates " == *" $previous "* ]]; then
       case "$previous" in
         --host) candidates='pi codex dsh agy' ;;
+        --surface) candidates='terminal-tui t3-rpc headless-print headless-json codex-app-server codex-exec agy-acp' ;;
         --evidence) candidates='-' ;;
         --backend) candidates='rex tmux zellij' ;;
         --split) candidates='right left above below' ;;
@@ -285,7 +287,7 @@ fi
         --bin-dir|--cwd|-C|--profile|--model|--preset|--revision|--instance|--instance-name|--source|--review-model|--accept-plan|--entry|--size|--title|--base|--head|--path|--focus|--annotations) candidates='' ;;
       esac
     fi
-    if [[ "$command" == run ]]; then
+    if [[ "$command" == run || "$command" == check || "$command" == doctor ]]; then
       if [[ "$previous" == --profile ]]; then
         candidates='clean daily'
       elif [[ -n "$prefix" && " $candidates " == *" $previous "* ]]; then
@@ -358,22 +360,26 @@ complete -c sheba -n '__sheba_context run' -l instance -r -f
 complete -c sheba -n '__sheba_context run' -l help
 complete -c sheba -n '__sheba_context run' -s h
 complete -c sheba -n '__sheba_context check' -l host -r -f -a 'pi codex dsh agy'
-complete -c sheba -n '__sheba_context check' -l profile -r -f
+complete -c sheba -n '__sheba_context check' -l profile -r -f -a 'clean daily'
 complete -c sheba -n '__sheba_context check' -l model -r -f
 complete -c sheba -n '__sheba_context check' -l preset -r -f
 complete -c sheba -n '__sheba_context check' -l entry -r -f
 complete -c sheba -n '__sheba_context check' -l evidence -r -f -a '-'
+complete -c sheba -n '__sheba_context check' -l surface -r -f -a 'terminal-tui t3-rpc headless-print headless-json codex-app-server codex-exec agy-acp'
+complete -c sheba -n '__sheba_context check' -l instance -r -f
 complete -c sheba -n '__sheba_context check' -s C -r -f
 complete -c sheba -n '__sheba_context check' -l cwd -r -f
 complete -c sheba -n '__sheba_context check' -l json
 complete -c sheba -n '__sheba_context check' -l help
 complete -c sheba -n '__sheba_context check' -s h
 complete -c sheba -n '__sheba_context doctor' -l host -r -f -a 'pi codex dsh agy'
-complete -c sheba -n '__sheba_context doctor' -l profile -r -f
+complete -c sheba -n '__sheba_context doctor' -l profile -r -f -a 'clean daily'
 complete -c sheba -n '__sheba_context doctor' -l model -r -f
 complete -c sheba -n '__sheba_context doctor' -l preset -r -f
 complete -c sheba -n '__sheba_context doctor' -l entry -r -f
 complete -c sheba -n '__sheba_context doctor' -l evidence -r -f -a '-'
+complete -c sheba -n '__sheba_context doctor' -l surface -r -f -a 'terminal-tui t3-rpc headless-print headless-json codex-app-server codex-exec agy-acp'
+complete -c sheba -n '__sheba_context doctor' -l instance -r -f
 complete -c sheba -n '__sheba_context doctor' -s C -r -f
 complete -c sheba -n '__sheba_context doctor' -l cwd -r -f
 complete -c sheba -n '__sheba_context doctor' -l json

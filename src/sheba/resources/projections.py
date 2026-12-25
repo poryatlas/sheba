@@ -1030,7 +1030,8 @@ def build_projection_generation(
     return generation
 
 
-def _mcp_render_input(item: McpResource, config: LoadedConfig) -> dict[str, object]:
+def mcp_credential_requirement(item: McpResource, config: LoadedConfig) -> tuple[bool, str | None]:
+    """Return whether the MCP requires a credential and its configured environment name."""
     binding_id = item.id if item.env_var is not None else item.env_ref
     binding = config.mcp_env.get(binding_id) if binding_id is not None else None
     if binding_id is not None and binding is None:
@@ -1038,6 +1039,14 @@ def _mcp_render_input(item: McpResource, config: LoadedConfig) -> dict[str, obje
             "MCP credential binding is unavailable", code="resource_projection_unverified"
         )
     credential = binding.env_var if binding is not None else None
+    provider = config.providers.get(item.endpoint_ref)
+    if item.transport is not McpTransport.STDIO and provider and provider.auth_kind == "api-key":
+        return True, provider.env_var
+    return binding is not None, credential
+
+
+def _mcp_render_input(item: McpResource, config: LoadedConfig) -> dict[str, object]:
+    _, credential = mcp_credential_requirement(item, config)
     if item.transport is McpTransport.STDIO:
         if item.command is None or (not os.path.isabs(item.command) and item.asset_root is None):
             raise PathError("stdio MCP command has no authorized root")
@@ -1066,7 +1075,7 @@ def _mcp_render_input(item: McpResource, config: LoadedConfig) -> dict[str, obje
         "allowed_origins": sorted(set(provider.allowed_origins)),
         "auth_kind": provider.auth_kind,
         "base_url": provider.base_url,
-        "credential_env_var": provider.env_var if provider.auth_kind == "api-key" else credential,
+        "credential_env_var": credential,
         "protocol": provider.protocol,
         "transport": item.transport.value,
     }

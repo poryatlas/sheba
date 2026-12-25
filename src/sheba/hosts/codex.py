@@ -4681,6 +4681,40 @@ def _check_surface_excluded_mcps(
                 )
 
 
+def _surface_exclusions(
+    resolution: EffectiveResolution,
+) -> tuple[tuple[McpResource, ...], set[str]]:
+    excluded = {
+        decision.scope for decision in resolution.surface_decisions if decision.action == "excluded"
+    }
+    return (
+        tuple(item for item in resolution.mcps_disabled if f"mcp:{item.id}" in excluded),
+        {
+            item.native_ref
+            for item in resolution.plugins_disabled
+            if f"plugin:{item.id}" in excluded
+        },
+    )
+
+
+def _check_surface_excluded_plugins(
+    layers: Sequence[Mapping[str, object]], suppressed: set[str]
+) -> None:
+    if not suppressed:
+        return
+    for layer in layers:
+        plugins = layer.get("plugins")
+        if isinstance(plugins, dict) and any(
+            isinstance(spec := plugins.get(ref), dict)
+            and (spec.get("enabled") is True or spec.get("auto_provision") is True)
+            for ref in suppressed
+        ):
+            raise ConflictOrDeniedError(
+                "Codex managed policy can re-enable a surface-excluded plugin",
+                code="surface_suppression_unverified",
+            )
+
+
 def _validate_public_codex_home(
     codex_home: str,
     cwd: str,
@@ -6075,8 +6109,32 @@ class CodexAdapter(HostAdapter):
         env: dict[str, str],
         loaded_config: LoadedConfig | None,
         resolution: EffectiveResolution,
+        parsed: ParsedHostArgs | None = None,
     ) -> NativeReadiness:
         """Verify active native config layers and their effective catalog routes."""
+        if parsed is not None and (resolution.public_only or parsed.codex_exec):
+            try:
+                projection = self.build_launch_projection(
+                    parsed,
+                    resolution,
+                    env,
+                    loaded_config,
+                    self.binary_name,
+                    isolated_home=bool(
+                        resolution.skills_enabled
+                        or resolution.mcps_enabled
+                        or resolution.rules_enabled
+                    ),
+                )
+            except (ConflictOrDeniedError, InvalidInputError, MissingBindingError) as exc:
+                if exc.code == "projected_root_reuse_denied":
+                    raise
+                return NativeReadiness(blockers=(exc.code,))
+            return NativeReadiness(
+                providers=projection.effective_providers,
+                startup_env_updates=tuple(projection.env_updates.items()),
+                extra_scrub_vars=projection.extra_scrub_vars,
+            )
         model = resolution.model
         compat = model.native.get(self.host_id) if model is not None else None
         native_profile = (
@@ -6127,7 +6185,6 @@ class CodexAdapter(HostAdapter):
         if config_blockers:
             return NativeReadiness(blockers=config_blockers)
 
-        # check and doctor describe a standalone launch.
         startup_updates = _codex_startup_env_updates(
             _codex_home_override(env, loaded_config, resolution.instance)
         )
@@ -6140,6 +6197,7 @@ class CodexAdapter(HostAdapter):
         if isinstance(compat, CodexModelNativeCompat) and compat.reasoning_effort:
             overrides["model_reasoning_effort"] = compat.reasoning_effort
         views = []
+        excluded_mcps, excluded_plugins = _surface_exclusions(resolution)
         try:
             for layers in policy_views:
                 candidates, config_unverified = _active_native_defaults(
@@ -6152,6 +6210,9 @@ class CodexAdapter(HostAdapter):
                     denied_roots=denied_roots,
                     readiness_env=startup_env if layers is policy_views[-1] else None,
                 )
+                for candidate in (*candidates, *layers):
+                    _check_surface_excluded_mcps(candidate, excluded_mcps, loaded_config, cwd)
+                _check_surface_excluded_plugins(layers, excluded_plugins)
                 views.append((candidates, layers))
         except ConflictOrDeniedError as exc:
             return NativeReadiness(blockers=(exc.code,))
@@ -6294,6 +6355,37 @@ class CodexAdapter(HostAdapter):
             if not config_unverified and isinstance(definitions, dict)
             else (),
             startup_env_updates=tuple(startup_updates.items()),
+        )
+
+    def observe_launch_readonly(
+        self,
+        cwd: str,
+        env: dict[str, str],
+        loaded_config: LoadedConfig | None,
+        resolution: EffectiveResolution,
+    ) -> NativeObservation:
+        context = resolution.surface_context
+        if (
+            not resolution.public_only
+            and context is not None
+            and context.entry_mode == "standalone"
+        ):
+            return self.observe_readonly(
+                cwd,
+                env,
+                loaded_config,
+                authorized_instance=resolution.instance,
+                scrubbed_vars=resolution.env_vars_to_scrub,
+            )
+        status, version, blockers = _observe_binary(
+            cwd,
+            env,
+            loaded_config.machine_config if loaded_config is not None else None,
+            authorized_instance=resolution.instance,
+            scrubbed_vars=resolution.env_vars_to_scrub,
+        )
+        return NativeObservation(
+            host_binary_status=status, host_binary_version=version, blockers=blockers
         )
 
     def observe_readonly(
@@ -6760,14 +6852,7 @@ class CodexAdapter(HostAdapter):
         isolated_home: bool = False,
     ) -> LaunchProjection:
         provider, model, instance = resolution.provider, resolution.model, resolution.instance
-        excluded = {
-            decision.scope
-            for decision in resolution.surface_decisions
-            if decision.action == "excluded"
-        }
-        excluded_mcps = tuple(
-            item for item in resolution.mcps_disabled if f"mcp:{item.id}" in excluded
-        )
+        excluded_mcps, excluded_plugins = _surface_exclusions(resolution)
         uses_clone_grant = False
         compat = model.native.get(self.host_id) if model is not None else None
         native_profile = (
@@ -7079,24 +7164,7 @@ class CodexAdapter(HostAdapter):
                 _check_surface_excluded_mcps(
                     layer, excluded_mcps, loaded_config, parsed_args.effective_cwd
                 )
-        suppressed = {
-            plugin.native_ref
-            for plugin in resolution.plugins_disabled
-            if f"plugin:{plugin.id}" in excluded
-        }
-        if suppressed:
-            for _, _, layers in native_defaults:
-                for layer in layers:
-                    plugins = layer.get("plugins")
-                    if isinstance(plugins, dict) and any(
-                        isinstance(spec := plugins.get(ref), dict)
-                        and (spec.get("enabled") is True or spec.get("auto_provision") is True)
-                        for ref in suppressed
-                    ):
-                        raise ConflictOrDeniedError(
-                            "Codex managed policy can re-enable a surface-excluded plugin",
-                            code="surface_suppression_unverified",
-                        )
+            _check_surface_excluded_plugins(layers, excluded_plugins)
 
         effective_routes = dict.fromkeys(explicit_providers)
         for _, routes, _ in native_defaults:

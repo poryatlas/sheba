@@ -620,6 +620,15 @@ class HostAdapter(Protocol):
         self, cwd: str, env: dict[str, str], loaded_config: LoadedConfig | None
     ) -> NativeObservation: ...
 
+    def effective_native_readiness_readonly(
+        self,
+        cwd: str,
+        env: dict[str, str],
+        loaded_config: LoadedConfig | None,
+        resolution: EffectiveResolution,
+        parsed: ParsedHostArgs | None = None,
+    ) -> NativeReadiness: ...
+
     def parse_args(self, host_args: list[str], default_cwd: str) -> ParsedHostArgs: ...
 
     def build_launch_projection(
