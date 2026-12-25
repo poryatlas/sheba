@@ -1179,12 +1179,22 @@ def _check(args) -> dict:
             blockers.append(
                 f"missing_env_var:{redact_env_var_name(env_var)}" if env_var else "missing_env_var"
             )
+    required_names = {name for name, required in native_env_vars if required}
+    required_names.update(
+        route.env_var
+        for route in effective_providers.values()
+        if route.env_var and route.auth_kind == "api-key"
+    )
+    required_display = {redact_env_var_name(name) for name in required_names}
+    candidate_display = set()
     for env_var, required in native_env_vars:
         if not env_var:
             continue
         present = _env_present(env_var)
         display_name = redact_env_var_name(env_var)
         env_vars[display_name] = env_vars.get(display_name, True) and present
+        if env_var not in required_names:
+            candidate_display.add(display_name)
         if required and not present:
             blockers.append(f"missing_env_var:{display_name}")
 
@@ -1798,6 +1808,11 @@ def _check(args) -> dict:
                 {"name": redact_env_var_name(name), "present": present}
                 for name, present in env_vars.items()
             ],
+            "candidate_env_vars": [
+                {"name": name, "present": present}
+                for name, present in env_vars.items()
+                if name in candidate_display - required_display
+            ],
             "native_oauth": "unverified",
             "native_trust": {
                 "verdict": observation.native_trust_verdict,
@@ -1844,9 +1859,18 @@ def _print_check(report: dict) -> None:
     print(f"Host binary {binary['status']} (version {binary['version']!r})")
     if readiness["provider_url_missing"]:
         print("Provider URL is missing.")
+    optional = (
+        {item["name"]: item["present"] for item in readiness["candidate_env_vars"]}
+        if report["host"] == "pi"
+        else {}
+    )
     for env_var in readiness["env_vars"]:
+        if env_var["name"] in optional:
+            continue
         status = "present" if env_var["present"] else "missing"
         print(f"Environment variable {env_var['name']} is {status}.")
+    if missing := sum(not present for present in optional.values()):
+        print(f"{missing} optional model credentials unavailable. Run sheba model list --host pi.")
     print(f"Native trust {readiness['native_trust']['verdict']}")
     print(f"Host-managed policy {readiness['host_managed_policy']['status']}")
     session = f", session {runtime['session_id']!r}" if runtime["session_id"] is not None else ""

@@ -7400,7 +7400,8 @@ def test_pi_diagnostics_report_env_refs_for_native_fallback(
             {"name": "AUDIT_KEY", "present": True},
             {"name": "AUDIT_HEADER", "present": False},
         ]
-        assert report["blockers"] == ["missing_env_var:AUDIT_HEADER"]
+        assert report["readiness"]["candidate_env_vars"] == report["readiness"]["env_vars"]
+        assert report["blockers"] == []
         _assert_no_echo(result, "synthetic-pi-key", "INACTIVE_HEADER")
 
 
@@ -7526,11 +7527,14 @@ base_url = "https://beta.example.invalid/v1"
         assert {
             item["name"]: item["present"] for item in report["readiness"]["env_vars"]
         } == expected_env
-        assert report["blockers"] == (
-            ["missing_env_var:ALPHA_BINDING", "missing_env_var:ALPHA_HEADER"]
-            if auth_state == "stored"
-            else []
-        )
+        if auth_state == "stored":
+            assert report["blockers"] == ["missing_env_var:ALPHA_BINDING"]
+            assert {item["name"] for item in report["readiness"]["candidate_env_vars"]} == {
+                "ALPHA_HEADER",
+                "BETA_HEADER",
+            }
+        else:
+            assert report["blockers"] == []
 
 
 def _pi_fixture_provider(provider: str, **settings: object) -> dict[str, object]:
@@ -8013,7 +8017,13 @@ def test_pi_diagnostics_skip_keyless_custom_provider_with_working_fallback(
         assert {
             item["name"]: item["present"] for item in report["readiness"]["env_vars"]
         } == dict.fromkeys(missing, False) | {"BETA_HEADER": True}
-        assert report["blockers"] == [f"missing_env_var:{name}" for name in missing]
+        assert report["blockers"] == [
+            f"missing_env_var:{name}" for name in missing if name != "ALPHA_HEADER"
+        ]
+        if missing:
+            assert {"name": "ALPHA_HEADER", "present": False} in report["readiness"][
+                "candidate_env_vars"
+            ]
         if not missing:
             _assert_no_echo(result, "ALPHA_BINDING", "ALPHA_HEADER")
 
@@ -8140,7 +8150,7 @@ enabled_by_default = true
 
     expected_env = {"ALPHA_HEADER": True}
     beta_checks = auth_case in {"opaque-store", "active-extension", "unverified-pin"}
-    beta_blockers = ["missing_env_var:BETA_BINDING", "missing_env_var:BETA_HEADER"]
+    beta_blockers = ["missing_env_var:BETA_BINDING"]
     if beta_checks:
         expected_env.update(BETA_BINDING=False, BETA_HEADER=False)
     for command in ("check", "doctor"):
@@ -8263,9 +8273,8 @@ def test_pi_diagnostics_fall_back_when_enabled_models_scope_matches_nothing(
         assert report["readiness"]["env_vars"] == [
             {"name": name, "present": present} for name, present in expected_env.items()
         ]
-        assert report["blockers"] == [
-            f"missing_env_var:{name}" for name, present in expected_env.items() if not present
-        ]
+        assert report["readiness"]["candidate_env_vars"] == report["readiness"]["env_vars"]
+        assert report["blockers"] == []
 
 
 @pytest.mark.parametrize(
@@ -8470,7 +8479,10 @@ def test_pi_diagnostics_use_startup_environment_for_registry_auth_and_headers(
             "AI_AGENT": True,
             "ALPHA_HEADER": False,
         }
-        assert report["blockers"] == ["missing_env_var:ALPHA_HEADER"]
+        assert report["blockers"] == []
+        assert {"name": "ALPHA_HEADER", "present": False} in report["readiness"][
+            "candidate_env_vars"
+        ]
 
 
 def test_pi_diagnostics_check_vertex_headers_when_adc_path_exists(
@@ -8581,10 +8593,12 @@ def test_pi_diagnostics_distinguish_literal_and_environment_whitespace_keys(
         report = _report(_diagnose(henv, repo, command, "--host", "pi"))
         if env_reference:
             assert report["readiness"]["env_vars"] == [{"name": "KEY", "present": False}]
-            assert report["blockers"] == ["missing_env_var:KEY"]
+            assert report["blockers"] == []
+            assert report["readiness"]["candidate_env_vars"] == report["readiness"]["env_vars"]
         else:
             assert report["readiness"]["env_vars"] == [{"name": "ACTIVE_HEADER", "present": False}]
-            assert report["blockers"] == ["missing_env_var:ACTIVE_HEADER"]
+            assert report["blockers"] == []
+            assert report["readiness"]["candidate_env_vars"] == report["readiness"]["env_vars"]
 
 
 @pytest.mark.parametrize(

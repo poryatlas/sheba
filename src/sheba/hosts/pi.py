@@ -1407,6 +1407,11 @@ def _cli_model_contenders(
     return []
 
 
+def _matching_pi_provider_ids(provider_id: str, candidates: Iterable[str]) -> Iterator[str]:
+    normalized = _node_lower(provider_id)
+    return (candidate for candidate in candidates if _node_lower(candidate) == normalized)
+
+
 def _explicit_cli_winner_models(
     provider_id: str,
     selected_model: str,
@@ -1414,16 +1419,18 @@ def _explicit_cli_winner_models(
     *,
     verified_english: bool,
 ) -> tuple[list[_CatalogModel], bool]:
-    if provider_id in catalog.unknown_model_providers:
-        return [], True
     return (
-        _cli_model_contenders(
-            provider_id,
-            selected_model,
-            catalog.models.get(provider_id, ()),
-            verified_english=verified_english,
-        ),
-        False,
+        [
+            winner
+            for candidate in _matching_pi_provider_ids(provider_id, catalog.models)
+            for winner in _cli_model_contenders(
+                candidate,
+                selected_model,
+                catalog.models[candidate],
+                verified_english=verified_english,
+            )
+        ],
+        any(_matching_pi_provider_ids(provider_id, catalog.unknown_model_providers)),
     )
 
 
@@ -1605,27 +1612,35 @@ def _check_pi_endpoint_lock(
     # A project route cannot mask an unverified agent or bundled endpoint.
     try:
         for catalog in catalogs:
-            models = catalog.models.get(provider.id)
-            if models is None or provider.id in catalog.unknown_model_providers:
-                break
-            route = catalog.routes.get(provider.id, {})
-            if scoped_models and None not in scoped_models:
-                urls = [
-                    url
-                    for model_id in scoped_models
-                    if model_id is not None
-                    for url in _saved_model_endpoint_urls(provider.id, route, models, model_id, env)
-                ]
-            elif inherited_model and selected_model is not None:
-                urls = _saved_model_endpoint_urls(provider.id, route, models, selected_model, env)
-                if resolution.model is None:
-                    urls.extend(_model_endpoint_urls(provider.id, route, models, None, env))
-            else:
-                urls = _model_endpoint_urls(provider.id, route, models, selected_model, env)
-            if not urls or any(
-                _endpoint_origin(url) not in provider.allowed_origins for url in urls
+            matches = tuple(_matching_pi_provider_ids(provider.id, catalog.models))
+            if not matches or any(
+                _matching_pi_provider_ids(provider.id, catalog.unknown_model_providers)
             ):
                 break
+            for provider_id in matches:
+                models = catalog.models[provider_id]
+                route = catalog.routes.get(provider_id, {})
+                if scoped_models and None not in scoped_models:
+                    urls = [
+                        url
+                        for model_id in scoped_models
+                        if model_id is not None
+                        for url in _saved_model_endpoint_urls(
+                            provider_id, route, models, model_id, env
+                        )
+                    ]
+                elif inherited_model and selected_model is not None:
+                    urls = _saved_model_endpoint_urls(
+                        provider_id, route, models, selected_model, env
+                    )
+                    if resolution.model is None:
+                        urls.extend(_model_endpoint_urls(provider_id, route, models, None, env))
+                else:
+                    urls = _model_endpoint_urls(provider_id, route, models, selected_model, env)
+                if not urls or any(
+                    _endpoint_origin(url) not in provider.allowed_origins for url in urls
+                ):
+                    raise _pi_endpoint_lock_violation()
         else:
             return
     except (InvalidInputError, ValueError):
@@ -2308,7 +2323,7 @@ def _pi_model_bindings(
         binding
         for binding in config.models.values()
         if (not binding.hosts or HostId.PI in binding.hosts)
-        and (provider_id is None or binding.provider == provider_id)
+        and (provider_id is None or binding.provider == _node_lower(provider_id))
     )
 
 
@@ -3268,7 +3283,7 @@ def _scoped_model_selectors(
         if provider_id not in unavailable_providers
         for model in models
     ]
-    native_ids = {(model.provider, model.id) for model in available}
+    native_ids = {(_node_lower(model.provider), model.id) for model in available}
     radius_providers = _radius_catalog_providers(layer.routes)
     known_radius_providers = radius_providers - layer.unknown_model_providers
     bindings = {}
@@ -3291,8 +3306,8 @@ def _scoped_model_selectors(
     route_ids = {_node_lower(provider_id): provider_id for provider_id in config.providers}
     unknown_model_providers = [
         provider_id
-        for provider_id in config.providers
-        if provider_id in layer.unknown_model_providers and provider_id not in unavailable_providers
+        for provider_id in layer.unknown_model_providers
+        if _node_lower(provider_id) in route_ids and provider_id not in unavailable_providers
     ]
     unknown_provider_ids = {
         _node_lower(provider_id) for provider_id in layer.unknown_model_providers
@@ -3319,8 +3334,8 @@ def _scoped_model_selectors(
                 )
             )
         for model in matches:
-            if model.provider in config.providers:
-                endpoint_model = bindings.get((model.provider, model.id), model.id)
+            if _node_lower(model.provider) in route_ids:
+                endpoint_model = bindings.get((_node_lower(model.provider), model.id), model.id)
                 selections[model.provider, model.id, endpoint_model] = None
         prefix, slash, _ = pattern.partition("/")
         prefix = _node_lower(_js_trim(prefix))
@@ -3330,7 +3345,7 @@ def _scoped_model_selectors(
             and (provider_id := route_ids.get(prefix)) is not None
             and provider_id not in unavailable_providers
             and provider_id not in radius_providers
-            and not any(model.provider == provider_id for model in matches)
+            and not any(_node_lower(model.provider) == prefix for model in matches)
         ):
             selections[provider_id, None, None] = None
         body = _scoped_glob_body(pattern) if glob else pattern
@@ -3408,7 +3423,7 @@ def _native_readiness_selections(
     possible_external_auth: frozenset[str],
     builtin_auth_verified: bool,
     has_active_extensions: bool,
-) -> Iterator[tuple[str, str | None]]:
+) -> Iterator[tuple[str, str | None, bool]]:
     guaranteed_auth = _guaranteed_pi_auth_providers(
         catalog, env, has_active_extensions=has_active_extensions
     )
@@ -3443,7 +3458,7 @@ def _native_readiness_selections(
                 verified_english=verified_english,
             )
             guaranteed_scope |= guaranteed
-            yield from ((model.provider, model.id) for model in matches)
+            yield from ((model.provider, model.id, True) for model in matches)
         if guaranteed_scope and not has_active_extensions:
             continue
         provider_id, model_id = _native_default_selectors(settings)
@@ -3457,7 +3472,7 @@ def _native_readiness_selections(
                 or any(model.id == model_id for model in catalog.models.get(provider_id, ()))
             )
         ):
-            yield provider_id, model_id
+            yield provider_id, model_id, True
         fallback_reachable |= not _usable_saved_default(
             catalog.models,
             guaranteed_model_auth,
@@ -3481,7 +3496,7 @@ def _native_readiness_selections(
             continue
         if provider_id not in _CREDENTIAL_FILTERED_PROVIDERS:
             providers_with_defaults.add(provider_id)
-        yield provider_id, model_id
+        yield provider_id, model_id, False
         if can_cut_off_fallback and provider_id in available_auth:
             return
     for provider_id, entries in catalog.models.items():
@@ -3489,9 +3504,9 @@ def _native_readiness_selections(
             continue
         if catalog.auth_store_may_override and provider_id in catalog.unknown_model_providers:
             # Radius OAuth or the bundled llama.cpp extension can supply more models.
-            yield provider_id, None
+            yield provider_id, None, False
         fallback = entries if provider_id in _CREDENTIAL_FILTERED_PROVIDERS else entries[:1]
-        yield from ((model.provider, model.id) for model in fallback)
+        yield from ((model.provider, model.id, False) for model in fallback)
         if can_cut_off_fallback and entries and provider_id in available_auth:
             return
 
@@ -3501,7 +3516,7 @@ def _missing_pi_key_models(
     catalog: _NativeModelCatalog,
     env: Mapping[str, str],
     groups: tuple[_ArgGroup, ...],
-) -> tuple[_CatalogModel, ...]:
+) -> tuple[tuple[_CatalogModel, bool], ...]:
     models = [model for entries in catalog.models.values() for model in entries]
     fallback = [
         entries[0]
@@ -3509,7 +3524,7 @@ def _missing_pi_key_models(
         if entries and provider_id in catalog.routes
     ]
     verified_english = _is_verified_english_locale(env)
-    possible: dict[_CatalogModel, None] = {}
+    possible: dict[_CatalogModel, bool] = {}
     for settings in candidates:
         scoped = [
             model
@@ -3522,11 +3537,13 @@ def _missing_pi_key_models(
                 verified_english=verified_english,
             )
         ]
+        required = bool(scoped)
         if not scoped:
             if len(fallback) != 1 or fallback[0].provider in PI_PROVIDER_ENV_AUTH_GROUPS:
                 return ()
             scoped = fallback
-        possible.update(dict.fromkeys(scoped))
+        for model in scoped:
+            possible[model] = possible.get(model, False) or required
     providers = {model.provider for model in possible}
     if len(providers) != 1:
         return ()
@@ -3538,7 +3555,7 @@ def _missing_pi_key_models(
         not is_host_env_value_usable(HostId.PI, env.get(name))
         for name in _pi_config_value_env_names(key)
     ):
-        return tuple(possible)
+        return tuple(possible.items())
     return ()
 
 
@@ -3551,15 +3568,17 @@ def _restorable_session_selectors(
     # Pi can restore any exact entry, including those registered by extensions.
     # Derive the possible bindings without reading session files.
     native_ids = {
-        (provider_id, model.id)
+        (_node_lower(provider_id), model.id)
         for catalog in catalogs
         for provider_id, models in catalog.models.items()
-        if provider_id in config.providers
+        if _node_lower(provider_id) in config.providers
         for model in models
     }
-    unknown_model_providers = frozenset().union(
-        *(catalog.unknown_model_providers for catalog in catalogs)
-    )
+    unknown_model_providers = {
+        _node_lower(provider_id)
+        for catalog in catalogs
+        for provider_id in catalog.unknown_model_providers
+    }
     for binding in _pi_model_bindings(config):
         endpoint_model = binding.remote_id or binding.id
         unknown_endpoint = has_active_extensions or binding.provider in unknown_model_providers
@@ -3674,7 +3693,10 @@ def _native_model_selections(
                 defaults[saved] = None
             guaranteed_saved = guaranteed_model_auth - unavailable_providers
             if _usable_saved_default(catalog, guaranteed_saved, *saved):
-                if saved_provider in unknown_model_providers and saved_provider in config.providers:
+                if (
+                    saved_provider in unknown_model_providers
+                    and _node_lower(saved_provider) in config.providers
+                ):
                     selections.update(
                         dict.fromkeys(_unknown_model_selectors(config, saved_provider))
                     )
@@ -3687,14 +3709,14 @@ def _native_model_selections(
                     continue
                 has_default = any(model.id == model_id for model in catalog.get(provider_id, ()))
                 if provider_id in unknown_model_providers:
-                    if provider_id in config.providers:
+                    if _node_lower(provider_id) in config.providers:
                         selections.update(
                             dict.fromkeys(_unknown_model_selectors(config, provider_id))
                         )
                 elif has_default:
                     if provider_id not in _CREDENTIAL_FILTERED_PROVIDERS:
                         providers_with_defaults.add(provider_id)
-                    if provider_id in config.providers:
+                    if _node_lower(provider_id) in config.providers:
                         selections[provider_id, model_id, model_id] = None
                 if has_default and can_cut_off_fallback and provider_id in guaranteed_available:
                     break
@@ -3707,7 +3729,7 @@ def _native_model_selections(
                         or provider_id in unavailable_providers
                     ):
                         continue
-                    if provider_id in config.providers:
+                    if _node_lower(provider_id) in config.providers:
                         if provider_id in unknown_model_providers:
                             selections.update(
                                 dict.fromkeys(_unknown_model_selectors(config, provider_id))
@@ -3761,7 +3783,10 @@ def _native_selection_bindings(
     routes = {}
     for binding in _matching_native_models(config, provider_id, model_id):
         routes.setdefault(config.providers[binding.provider], binding)
-    if provider_id is not None and (route := config.providers.get(provider_id)) is not None:
+    if (
+        provider_id is not None
+        and (route := config.providers.get(_node_lower(provider_id))) is not None
+    ):
         routes.setdefault(route, None)
     return routes
 
@@ -3856,7 +3881,9 @@ def _authorize_explicit_cli_model(
             )
         elif winners:
             winner_ids.update(dict.fromkeys(winner.id for winner in winners))
-        elif catalog.models.get(route.id):
+        elif any(
+            catalog.models[key] for key in _matching_pi_provider_ids(route.id, catalog.models)
+        ):
             # Pi can build a custom model ID using another model as its base.
             fallback = _provider_model_text(route.id, _js_trim(model_id))
             prefix, colon, suffix = fallback.rpartition(":")
@@ -5539,7 +5566,13 @@ class PiAdapter(HostAdapter):
         model_id = _selected_model_id(resolution)
         providers: dict[ProviderRoute, None] = {}
         blockers: dict[str, None] = {}
-        native_selections: dict[tuple[str, str | None], bool] = {}
+        native_selections: dict[tuple[str, str | None], tuple[bool, bool]] = {}
+
+        def add_selection(provider: str, model: str | None, headers: bool, required: bool) -> None:
+            key = (provider, model)
+            old_headers, old_required = native_selections.get(key, (False, False))
+            native_selections[key] = old_headers or headers, old_required or required
+
         catalogs = None
         has_active_extensions = False
         _, version, _, generated_at = _observe_binary(
@@ -5636,20 +5669,16 @@ class PiAdapter(HostAdapter):
                         effective, inherited_model=model_ids is None, scoped_models=model_ids or ()
                     )
                 if model_id is None and catalogs[0].routes:
-                    native_selections.update(
-                        dict.fromkeys(
-                            _native_readiness_selections(
-                                candidates,
-                                catalogs[0],
-                                startup_env,
-                                groups,
-                                possible_external_auth=possible_external_auth,
-                                builtin_auth_verified=builtin_auth_verified,
-                                has_active_extensions=has_active_extensions,
-                            ),
-                            True,
-                        )
-                    )
+                    for provider_id, candidate_model, required in _native_readiness_selections(
+                        candidates,
+                        catalogs[0],
+                        startup_env,
+                        groups,
+                        possible_external_auth=possible_external_auth,
+                        builtin_auth_verified=builtin_auth_verified,
+                        has_active_extensions=has_active_extensions,
+                    ):
+                        add_selection(provider_id, candidate_model, True, required)
                     if not native_selections:
                         # Report keys that could make a saved or scoped model available.
                         for settings in candidates:
@@ -5665,17 +5694,17 @@ class PiAdapter(HostAdapter):
                                     for model in catalogs[0].models.get(provider_id, ())
                                 )
                             ):
-                                native_selections[provider_id, saved_model] = False
+                                add_selection(provider_id, saved_model, False, True)
                         if builtin_auth_verified:
-                            for model in _missing_pi_key_models(
+                            for model, required in _missing_pi_key_models(
                                 candidates, catalogs[0], startup_env, groups
                             ):
-                                native_selections[model.provider, model.id] = False
+                                add_selection(model.provider, model.id, False, required)
         except (ShebaError, ValueError, RecursionError, OSError) as exc:
             reraise_if_io_error(exc)
             blockers["native_config_unverified"] = None
 
-        native_env_names: dict[str, None] = {}
+        native_env_names: dict[str, bool] = {}
         if catalogs is not None:
             _authorize_explicit_cli_model(
                 loaded_config,
@@ -5689,11 +5718,7 @@ class PiAdapter(HostAdapter):
             # Pi loads the agent registry. Project models are considered for policy checks.
             agent_catalog = catalogs[0]
             allowed = resolution.authorization_verdict == "allowed"
-            if (
-                allowed
-                and (route := resolution.provider) is not None
-                and route.id in agent_catalog.routes
-            ):
+            if allowed and (route := resolution.provider) is not None:
                 winners = []
                 if model_id is not None:
                     winners, _ = _explicit_cli_winner_models(
@@ -5703,8 +5728,12 @@ class PiAdapter(HostAdapter):
                         verified_english=_is_verified_english_locale(startup_env),
                     )
                 for selected_model in [winner.id for winner in winners] or [model_id]:
-                    native_selections[route.id, selected_model] = True
-            for (provider_id, selected_model), include_headers in native_selections.items():
+                    for provider_id in _matching_pi_provider_ids(route.id, agent_catalog.routes):
+                        add_selection(provider_id, selected_model, True, True)
+            for (provider_id, selected_model), (
+                include_headers,
+                required,
+            ) in native_selections.items():
                 if (native_route := agent_catalog.routes.get(provider_id)) is None:
                     continue
                 try:
@@ -5717,19 +5746,16 @@ class PiAdapter(HostAdapter):
                     )
                 except (ConflictOrDeniedError, MissingBindingError):
                     continue
-                native_env_names.update(
-                    dict.fromkeys(
-                        _pi_route_env_names(
-                            native_route, selected_model, include_headers=include_headers
-                        )
-                    )
-                )
+                for name in _pi_route_env_names(
+                    native_route, selected_model, include_headers=include_headers
+                ):
+                    native_env_names[name] = native_env_names.get(name, False) or required
         if model_id is not None or resolution.provider not in inherited_providers:
             check_route(resolution, inherited_model=model_id is None)
         return NativeReadiness(
             providers=tuple(providers),
             blockers=tuple(blockers),
-            native_env_vars=tuple((name, True) for name in native_env_names),
+            native_env_vars=tuple(native_env_names.items()),
             startup_env_updates=tuple(startup_updates.items()),
         )
 
