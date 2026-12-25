@@ -88,6 +88,7 @@ from sheba.types import (
     JsonValueType,
     LoadedConfig,
     MachineConfig,
+    McpResource,
     McpTransport,
     MissingBindingError,
     PathError,
@@ -4588,6 +4589,98 @@ def _non_public_codex_plugin_refs(config: LoadedConfig) -> set[str]:
     }
 
 
+def _mcp_url_identity(value: object) -> tuple[str, str] | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = urlsplit(value)
+        origin = normalize_origin(f"{parsed.scheme}://{parsed.netloc}", origin_only=True)
+    except (InvalidInputError, ValueError):
+        return None
+    # Normalize URL dot segments without folding distinct slash-separated routes.
+    segments = parsed.path.removeprefix("/").split("/")
+    path: list[str] = []
+    for index, segment in enumerate(segments):
+        dots = re.sub(r"%2e", ".", segment, flags=re.I)
+        if dots in (".", ".."):
+            if dots == ".." and path:
+                path.pop()
+            if index == len(segments) - 1:
+                path.append("")
+        else:
+            path.append(segment)
+    return origin, "/" + "/".join(path)
+
+
+def _mcp_command_paths(root: str, command: str) -> set[str]:
+    path = os.path.join(root, command)
+    try:
+        return {os.path.normpath(path), realpath_preserving_io(path)}
+    except (OSError, ValueError) as exc:
+        reraise_if_io_error(exc)
+        raise ConflictOrDeniedError(
+            "native Codex MCP command cannot be verified", code="surface_suppression_unverified"
+        ) from None
+
+
+def _check_surface_excluded_mcps(
+    config: Mapping[str, object],
+    excluded: tuple[McpResource, ...],
+    loaded_config: LoadedConfig | None,
+    cwd: str,
+) -> None:
+    if not excluded:
+        return
+    ids = {item.id for item in excluded}
+    commands = {item.command for item in excluded if item.command is not None}
+    command_paths = {
+        path
+        for item in excluded
+        if item.command is not None
+        for path in _mcp_command_paths(item.asset_root or cwd, item.command)
+    }
+    urls = {
+        identity
+        for item in excluded
+        if loaded_config is not None
+        and (provider := loaded_config.providers.get(item.endpoint_ref)) is not None
+        and (identity := _mcp_url_identity(provider.base_url)) is not None
+    }
+    profiles = config.get("profiles")
+    tables = (
+        (config, *(profile for profile in profiles.values() if isinstance(profile, dict)))
+        if isinstance(profiles, dict)
+        else (config,)
+    )
+    for table in tables:
+        servers = table.get("mcp_servers")
+        if not isinstance(servers, dict):
+            continue
+        for name, server in servers.items():
+            if not isinstance(server, dict) or server.get("enabled") is False:
+                continue
+            command = server.get("command")
+            command_cwd = server.get("cwd")
+            root = os.path.join(cwd, command_cwd) if isinstance(command_cwd, str) else cwd
+            same_command = isinstance(command, str) and (
+                command in commands
+                or (
+                    command_paths
+                    and "/" in command
+                    and not command_paths.isdisjoint(_mcp_command_paths(root, command))
+                )
+            )
+            if (
+                name in ids
+                or (urls and _mcp_url_identity(server.get("url")) in urls)
+                or same_command
+            ):
+                raise ConflictOrDeniedError(
+                    "native Codex config can enable a surface-excluded MCP server",
+                    code="surface_suppression_unverified",
+                )
+
+
 def _validate_public_codex_home(
     codex_home: str,
     cwd: str,
@@ -6667,6 +6760,14 @@ class CodexAdapter(HostAdapter):
         isolated_home: bool = False,
     ) -> LaunchProjection:
         provider, model, instance = resolution.provider, resolution.model, resolution.instance
+        excluded = {
+            decision.scope
+            for decision in resolution.surface_decisions
+            if decision.action == "excluded"
+        }
+        excluded_mcps = tuple(
+            item for item in resolution.mcps_disabled if f"mcp:{item.id}" in excluded
+        )
         uses_clone_grant = False
         compat = model.native.get(self.host_id) if model is not None else None
         native_profile = (
@@ -6840,7 +6941,7 @@ class CodexAdapter(HostAdapter):
             if not endpoint_locked:
                 _check_native_home(native_home)
             check_defaults = loaded_config is not None and (
-                provider is None or model is None or native_profile is not None
+                provider is None or model is None or native_profile is not None or excluded_mcps
             )
             try:
                 if isolated_home:
@@ -6893,6 +6994,10 @@ class CodexAdapter(HostAdapter):
                             denied_roots=denied_roots,
                             read_home_profiles=not isolated_home,
                         )
+                        for candidate in candidates:
+                            _check_surface_excluded_mcps(
+                                candidate, excluded_mcps, loaded_config, parsed_args.effective_cwd
+                            )
                         uses_clone_grant |= used_grant
                         native_defaults.append((candidates[0], matched, layers))
                         if has_endpoint_override:
@@ -6968,6 +7073,30 @@ class CodexAdapter(HostAdapter):
                 "caller Codex config override is not permitted on reused app-server",
                 code="reused_daemon_disallowed_config",
             )
+
+        for native_config, _, layers in native_defaults:
+            for layer in (native_config, *layers):
+                _check_surface_excluded_mcps(
+                    layer, excluded_mcps, loaded_config, parsed_args.effective_cwd
+                )
+        suppressed = {
+            plugin.native_ref
+            for plugin in resolution.plugins_disabled
+            if f"plugin:{plugin.id}" in excluded
+        }
+        if suppressed:
+            for _, _, layers in native_defaults:
+                for layer in layers:
+                    plugins = layer.get("plugins")
+                    if isinstance(plugins, dict) and any(
+                        isinstance(spec := plugins.get(ref), dict)
+                        and (spec.get("enabled") is True or spec.get("auto_provision") is True)
+                        for ref in suppressed
+                    ):
+                        raise ConflictOrDeniedError(
+                            "Codex managed policy can re-enable a surface-excluded plugin",
+                            code="surface_suppression_unverified",
+                        )
 
         effective_routes = dict.fromkeys(explicit_providers)
         for _, routes, _ in native_defaults:
@@ -7045,6 +7174,9 @@ class CodexAdapter(HostAdapter):
                 (plugin.native_ref, False)
                 for plugin in unauthorized_host_plugins(loaded_config, resolution)
             )
+        if resolution.public_only and loaded_config is not None:
+            for ref in _non_public_codex_plugin_refs(loaded_config):
+                plugin_states.pop(ref, None)
         if plugin_states:
             # Codex 0.179.0 splits dotted override keys literally. An inline table preserves
             # complete plugin IDs, and Codex merges its entries with the native plugin table.

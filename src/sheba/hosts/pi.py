@@ -83,6 +83,12 @@ from sheba.shim_state import (
     read_pi_package_version,
     resolve_trusted_host_binary,
 )
+from sheba.surfaces import (
+    GUARDRAILS_ENTRYPOINTS,
+    GUARDRAILS_PACKAGE,
+    PI_FOOTER,
+    guardrails_reference,
+)
 from sheba.types import (
     HOST_ENTRY_MODES,
     VALID_PI_THINKING_LEVELS,
@@ -111,6 +117,7 @@ from sheba.types import (
     ResourceKind,
     ShebaError,
     SourceLayer,
+    Surface,
     TargetPurpose,
     Visibility,
     WriteTargetAdmission,
@@ -4447,10 +4454,11 @@ def _local_extension_path(
 
     path = Path(_local_path(ref, directory, home)).absolute()
     if ".." in path.parts and relative_root is not None:
-        if ref.startswith(("/", "~/")):
-            return None
+        # Pi resolves settings paths lexically before loading extensions.
         path = Path(os.path.abspath(path))
-        if not path.is_relative_to(Path(relative_root).absolute()):
+        if not ref.startswith(("/", "~/")) and not path.is_relative_to(
+            Path(relative_root).absolute()
+        ):
             return None
     return path
 
@@ -4679,6 +4687,248 @@ def _settings_extension_sources(
     return sources
 
 
+def _check_surface_resource_paths(
+    parsed: ParsedHostArgs,
+    resolution: EffectiveResolution,
+    agent_dir: str,
+    home: str,
+    settings: Sequence[Mapping[str, object]],
+) -> None:
+    from sheba.policy import _path_is_or_under, _resource_asset_paths
+
+    excluded = {
+        decision.scope for decision in resolution.surface_decisions if decision.action == "excluded"
+    }
+    if not excluded:
+        return
+    cwd = parsed.effective_cwd
+    groups = parsed.parsed_groups
+    caller = [
+        _caller_path(value, cwd, home) if option in _RESOURCE_PATH_OPTIONS else Path(cwd, value)
+        for option, value, _ in groups
+        if value and option in _RESOURCE_DISCOVERY_OPTIONS
+    ]
+    skill_disabled = any(option in {"--no-skills", "-ns"} for option, _, _ in groups)
+    context_disabled = any(option in {"--no-context-files", "-nc"} for option, _, _ in groups)
+    skill_roots = []
+    rule_paths = []
+    cwd_path = Path(cwd)
+    if not skill_disabled:
+        skill_roots.extend(
+            (
+                Path(agent_dir) / "skills",
+                Path(home) / ".agents" / "skills",
+                cwd_path / _PROJECT_DIR / "skills",
+                *(parent / ".agents" / "skills" for parent in (cwd_path, *cwd_path.parents)),
+            )
+        )
+        for config in settings:
+            paths = config.get("skills")
+            if isinstance(paths, list):
+                for ref in paths:
+                    if (
+                        isinstance(ref, str)
+                        and (path := _local_extension_path(ref, cwd, home)) is not None
+                    ):
+                        skill_roots.append(path)
+    if not context_disabled:
+        for directory in (Path(agent_dir), cwd_path / _PROJECT_DIR):
+            rule_paths.extend(directory / name for name in ("SYSTEM.md", "APPEND_SYSTEM.md"))
+        for directory in (cwd_path, *cwd_path.parents):
+            rule_paths.extend(directory / name for name in ("AGENTS.md", "CLAUDE.md"))
+
+    for item in (*resolution.skills_disabled, *resolution.rules_disabled):
+        if f"{item.kind}:{item.id}" not in excluded:
+            continue
+        assets = _resource_asset_paths(item)
+        if assets is None:
+            continue
+        paths = (*caller, *(skill_roots if item.kind is ResourceKind.SKILL else rule_paths))
+        for path in paths:
+            canonical = Path(realpath_preserving_io(path))
+            if any(
+                _path_is_or_under(candidate, asset) or _path_is_or_under(asset, candidate)
+                for candidate in (Path(os.path.abspath(path)), canonical)
+                for asset in assets
+            ):
+                raise ConflictOrDeniedError(
+                    "Pi native discovery can reload a surface-excluded resource",
+                    code="surface_suppression_unverified",
+                )
+
+
+def _matches_footer(path: Path, info: os.stat_result) -> bool:
+    size = PI_FOOTER.content_size
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or path.suffix not in _LOCAL_EXTENSION_SUFFIXES
+        or info.st_size != size
+    ):
+        return False
+    assert size is not None
+    try:
+        raw, opened = safe_read_bytes(path.parent, path.name, max_bytes=size)
+        if not os.path.samestat(info, opened):
+            raise ValueError("extension changed during read")
+    except (PathError, OSError, ValueError) as exc:
+        reraise_if_io_error(exc)
+        raise ConflictOrDeniedError(
+            "Pi extension content could not be verified", code="surface_suppression_unverified"
+        ) from None
+    return sha256_bytes(raw) == PI_FOOTER.content_digest
+
+
+def _hard_limited_extension_discovery(
+    cwd: str,
+    agent_dir: str,
+    home: str,
+    references: Sequence[str],
+    denied_roots: tuple[str, ...],
+    *,
+    limit_footer: bool,
+    caller_references: Sequence[str] = (),
+) -> tuple[set[str], set[Path], set[Path]]:
+    """Identify known hard-limited extensions before replaying native discovery."""
+    discovery_dirs = (Path(agent_dir), Path(cwd) / _PROJECT_DIR)
+    candidates = set()
+    automatic = set()
+    configured = set()
+    blocked_refs = set()
+    direct = set(references)
+    caller_direct = set(caller_references)
+    for directory in discovery_dirs:
+        try:
+            data, _ = _read_json_object(
+                directory, "settings.json", allow_empty=True, allow_duplicates=True
+            )
+        except (PathError, OSError, ValueError, RecursionError) as exc:
+            reraise_if_io_error(exc)
+            data = {}
+        for key in ("extensions", "packages"):
+            entries = data.get(key)
+            if not isinstance(entries, list):
+                continue
+            for entry in entries:
+                ref = entry.get("source") if isinstance(entry, dict) else entry
+                if not isinstance(ref, str):
+                    continue
+                relative_root = cwd if directory == Path(cwd) / _PROJECT_DIR else str(directory)
+                path = _local_extension_path(ref, str(directory), home, relative_root=relative_root)
+                if guardrails_reference(ref) and (
+                    path is None or ref.startswith(GUARDRAILS_PACKAGE)
+                ):
+                    blocked_refs.add(ref)
+                if path is not None and not ref.startswith(("!", "+", "-")):
+                    candidates.add(path)
+                    configured.add(path)
+        extensions = directory / "extensions"
+        automatic.add(extensions)
+        try:
+            with _directory_fd(extensions, ()) as fd, os.scandir(fd) as entries:
+                automatic.update(
+                    extensions / entry.name
+                    for entry in entries
+                    if not entry.name.startswith(".") and not is_protected_segment(entry.name)
+                )
+        except FileNotFoundError:
+            pass
+        except (PathError, OSError, ValueError) as exc:
+            reraise_if_io_error(exc)
+            if limit_footer:
+                raise ConflictOrDeniedError(
+                    "Pi extension discovery cannot be verified",
+                    code="surface_suppression_unverified",
+                ) from None
+        candidates.add(directory / "npm" / "node_modules" / GUARDRAILS_PACKAGE)
+
+    for ref in direct:
+        path = _local_extension_path(ref, cwd, home)
+        if path is None and guardrails_reference(ref):
+            blocked_refs.add(ref)
+        if path is not None:
+            candidates.add(path)
+            if ref in caller_direct:
+                configured.add(path)
+
+    guardrails_paths: set[Path] = set()
+    footer_paths: set[Path] = set()
+    inspected: set[Path] = set()
+    fail_closed_candidates = automatic | configured
+    for candidate in sorted(candidates | automatic):
+        path = Path(realpath_preserving_io(candidate))
+        if any(is_protected_segment(part) for part in path.parts) or path_uses_denied_instance_root(
+            (path,), denied_roots, check_overlap=True
+        ):
+            continue
+        if limit_footer:
+            entries = []
+            try:
+                info = path.lstat()
+                if stat.S_ISDIR(info.st_mode):
+                    entries = _package_manifest_entries(path, info, allow_empty=True)
+                elif stat.S_ISREG(info.st_mode):
+                    entries = [(path, info)]
+            except FileNotFoundError:
+                pass
+            except (PathError, OSError, ValueError, ConflictOrDeniedError) as exc:
+                reraise_if_io_error(exc)
+                if candidate in fail_closed_candidates:
+                    raise ConflictOrDeniedError(
+                        "Pi extension discovery cannot be verified",
+                        code="surface_suppression_unverified",
+                    ) from None
+            footer_paths.update(file for file, info in entries if _matches_footer(file, info))
+
+        roots = [path]
+        if path.name == "extensions":
+            roots.append(path.parent)
+        for entrypoint in GUARDRAILS_ENTRYPOINTS:
+            parts = Path(entrypoint).parent.parts
+            directory = path.parent if path.name in _EXTENSION_INDEXES else path
+            if directory.parts[-len(parts) :] == parts:
+                roots.append(directory.parents[len(parts) - 1])
+        for root in roots:
+            if root in inspected:
+                continue
+            inspected.add(root)
+            if (
+                not root.is_dir()
+                or any(is_protected_segment(part) for part in root.parts)
+                or path_uses_denied_instance_root((root,), denied_roots, check_overlap=True)
+            ):
+                continue
+            known_path = guardrails_reference(str(root))
+            manifest = None
+            try:
+                manifest, _ = _read_package_manifest(root)
+                if not known_path and (manifest or {}).get("name") != GUARDRAILS_PACKAGE:
+                    continue
+                if manifest is None or manifest.get("name") != GUARDRAILS_PACKAGE:
+                    raise ValueError("missing Guardrails package identity")
+                members = set()
+                for entrypoint in GUARDRAILS_ENTRYPOINTS:
+                    directory_parts = Path(entrypoint).parent.parts
+                    indexed = {
+                        member[0]
+                        for name in _EXTENSION_INDEXES
+                        if (member := _package_entry(root, (*directory_parts, name))) is not None
+                        and stat.S_ISREG(member[1].st_mode)
+                    }
+                    if not indexed:
+                        raise ValueError("missing Guardrails package entrypoint")
+                    members.update(indexed)
+            except (PathError, OSError, ValueError, RecursionError) as exc:
+                reraise_if_io_error(exc)
+                if not known_path and (manifest or {}).get("name") != GUARDRAILS_PACKAGE:
+                    continue
+                raise ConflictOrDeniedError(
+                    "Guardrails package entrypoints cannot be verified",
+                    code="surface_suppression_unverified",
+                ) from None
+            guardrails_paths.update(members)
+    return blocked_refs, guardrails_paths, footer_paths
+
+
 def _project_extensions(
     parsed: ParsedHostArgs,
     resolution: EffectiveResolution,
@@ -4687,6 +4937,8 @@ def _project_extensions(
     home: str,
     *,
     for_readiness: bool = False,
+    denied_roots: tuple[str, ...] = (),
+    extension_identities: list[tuple[str, int, int, int, int]] | None = None,
 ) -> tuple[_ArgGroup, ...]:
     groups = parsed.parsed_groups or tuple(_arg_groups(parsed.passthrough_args))
     enabled = [plugin for plugin in resolution.plugins_enabled if plugin.host is HostId.PI]
@@ -4700,10 +4952,35 @@ def _project_extensions(
             for plugin in loaded_config.plugins.values()
             if plugin.host is HostId.PI and plugin.id not in authorized_ids
         )
-    if not enabled and not blocked_refs and not parsed.caller_extensions:
+    guardrails_paths = set()
+    footer_paths = set()
+    hard_refs = set()
+    context = resolution.surface_context
+    if context is not None and context.entry_mode is not None:
+        hard_refs, guardrails_paths, footer_paths = _hard_limited_extension_discovery(
+            parsed.effective_cwd,
+            agent_dir,
+            home,
+            (
+                *parsed.caller_extensions,
+                *(plugin.native_ref for plugin in enabled),
+                *sorted(blocked_refs),
+            ),
+            denied_roots,
+            limit_footer=context.surface not in PI_FOOTER.allowed_surfaces,
+            caller_references=parsed.caller_extensions,
+        )
+    hard_paths = guardrails_paths | footer_paths
+    if (
+        not enabled
+        and not blocked_refs
+        and not parsed.caller_extensions
+        and not hard_paths
+        and not hard_refs
+    ):
         return groups
 
-    restrict_discovery = bool(blocked_refs) or any(
+    restrict_discovery = bool(blocked_refs or hard_paths or hard_refs) or any(
         (source := resolution.provenance.get(f"plugin:{plugin.id}")) is not None
         and source.source_layer
         in (SourceLayer.PROJECT, SourceLayer.MACHINE_CLONE, SourceLayer.PROFILE)
@@ -4793,11 +5070,9 @@ def _project_extensions(
         if entry.name in _EXTENSION_INDEXES
     }
 
-    def path_key(ref: str) -> Path:
-        path = canonical_path(ref)
-        return indexed.get(path, path)
-
-    blocked_paths = {canonical_path(ref) for ref in blocked_refs if not ref.startswith("ext:")}
+    blocked_paths = hard_paths | {
+        canonical_path(ref) for ref in blocked_refs if not ref.startswith("ext:")
+    }
     # Probe identifier candidates that discovery skips, including hardlinks to managed entries.
     for ref in blocked_refs:
         if not ref.startswith("ext:"):
@@ -4817,6 +5092,8 @@ def _project_extensions(
         )
 
     def extension_stat(path: Path) -> os.stat_result | None:
+        if path_uses_denied_instance_root((path,), denied_roots):
+            return None
         try:
             return path.stat()
         except (FileNotFoundError, NotADirectoryError):
@@ -4835,6 +5112,11 @@ def _project_extensions(
                 raise ConflictOrDeniedError("Pi extension package path must not traverse symlinks")
             yield from _package_manifest_entries(path, info, allow_empty=allow_empty)
 
+    guardrails_identities = {
+        (info.st_dev, info.st_ino)
+        for path in guardrails_paths
+        if (info := extension_stat(path)) is not None
+    }
     blocked_identities = {
         (info.st_dev, info.st_ino)
         for path in blocked_paths
@@ -4843,10 +5125,24 @@ def _project_extensions(
     }
 
     def _is_blocked_extension(ref: str) -> bool:
+        if (
+            context is not None
+            and context.entry_mode is not None
+            and (ref in hard_refs or guardrails_reference(ref))
+        ):
+            return True
+        if ref.startswith("ext:"):
+            name = ref.removeprefix("ext:")
+            return ref in blocked_refs or any(
+                _is_blocked_extension(str(file))
+                for files in named_extensions(name, available).values()
+                for file in files
+            )
         path = canonical_path(ref)
         key = indexed.get(path, path)
         if (
             path in blocked_paths
+            or any(member.is_relative_to(path) for member in hard_paths)
             or key in blocked_paths
             or not blocked_paths.isdisjoint(key.parents)
         ):
@@ -4888,7 +5184,10 @@ def _project_extensions(
             )
 
     require_resolved_trust(approval)
-    seen = {path_key(ref) for ref in parsed.caller_extensions}
+    # Deduplication may map a package directory to its index. Keep the actual
+    # loaded paths for the fingerprint so every resolved package member is covered.
+    loaded_paths = {canonical_path(ref) for ref in parsed.caller_extensions}
+    seen = {indexed.get(path, path) for path in loaded_paths}
     enabled_paths = []
     for ref in enabled_refs:
         if ref.startswith("ext:"):
@@ -4940,12 +5239,28 @@ def _project_extensions(
                 )
             continue
         ref = str(path)
-        key = path_key(ref)
+        canonical = canonical_path(ref)
+        key = indexed.get(canonical, canonical)
+        if (
+            required
+            and context is not None
+            and context.surface is Surface.TERMINAL_TUI
+            and any(
+                member in guardrails_paths
+                or (info is not None and (info.st_dev, info.st_ino) in guardrails_identities)
+                for member, info in extension_members(key)
+            )
+        ):
+            raise ConflictOrDeniedError(
+                "Pi Guardrails is unverified for ordinary terminal launches",
+                code="pi_guardrails_unverified",
+            )
         if key in seen or _is_blocked_extension(ref):
             continue
         injected.append(("--extension", ref, ("-e", ref)))
         has_injected_pre_trust |= required or (path in global_sources and global_sources[path][1])
         seen.add(key)
+        loaded_paths.add(canonical)
     if remaining_project_paths and has_injected_pre_trust:
         require_resolved_trust(
             _effective_project_trust(
@@ -4956,6 +5271,13 @@ def _project_extensions(
                 has_injected_extensions=True,
                 for_readiness=for_readiness,
             )
+        )
+    if extension_identities is not None and context is not None:
+        extension_identities.extend(
+            (str(member), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+            for path in sorted(blocked_paths | loaded_paths)
+            for member, info in sorted(extension_members(path, allow_empty=True))
+            if info is not None
         )
     return (*injected, *groups)
 
@@ -6123,8 +6445,15 @@ class PiAdapter(HostAdapter):
         route = resolution.provider
         model = resolution.model
         model_id = _selected_model_id(resolution)
+        extension_identities = []
         groups = _project_extensions(
-            parsed_args, resolution, loaded_config, effective_agent_dir, home
+            parsed_args,
+            resolution,
+            loaded_config,
+            effective_agent_dir,
+            home,
+            denied_roots=denied_roots,
+            extension_identities=extension_identities,
         )
         trust = _effective_project_trust(cwd, effective_agent_dir, groups, home=home)
         agent_settings, candidates = _native_settings_candidates(cwd, effective_agent_dir, trust)
@@ -6151,6 +6480,9 @@ class PiAdapter(HostAdapter):
                 ) from None
             if project_startup:
                 startup_settings = (*startup_settings, project_startup)
+        _check_surface_resource_paths(
+            parsed_args, resolution, effective_agent_dir, home, startup_settings
+        )
         settings_session_paths = tuple(
             _caller_path(raw.strip(), cwd, home)
             for settings in startup_settings
@@ -6305,6 +6637,7 @@ class PiAdapter(HostAdapter):
             or next(iter(scoped_providers), None),
             effective_providers=tuple(dict.fromkeys((*inherited_providers, *scoped_providers))),
             uses_clone_grant=bool(grant_usage),
+            extension_identities=tuple(extension_identities),
         )
 
     def check_multi_instance_models(

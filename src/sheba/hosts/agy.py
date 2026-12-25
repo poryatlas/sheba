@@ -186,6 +186,21 @@ def _plugin_toggles(resolution: EffectiveResolution) -> dict[str, dict[str, bool
                     code="agy_plugin_identity_collision",
                 )
             plugins[ref] = {"enabled": enabled}
+    excluded = {
+        decision.scope for decision in resolution.surface_decisions if decision.action == "excluded"
+    }
+    for plugin in resolution.plugins_disabled:
+        if f"plugin:{plugin.id}" not in excluded:
+            continue
+        bare, qualifier, _ = plugin.native_ref.partition("@")
+        if any(
+            value["enabled"] and (ref == bare or (not qualifier and ref.partition("@")[0] == bare))
+            for ref, value in plugins.items()
+        ):
+            raise ConflictOrDeniedError(
+                "surface-excluded AGY plugin has an enabled native alias",
+                code="agy_plugin_identity_collision",
+            )
     return plugins
 
 

@@ -166,6 +166,7 @@ class LaunchProjection:
     effective_provider: ProviderRoute | None = None
     effective_providers: tuple[ProviderRoute, ...] = ()
     uses_clone_grant: bool = False
+    extension_identities: tuple[tuple[str, int, int, int, int], ...] = ()
 
 
 @dataclass(frozen=True)
