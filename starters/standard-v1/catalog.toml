@@ -1,0 +1,47 @@
+schema_version = 1
+
+[providers.anthropic]
+protocol = "anthropic-messages"
+auth_kind = "api-key"
+base_url = "https://api.anthropic.com"
+env_var = "ANTHROPIC_API_KEY"
+hosts = ["pi"]
+visibility = "public"
+
+[providers.deepseek]
+protocol = "openai-compatible"
+auth_kind = "api-key"
+base_url = "https://api.deepseek.com"
+env_var = "DEEPSEEK_API_KEY"
+hosts = ["pi"]
+visibility = "public"
+
+[models.pi-sonnet]
+provider = "anthropic"
+template = "pi-sonnet"
+hosts = ["pi"]
+visibility = "public"
+
+[models.pi-haiku]
+provider = "anthropic"
+template = "pi-haiku"
+hosts = ["pi"]
+visibility = "public"
+
+[models.pi-opus]
+provider = "anthropic"
+template = "pi-opus"
+hosts = ["pi"]
+visibility = "public"
+
+[models.pi-deepseek-pro]
+provider = "deepseek"
+template = "pi-deepseek-pro"
+hosts = ["pi"]
+visibility = "public"
+
+[models.pi-deepseek-flash]
+provider = "deepseek"
+template = "pi-deepseek-flash"
+hosts = ["pi"]
+visibility = "public"
