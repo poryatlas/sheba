@@ -5122,7 +5122,8 @@ class PiAdapter(HostAdapter):
         from sheba.hosts.import_config import (
             ImportProposalBuilder,
             _auth_header_values,
-            first_auth_header,
+            _credential_reference,
+            _safe_selector,
             import_table,
             prepare_import_host,
         )
@@ -5153,13 +5154,46 @@ class PiAdapter(HostAdapter):
             native_providers = import_table(registry.get("providers"))
             for name, route in builder.entries(native_providers, "providers"):
                 field = f"providers.{name}"
-                credential = builder.credential(
-                    field + ".apiKey",
-                    inline=route.get("apiKey") or first_auth_header(route.get("headers")),
-                )
+                api = route.get("api")
+                models = route.get("models")
+                try:
+                    _validate_models_json_schema({"providers": {name: route}})
+                except ValueError:
+                    builder.diagnostic(field, "invalid_native_models")
+                    continue
+                if models is not None and any(not model["id"].strip() for model in models):
+                    builder.diagnostic(field, "invalid_native_models")
+                    continue
+                if api not in (None, "openai-completions", "anthropic-messages") or (
+                    isinstance(models, list)
+                    and any(
+                        set(import_table(model)) & {"api", "apiKey", "headers", "baseUrl"}
+                        for model in models
+                    )
+                ):
+                    builder.diagnostic(field, "native_auth_unverified")
+                    continue
+                ref = route.get("apiKey")
+                if (
+                    route.get("headers")
+                    or "authHeader" in route
+                    or (ref is not None and not isinstance(ref, str))
+                    or (isinstance(ref, str) and ref.lstrip().startswith("!"))
+                ):
+                    builder.diagnostic(field, "native_auth_unverified")
+                    continue
+                credential = builder.credential(field + ".apiKey", inline=ref)
                 provider = builder.provider(
                     name,
                     field,
+                    verified_env=(
+                        isinstance(ref, str)
+                        and _credential_reference(ref) == credential
+                        and credential is not None
+                        and set(route) <= {"apiKey", "baseUrl", "api", "models"}
+                        and api is not None
+                    ),
+                    verified_no_auth=api is not None and set(route) <= {"baseUrl", "api", "models"},
                     url=route.get("baseUrl"),
                     credential=credential,
                     protocol="anthropic-messages"
@@ -5178,9 +5212,13 @@ class PiAdapter(HostAdapter):
                 and selected in bundled_provider_ids()
                 and selected not in native_providers
             ):
-                providers[selected] = builder.provider(
-                    selected, "defaultProvider", protocol="native-oauth", auth_kind="oauth"
-                )
+                raw_model = settings.get("defaultModel")
+                observed = {
+                    name: value
+                    for name, value in (("provider", selected), ("model", raw_model))
+                    if _safe_selector(value) and not builder.contains_inline_credential(value)
+                }
+                builder.diagnostic("defaultProvider", "native_auth_unverified", **observed)
             provider = providers.get(selected) if isinstance(selected, str) else None
             builder.model(settings.get("defaultModel"), provider, "defaultModel", default=True)
             extensions = settings.get("extensions")

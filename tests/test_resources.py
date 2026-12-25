@@ -2906,7 +2906,7 @@ def _phase6_proposal(code, captured, host, status="ok"):
 def test_phase6_import_without_dry_run_needs_no_io(v02_env, monkeypatch, capsys) -> None:
     code, captured = _phase6_cli(v02_env, monkeypatch, capsys, ["import"], zero_open=True)
     assert code == 2 and captured.out == ""
-    assert "--dry-run" in captured.err and "write-back" in captured.err and "v0.2" in captured.err
+    assert "--dry-run" in captured.err and "--apply" in captured.err
 
 
 @pytest.mark.parametrize("shell", ["bash", "zsh", "fish"])
@@ -2940,6 +2940,8 @@ def test_phase6_completion_is_static_and_public(v02_env, monkeypatch, capsys, sh
         "profile",
         "prune-retired-tombstones",
         "dry-run",
+        "apply",
+        "accept-plan",
         "scope",
         "include-unverified",
     ):

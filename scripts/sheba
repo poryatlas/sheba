@@ -33,7 +33,7 @@ _sheba_complete() {
       release) candidates='"'"'--host --target -C --cwd --json --help -h'"'"' ;;
       sync) candidates='"'"'--host --target -C --cwd --json --yes --profile --prune-retired-tombstones --help -h'"'"' ;;
       recover) candidates='"'"'--host --target -C --cwd --json --help -h'"'"' ;;
-      import) candidates='"'"'--host --dry-run --json --help -h'"'"' ;;
+      import) candidates='"'"'--host --dry-run --apply --yes --accept-plan --json --help -h'"'"' ;;
       review) candidates='"'"'--base --head --path --focus --annotations --target --backend --cwd -C --wait --json --help -h'"'"' ;;
       completion) candidates='"'"'zsh bash fish --help -h'"'"' ;;
       model)
@@ -128,7 +128,7 @@ fi
       release) candidates='"'"'--host --target -C --cwd --json --help -h'"'"' ;;
       sync) candidates='"'"'--host --target -C --cwd --json --yes --profile --prune-retired-tombstones --help -h'"'"' ;;
       recover) candidates='"'"'--host --target -C --cwd --json --help -h'"'"' ;;
-      import) candidates='"'"'--host --dry-run --json --help -h'"'"' ;;
+      import) candidates='"'"'--host --dry-run --apply --yes --accept-plan --json --help -h'"'"' ;;
       review) candidates='"'"'--base --head --path --focus --annotations --target --backend --cwd -C --wait --json --help -h'"'"' ;;
       completion) candidates='"'"'zsh bash fish --help -h'"'"' ;;
       model)
@@ -301,6 +301,9 @@ complete -c sheba -n '"'"'__sheba_context recover'"'"' -l help
 complete -c sheba -n '"'"'__sheba_context recover'"'"' -s h
 complete -c sheba -n '"'"'__sheba_context import'"'"' -l host -r -f -a '"'"'pi codex dsh agy'"'"'
 complete -c sheba -n '"'"'__sheba_context import'"'"' -l dry-run
+complete -c sheba -n '"'"'__sheba_context import'"'"' -l apply
+complete -c sheba -n '"'"'__sheba_context import'"'"' -l yes
+complete -c sheba -n '"'"'__sheba_context import'"'"' -l accept-plan -r -f
 complete -c sheba -n '"'"'__sheba_context import'"'"' -l json
 complete -c sheba -n '"'"'__sheba_context import'"'"' -l help
 complete -c sheba -n '"'"'__sheba_context import'"'"' -s h

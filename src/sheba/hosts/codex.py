@@ -5673,8 +5673,35 @@ class CodexAdapter(HostAdapter):
             native_providers = import_table(config.get("model_providers"))
             servers = config.get("mcp_servers")
             providers = {}
+            auth_fields = _AUTH_KEYS | {
+                "auth",
+                "aws",
+                "credential_file",
+                "env_http_headers",
+                "gateway_oauth",
+                "http_headers",
+                "oauth",
+            }
+            profile_name = config.get("profile")
+            profile = (
+                import_table(import_table(config.get("profiles")).get(profile_name))
+                if isinstance(profile_name, str)
+                else {}
+            )
+            inherited = config | profile
+            unverified_auth = (
+                bool((auth_fields | {"env_key"}) & inherited.keys())
+                or inherited.get("requires_openai_auth", False) is not False
+            )
             for name, route in builder.entries(native_providers, "model_providers"):
                 field = f"model_providers.{name}"
+                if "env_key" in route and (
+                    unverified_auth
+                    or auth_fields & route.keys()
+                    or route.get("requires_openai_auth", False) is not False
+                ):
+                    builder.diagnostic(field, "native_auth_unverified")
+                    continue
                 inline_key = next((key for key in sorted(_AUTH_KEYS) if key in route), None)
                 credential = builder.credential(
                     field + "." + (inline_key or "credential"),
@@ -5690,6 +5717,13 @@ class CodexAdapter(HostAdapter):
                     field,
                     url=route.get("base_url"),
                     credential=credential,
+                    verified_env=(
+                        set(route)
+                        <= {"name", "base_url", "env_key", "wire_api", "requires_openai_auth"}
+                        and route.get("wire_api", "responses") == "responses"
+                        and credential is not None
+                        and credential == route.get("env_key")
+                    ),
                     protocol="codex-native"
                     if route.get("requires_openai_auth") is True
                     else "openai-compatible",

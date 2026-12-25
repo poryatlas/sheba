@@ -1759,7 +1759,13 @@ def inspect_interrupted_staged_link(
 
 
 def exclusive_create_bytes(
-    root: str | Path, relpath: str, data: bytes, *, mode: int = 0o644
+    root: str | Path,
+    relpath: str,
+    data: bytes,
+    *,
+    mode: int = 0o644,
+    on_staged: Callable[[os.stat_result], None] | None = None,
+    on_committed: Callable[[os.stat_result], None] | None = None,
 ) -> os.stat_result | None:
     """Atomically publish a new file without overwriting an existing regular file."""
     from secrets import token_hex
@@ -1778,12 +1784,15 @@ def exclusive_create_bytes(
         temp_name = f".sheba-tmp-{token_hex(8)}"
         try:
             with _staged_file(dir_fd, temp_name, data, mode, linked_target=name) as info:
+                if on_staged is not None:
+                    on_staged(info)
                 _publish_staged_at(
                     dir_fd,
                     temp_name,
                     name,
                     _identity(info),
                     allow_existing=False,
+                    on_committed=None if on_committed is None else lambda: on_committed(info),
                 )
                 return info
         except PathError as exc:

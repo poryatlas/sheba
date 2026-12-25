@@ -7769,3 +7769,16 @@ def test_model_inspection_keeps_secrets_and_state_lock_closed(
     _assert_snapshot_preserved(henv, before)
     if not result.strace_available:
         pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
+
+
+def test_setup_rejects_a_native_config_target_before_open(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv
+) -> None:
+    native = boundary_env.pi_agent_dir / "settings.json"
+    native.write_text("{}\n")
+    boundary_env.env["SHEBA_GLOBAL_CONFIG"] = str(native)
+    result = audit_cli(
+        "import", "--apply", "--host", "pi", "--yes", "--json", forbidden_paths=(native,)
+    )
+    assert result.returncode == 2 and "unsafe_setup_target" in result.stderr
+    assert not boundary_env.sheba_state_dir.exists()

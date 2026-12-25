@@ -153,8 +153,13 @@ def _parse_args(argv: list[str]):
     native_import = commands.add_parser(
         "import", help="propose configuration from native settings", allow_abbrev=False
     )
-    native_import.add_argument("--host", choices=list(HostId), type=HostId)
-    native_import.add_argument("--dry-run", action="store_true")
+    native_import.add_argument("--host", choices=list(HostId), type=HostId, action=_SingletonOption)
+    import_mode = native_import.add_mutually_exclusive_group()
+    import_mode.add_argument("--dry-run", action="store_true")
+    import_mode.add_argument("--apply", action="store_true")
+    consent = native_import.add_mutually_exclusive_group()
+    consent.add_argument("--yes", action="store_true")
+    consent.add_argument("--accept-plan", metavar="DIGEST")
     native_import.add_argument("--json", action="store_true")
     model = commands.add_parser(
         "model", help="inspect models or edit project preferences", allow_abbrev=False
@@ -216,6 +221,28 @@ def _parse_args(argv: list[str]):
     completion.add_argument("shell", choices=SHELLS)
 
     args = parser.parse_args(argv)
+    if args.command == "import":
+        if getattr(args, "_duplicate_singleton", False):
+            raise _invalid_arguments()
+        if args.dry_run and (args.yes or args.accept_plan is not None):
+            raise _invalid_arguments()
+        if args.accept_plan is not None:
+            import re
+
+            if not re.fullmatch(r"[0-9a-f]{64}", args.accept_plan):
+                raise _invalid_arguments()
+    if args.command == "import" and not (args.dry_run or args.apply):
+        from sheba.types import InvalidInputError
+
+        raise InvalidInputError(
+            "sheba import requires --dry-run or --apply", code="import_mode_required"
+        )
+    if (
+        args.command == "import"
+        and args.apply
+        and args.host not in (HostId.PI, HostId.CODEX, HostId.AGY)
+    ):
+        raise _invalid_arguments()
     if args.command == "preset" or getattr(args, "preset", None) is not None:
         _validate_preset_args(args)
     return args
@@ -1981,21 +2008,107 @@ def _init(cwd: str | None) -> dict[str, object]:
     }
 
 
-def _import_native(args) -> int:
-    from sheba.types import ExitCode, HostId, ImportReport, InvalidInputError, ShebaError
+def _setup_command(args) -> int:
+    import json
 
-    if not args.dry_run:
-        raise InvalidInputError(
-            "sheba import requires --dry-run because automatic write-back is unsupported in v0.2",
-            code="import_requires_dry_run",
-        )
+    from sheba.setup_plan import apply_setup_plan, plan_import
+    from sheba.types import ExitCode, ShebaError
+
+    env = _environment()
+    interactive = (
+        not (args.json or args.dry_run or args.yes or args.accept_plan)
+        and sys.stdin.isatty()
+        and sys.stderr.isatty()
+    )
+
+    def rebuild():
+        return plan_import(env, host=args.host)
+
+    plan = rebuild()
+    code = plan.exit_code
+    status = "blocked" if plan.blockers else "preview" if plan.changes else "unchanged"
+    if not plan.blockers and not args.dry_run:
+        if args.accept_plan is not None and args.accept_plan != plan.digest:
+            plan.blockers.append("setup_plan_changed")
+        elif plan.changes and not (args.yes or args.accept_plan):
+            if not interactive:
+                plan.blockers.append("setup_confirmation_required")
+            else:
+                _write_text_checked(
+                    sys.stderr,
+                    json.dumps(plan.report("preview"), indent=2) + "\nApply these changes? [y/N] ",
+                )
+                if sys.stdin.readline().strip().lower() not in {"y", "yes"}:
+                    plan.blockers.append("setup_confirmation_declined")
+        if plan.blockers:
+            status, code = "blocked", ExitCode.CONFLICT_OR_DENIED
+        elif plan.changes:
+            try:
+                status = apply_setup_plan(plan, rebuild=rebuild, env=env)["status"]
+            except ShebaError as exc:
+                if exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
+                    raise
+                plan.blockers.append(exc.code)
+                status, code = "blocked", exc.exit_code
+    report = plan.report(status)
+    if args.command == "import":
+        report = {
+            **plan.details,
+            "dry_run": args.dry_run,
+            "plan": {
+                k: v for k, v in report.items() if k not in plan.details or k == "schema_version"
+            },
+        }
+    _emit_stdout(lambda: print(json.dumps(report, indent=None if args.json else 2)))
+    return int(code)
+
+
+def _import_native(args) -> int:
     from dataclasses import asdict
 
     from sheba.config import load_trusted_catalogs
     from sheba.hosts import get_adapter
     from sheba.hosts.import_config import run_import_hosts
+    from sheba.types import ExitCode, HostId, ImportReport, InvalidInputError, ShebaError
 
     env = _environment()
+    if args.host is not None:
+        from sheba.setup_plan import plan_import
+
+        plan = plan_import(env, host=args.host)
+        hosts_data = plan.details.get("hosts", ())
+
+        def emit_single() -> None:
+            for proposal in hosts_data:
+                status = (
+                    "blocked"
+                    if plan.blockers and proposal["status"] == "ok"
+                    else proposal["status"]
+                )
+                print(f"{proposal['host']} import {status}")
+                for diagnostic in proposal["diagnostics"]:
+                    print(f"  {diagnostic['field']} {diagnostic['code']}")
+                    if "hint" in diagnostic:
+                        print(f"  {diagnostic['hint']}")
+                for redaction in proposal["redactions"]:
+                    placeholder = redaction.get("suggested_env_var")
+                    suffix = f" ({placeholder})" if placeholder is not None else ""
+                    print(f"  {redaction['field']} {redaction['reason']}{suffix}")
+                if proposal["proposal_toml"] is not None:
+                    for layer, snippet in proposal["proposal_toml"].items():
+                        print(f"  Proposed {layer} TOML")
+                        print(snippet, end="")
+            diagnostic_codes = {
+                item["code"] for proposal in hosts_data for item in proposal["diagnostics"]
+            }
+            for blocker in plan.blockers:
+                if blocker not in diagnostic_codes:
+                    print(f"  {blocker}")
+            if plan.blockers and plan.next_action:
+                print(f"  {plan.next_action}")
+
+        _emit_stdout(emit_single)
+        return int(plan.exit_code)
     try:
         config, _ = load_trusted_catalogs(env)
     except ShebaError as exc:
@@ -2005,7 +2118,7 @@ def _import_native(args) -> int:
     machine = config.machine_config if config is not None else None
     global_config = config.global_config if config is not None else None
     hosts = run_import_hosts(
-        tuple(get_adapter(host) for host in ((args.host,) if args.host is not None else HostId)),
+        tuple(get_adapter(host) for host in HostId),
         env,
         machine,
         global_config,
@@ -2597,6 +2710,10 @@ def main(argv: list[str] | None = None) -> int:
             from sheba.completion import emit_completion
 
             return emit_completion(args.shell)
+        if args.command == "import" and (
+            args.apply or (args.dry_run and args.json and args.host is not None)
+        ):
+            return _setup_command(args)
         if args.command == "import":
             return _import_native(args)
         if args.command in _NATIVE_COMMANDS:

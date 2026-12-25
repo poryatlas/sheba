@@ -57,7 +57,7 @@ _PUBLIC_OPTIONS = {
     "release": _NATIVE,
     "sync": (*_NATIVE, "--yes", "--profile", "--prune-retired-tombstones"),
     "recover": _NATIVE,
-    "import": ("--host", "--dry-run", "--json"),
+    "import": ("--host", "--dry-run", "--apply", "--yes", "--accept-plan", "--json"),
     "model": (),
     "mux": (),
     "review": (

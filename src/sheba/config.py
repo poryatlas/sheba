@@ -2306,3 +2306,44 @@ def preset_instance(
             "select a configured instance with --instance", code="preset_instance_required"
         )
     return choices[0]
+
+
+def validate_setup_layers(
+    global_raw: bytes | None, machine_raw: bytes | None, global_path: Path, machine_path: Path
+) -> LoadedConfig | None:
+    """Validate proposed trusted layers against their eventual asset roots."""
+    from sheba.tomledit import decode_host_toml_bytes
+
+    global_data = (
+        _parse_toml(decode_host_toml_bytes(global_raw), SourceLayer.GLOBAL)
+        if global_raw is not None
+        else None
+    )
+    machine_data = (
+        _parse_toml(decode_host_toml_bytes(machine_raw), SourceLayer.MACHINE)
+        if machine_raw is not None
+        else None
+    )
+    global_config = (
+        _parse_global(global_data, asset_root=str(global_path.parent), validate_references=False)
+        if global_data is not None
+        else None
+    )
+    machine = (
+        _parse_machine(machine_data, validate_references=False)
+        if machine_data is not None
+        else None
+    )
+    if machine is not None and _RESOURCE_TABLES & machine_data.keys():
+        machine = _machine_resources(machine, machine_data, machine_path, global_config)
+    return _assemble_loaded_config(
+        global_config=global_config,
+        machine=machine,
+        project=None,
+        global_data=global_data,
+        machine_data=machine_data,
+        global_path=global_path,
+        machine_path=machine_path,
+        project_path=None,
+        validate_references=True,
+    )

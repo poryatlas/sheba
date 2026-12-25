@@ -15,6 +15,7 @@ from sheba import safeio
 from sheba.config import _env_var, normalize_origin, validate_import_proposal
 from sheba.hosts.base import AUTH_HEADERS
 from sheba.policy import is_approved_cred_ref
+from sheba.provenance import redact_path
 from sheba.resources.registry import _asset_path
 from sheba.shim_state import path_uses_denied_instance_root
 from sheba.tomledit import _format_field, _format_key
@@ -251,12 +252,13 @@ def _credential_reference(value: str) -> str | None:
 
 
 def _safe_local_path(path: str, env: dict[str, str]) -> str:
+    if redact_path(path) != path:
+        raise InvalidInputError("unsafe native path")
     safeio.reject_protected_path(path)
     canonical = safeio.realpath_preserving_io(path)
     safeio.reject_protected_path(canonical)
     if (
-        safeio.has_secret_path_component(path)
-        or safeio.has_secret_path_component(canonical)
+        redact_path(canonical) != canonical
         or safeio.is_inside_any_git_worktree(path)
         or safeio.paths_overlap_projection_root((path,), env)
     ):
@@ -323,6 +325,14 @@ def _safe_mcp_args(raw: object) -> tuple[list[str], bool]:
     return args, omitted
 
 
+@dataclass(frozen=True)
+class ImportWriteCandidate:
+    layer: str
+    section: str
+    name: str
+    fields: dict[str, object]
+
+
 class ImportProposalBuilder:
     """Collect sanitized declarations with layer and reference decisions applied together."""
 
@@ -350,6 +360,10 @@ class ImportProposalBuilder:
         self.redactions: list[dict[str, str]] = []
         self.diagnostics: list[dict[str, str]] = []
         self.credential_index = 0
+        self.reused_public_providers: set[str] = set()
+        self.write_providers: dict[str, str] = {}
+        self.write_candidates: list[ImportWriteCandidate] = []
+        self.write_conflict = False
 
     def reserve_placeholders(
         self, documents: dict[str, dict[str, object]], machine_config: MachineConfig | None
@@ -503,6 +517,8 @@ class ImportProposalBuilder:
         protocol: str = "openai-compatible",
         auth_kind: str = "none",
         http_mcp: bool = False,
+        verified_env: bool = False,
+        verified_no_auth: bool = False,
     ) -> str | None:
         origin = None
         if url is not None:
@@ -523,7 +539,15 @@ class ImportProposalBuilder:
         trusted = self.trusted_public_providers.get(name)
         if (
             origin is not None
-            and credential is None
+            and (
+                credential is None
+                or (
+                    verified_env
+                    and trusted is not None
+                    and trusted.auth_kind == "api-key"
+                    and trusted.protocol == protocol
+                )
+            )
             and trusted is not None
             and trusted.base_url == url
             and (not trusted.hosts or self.host in trusted.hosts)
@@ -537,7 +561,15 @@ class ImportProposalBuilder:
             }
             if trusted.hosts:
                 fields["hosts"] = [host.value for host in trusted.hosts]
-            return self._add_binding("providers", name, fields, public=True)
+            binding = self._add_binding("providers", name, fields, public=True)
+            if trusted.protocol == protocol and (
+                (verified_env and trusted.auth_kind == "api-key")
+                or (verified_no_auth and trusted.auth_kind == "none")
+            ):
+                self.reused_public_providers.add(name)
+                self.write_providers[binding] = "global"
+                self.write_conflict |= binding != name
+            return binding
 
         fields = {
             "protocol": protocol,
@@ -554,7 +586,14 @@ class ImportProposalBuilder:
             )
         if credential:
             fields["env_var"] = credential
-        return self._add_binding("providers", name, fields)
+        binding = self._add_binding("providers", name, fields)
+        if origin is not None and verified_env and credential is not None:
+            self.write_conflict |= binding != name
+            self.write_providers[binding] = "machine"
+            self.write_candidates.append(ImportWriteCandidate("machine", "providers", name, fields))
+        elif not http_mcp:
+            self.diagnostic(field, "import_binding_not_verified")
+        return binding
 
     def model(
         self,
@@ -581,17 +620,19 @@ class ImportProposalBuilder:
             return
         public = ("providers", provider) in self.public
         visibility = Visibility.PUBLIC if public else Visibility.GRANTED_PROJECTS
-        name = self._add_binding(
-            "models",
-            model_id,
-            {
-                "remote_id": remote_id,
-                "provider": provider,
-                "visibility": visibility.value,
-                "hosts": [self.host.value],
-            },
-            public=public,
-        )
+        fields = {
+            "remote_id": remote_id,
+            "provider": provider,
+            "visibility": visibility.value,
+            "hosts": [self.host.value],
+        }
+        name = self._add_binding("models", model_id, fields, public=public)
+        if provider in self.write_providers:
+            layer_name = self.write_providers[provider]
+            self.write_conflict |= name != model_id
+            self.write_candidates.append(
+                ImportWriteCandidate(layer_name, "models", model_id, fields)
+            )
         layer = self.public if public else self.machine
         if default:
             layer.setdefault(("defaults",), {})["model"] = name
@@ -665,7 +706,7 @@ class ImportProposalBuilder:
                 )
                 return
             args, omitted = _safe_mcp_args(spec.get("args", []))
-            if any(map(self.contains_inline_credential, args)):
+            if any(redact_path(arg) != arg or self.contains_inline_credential(arg) for arg in args):
                 args, omitted = [], True
             if omitted:
                 self.redact(field, "omitted_unverified_mcp_arg")
@@ -802,7 +843,11 @@ class PreparedImportHost:
 def _import_error_proposal(host: HostId, field: str, exc: Exception) -> ImportHostProposal:
     if isinstance(exc, ShebaError):
         code = exc.exit_code
-        diagnostic = exc.code
+        diagnostic = (
+            "native_import_io_error"
+            if isinstance(exc, safeio.PathError) and code == ExitCode.IO_OR_CORRUPT_STATE
+            else exc.code
+        )
     elif isinstance(exc, OSError):
         code = (
             ExitCode.IO_OR_CORRUPT_STATE
@@ -851,9 +896,17 @@ def prepare_import_host(
 
     field = f"hosts.{host}.{root_field}"
     try:
-        selected_path = safeio.reject_path_interpolation(selected or f"~/{relative_default}")
-        root = Path(os.path.abspath(_expand_home(selected_path, env)))
-        ambient_root = _expand_home(ambient, env) if ambient else None
+        if selected:
+            selected_path = safeio.reject_path_interpolation(selected)
+            resolved_selected = (
+                _expand_home(selected_path, env) if host is HostId.PI else selected_path
+            )
+        else:
+            resolved_selected = _expand_home(f"~/{relative_default}", env)
+        root = Path(os.path.abspath(resolved_selected))
+        ambient_root = (
+            (_expand_home(ambient, env) if host is HostId.PI else ambient) if ambient else None
+        )
         paths = {rel: root / rel for rel in files}
         parents = dict.fromkeys(
             (
@@ -936,7 +989,7 @@ def finalize_import_host(prepared: PreparedImportHost) -> ImportHostProposal:
         if prepared.selected:
             canonical = safeio.realpath_preserving_io(builder.root)
             if any(
-                safeio.has_secret_path_component(path) or builder.contains_inline_credential(path)
+                redact_path(path) != path or builder.contains_inline_credential(path)
                 for path in (str(builder.root), canonical)
             ):
                 builder.redact(

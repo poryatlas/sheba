@@ -2,7 +2,7 @@
 
 import re
 
-from sheba.safeio import contains_native_label_credential
+from sheba.safeio import contains_native_label_credential, redact_secret_path
 from sheba.types import ProvenanceField
 
 _HOST_LAUNCHER_PREFIXES = ("pi-", "codex-", "dsh-", "agy-", "sheba-")
@@ -41,6 +41,16 @@ def redact_launcher_label(name: str) -> str:
             ):
                 return "<redacted>"
     return name
+
+
+def redact_path(path: str) -> str:
+    def component(match: re.Match[str]) -> str:
+        label = match[0]
+        if redact_launcher_label(label) != label or contains_native_label_credential(label):
+            return "<redacted>"
+        return label
+
+    return re.sub(r"[^/\\]+", component, redact_secret_path(path))
 
 
 def redact_scoped_label(label: str) -> str:
