@@ -1505,6 +1505,7 @@ class ProjectionPruning:
     profile_name: str | None
     config: LoadedConfig | None
     worktree_selection: tuple[str, str] | None = None  # (namespace_dir, selection_digest)
+    surface_selections: frozenset[tuple[str, str, str]] | None = None
 
 
 @dataclass(frozen=True)
@@ -1859,6 +1860,7 @@ def _public_daemon_resolution(
     config: LoadedConfig | None, host: HostId, profile_name: str | None, effective_cwd: str
 ) -> EffectiveResolution | None:
     from sheba.policy import resolve_effective
+    from sheba.surfaces import daemon_surface_context
 
     if config is None or host not in REUSED_DAEMON_ENTRY_MODES:
         return None
@@ -1884,11 +1886,13 @@ def _public_daemon_resolution(
             host=host,
             subcommand=REUSED_DAEMON_ENTRY_MODES[host],
             cli_profile=profile_name,
-            reused_daemon_public_only=True,
+            surface_context=daemon_surface_context(host),
         )
     except (ConflictOrDeniedError, MissingBindingError):
         return None
-    if not (resolution.skills_enabled or resolution.mcps_enabled or resolution.rules_enabled):
+    if any(decision.action == "blocked" for decision in resolution.surface_decisions) or not (
+        resolution.skills_enabled or resolution.mcps_enabled or resolution.rules_enabled
+    ):
         return None
     return resolution
 
@@ -1930,6 +1934,7 @@ def _superseded(index: ProjectionIndex, pruning: ProjectionPruning, retiring: se
                     )
 
     kept_public = kept_worktree = False
+    kept_surfaces = set()
     targets = set()
     for gen in reversed(index.generations):
         if gen.state is not State.LIVE or gen.host is not host or gen.generation in retiring:
@@ -1946,7 +1951,13 @@ def _superseded(index: ProjectionIndex, pruning: ProjectionPruning, retiring: se
             if gen.profile_key not in profiles:
                 targets.add(gen.generation)
             elif gen.profile_key == selected_profile:
-                if (
+                if pruning.surface_selections is not None:
+                    key = (gen.entry_mode, gen.namespace_dir, gen.selection_digest)
+                    if key in pruning.surface_selections and key not in kept_surfaces:
+                        kept_surfaces.add(key)
+                    else:
+                        targets.add(gen.generation)
+                elif (
                     not kept_worktree
                     and (gen.namespace_dir, gen.selection_digest) == pruning.worktree_selection
                 ):

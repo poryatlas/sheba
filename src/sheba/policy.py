@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import re
 from collections import defaultdict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -79,6 +79,7 @@ from sheba.types import (
     TargetPurpose,
     Visibility,
     WorktreeIdentity,
+    WriteTargetAdmission,
 )
 
 TYPE_CHECKING = False
@@ -1397,10 +1398,57 @@ def check_private_write_fence(
         )
 
 
+def check_surface_write_fence(
+    plugins: Iterable[PluginDeclaration],
+    admission: WriteTargetAdmission | None,
+) -> None:
+    """Reject scoped plugin switches before observing a shared target."""
+    if admission is not None and admission.purpose not in {
+        TargetPurpose.SHARED_HOST_CONFIG,
+        TargetPurpose.GIT_TRACKED,
+    }:
+        return
+    if any(plugin.surfaces is not None for plugin in plugins):
+        raise ConflictOrDeniedError(
+            "surface-scoped plugin selections cannot be written to shared native targets",
+            code="surface_write_fenced",
+        )
+
+
+def check_shared_resource_surfaces(
+    config: LoadedConfig, selection: SharedResourceSelection
+) -> None:
+    """Fence direct and aliased surface restrictions before a native target is inspected."""
+    scoped_assets = None
+    for kind in ResourceKind:
+        field = f"{kind}s"
+        catalog = getattr(config, field)
+        for name in getattr(selection, field):
+            item = catalog.get(name)
+            if item is None:
+                continue
+            if item.surfaces is not None:
+                raise _surface_resource_fenced()
+            if kind is ResourceKind.MCP:
+                continue
+            if scoped_assets is None:
+                scoped_assets = _surface_masked_assets(config)
+            if _overlaps_surface_mask(item, scoped_assets):
+                raise _surface_resource_fenced()
+
+
+def _surface_resource_fenced() -> ConflictOrDeniedError:
+    return ConflictOrDeniedError(
+        "surface-scoped resources cannot be written to shared native targets",
+        code="surface_write_fenced",
+    )
+
+
 def shared_public_resources(
     config: LoadedConfig, resolution: EffectiveResolution, selection: SharedResourceSelection
 ) -> tuple[ResourceDeclaration, ...]:
     """Authorize the source and complete dependency closure before opening target files."""
+    check_shared_resource_surfaces(config, selection)
     trusted_layers = {SourceLayer.GLOBAL, SourceLayer.MACHINE}
     global_root = (
         Path(realpath_preserving_io(config.global_path)).parent if config.global_path else None

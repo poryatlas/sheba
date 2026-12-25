@@ -19,8 +19,10 @@ from sheba.config import (
 )
 from sheba.resources import BUNDLED_SKILL_IDS, bundled_skill
 from sheba.safeio import contains_secret_component, is_protected_segment
+from sheba.surfaces import HOST_SURFACES, invalid_component_surfaces, parse_surfaces
 from sheba.types import (
     GlobalConfig,
+    HostId,
     InvalidInputError,
     McpEnvBinding,
     McpResource,
@@ -136,7 +138,7 @@ def _declaration(
     asset_root: str | None,
     inherited: ResourceDeclaration | None,
 ) -> ResourceDeclaration:
-    values = _read_fields(table, layer)
+    values = _read_fields({key: value for key, value in table.items() if key != "surfaces"}, layer)
     bundled = inherited is not None and inherited.source_layer is SourceLayer.BUNDLED
     if not bundled and (
         inherited is None
@@ -149,6 +151,23 @@ def _declaration(
     if inherited is None:
         values.setdefault("enabled_by_default", layer is SourceLayer.PROJECT)
         values.setdefault("hosts", ())
+
+    inherited_surfaces = inherited.surfaces if inherited is not None else None
+    if "surfaces" in table or inherited_surfaces is not None:
+        hosts = values.get("hosts", inherited.hosts if inherited is not None else ())
+        if (
+            bundled
+            and "hosts" not in table
+            and inherited.field_provenance["hosts"].source_layer is SourceLayer.BUNDLED
+        ):
+            hosts = tuple(host for host in hosts if host is not HostId.DSH)
+        surfaces = parse_surfaces(table.get("surfaces"), hosts, inherited_surfaces)
+        if inherited_surfaces is not None and inherited.hosts and surfaces:
+            added = set(hosts or HOST_SURFACES) - set(inherited.hosts)
+            if any(not set(surfaces).isdisjoint(HOST_SURFACES.get(host, ())) for host in added):
+                raise invalid_component_surfaces()
+        if "surfaces" in table or surfaces != inherited_surfaces:
+            values["surfaces"] = surfaces
 
     field_provenance = inherited.field_provenance.copy() if inherited is not None else {}
     field_provenance.update(
@@ -221,9 +240,9 @@ def parse_resource_catalog(
         if layer is SourceLayer.PROJECT:
             if kind is ResourceKind.MCP:
                 continue
-            keys = {"path", "hosts"}
+            keys = {"path", "hosts", "surfaces"}
         else:
-            keys = content_keys | {"visibility", "enabled_by_default", "hosts"}
+            keys = content_keys | {"visibility", "enabled_by_default", "hosts", "surfaces"}
             if layer is SourceLayer.GLOBAL:
                 keys.discard("env_var")
 
@@ -233,9 +252,9 @@ def parse_resource_catalog(
             resource_id(name, section)
             original = base.get(name)
             if bundle and name in BUNDLED_SKILL_IDS:
-                if table.keys() - {"enabled_by_default", "hosts"}:
+                if table.keys() - {"enabled_by_default", "hosts", "surfaces"}:
                     raise InvalidInputError(
-                        "bundled skills only allow enabled_by_default and hosts overrides"
+                        "bundled skills only allow enabled_by_default, hosts and surfaces overrides"
                     )
                 original = original or bundled_skill(name)
             parsed[name] = _declaration(kind, name, table, layer, asset_root, original)

@@ -30,7 +30,13 @@ from sheba.safeio import (
     safe_stat,
     sha256_bytes,
 )
-from sheba.surfaces import GUARDRAILS_PACKAGE, guardrails_reference
+from sheba.surfaces import (
+    GUARDRAILS_PACKAGE,
+    PI_GUARDRAILS,
+    guardrails_reference,
+    invalid_component_surfaces,
+    parse_surfaces,
+)
 from sheba.types import (
     BARE_EXEC_NAME_RE,
     CODEX_NATIVE_PROFILE_RE,
@@ -90,6 +96,7 @@ from sheba.types import (
     RexBackendConfig,
     SharedResourceSelection,
     SourceLayer,
+    Surface,
     TmuxBackendConfig,
     Visibility,
 )
@@ -805,7 +812,7 @@ def validate_agy_plugin_ref(ref: str) -> None:
 
 def _plugins(data: TomlTable, layer: SourceLayer) -> dict[str, PluginDeclaration]:
     plugins = {}
-    keys = {"host", "native_ref", "visibility", "enabled_by_default"}
+    keys = {"host", "native_ref", "visibility", "enabled_by_default", "surfaces"}
     for name, table in _entries(data, "plugins", keys, pattern=PLUGIN_ID_RE):
         host = _enum(table.get("host"), HostId, "plugin host")
         ref = _path(table.get("native_ref"), "native_ref")
@@ -819,6 +826,9 @@ def _plugins(data: TomlTable, layer: SourceLayer) -> dict[str, PluginDeclaration
             Path(ref).is_absolute() or PureWindowsPath(ref).is_absolute()
         ):
             raise InvalidInputError("global native_ref cannot be a machine-specific absolute path")
+        surfaces = parse_surfaces(table.get("surfaces"), (host,))
+        if host is HostId.PI and guardrails_reference(ref):
+            parse_surfaces(table.get("surfaces"), (host,), PI_GUARDRAILS.allowed_surfaces)
         plugins[name] = PluginDeclaration(
             id=name,
             host=host,
@@ -828,6 +838,7 @@ def _plugins(data: TomlTable, layer: SourceLayer) -> dict[str, PluginDeclaration
                 table.get("enabled_by_default", False), "enabled_by_default"
             ),
             source_layer=layer,
+            surfaces=surfaces,
         )
     return plugins
 
@@ -837,6 +848,65 @@ def plugin_native_key(plugin: PluginDeclaration) -> tuple[HostId, str]:
     if plugin.host is HostId.PI and not ref.startswith("ext:"):
         ref = GUARDRAILS_PACKAGE if guardrails_reference(ref) else os.path.normpath(ref)
     return plugin.host, ref
+
+
+def _plugin_surface_masks(
+    plugins: dict[str, PluginDeclaration],
+) -> dict[tuple[HostId, str], tuple[Surface, ...]]:
+    masks = {}
+    for plugin in plugins.values():
+        if plugin.surfaces is not None:
+            key = plugin_native_key(plugin)
+            if masks.setdefault(key, plugin.surfaces) != plugin.surfaces:
+                raise invalid_component_surfaces()
+    return masks
+
+
+def _plugin_surface_mask(
+    plugin: PluginDeclaration, masks: dict[tuple[HostId, str], tuple[Surface, ...]]
+) -> tuple[Surface, ...] | None:
+    key = plugin_native_key(plugin)
+    if plugin.host is not HostId.AGY:
+        return masks.get(key)
+    name, qualified, _ = key[1].partition("@")
+    if qualified:
+        candidates = (masks.get(key), masks.get((HostId.AGY, name)))
+    else:
+        candidates = (
+            mask
+            for (host, ref), mask in masks.items()
+            if host is HostId.AGY and ref.partition("@")[0] == name
+        )
+    matching = {mask for mask in candidates if mask is not None}
+    if len(matching) > 1:
+        raise invalid_component_surfaces()
+    return next(iter(matching), None)
+
+
+def _merge_plugin_catalogs(
+    lower: dict[str, PluginDeclaration], upper: dict[str, PluginDeclaration]
+) -> dict[str, PluginDeclaration]:
+    inherited_masks = _plugin_surface_masks(lower)
+    _plugin_surface_masks(upper)
+    merged = lower | upper
+    for name, plugin in upper.items():
+        inherited = lower[name].surfaces if name in lower else None
+        for mask in (inherited, _plugin_surface_mask(plugin, inherited_masks)):
+            if mask is not None:
+                surfaces = parse_surfaces(
+                    list(plugin.surfaces) if plugin.surfaces is not None else None,
+                    (plugin.host,),
+                    mask,
+                )
+                plugin = replace(plugin, surfaces=surfaces)
+        merged[name] = plugin
+
+    masks = _plugin_surface_masks(merged)
+    for name, plugin in merged.items():
+        mask = _plugin_surface_mask(plugin, masks)
+        if plugin.surfaces is None and mask is not None:
+            merged[name] = replace(plugin, surfaces=mask)
+    return merged
 
 
 def _plugin_toggles(table: TomlTable) -> tuple[tuple[str, ...], tuple[str, ...]]:
@@ -1855,7 +1925,7 @@ def _assemble_loaded_config(
             mcps, providers, machine_catalog.mcp_env, validate_references=validate_references
         ),
         models=models,
-        plugins=global_catalog.plugins | machine_catalog.plugins,
+        plugins=_merge_plugin_catalogs(global_catalog.plugins, machine_catalog.plugins),
         profiles=merged_profiles,
         instances={
             (host, name): instance
