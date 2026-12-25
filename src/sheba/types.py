@@ -177,6 +177,13 @@ class SurfaceContext:
     stdout_tty: bool
 
 
+@dataclass(frozen=True)
+class SurfaceDecision:
+    scope: str
+    action: Literal["enabled", "excluded", "blocked"]
+    reason: str
+
+
 class ResourceKind(StrEnum):
     SKILL = "skill"
     MCP = "mcp"
@@ -380,6 +387,7 @@ class PluginDeclaration:
     visibility: Visibility = Visibility.PUBLIC
     enabled_by_default: bool = False
     source_layer: SourceLayer = SourceLayer.GLOBAL
+    surfaces: tuple[Surface, ...] | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -410,6 +418,7 @@ class ResourceDeclaration:
     hosts: tuple[HostId, ...] = ()
     field_provenance: dict[str, ProvenanceField] = field(default_factory=dict)
     worktree_confined: bool = False
+    surfaces: tuple[Surface, ...] | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -586,6 +595,12 @@ class EffectiveResolution:
         default_factory=dict
     )
     grant_dependent_env_vars: frozenset[str] = frozenset()
+    surface_context: SurfaceContext | None = None
+    surface_decisions: tuple[SurfaceDecision, ...] = ()
+    public_only: bool = False
+    instance_remapped: bool = False
+    filtered_only_env: frozenset[str] = frozenset()
+    surface_authorization_uses_grant: bool = False
 
 
 @dataclass(frozen=True)

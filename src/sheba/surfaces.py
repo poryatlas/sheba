@@ -2,16 +2,25 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
+from sheba.safeio import JS_TRIM_CHARS
 from sheba.types import (
+    CapabilityState,
     HostId,
+    InvalidInputError,
+    PluginDeclaration,
+    ResourceDeclaration,
     Surface,
     SurfaceContext,
+    SurfaceDecision,
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
+
     from sheba.hosts.base import ParsedHostArgs
 
 HOST_SURFACES = MappingProxyType(
@@ -26,6 +35,89 @@ HOST_SURFACES = MappingProxyType(
         HostId.AGY: (Surface.TERMINAL_TUI, Surface.HEADLESS_PRINT, Surface.AGY_ACP),
     }
 )
+GUARDRAILS_PACKAGE = "@aliou/pi-guardrails"
+GUARDRAILS_ENTRYPOINTS = (
+    "extensions/guardrails/index.ts",
+    "extensions/permission-gate/index.ts",
+)
+
+
+@dataclass(frozen=True)
+class BuiltinComponent:
+    id: str
+    host: HostId
+    allowed_surfaces: tuple[Surface, ...]
+    group: tuple[str, ...]
+    qualification: CapabilityState
+    content_digest: str | None = None
+    content_size: int | None = None
+
+
+PI_GUARDRAILS = BuiltinComponent(
+    "pi.guardrails",
+    HostId.PI,
+    (Surface.TERMINAL_TUI,),
+    GUARDRAILS_ENTRYPOINTS,
+    CapabilityState.UNVERIFIED,
+)
+PI_FOOTER = BuiltinComponent(
+    "pi.footer",
+    HostId.PI,
+    (Surface.TERMINAL_TUI,),
+    ("pi-footer.ts",),
+    CapabilityState.PASSED,
+    content_digest="f842b1a74b4cb51f869062f840c19be4bb2f5009417c64581a92c7ead0482981",
+    content_size=6588,
+)
+BUILTIN_COMPONENTS = (PI_GUARDRAILS, PI_FOOTER)
+
+
+def guardrails_reference(ref: str) -> bool:
+    """Identify the scoped package or a path under its scoped installation directory."""
+    ref = ref.strip(JS_TRIM_CHARS).removeprefix("npm:").strip(JS_TRIM_CHARS)
+    return (
+        ref == GUARDRAILS_PACKAGE
+        or ref.startswith(GUARDRAILS_PACKAGE + "@")
+        or ref.rstrip("/").endswith("/" + GUARDRAILS_PACKAGE)
+        or any(
+            ref.endswith(f"/{GUARDRAILS_PACKAGE}/{entry.removesuffix('/index.ts')}{ending}")
+            for entry in GUARDRAILS_ENTRYPOINTS
+            for ending in ("", "/", "/index.ts", "/index.js")
+        )
+    )
+
+
+def invalid_component_surfaces() -> InvalidInputError:
+    return InvalidInputError(
+        "component surfaces must match declared hosts and only narrow inherited limits",
+        code="invalid_component_surfaces",
+    )
+
+
+def parse_surfaces(
+    raw: object,
+    hosts: Collection[HostId],
+    inherited: tuple[Surface, ...] | None = None,
+) -> tuple[Surface, ...] | None:
+    target_hosts = hosts or HOST_SURFACES.keys()
+    allowed = {surface for host in target_hosts for surface in HOST_SURFACES.get(host, ())}
+    if raw is None:
+        if inherited is None:
+            return None
+        narrowed = tuple(surface for surface in inherited if surface in allowed)
+        if not narrowed or HostId.DSH in target_hosts:
+            raise invalid_component_surfaces()
+        return narrowed
+    if (
+        HostId.DSH in target_hosts
+        or not isinstance(raw, list)
+        or not raw
+        or any(not isinstance(value, str) or value not in allowed for value in raw)
+        or len(set(raw)) != len(raw)
+        or (inherited is not None and not set(raw).issubset(inherited))
+    ):
+        raise invalid_component_surfaces()
+    return tuple(surface for surface in Surface if surface in raw)
 
 
 def classify_surface(
@@ -69,3 +161,59 @@ def classify_surface(
                 elif tty:
                     surface = Surface.TERMINAL_TUI
     return SurfaceContext(host, surface, entry_mode, public_only, stdin_tty, stdout_tty)
+
+
+def daemon_surface_context(host: HostId) -> SurfaceContext:
+    if host is HostId.CODEX:
+        return SurfaceContext(host, Surface.CODEX_APP_SERVER, "app-server", True, False, False)
+    if host is HostId.AGY:
+        return SurfaceContext(host, Surface.AGY_ACP, "acp", True, False, False)
+    raise ValueError("host has no supported reused daemon")
+
+
+def standalone_surface_contexts(host: HostId) -> tuple[SurfaceContext, ...]:
+    daemon = {Surface.CODEX_APP_SERVER, Surface.CODEX_EXEC, Surface.AGY_ACP}
+    return tuple(
+        SurfaceContext(
+            host,
+            surface,
+            "rpc" if surface is Surface.T3_RPC else "standalone",
+            False,
+            surface is Surface.TERMINAL_TUI,
+            surface is Surface.TERMINAL_TUI,
+        )
+        for surface in HOST_SURFACES.get(host, ())
+        if surface not in daemon
+    )
+
+
+def decide_component(
+    context: SurfaceContext,
+    declaration: PluginDeclaration | ResourceDeclaration | tuple[Surface, ...] | None,
+    hard_limit: BuiltinComponent | None,
+    *,
+    scope: str = "",
+) -> SurfaceDecision:
+    surfaces = declaration
+    if isinstance(declaration, PluginDeclaration):
+        scope = scope or f"plugin:{declaration.id}"
+        surfaces = declaration.surfaces
+    elif isinstance(declaration, ResourceDeclaration):
+        scope = scope or f"{declaration.kind}:{declaration.id}"
+        surfaces = declaration.surfaces
+    if hard_limit is not None:
+        scope = scope or hard_limit.id
+    if context.surface is None and (hard_limit is not None or surfaces is not None):
+        return SurfaceDecision(scope, "blocked", "unverified_launch_surface")
+    if hard_limit is not None and context.surface not in hard_limit.allowed_surfaces:
+        return SurfaceDecision(scope, "excluded", "terminal_ui_only")
+    if surfaces is not None and context.surface not in surfaces:
+        return SurfaceDecision(scope, "excluded", "surface_excluded")
+    if hard_limit is not None and hard_limit.qualification is CapabilityState.UNVERIFIED:
+        return SurfaceDecision(scope, "blocked", "pi_guardrails_unverified")
+    reason = (
+        "non_tty_standalone"
+        if context.surface is None and context.entry_mode == "standalone"
+        else "surface_allowed"
+    )
+    return SurfaceDecision(scope, "enabled", reason)

@@ -30,6 +30,7 @@ from sheba.safeio import (
     safe_stat,
     sha256_bytes,
 )
+from sheba.surfaces import GUARDRAILS_PACKAGE, guardrails_reference
 from sheba.types import (
     BARE_EXEC_NAME_RE,
     CODEX_NATIVE_PROFILE_RE,
@@ -829,6 +830,13 @@ def _plugins(data: TomlTable, layer: SourceLayer) -> dict[str, PluginDeclaration
             source_layer=layer,
         )
     return plugins
+
+
+def plugin_native_key(plugin: PluginDeclaration) -> tuple[HostId, str]:
+    ref = plugin.native_ref
+    if plugin.host is HostId.PI and not ref.startswith("ext:"):
+        ref = GUARDRAILS_PACKAGE if guardrails_reference(ref) else os.path.normpath(ref)
+    return plugin.host, ref
 
 
 def _plugin_toggles(table: TomlTable) -> tuple[tuple[str, ...], tuple[str, ...]]:
@@ -2192,6 +2200,12 @@ def merge_preferences(
             *model_options,
         ],
     )
+    if cli_instance_id is not None:
+        _require_binding(
+            (selected_host, cli_instance_id),
+            config.instances if config is not None else {},
+            "instance",
+        )
     instance_id, _ = choose("instance", instance_options)
 
     effective_cli_provider = cli_provider

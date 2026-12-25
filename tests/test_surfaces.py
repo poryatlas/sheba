@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from itertools import product
 
 import pytest
 
+from sheba.config import load_config
 from sheba.hosts import get_adapter
-from sheba.surfaces import classify_surface
+from sheba.policy import resolve_effective
+from sheba.surfaces import classify_surface, parse_surfaces
 from sheba.types import (
     HostId,
     InvalidInputError,
@@ -77,3 +80,49 @@ def test_v031_surface_classification(
 def test_v031_surface_rejects_invalid_modes(host, args, tmp_path):
     with pytest.raises(InvalidInputError):
         get_adapter(host).parse_args(args, str(tmp_path))
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        [],
+        True,
+        "terminal-tui",
+        [True],
+        [1],
+        [["t3-rpc"]],
+        ["*"],
+        [" t3-rpc"],
+        ["T3-RPC"],
+        ["t3-rpc", "t3-rpc"],
+        ["agy-acp"],
+    ],
+)
+def test_v031_surface_invalid_component_masks(raw):
+    with pytest.raises(InvalidInputError, match="component surfaces") as error:
+        parse_surfaces(raw, (HostId.PI,))
+    assert error.value.code == "invalid_component_surfaces"
+
+
+def test_v031_surface_policy_filters_authorized_rule(v02_env):
+    v02_env.write_global_config("""
+[rules.example]
+text = "sample"
+hosts = ["pi"]
+enabled_by_default = true
+""")
+    config = load_config(v02_env.root, v02_env.env)
+    rule = replace(config.rules["example"], surfaces=(_TTY,))
+    parsed = get_adapter("pi").parse_args(["--mode=rpc"], str(v02_env.root))
+    context = classify_surface(HostId.PI, parsed, stdin_tty=False, stdout_tty=False)
+    resolution = resolve_effective(
+        replace(config, rules={"example": rule}),
+        effective_cwd=str(v02_env.root),
+        env=v02_env.env,
+        host="pi",
+        surface_context=context,
+    )
+    assert not resolution.rules_enabled
+    assert [(d.scope, d.action, d.reason) for d in resolution.surface_decisions] == [
+        ("rule:example", "excluded", "surface_excluded"),
+    ]
