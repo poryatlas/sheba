@@ -127,7 +127,7 @@ def _parse_args(argv: list[str]):
     grant_action.add_argument("--revoke", action="store_true")
     export = commands.add_parser("export-bin", help="export host launchers", allow_abbrev=False)
     export.add_argument("--bin-dir", metavar="DIR")
-    for flag in ("--dry-run", "--prune", "--force"):
+    for flag in ("--dry-run", "--prune", "--force", "--include-unverified"):
         export.add_argument(flag, action="store_true")
     grant.add_argument("--cwd", "-C", metavar="DIR")
     init.add_argument("--cwd", metavar="DIR")
@@ -1260,6 +1260,9 @@ def _check(args) -> dict:
         action = [sheba_exe, "check", "--json"]
         description = "re-verify host configuration state"
 
+    include_unverified = host is HostId.DSH
+    if action[1] == "export-bin" and include_unverified:
+        action.append("--include-unverified")
     sibling_conflicts: list[tuple[str, str | None]] = []
     sibling_conflicts_uninspectable = False
     if action[1] == "export-bin" and not bin_dir_unsafe:
@@ -1269,6 +1272,7 @@ def _check(args) -> dict:
                 loaded_config,
                 exclude_name=None if bin_dir_repair_mode is not None else shim["name"],
                 allow_repairable_mode=bin_dir_repair_mode is not None,
+                include_unverified=include_unverified,
             )
         )
 
@@ -2641,6 +2645,7 @@ def main(argv: list[str] | None = None) -> int:
                     dry_run=args.dry_run,
                     prune=args.prune,
                     force=args.force,
+                    include_unverified=args.include_unverified,
                 )
             )
             format_path = path_to_utf8_surrogateescape if args.json else (lambda value: value)

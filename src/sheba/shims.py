@@ -273,15 +273,16 @@ def export_shims(
     dry_run: bool = False,
     prune: bool = False,
     force: bool = False,
+    include_unverified: bool = False,
 ) -> ExportResult:
     """Plan or publish shims, limiting manifest changes to the selected directory."""
     from sheba.config import resolve_config_dir, resolve_machine_config_path
     from sheba.shim_state import (
         _MANIFEST_PATH,
-        DEFAULT_SHIM_HOSTS,
         _file_identity,
         _read_existing_shim,
         _reject_protected_shim_name,
+        export_hosts,
         is_credential_shaped_shim_name,
         load_shim_manifest_readonly,
         render_shim_script,
@@ -290,8 +291,9 @@ def export_shims(
     )
 
     config = _load_worktree_config(cwd, env)
+    hosts = export_hosts(include_unverified=include_unverified)
     desired: dict[str, tuple[HostId, str | None]] = {
-        f"sheba-{host.value}": (host, None) for host in DEFAULT_SHIM_HOSTS
+        f"sheba-{host.value}": (host, None) for host in hosts
     }
     if config is not None:
         for profile in sorted(config.profiles.values(), key=lambda item: item.name):
@@ -331,6 +333,9 @@ def export_shims(
     directory, required_mode = resolve_bin_dir(env, config, bin_dir)
     sheba_bin = resolve_sheba_bin(env)
     dir_key = str(directory)
+    _check_state_overlap(directory, desired, protected)
+    validated_names = desired.keys()
+    desired = {name: selection for name, selection in desired.items() if selection[0] in hosts}
     scripts = {
         name: render_shim_script(sheba_bin, *selection, shim_dir=dir_key)
         for name, selection in desired.items()
@@ -340,15 +345,13 @@ def export_shims(
         for name, (host, profile) in desired.items()
     }
 
-    _check_state_overlap(directory, records, protected)
-
     def export_manifest():
         manifest = load_shim_manifest_readonly(state_dir) or ShimManifest()
-        if records.keys() & manifest.directories.get(str(preset_bin), {}).keys():
+        if validated_names & manifest.directories.get(str(preset_bin), {}).keys():
             raise InvalidInputError("a preset already owns this name", code="shim_name_collision")
         # A previous installation may live under a different XDG_DATA_HOME.
         # Retiring its v1 row from an ordinary export would strand a live entry.
-        touched = set(records)
+        touched = set(validated_names)
         if prune:
             touched.update(manifest.directories.get(dir_key, {}))
         for preset_name in touched & {"pi-lite", "dsh-lite"}:
