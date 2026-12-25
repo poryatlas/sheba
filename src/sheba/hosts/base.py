@@ -96,6 +96,13 @@ class ParsedHostArgs:
     can_restore_session_model: bool = False
     parsed_groups: tuple[tuple[str, str | None, tuple[str, ...]], ...] = ()
 
+    pi_mode: Literal["text", "json", "rpc"] = field(default="text", kw_only=True)
+    pi_print: bool = field(default=False, kw_only=True)
+    pi_assistant: bool = field(default=True, kw_only=True)
+    agy_print: bool = field(default=False, kw_only=True)
+    agy_interactive: bool = field(default=False, kw_only=True)
+    codex_exec: bool = field(default=False, kw_only=True)
+
     def __post_init__(self) -> None:
         if not _is_subcommand_kind(self.subcommand_kind):
             raise InvalidInputError(
@@ -159,6 +166,7 @@ class LaunchProjection:
     effective_provider: ProviderRoute | None = None
     effective_providers: tuple[ProviderRoute, ...] = ()
     uses_clone_grant: bool = False
+    extension_identities: tuple[tuple[str, int, int, int, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -611,6 +619,15 @@ class HostAdapter(Protocol):
     def observe_readonly(
         self, cwd: str, env: dict[str, str], loaded_config: LoadedConfig | None
     ) -> NativeObservation: ...
+
+    def effective_native_readiness_readonly(
+        self,
+        cwd: str,
+        env: dict[str, str],
+        loaded_config: LoadedConfig | None,
+        resolution: EffectiveResolution,
+        parsed: ParsedHostArgs | None = None,
+    ) -> NativeReadiness: ...
 
     def parse_args(self, host_args: list[str], default_cwd: str) -> ParsedHostArgs: ...
 

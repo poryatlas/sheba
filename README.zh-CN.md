@@ -49,11 +49,24 @@ sheba bootstrap pi --profile daily --dry-run --json
 sheba bootstrap pi --profile daily
 ```
 
-自动化可用 `--accept-plan DIGEST` 确认预览中的计划，或用 `--yes` 确认当前计划。用 `--instance native` 复用原生目录，用 `--instance managed --instance-name ID` 创建隔离实例。默认使用 `clean`，已有标准默认 profile 时沿用。用 `--model` 显式选择模型。Pi daily 的 `--guardrails` 记录启用意图，状态仍为 `unverified`。
+自动化可用 `--accept-plan DIGEST` 确认预览中的计划，或用 `--yes` 确认当前计划。用 `--instance native` 复用原生目录，用 `--instance managed --instance-name ID` 创建隔离实例。全新配置默认使用 `daily`，已有选择时沿用。用 `--model` 显式选择模型。Pi daily 的 `--guardrails` 记录启用意图，状态仍为 `unverified`。
 
 默认发布 `sheba-pi`、`sheba-codex` 和 `sheba-agy`。DSH 需显式使用 `sheba export-bin --include-unverified` 导出。Codex app-server 和 AGY ACP 使用各自独立的 public 目录。托管 AGY 独立启动仍未验证，启动保护返回退出码 4。
 
 运行 `sheba import --dry-run --host pi --json` 查看原生配置候选。用 `sheba import --apply --host pi` 预览并确认可安全写入的绑定。未知网关按授权项目可见性写入 Machine，默认选择和项目授权由用户管理。
+
+## 启动与诊断
+
+可以直接执行 `sheba run`，也可以在终端与 T3 Code 中使用 `$XDG_DATA_HOME/sheba/bin` 下的同一个启动器。未设置 `XDG_DATA_HOME` 时使用 `$HOME/.local/share`。`clean` 保留仍适用的原生发现与用户配置。
+
+```sh
+sheba run pi --profile daily -- --mode rpc --no-session
+sheba run codex --profile daily -- app-server
+sheba run agy --profile daily -- acp --stdio
+sheba doctor --host pi --profile daily --instance work --surface t3-rpc --json
+```
+
+`--instance` 选择已有实例 ID，仍受优先级和授权限制。可信 v1 插件和资源可以用 `surfaces` 限制启用界面。`check` 和 `doctor` 预览过滤结果及审批归属。Pi RPC 审批由 RPC 客户端负责，Sheba 的验证状态为 `unverified`。Codex app-server 和 AGY ACP 使用各自专用的公开映射。Pi Lite r1 保留独立的终端启动器及原有资格条件。详细语义以[英文设计](docs/DESIGN.md#32-t3-code-exported-launchers-sheba-export-bin--invocation-topologies)为准。
 
 ## 首日使用路径（`v0.1`）
 
@@ -67,8 +80,6 @@ sheba init
 # 3. 预览并导出 T3 Code 启动器，输出可直接填入 T3 Code 的绝对路径
 sheba export-bin --dry-run
 sheba export-bin
-# -> /home/<user>/.local/share/sheba/bin/sheba-pi
-# -> /home/<user>/.local/share/sheba/bin/sheba-codex
 
 # 4. 在 T3 Code 中填入上述绝对路径，随后核对该入口证据
 sheba check --host pi --entry t3:sheba-pi --json
@@ -193,7 +204,7 @@ sheba preset remove pi-lite
 - **`v0.2`**：统一 `skill` / `mcp` / `rule` 可撤销投影、`dsh` & `agy` 适配器和启动器、只读 `import --dry-run`、`model set`、静态 `completion` 及内置多模型协作等工作流技能。
 - **`v0.3`**：多路复用器选型评估、可插拔 `MuxAdapter`（`rex` 与 `tmux` 双一等后端，预留 `zellij` 插槽）与面向自研 Neovim AI diff review 插件的 `ReviewBridge v1` 契约。
 - **`v0.4`**：基于 `sheba --json` 消费同一能力与错误模型的 `sheba.nvim`（`0.10+`）交互式管理前端。
-- **`Future`（可能支持，暂未确定）**：候选方向包括 `sheba check --ci`、固定 commit SHA 的 `sheba skill add <repo>@<sha>`、`zellij` / `herdr-core`、worktree-mux 绑定、命名代理、`prompt`/`hook`/`subagent`、实验性 OSC 7501、显式 `sheba run` 与 OS 加固（均尚未排期承诺）。
+- **`Future`（可能支持，暂未确定）**：候选方向包括 `sheba check --ci`、固定 commit SHA 的 `sheba skill add <repo>@<sha>`、`zellij` / `herdr-core`、worktree-mux 绑定、命名代理、`prompt`/`hook`/`subagent`、实验性 OSC 7501、外部凭据管理器集成（例如 `op run` 式注入）与 OS 加固（均尚未排期承诺）。
 
 完整英文权威文档请查阅 [docs/DESIGN.md](docs/DESIGN.md)、[ROADMAP.md](ROADMAP.md) 与 [CONTRIBUTING.md](CONTRIBUTING.md)。
 

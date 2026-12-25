@@ -7,7 +7,7 @@ import json
 import os
 import re
 import sys
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial
@@ -795,6 +795,16 @@ def _write_targets(
     return targets
 
 
+def _check_shared_target_surfaces(
+    config: LoadedConfig, host: HostId, candidate_paths: Collection[str]
+) -> None:
+    from sheba.policy import check_shared_resource_surfaces
+
+    for target_id, selection in _shared_selections(config, host).items():
+        if shared_targets(host)[target_id].target_relpath in candidate_paths:
+            check_shared_resource_surfaces(config, selection)
+
+
 def _dispatch_target_paths(
     host: HostId,
     config: LoadedConfig | None,
@@ -859,6 +869,17 @@ def _select_target(
     relative_path = next(iter(targets), None) if target_relpath is None else target_relpath
     if relative_path is None or relative_path not in targets:
         raise ConflictOrDeniedError("host has no matching native target", code="no_sync_target")
+
+    if not ledger_only:
+        from sheba.policy import check_surface_write_fence
+
+        candidate_paths = {relative_path} if target_relpath is not None else targets.keys()
+        for path in candidate_paths:
+            check_surface_write_fence(
+                (*resolution.plugins_enabled, *resolution.plugins_disabled), targets[path]
+            )
+        if config is not None:
+            _check_shared_target_surfaces(config, adapter.host_id, candidate_paths)
 
     target_root = root
     if (guard_roots := getattr(adapter, "guard_native_write_roots", None)) is not None:
@@ -1378,17 +1399,11 @@ def _preflight_fallback_native_root_auth(
     primary_path: str,
     paths: tuple[str, ...],
     target_relpath: str | None,
+    raw_config: LoadedConfig | None,
+    profile: str | None,
 ) -> None:
     from sheba.config import merge_preferences
     from sheba.policy import _AUTHORIZED_OPT_IN, _canonical_cwd, _resolve_clone, _VisibilityPolicy
-
-    try:
-        raw_config = load_config(
-            cwd, env, worktree_root=worktree.worktree_root, validate_references=False
-        )
-    except (ShebaError, OSError) as exc:
-        reraise_if_io_error(exc)
-        return
 
     if raw_config is None:
         machine, _ = load_machine_probe_settings(env, adapter.host_id)
@@ -1404,6 +1419,7 @@ def _preflight_fallback_native_root_auth(
             merged = merge_preferences(
                 raw_config,
                 adapter.host_id,
+                cli_profile=profile,
                 verified_clone_id=clone_id,
                 validate_references=False,
             )
@@ -1480,6 +1496,45 @@ def _fallback_missing_binding_host(
     return merged.host
 
 
+def _check_fallback_surface_fences(
+    config: LoadedConfig,
+    adapter: HostAdapter,
+    worktree: WorktreeIdentity,
+    profile: str | None,
+    paths: Collection[str],
+) -> None:
+    from sheba.config import merge_preferences
+    from sheba.policy import _clone_authorization, _VisibilityPolicy, check_surface_write_fence
+
+    _check_shared_target_surfaces(config, adapter.host_id, paths)
+    clone_id, grant, denial_reason = _clone_authorization(worktree, config.machine_config)
+    merged = merge_preferences(
+        config,
+        adapter.host_id,
+        cli_profile=profile,
+        verified_clone_id=clone_id,
+        validate_references=False,
+    )
+    policy = _VisibilityPolicy(grant, denial_reason, False)
+    chosen = {*merged.plugins_enabled, *merged.plugins_disabled}
+    plugins = tuple(
+        plugin
+        for plugin in config.plugins.values()
+        if plugin.host is adapter.host_id
+        and (
+            plugin.id in chosen
+            or (
+                (plugin.enabled_by_default or adapter.host_id is HostId.AGY)
+                and policy.allows(f"plugin:{plugin.id}", plugin.visibility)
+            )
+        )
+    )
+    targets = _write_targets(adapter, config, adapter.capability())
+    for path in paths:
+        if path in targets:
+            check_surface_write_fence(plugins, targets[path])
+
+
 def _preflight_native_auth(
     cwd: str | Path,
     env: dict[str, str],
@@ -1515,6 +1570,17 @@ def _preflight_native_auth(
             adapter, primary_path = resolved_candidates[0]
             paths = tuple(path for _, path in resolved_candidates)
             if target_relpath is None or target_relpath in paths:
+                raw_config = load_config(
+                    cwd, env, worktree_root=worktree.worktree_root, validate_references=False
+                )
+                if raw_config is not None:
+                    _check_fallback_surface_fences(
+                        raw_config,
+                        adapter,
+                        worktree,
+                        profile,
+                        paths if target_relpath is None else (target_relpath,),
+                    )
                 native_config_root = getattr(adapter, "native_config_root", None)
                 if native_config_root is None:
                     machine, _ = load_machine_probe_settings(env, adapter.host_id)
@@ -1550,6 +1616,8 @@ def _preflight_native_auth(
                         primary_path,
                         paths,
                         target_relpath,
+                        raw_config,
+                        profile,
                     )
         raise
 
@@ -2646,7 +2714,7 @@ def _sync_projection_step(
     prune_retired_tombstones: bool,
 ) -> dict[str, int]:
     from sheba.config import load_machine_config, resolve_machine_config_path
-    from sheba.policy import resolve_effective
+    from sheba.policy import has_surface_scoped_resources, resolve_effective
     from sheba.presets.consent import reconcile_retirements, retirement_candidates
     from sheba.resources.projections import (
         ProjectionPruning,
@@ -2661,6 +2729,7 @@ def _sync_projection_step(
         worktree_key,
     )
     from sheba.safeio import machine_guard
+    from sheba.surfaces import standalone_surface_contexts
     from sheba.types import ProjectionNamespaceKind
 
     machine_path = resolve_machine_config_path(env)
@@ -2686,14 +2755,16 @@ def _sync_projection_step(
             # Phase B reports binding errors. Cleanup still validates the current grant map.
             return ProjectionPruning(host, scope, profile, config)
         selected_profile = resolved.profile.name if resolved.profile is not None else None
-        selected = None
-        if (
-            config is not None
-            and resolved.authorization_verdict == "allowed"
-            and (resolved.skills_enabled or resolved.mcps_enabled or resolved.rules_enabled)
-        ):
-            records = tuple(item.item for item in collect_projection_inputs(config, resolved))
-            grant = resolved.grant
+        if config is None or resolved.authorization_verdict != "allowed":
+            return ProjectionPruning(host, scope, selected_profile, config)
+
+        def selection(resolution: EffectiveResolution) -> tuple[str, str] | None:
+            if not (
+                resolution.skills_enabled or resolution.mcps_enabled or resolution.rules_enabled
+            ):
+                return None
+            records = tuple(item.item for item in collect_projection_inputs(config, resolution))
+            grant = resolution.grant
             if grant is not None and any(item.required_scopes for item in records):
                 namespace = grant_namespace_dir(
                     grant.clone_id,
@@ -2705,11 +2776,32 @@ def _sync_projection_step(
             else:
                 namespace = f"w-{worktree_key(scope)[3:]}"
                 kind = ProjectionNamespaceKind.WORKTREE
-            selected = (
-                namespace,
-                selection_digest(host, profile_key(selected_profile), kind, records),
+            return namespace, selection_digest(host, profile_key(selected_profile), kind, records)
+
+        if not has_surface_scoped_resources(config, resolved):
+            return ProjectionPruning(host, scope, selected_profile, config, selection(resolved))
+
+        selections = set()
+        for context in standalone_surface_contexts(host):
+            effective = resolve_effective(
+                config,
+                effective_cwd=str(cwd),
+                env=env,
+                host=host,
+                cli_profile=profile,
+                raise_on_denied=False,
+                surface_context=context,
             )
-        return ProjectionPruning(host, scope, selected_profile, config, selected)
+            if effective.authorization_verdict != "allowed" or any(
+                decision.action == "blocked" for decision in effective.surface_decisions
+            ):
+                continue
+            if (selected := selection(effective)) is not None:
+                assert context.entry_mode is not None
+                selections.add((context.entry_mode, *selected))
+        return ProjectionPruning(
+            host, scope, selected_profile, config, surface_selections=frozenset(selections)
+        )
 
     def projections_locked() -> dict[str, int]:
         return projection_reconciliation_counts(

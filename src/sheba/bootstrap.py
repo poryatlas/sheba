@@ -43,6 +43,7 @@ from sheba.types import (
     HostId,
     HostUnavailableError,
     InvalidInputError,
+    LoadedConfig,
     MissingBindingError,
     Visibility,
 )
@@ -190,6 +191,13 @@ def _public_model(loaded, starter, model_id, host, fields):
         )
 
 
+def _bootstrap_profile(loaded: LoadedConfig | None, host: HostId, requested: str | None) -> str:
+    if requested is not None:
+        return f"{host}-{requested}"
+    chosen = merge_preferences(loaded, host, validate_references=False).profile_name
+    return chosen or f"{host}-daily"
+
+
 def choose_bootstrap_options(
     cwd: str, env: dict[str, str], options: BootstrapOptions, ask: Callable[[str], str]
 ) -> BootstrapOptions:
@@ -208,11 +216,8 @@ def choose_bootstrap_options(
     machine = loaded.machine_config if loaded else None
     settings = machine.hosts.get(host) if machine else None
     root = _native_root(host, settings, cwd, env)
-    chosen = merge_preferences(loaded, host, validate_references=False).profile_name
-    default_profile = "daily" if chosen == f"{host}-daily" else "clean"
-    existing = (
-        loaded.profiles.get(f"{host}-{options.profile or default_profile}") if loaded else None
-    )
+    default_profile = _bootstrap_profile(loaded, host, options.profile)
+    existing = loaded.profiles.get(default_profile) if loaded else None
     instance = options.instance
     if instance is None:
         default_instance = (
@@ -226,10 +231,15 @@ def choose_bootstrap_options(
         )
         if instance not in ("native", "managed"):
             raise InvalidInputError("unsupported bootstrap instance", code="invalid_arguments")
-    profile = (
-        options.profile or ask(f"Profile (clean, daily) [{default_profile}]: ") or default_profile
-    )
-    if profile not in ("clean", "daily"):
+    profile = options.profile
+    if profile is None:
+        display_default = (
+            default_profile.removeprefix(f"{host}-")
+            if default_profile in {f"{host}-clean", f"{host}-daily"}
+            else redact_identifier(default_profile)
+        )
+        profile = ask(f"Profile (clean, daily) [{display_default}]: ") or None
+    if profile not in (None, "clean", "daily"):
         raise InvalidInputError("unsupported bootstrap profile", code="invalid_arguments")
     model = (
         options.model
@@ -238,7 +248,7 @@ def choose_bootstrap_options(
     )
     guardrails = options.guardrails or (
         host is HostId.PI
-        and profile == "daily"
+        and _bootstrap_profile(loaded, host, profile) in ("daily", "pi-daily")
         and ask("Record Guardrails intent? [y/N] ").lower() in {"y", "yes"}
     )
     return replace(
@@ -252,11 +262,8 @@ def build_bootstrap_plan(cwd: str, env: dict[str, str], options: BootstrapOption
     host = options.host or merge_preferences(loaded, validate_references=False).host
     if host not in SUPPORTED_HOSTS:
         host = HostId.PI
-    chosen = merge_preferences(loaded, host, validate_references=False).profile_name
-    profile = options.profile or (
-        chosen.split("-", 1)[1] if chosen in {f"{host}-clean", f"{host}-daily"} else "clean"
-    )
-    if options.guardrails and (host is not HostId.PI or profile != "daily"):
+    selected = _bootstrap_profile(loaded, host, options.profile)
+    if options.guardrails and (host is not HostId.PI or selected not in ("daily", "pi-daily")):
         raise InvalidInputError(
             "guardrails requires the Pi daily profile", code="invalid_arguments"
         )
@@ -299,8 +306,10 @@ def build_bootstrap_plan(cwd: str, env: dict[str, str], options: BootstrapOption
     machine_profiles = machine_data.get("profiles", {})
 
     def materialize_profile(profile_id):
-        fields = machine_profiles.get(
-            profile_id, global_profiles.get(profile_id, starter_data["profiles"][profile_id])
+        fields = (
+            machine_profiles.get(profile_id)
+            or global_profiles.get(profile_id)
+            or starter_data["profiles"][profile_id]
         )
         machine_fields.update(
             {("profiles", profile_id, key): value for key, value in fields.items()}
@@ -316,7 +325,6 @@ def build_bootstrap_plan(cwd: str, env: dict[str, str], options: BootstrapOption
                 for key, value in item.items()
             }
         )
-    selected = f"{host}-{profile}"
     machine_fields = {
         ("schema_version",): 1,
         ("defaults", "profiles", host.value): selected,
@@ -410,8 +418,7 @@ def build_bootstrap_plan(cwd: str, env: dict[str, str], options: BootstrapOption
             with safeio.open_publish_dir(root, check_mode=False):
                 pass
         plan.fingerprint["instance"] = [instance, name, str(root), _path_stamp(root)]
-        for preset in ("clean", "daily"):
-            profile_id = f"{host}-{preset}"
+        for profile_id in dict.fromkeys((f"{host}-clean", f"{host}-daily", selected)):
             materialize_profile(profile_id)
             key = ("profiles", profile_id, "instance_id")
             if profile_id == selected and bound_instance not in (None, name):

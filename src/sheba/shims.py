@@ -60,6 +60,7 @@ from sheba.types import (
     MissingBindingError,
     PathError,
     ProjectionGeneration,
+    ResourceKind,
     ShebaError,
     ShimManifest,
     ShimRecord,
@@ -1329,6 +1330,19 @@ class _LaunchPlan:
     pi_standalone: bool = False
 
 
+def _launch_inputs_changed() -> ConflictOrDeniedError:
+    return ConflictOrDeniedError(
+        "launch inputs changed before handoff", code="launch_inputs_changed"
+    )
+
+
+def _launch_tty(fd: int) -> bool:
+    try:
+        return os.isatty(fd)
+    except OSError:
+        return False
+
+
 def _plan_launch(
     adapter: HostAdapter,
     profile: str | None,
@@ -1339,29 +1353,36 @@ def _plan_launch(
     shim_dir: str | None,
     effective_uid_fn: Callable[[], int],
     previous_generation: ProjectionGeneration | None = None,
+    previous_resolution: EffectiveResolution | None = None,
+    cli_instance_id: str | None = None,
     preset_instance: str | None = None,
+    public_selectors: bool = False,
+    inferred_host: bool = False,
 ) -> _LaunchPlan:
     """Plan an isolated launch without making any projection or state changes."""
     from sheba.config import load_config, load_machine_host_settings
     from sheba.git_identity import read_clone_id, resolve_worktree_details
     from sheba.policy import effective_visibility, resolve_effective
+    from sheba.surfaces import classify_surface
 
-    machine, _ = load_machine_host_settings(env)
-    try:
-        real_binary = _resolve_native_binary(
-            adapter.host_id,
-            adapter.binary_name,
-            initial_cwd,
-            env,
-            machine,
-            shim_dir=shim_dir,
-            preset=preset_instance is not None,
-        )
-    except ConflictOrDeniedError as exc:
-        if exc.code != "private_instance_denied":
-            raise
-        # Retry once project policy identifies the authorized instance.
-        real_binary = None
+    machine = real_binary = None
+    if not public_selectors:
+        machine, _ = load_machine_host_settings(env)
+        try:
+            real_binary = _resolve_native_binary(
+                adapter.host_id,
+                adapter.binary_name,
+                initial_cwd,
+                env,
+                machine,
+                shim_dir=shim_dir,
+                preset=preset_instance is not None,
+            )
+        except ConflictOrDeniedError as exc:
+            if exc.code != "private_instance_denied":
+                raise
+            # Retry once project policy identifies the authorized instance.
+            real_binary = None
 
     parsed = adapter.parse_args(host_args, initial_cwd)
     if parsed.has_oss_or_local_provider:
@@ -1376,6 +1397,15 @@ def _plan_launch(
             code=f"unsupported_{adapter.host_id.value}_backend",
         )
 
+    surface_context = (
+        classify_surface(
+            adapter.host_id, parsed, stdin_tty=_launch_tty(0), stdout_tty=_launch_tty(1)
+        )
+        if preset_instance is None and adapter.host_id is not HostId.DSH
+        else None
+    )
+    if previous_resolution is not None and surface_context != previous_resolution.surface_context:
+        raise _launch_inputs_changed()
     details = resolve_worktree_details(parsed.effective_cwd)
     identity = details[0] if details is not None else None
     if identity is not None and identity.reverse_gitdir_valid:
@@ -1387,6 +1417,8 @@ def _plan_launch(
         env,
         worktree_root=identity.worktree_root if identity is not None else None,
         input_digests=input_digests,
+        defer_profile_defaults=public_selectors
+        or (preset_instance is None and (profile is not None or parsed.cli_profile is not None)),
     )
     if preset_instance is not None:
         from sheba.presets.planning import with_profile
@@ -1400,15 +1432,29 @@ def _plan_launch(
         config,
         effective_cwd=parsed.effective_cwd,
         env=env,
-        host=adapter.host_id,
+        host=None if inferred_host else adapter.host_id,
         subcommand=parsed.subcommand,
         cli_profile=parsed.cli_profile if parsed.cli_profile is not None else profile,
         cli_model=parsed.cli_model,
         cli_provider=parsed.cli_provider,
+        cli_instance_id=cli_instance_id,
+        surface_context=surface_context,
+        expected_host=adapter.host_id if inferred_host else None,
+        allow_short_profile=public_selectors and parsed.cli_profile is None,
         reused_daemon_public_only=public_only,
         enforce_required_env_vars=False,
         raise_on_denied=True,
     )
+    if previous_resolution is not None and resolution != previous_resolution:
+        raise _launch_inputs_changed()
+    for decision in resolution.surface_decisions:
+        if decision.action == "blocked":
+            message = (
+                "Pi Guardrails is unverified for ordinary terminal launches"
+                if decision.reason == "pi_guardrails_unverified"
+                else "component compatibility cannot be verified for this launch surface"
+            )
+            raise ConflictOrDeniedError(message, code=decision.reason)
     machine = config.machine_config if config is not None else machine
     if real_binary is None:
         real_binary = _resolve_native_binary(
@@ -1427,17 +1473,29 @@ def _plan_launch(
     active = (*resolution.skills_enabled, *resolution.mcps_enabled, *resolution.rules_enabled)
     if preset_instance is not None and (active or resolution.plugins_enabled or public_only):
         raise ConflictOrDeniedError("incompatible preset resources", code="preset_resources")
-    if active and (validate_resource_args := getattr(adapter, "validate_resource_args", None)):
+    excluded_codex_resources = adapter.host_id is HostId.CODEX and any(
+        decision.action == "excluded" and decision.scope.partition(":")[0] in ResourceKind
+        for decision in resolution.surface_decisions
+    )
+    if (active or excluded_codex_resources) and (
+        validate_resource_args := getattr(adapter, "validate_resource_args", None)
+    ):
         validate_resource_args(parsed)
+
+    # Native selection and endpoint validation must see the filtered handoff environment.
+    filtered = resolution.filtered_only_env
+    launch_env = {key: value for key, value in env.items() if key not in filtered}
     if adapter.host_id is HostId.CODEX and active:
         native = adapter.build_launch_projection(
-            parsed, resolution, env, config, real_binary, isolated_home=True
+            parsed, resolution, launch_env, config, real_binary, isolated_home=True
         )
     else:
-        native = adapter.build_launch_projection(parsed, resolution, env, config, real_binary)
+        native = adapter.build_launch_projection(
+            parsed, resolution, launch_env, config, real_binary
+        )
 
     argv = native.argv
-    final_env = env | native.env_updates
+    final_env = launch_env | native.env_updates
     generation = resources = None
     required_mcp_env: set[str | None] = set()
     if active:
@@ -1455,7 +1513,11 @@ def _plan_launch(
 
         assert config is not None
         cap = adapter.capability()
-        entry_mode = ("rpc" if parsed.mode_rpc else parsed.subcommand) or "standalone"
+        entry_mode = (
+            (surface_context.entry_mode if surface_context is not None else None)
+            or ("rpc" if parsed.mode_rpc else parsed.subcommand)
+            or "standalone"
+        )
         inspect_version = getattr(adapter, "inspect_binary_version", None)
         denied_roots = _denied_machine_instance_roots(
             machine, authorized_instance=resolution.instance
@@ -1477,7 +1539,7 @@ def _plan_launch(
                     )
                 observed_version = _probe_codex_version(real_binary)
         elif inspect_version is not None:
-            observed_version = inspect_version(real_binary, parsed.effective_cwd, env)
+            observed_version = inspect_version(real_binary, parsed.effective_cwd, launch_env)
         else:
             observed_version = read_host_package_version(
                 adapter.host_id,
@@ -1551,7 +1613,7 @@ def _plan_launch(
             elif entry.mcp.get("auth_kind") == "api-key":
                 required_mcp_env.add(None)
 
-    scrubbed = resolution.env_vars_to_scrub | native.extra_scrub_vars
+    scrubbed = resolution.env_vars_to_scrub | native.extra_scrub_vars | filtered
     for key in scrubbed:
         final_env.pop(key, None)
     final_env[_DEPTH_VAR] = "1"
@@ -1559,6 +1621,7 @@ def _plan_launch(
     if resolution.grant is not None:
         grant_dependent = (
             effective_visibility(resolution, config) is Visibility.GRANTED_PROJECTS
+            or resolution.surface_authorization_uses_grant
             or native.uses_clone_grant
             or any(
                 provider.visibility is Visibility.GRANTED_PROJECTS
@@ -1671,19 +1734,39 @@ def _handoff_launch(adapter: HostAdapter, plan: _LaunchPlan, env: dict[str, str]
             ),
         )
         if (verify_provider := getattr(adapter, "verify_pinned_launch_provider", None)) is not None:
-            verify_provider(plan.parsed, plan.resolution, env, plan.config, plan.argv[0])
+            filtered = plan.resolution.filtered_only_env
+            launch_env = {key: value for key, value in env.items() if key not in filtered}
+            verify_provider(plan.parsed, plan.resolution, launch_env, plan.config, plan.argv[0])
     _exec_host(list(plan.argv), plan.final_env, plan.native.effective_cwd)
 
 
+def _infer_launch_host(cwd: str, env: dict[str, str], profile: str | None) -> HostId:
+    from sheba.config import load_config
+    from sheba.git_identity import resolve_worktree_details
+    from sheba.policy import select_configured_host
+
+    details = resolve_worktree_details(cwd)
+    identity = details[0] if details is not None else None
+    config = load_config(
+        cwd,
+        env,
+        worktree_root=identity.worktree_root if identity is not None else None,
+        defer_profile_defaults=True,
+    )
+    return select_configured_host(config, identity, profile)
+
+
 def launch_host(
-    host: HostId | str,
+    host: HostId | str | None,
     profile: str | None,
     host_args: list[str],
     env: dict[str, str],
     cwd: str | Path,
     *,
     shim_dir: str | None = None,
+    cli_instance_id: str | None = None,
     effective_uid_fn: Callable[[], int] | None = None,
+    public_selectors: bool = False,
 ) -> NoReturn:
     """Resolve the final launch context and replace Sheba with the native process."""
     try:
@@ -1697,13 +1780,24 @@ def launch_host(
 
     initial_cwd = resolve_existing_dir(cwd)
     standalone_probe = len(host_args) == 1 and host_args[0] in _PROBES
+    inferred_host = host is None
+    probe_machine = None
+    if host is None:
+        if standalone_probe:
+            from sheba.config import load_default_probe_settings
+
+            host, probe_machine = load_default_probe_settings(env)
+        else:
+            host = _infer_launch_host(initial_cwd, env, profile)
+    if public_selectors and host is HostId.DSH:
+        raise InvalidInputError("specify pi, codex or agy explicitly", code="unsupported_run_host")
     if standalone_probe:
         from sheba.config import load_machine_probe_settings
         from sheba.hosts import get_probe_adapter
 
         host_id, probe_adapter = get_probe_adapter(host)
         binary_name = probe_adapter.binary_name if probe_adapter is not None else host_id.value
-        machine, _ = load_machine_probe_settings(env, host_id)
+        machine = probe_machine if inferred_host else load_machine_probe_settings(env, host_id)[0]
         real_binary = _resolve_native_binary(
             host_id, binary_name, initial_cwd, env, machine, shim_dir=shim_dir
         )
@@ -1736,10 +1830,13 @@ def launch_host(
         _plan_launch,
         adapter,
         profile,
-        host_args,
+        list(host_args),
         env,
         initial_cwd,
         shim_dir=shim_dir,
+        cli_instance_id=cli_instance_id,
+        public_selectors=public_selectors,
+        inferred_host=inferred_host,
         effective_uid_fn=uid,
     )
     plan = plan_launch()
@@ -1769,6 +1866,8 @@ def launch_host(
         if lock is None:
             _verify_launch_environment(plan)
             raise StateIOError("projection state lock is required")
+        if inferred_host and _infer_launch_host(initial_cwd, env, profile) is not host:
+            raise _launch_inputs_changed()
         if generation is not None:
 
             def load_grants():
@@ -1784,11 +1883,9 @@ def launch_host(
                 effective_uid_fn=uid,
             )
 
-        verified = plan_launch(previous_generation=generation)
+        verified = plan_launch(previous_generation=generation, previous_resolution=plan.resolution)
         if verified != plan:
-            raise ConflictOrDeniedError(
-                "launch inputs changed before handoff", code="launch_inputs_changed"
-            )
+            raise _launch_inputs_changed()
         if generation is None:
             return _handoff_launch(adapter, verified, env)
 

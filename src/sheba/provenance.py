@@ -53,13 +53,27 @@ def redact_path(path: str) -> str:
     return re.sub(r"[^/\\]+", component, redact_secret_path(path))
 
 
+def redact_report_identifier(value: str) -> str:
+    return redact_launcher_label(redact_identifier(value))
+
+
 def redact_scoped_label(label: str) -> str:
     _, separator, name = label.partition(":")
-    if separator:
-        redacted = redact_identifier(name)
-        if redacted != name:
-            return redacted
-    return redact_identifier(label)
+    if separator and redact_report_identifier(name) != name:
+        return "<redacted>"
+    return redact_report_identifier(label)
+
+
+def redact_private_error_code(code: str) -> str:
+    category, _, scope = code.partition(":")
+    kind, separator, _ = scope.partition(":")
+    if (
+        category in {"grant_required", "grant_scope_missing", "reused_daemon_requires_public"}
+        and separator
+        and kind in {"instance", "profile", "plugin"}
+    ):
+        return f"{category}:{kind}:<redacted>"
+    return code
 
 
 def _redact_field_path(source_field: str | None) -> str | None:
@@ -72,16 +86,16 @@ def _redact_field_path(source_field: str | None) -> str | None:
             first in {"profiles", "skills", "mcps", "rules", "plugins", "clone_overrides"}
             and last_sep
         ):
-            return f"{first}.{redact_identifier(middle)}.{redact_identifier(leaf)}"
+            return f"{first}.{redact_report_identifier(middle)}.{redact_report_identifier(leaf)}"
         if first == "hosts" and ".instances." in rest:
             host_part, _, inst_rest = rest.partition(".instances.")
             inst_id, inst_sep, inst_leaf = inst_rest.rpartition(".")
             if inst_sep:
                 return (
-                    f"hosts.{redact_identifier(host_part)}.instances.{redact_identifier(inst_id)}."
-                    f"{redact_identifier(inst_leaf)}"
+                    f"hosts.{redact_report_identifier(host_part)}.instances."
+                    f"{redact_report_identifier(inst_id)}.{redact_report_identifier(inst_leaf)}"
                 )
-    return ".".join(redact_identifier(part) for part in source_field.split("."))
+    return ".".join(redact_report_identifier(part) for part in source_field.split("."))
 
 
 def provenance_source(field: ProvenanceField) -> dict[str, str | None]:

@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import re
 from collections import defaultdict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -14,7 +14,9 @@ from sheba.config import (
     load_machine_config_for_mutation,
     merge_preferences,
     normalize_origin,
+    plugin_native_key,
     resolve_config_dir,
+    select_host_profile,
     validate_explicit_config_env,
     validate_scope,
 )
@@ -44,6 +46,7 @@ from sheba.safeio import (
     resolve_existing_dir,
     resolve_state_dir,
 )
+from sheba.surfaces import PI_GUARDRAILS, decide_component, guardrails_reference
 from sheba.types import (
     ENV_VAR_RE,
     REUSED_DAEMON_ENTRY_MODES,
@@ -53,6 +56,7 @@ from sheba.types import (
     ConflictOrDeniedError,
     EffectiveResolution,
     HostId,
+    HostInstance,
     InvalidInputError,
     LoadedConfig,
     MachineConfig,
@@ -61,6 +65,7 @@ from sheba.types import (
     MissingBindingError,
     ModelBinding,
     PluginDeclaration,
+    ProfileConfig,
     ProvenanceField,
     ProviderRoute,
     ResourceDeclaration,
@@ -69,9 +74,13 @@ from sheba.types import (
     SharedResourceSelection,
     SkillResource,
     SourceLayer,
+    Surface,
+    SurfaceContext,
+    SurfaceDecision,
     TargetPurpose,
     Visibility,
     WorktreeIdentity,
+    WriteTargetAdmission,
 )
 
 TYPE_CHECKING = False
@@ -493,12 +502,13 @@ def visible_resources(
     config: LoadedConfig, resolution: EffectiveResolution, *, worktree_root: str | None
 ) -> tuple[ResourceDeclaration, ...]:
     """Return catalog entries whose visibility and dependency closure allow reporting."""
-    policy = _VisibilityPolicy(resolution.grant, None, False)
+    policy = _VisibilityPolicy(resolution.grant, None, resolution.public_only)
     denied_assets = _denied_resource_assets(config, policy, resolution.provenance, worktree_root)
     return tuple(
         item
         for item in (*config.skills.values(), *config.mcps.values(), *config.rules.values())
-        if not _resource_denials(
+        if not (resolution.public_only and item.source_layer is SourceLayer.PROJECT)
+        and not _resource_denials(
             item,
             _mcp_dependencies(config, item),
             policy,
@@ -597,6 +607,19 @@ def _authorize_project_model(
         )
 
 
+def select_configured_host(
+    config: LoadedConfig | None,
+    identity: WorktreeIdentity | None,
+    profile: str | None,
+) -> HostId:
+    """Choose the parser before considering native flags or opening host state."""
+    machine = config.machine_config if config is not None else None
+    clone_id, _, _ = _clone_authorization(identity, machine)
+    return select_host_profile(
+        config, None, profile, verified_clone_id=clone_id, allow_short=True, validate_binding=False
+    )[0]
+
+
 def resolve_effective(
     config: LoadedConfig | None,
     *,
@@ -613,16 +636,25 @@ def resolve_effective(
     raise_on_denied: bool = True,
     strict_missing_when_unconfigured: bool = False,
     requested_project_model: str | None = None,
+    surface_context: SurfaceContext | None = None,
+    allow_short_profile: bool = False,
+    expected_host: HostId | None = None,
 ) -> EffectiveResolution:
     """Authorize the merged bindings for the final host and worktree.
 
     A project model edit also authorizes its declaration when a different field wins.
     """
+    if surface_context is not None:
+        reused_daemon_public_only |= surface_context.public_only
     effective_cwd = _canonical_cwd(effective_cwd)
     machine = config.machine_config if config is not None else None
     details = resolve_worktree_details(effective_cwd)
     identity = details[0] if details is not None else None
-    clone_id, grant, clone_denial_reason = _clone_authorization(identity, machine)
+    clone_id, grant, clone_denial_reason = (
+        (None, None, None)
+        if surface_context is not None and surface_context.public_only
+        else _clone_authorization(identity, machine)
+    )
     worktree_root = (
         identity.worktree_root if identity is not None and identity.reverse_gitdir_valid else None
     )
@@ -631,6 +663,20 @@ def resolve_effective(
         if config is not None and reused_daemon_public_only
         else config
     )
+    if expected_host is not None:
+        final_host, _, _ = select_host_profile(
+            effective_config,
+            host,
+            cli_profile,
+            verified_clone_id=clone_id,
+            allow_short=allow_short_profile,
+            validate_binding=False,
+        )
+        if final_host is not expected_host:
+            raise ConflictOrDeniedError(
+                "launch host changed after parsing; specify a host explicitly",
+                code="ambiguous_launch_host",
+            )
     merged = merge_preferences(
         effective_config,
         host,
@@ -639,7 +685,12 @@ def resolve_effective(
         cli_provider=cli_provider,
         cli_instance_id=cli_instance_id,
         verified_clone_id=None if reused_daemon_public_only else clone_id,
+        allow_short_profile=allow_short_profile,
     )
+    if surface_context is not None and surface_context.host is not merged.host:
+        raise InvalidInputError(
+            "launch surface belongs to a different host", code="invalid_surface"
+        )
     if config is None:
         if requested_project_model is not None or (
             strict_missing_when_unconfigured and merged.explicit_cli_model
@@ -657,6 +708,8 @@ def resolve_effective(
             provenance=merged.provenance,
             env_vars_to_scrub=frozenset(),
             authorization_verdict="allowed",
+            surface_context=surface_context,
+            public_only=reused_daemon_public_only,
         )
 
     policy = _VisibilityPolicy(grant, clone_denial_reason, reused_daemon_public_only)
@@ -762,13 +815,15 @@ def resolve_effective(
         if model_opted_in and model_provider is not None
         else set()
     )
-    required_private_scopes = {}
-    resource_selections = {}
+    authorized_resources = {}
+    disabled_resources = {}
     denied_assets = _denied_resource_assets(config, policy, provenance, worktree_root)
     for kind in ResourceKind:
         enabled, disabled = [], []
         for item in getattr(config, f"{kind}s").values():
             if item.hosts and merged.host not in item.hosts:
+                continue
+            if reused_daemon_public_only and item.source_layer is SourceLayer.PROJECT:
                 continue
             scope = f"{kind}:{item.id}"
             preference = provenance.get(scope)
@@ -803,7 +858,68 @@ def resolve_effective(
             if isinstance(item, McpResource) and item.endpoint_ref is not None:
                 _provider_for_host(config, item.endpoint_ref, merged.host)
             enabled.append(item)
-            bindings = ((scope, item), *dependencies)
+        authorized_resources[kind] = enabled
+        disabled_resources[kind] = disabled
+
+    if denial is not None and raise_on_denied:
+        raise denial
+
+    decisions = ()
+    filtered_only_env = frozenset()
+    surface_authorization_uses_grant = surface_context is not None and (
+        any(plugin.visibility is Visibility.GRANTED_PROJECTS for plugin in plugins_enabled)
+        or any(
+            binding.visibility is Visibility.GRANTED_PROJECTS
+            for items in authorized_resources.values()
+            for item in items
+            for _, binding in ((f"{item.kind}:{item.id}", item), *_mcp_dependencies(config, item))
+        )
+    )
+    reused_entry = REUSED_DAEMON_ENTRY_MODES.get(merged.host)
+    reused = reused_daemon_public_only and reused_entry is not None and subcommand == reused_entry
+    if surface_context is not None:
+        reused = reused_entry is not None and surface_context.entry_mode == reused_entry
+        (plugins_enabled, plugins_disabled, authorized_resources, decisions, filtered_only_env) = (
+            filter_authorized(
+                config,
+                surface_context,
+                plugins_enabled,
+                plugins_disabled,
+                authorized_resources,
+                disabled_resources,
+                policy,
+                provider,
+                profile is not None and profile.pi is not None and profile.pi.guardrails,
+            )
+        )
+    if denial is None and reused and cli_instance_id not in (None, "public"):
+        denial = ConflictOrDeniedError(
+            "reused daemons require the dedicated public instance",
+            code="reused_daemon_requires_public",
+        )
+    instance_remapped = False
+    if denial is None and surface_context is not None and reused:
+        try:
+            instance, instance_remapped = resolve_effective_instance(config, profile, instance)
+            if instance_remapped:
+                root_field = "codex_home" if merged.host is HostId.CODEX else "root_dir"
+                provenance["instance"] = ProvenanceField(
+                    "public",
+                    SourceLayer.MACHINE,
+                    "host:public",
+                    f"hosts.{merged.host}.public.{root_field}",
+                )
+        except ConflictOrDeniedError as exc:
+            denial = exc
+
+    resource_selections = {}
+    required_private_scopes = {}
+    for kind, enabled in authorized_resources.items():
+        resource_selections[f"{kind}s_enabled"] = tuple(enabled)
+        resource_selections[f"{kind}s_disabled"] = tuple(disabled_resources[kind])
+        for item in enabled:
+            scope = f"{kind}:{item.id}"
+            bindings = ((scope, item), *_mcp_dependencies(config, item))
             required_private_scopes[kind, item.id] = tuple(
                 sorted(
                     name
@@ -811,10 +927,8 @@ def resolve_effective(
                     if binding.visibility is Visibility.GRANTED_PROJECTS
                 )
             )
-            if opted_in:
+            if _resource_opted_in(item, provenance.get(scope), worktree_root):
                 opted_in_scopes.update(name for name, _ in bindings)
-        resource_selections[f"{kind}s_enabled"] = tuple(enabled)
-        resource_selections[f"{kind}s_disabled"] = tuple(disabled)
 
     scrubbed = _env_vars_to_scrub(config, policy, opted_in_scopes, host=merged.host)
     grant_dependent_env = (
@@ -861,7 +975,208 @@ def resolve_effective(
         grant=grant,
         required_private_scopes=required_private_scopes,
         grant_dependent_env_vars=grant_dependent_env,
+        surface_context=surface_context,
+        surface_decisions=decisions,
+        filtered_only_env=filtered_only_env,
+        surface_authorization_uses_grant=surface_authorization_uses_grant,
+        public_only=reused_daemon_public_only,
+        instance_remapped=instance_remapped,
         **resource_selections,
+    )
+
+
+def resolve_effective_instance(
+    config: LoadedConfig,
+    profile: ProfileConfig | None,
+    instance: HostInstance | None,
+) -> tuple[HostInstance | None, bool]:
+    """Map an already authorized standard managed instance to a dedicated daemon root."""
+    if (
+        instance is None
+        or instance.id == "public"
+        or instance.visibility is not Visibility.PUBLIC
+        or profile is None
+        or profile.instance_id != instance.id
+        or profile.name not in {f"{instance.host}-clean", f"{instance.host}-daily"}
+    ):
+        return instance, False
+    host = instance.host
+    if host not in REUSED_DAEMON_ENTRY_MODES:
+        return instance, False
+    public = config.instances.get((host, "public"))
+    machine = config.machine_config
+    host_config = machine.hosts.get(host) if machine is not None else None
+    root = None
+    if host_config is not None:
+        root = (
+            host_config.public_codex_home if host is HostId.CODEX else host_config.public_root_dir
+        )
+    if public is None or public.visibility is not Visibility.PUBLIC or public.root_dir != root:
+        raise ConflictOrDeniedError(
+            "reused daemon requires a configured Machine public root",
+            code="missing_public_codex_home" if host is HostId.CODEX else "missing_public_agy_root",
+        )
+    return public, True
+
+
+def _resource_env_names(config: LoadedConfig, item: ResourceDeclaration) -> set[str]:
+    return {
+        binding.env_var
+        for _, binding in _mcp_dependencies(config, item)
+        if binding.env_var
+        and (not isinstance(binding, ProviderRoute) or binding.auth_kind == "api-key")
+    }
+
+
+def _surface_masked_assets(
+    config: LoadedConfig, surface: Surface | None = None
+) -> list[tuple[ResourceKind, tuple[Path, Path]]]:
+    return [
+        (item.kind, paths)
+        for item in (*config.skills.values(), *config.rules.values())
+        if item.surfaces is not None
+        and surface not in item.surfaces
+        and (paths := _resource_asset_paths(item)) is not None
+    ]
+
+
+def _overlaps_surface_mask(
+    item: ResourceDeclaration, masked_assets: list[tuple[ResourceKind, tuple[Path, Path]]]
+) -> bool:
+    return bool(
+        masked_assets
+        and (paths := _resource_asset_paths(item)) is not None
+        and any(
+            _asset_paths_overlap(item.kind, paths, kind, masked_paths)
+            for kind, masked_paths in masked_assets
+        )
+    )
+
+
+def has_surface_scoped_resources(config: LoadedConfig, resolution: EffectiveResolution) -> bool:
+    items = (*resolution.skills_enabled, *resolution.rules_enabled, *resolution.mcps_enabled)
+    if any(item.surfaces is not None for item in items):
+        return True
+    masked_assets = _surface_masked_assets(config)
+    return any(_overlaps_surface_mask(item, masked_assets) for item in items)
+
+
+def filter_authorized(
+    config: LoadedConfig,
+    context: SurfaceContext,
+    plugins_enabled: list[PluginDeclaration],
+    plugins_disabled: list[PluginDeclaration],
+    resources: dict[ResourceKind, list[ResourceDeclaration]],
+    disabled_resources: dict[ResourceKind, list[ResourceDeclaration]],
+    policy: _VisibilityPolicy,
+    provider: ProviderRoute | None,
+    guardrails: bool,
+) -> tuple[
+    list[PluginDeclaration],
+    list[PluginDeclaration],
+    dict[ResourceKind, list[ResourceDeclaration]],
+    tuple[SurfaceDecision, ...],
+    frozenset[str],
+]:
+    """Filter authorized selections before reading assets or resolving plugin entrypoints."""
+    decisions = {}
+    if guardrails and context.entry_mode is not None:
+        decisions[PI_GUARDRAILS.id] = decide_component(context, None, PI_GUARDRAILS)
+    selected = {plugin.id for plugin in plugins_enabled}
+    disabled = {plugin.id for plugin in plugins_disabled}
+    unauthorized_keys = {
+        plugin_native_key(plugin)
+        for plugin in config.plugins.values()
+        if plugin.host is HostId.CODEX
+        and plugin.host is context.host
+        and plugin.id not in selected
+        and not policy.allows(f"plugin:{plugin.id}", plugin.visibility)
+    }
+    suppressed = {}
+    for plugin in config.plugins.values():
+        if plugin.host is not context.host or plugin.id in disabled:
+            continue
+        if plugin_native_key(plugin) in unauthorized_keys:
+            continue
+        scope = f"plugin:{plugin.id}"
+        if plugin.id not in selected and not policy.allows(scope, plugin.visibility):
+            continue
+        hard_limit = (
+            PI_GUARDRAILS
+            if plugin.host is HostId.PI and guardrails_reference(plugin.native_ref)
+            else None
+        )
+        if context.entry_mode is None:
+            if plugin.surfaces is None and hard_limit is None:
+                continue
+            decision = SurfaceDecision(scope, "excluded", "surface_excluded")
+        else:
+            if plugin.id not in selected and plugin.surfaces is None and hard_limit is None:
+                continue
+            decision = decide_component(context, plugin, hard_limit)
+        if decision.action == "enabled" and plugin.id not in selected:
+            continue
+        decisions[scope] = decision
+        if decision.action == "excluded":
+            suppressed[plugin.id] = plugin
+    blocked_keys = (
+        {plugin_native_key(plugin) for plugin in (*plugins_disabled, *suppressed.values())}
+        if suppressed
+        else set()
+    )
+    kept_plugins = []
+    for plugin in plugins_enabled:
+        if plugin_native_key(plugin) in unauthorized_keys:
+            continue
+        if plugin.id not in suppressed and plugin_native_key(plugin) in blocked_keys:
+            suppressed[plugin.id] = plugin
+            decisions[f"plugin:{plugin.id}"] = SurfaceDecision(
+                f"plugin:{plugin.id}", "excluded", "surface_excluded"
+            )
+        if plugin.id not in suppressed:
+            kept_plugins.append(plugin)
+
+    excluded_paths = _surface_masked_assets(config, context.surface)
+
+    excluded_env = set()
+    kept_env = {provider.env_var} if provider is not None and provider.env_var else set()
+    for kind, items in resources.items():
+        kept = []
+        for item in items:
+            scope = f"{kind}:{item.id}"
+            decision = (
+                SurfaceDecision(scope, "excluded", "surface_excluded")
+                if context.entry_mode is None and item.surfaces is not None
+                else decide_component(context, item, None)
+            )
+            if decision.action == "enabled" and _overlaps_surface_mask(item, excluded_paths):
+                decision = (
+                    SurfaceDecision(scope, "blocked", "unverified_launch_surface")
+                    if context.surface is None and context.entry_mode is not None
+                    else SurfaceDecision(scope, "excluded", "surface_excluded")
+                )
+            decisions[scope] = decision
+            if decision.action == "excluded":
+                disabled_resources[kind].append(item)
+                excluded_env.update(_resource_env_names(config, item))
+            else:
+                kept.append(item)
+                kept_env.update(_resource_env_names(config, item))
+        resources[kind] = kept
+
+    return (
+        kept_plugins,
+        [
+            *(
+                plugin
+                for plugin in plugins_disabled
+                if plugin_native_key(plugin) not in unauthorized_keys
+            ),
+            *(suppressed[name] for name in sorted(suppressed)),
+        ],
+        resources,
+        tuple(decisions[scope] for scope in sorted(decisions)),
+        frozenset(excluded_env - kept_env),
     )
 
 
@@ -917,7 +1232,7 @@ def model_visible_for_inspection(
         route.hosts and resolution.host not in route.hosts
     ):
         return False
-    policy = _VisibilityPolicy(resolution.grant, None, False)
+    policy = _VisibilityPolicy(resolution.grant, None, resolution.public_only)
     return policy.allows(f"model:{model.id}", model.visibility) and policy.allows(
         f"provider:{route.id}", route.visibility
     )
@@ -940,7 +1255,7 @@ def authorize_native_defaults(
     if resolution.host is HostId.PI and native_provider is not None:
         native_provider = native_provider.lower()
 
-    policy = _VisibilityPolicy(resolution.grant, None, False)
+    policy = _VisibilityPolicy(resolution.grant, None, resolution.public_only)
     selected_provider, selected_model = resolution.provider, resolution.model
     if preserve_selected_authorization and resolution.authorization_verdict != "allowed":
         selected_provider, selected_model = None, None
@@ -1118,10 +1433,57 @@ def check_private_write_fence(
         )
 
 
+def check_surface_write_fence(
+    plugins: Iterable[PluginDeclaration],
+    admission: WriteTargetAdmission | None,
+) -> None:
+    """Reject scoped plugin switches before observing a shared target."""
+    if admission is not None and admission.purpose not in {
+        TargetPurpose.SHARED_HOST_CONFIG,
+        TargetPurpose.GIT_TRACKED,
+    }:
+        return
+    if any(plugin.surfaces is not None for plugin in plugins):
+        raise ConflictOrDeniedError(
+            "surface-scoped plugin selections cannot be written to shared native targets",
+            code="surface_write_fenced",
+        )
+
+
+def check_shared_resource_surfaces(
+    config: LoadedConfig, selection: SharedResourceSelection
+) -> None:
+    """Fence direct and aliased surface restrictions before a native target is inspected."""
+    scoped_assets = None
+    for kind in ResourceKind:
+        field = f"{kind}s"
+        catalog = getattr(config, field)
+        for name in getattr(selection, field):
+            item = catalog.get(name)
+            if item is None:
+                continue
+            if item.surfaces is not None:
+                raise _surface_resource_fenced()
+            if kind is ResourceKind.MCP:
+                continue
+            if scoped_assets is None:
+                scoped_assets = _surface_masked_assets(config)
+            if _overlaps_surface_mask(item, scoped_assets):
+                raise _surface_resource_fenced()
+
+
+def _surface_resource_fenced() -> ConflictOrDeniedError:
+    return ConflictOrDeniedError(
+        "surface-scoped resources cannot be written to shared native targets",
+        code="surface_write_fenced",
+    )
+
+
 def shared_public_resources(
     config: LoadedConfig, resolution: EffectiveResolution, selection: SharedResourceSelection
 ) -> tuple[ResourceDeclaration, ...]:
     """Authorize the source and complete dependency closure before opening target files."""
+    check_shared_resource_surfaces(config, selection)
     trusted_layers = {SourceLayer.GLOBAL, SourceLayer.MACHINE}
     global_root = (
         Path(realpath_preserving_io(config.global_path)).parent if config.global_path else None

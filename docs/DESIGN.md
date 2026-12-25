@@ -78,6 +78,12 @@ Each adapter explicitly declares its verified capability map per pinned `host@ve
 `launch_projection`, `subcommand_matrix`, `config_observe`, `plugin_manage`, `resource_project` (`skill`/`mcp`/`rule`), and `write_window_verified`. Any unverified capability stays strictly `unverified` (never silently mutated).
 
 ### 3.2 T3 Code Exported Launchers (`sheba export-bin`) & Invocation Topologies
+Use the same exported executable for a terminal and for its matching T3 Code driver. For example, use `pi-daily --mode rpc`, `codex-daily app-server`, or `agy-daily acp --stdio` with the corresponding driver. `sheba run [pi|codex|agy] [--profile NAME] [--instance ID] [-- HOST_ARGS...]` uses the same launch logic and can run before export. The first independent `--` separates Sheba's selectors from native arguments. With no host, the effective configuration selects it. The public profile options expand `clean` and `daily` to the selected host's standard profile when present. `--instance` selects an existing instance ID and remains subject to profile precedence and grants.
+
+The launcher classifies each request using the host arguments, terminal descriptors and process reuse boundary. Pi RPC excludes TUI-only components even when started with a PTY. RPC approval belongs to the client (`rpc-client`). Sheba leaves that client's approval implementation `unverified`. Ordinary Pi TUI with Guardrails intent exits 4 (`pi_guardrails_unverified`) before native execution. Pi Lite r1 uses its separate published entry, verified artifact and instance, and its existing manual approval and terminal-only contract.
+
+Codex app-server and AGY ACP resolve through their reserved dedicated public roots. Private selections fail closed at this boundary. An isolated projection may supply the public launch when resources survive filtering. If the last resource is excluded, launch falls back to the dedicated public root. Codex standalone keeps `--no-daemon`. Managed AGY standalone stays guarded.
+
 To let **T3 Code** (and terminal scripts) consume Sheba-managed configurations without patching upstream binaries, `sheba export-bin` generates lightweight executable launchers in a Sheba-owned directory (`$XDG_DATA_HOME/sheba/bin`, default `~/.local/share/sheba/bin`):
 
 - **Two Exported Forms**:
@@ -106,7 +112,7 @@ To let **T3 Code** (and terminal scripts) consume Sheba-managed configurations w
 
 ### 3.3 Day-0 Setup
 
-`bootstrap` preflights the merged Global and Machine configuration and the launcher manifest against the pinned Pi, Codex, or AGY binary. The standard kit supplies six profile launchers. Native mode reuses the host root. Managed mode exclusively initializes a private directory and applies public visibility to newly created instances. Codex app-server and AGY ACP have separate public roots. Managed AGY standalone stays unverified with an exit-4 launch guard.
+`bootstrap` preflights the merged Global and Machine configuration and the launcher manifest against the pinned Pi, Codex, or AGY binary. The standard kit supplies six profile launchers. A fresh bootstrap selects `daily` by default and preserves an explicit or existing profile selection. Native mode reuses the host root. Managed mode exclusively initializes a private directory and applies public visibility to newly created instances. Codex app-server and AGY ACP have separate public roots. Managed AGY standalone stays unverified with an exit-4 launch guard.
 
 `import --apply` consumes structured, verified native bindings. It reuses matching trusted public routes and writes newly classified gateways to Machine with `granted-projects` visibility and normalized allowed origins. Defaults, plugins, MCP commands, trust, and grants stay outside the automatic write set.
 
@@ -120,6 +126,8 @@ Sheba models **`skill`**, **`mcp`**, and **`rule`** under one canonical, visibil
 - **`skill`**: Reusable instruction/script bundles (`SKILL.md` folder convention, e.g., `.agents/skills/<id>/` or host-native skill directories).
 - **`mcp`**: Declarative MCP server specifications (`transport`, `command`/`args` or endpoint ref, `env_var` references only — never plaintext tokens).
 - **`rule`**: Reusable policy/instruction snippets projected into host instruction surfaces (`AGENTS.md` or host-specific rule files).
+
+Trusted v1 plugin, skill, MCP and rule declarations can specify `surfaces`. An omitted field retains the applicable existing capability. A declared mask must be a non-empty list of valid surface IDs. An empty list is rejected with `invalid_component_surfaces` (exit 2). A higher layer can narrow a lower-layer limit. Host constraints and authorization still apply before excluded bodies and credentials are resolved.
 
 **Private Projection Lifetime, Revocation & Footprint Hygiene**:
 - **`granted-projects` private resources MUST NEVER be written into Git-tracked repository files (`AGENTS.md`, etc.) or into shared multi-project host configs.**
@@ -245,6 +253,8 @@ Every `sheba check [--json]` (and its read-only alias `sheba doctor [--json]`, s
 1. **`Declared`**: Resolved 3-layer selection + provenance + visibility denials (`null` in zero-config mode).
 2. **`On-Disk` & Readiness**: Resolved native host configuration on disk, exported shim state, affected host instances, and a zero-secret readiness summary (host binary/version check, missing provider URL or `env_var` presence only — never printing values; native OAuth status stays `unverified`), plus **one concrete executable next action** whenever blocked or incomplete.
 3. **`Runtime Observed`**: Actual entry-specific runtime selection (`passed` / `failed` / `unmet` / `unverified`), separate from **Host-Managed Policy** ceilings. Original orchestrator session readouts may be supplied via `--evidence -`; missing readouts stay `unverified` with bounded candidate causes rather than guessing from disk.
+
+Use `check` or `doctor` with `--surface SURFACE` and/or `--instance ID` to preview the launch selection. The accepted surfaces are `terminal-tui`, `t3-rpc`, `headless-print`, `headless-json`, `codex-app-server`, `codex-exec`, and `agy-acp`. Each host accepts its applicable subset. `readiness.launch` reports enabled, excluded and blocked components, the instance scope, the public-only boundary and approval ownership. Preview does not add runtime evidence, and `runtime_observed` retains its independent evidence requirement.
 
 **Semantic Exit Codes**:
 - `0`: Success (read commands observing drift still exit `0` with `drifted: true` in `--json`; `sheba review --wait --json` when closed cleanly without a result file exits `0` with `status: "cancelled"`).

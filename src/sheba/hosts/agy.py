@@ -49,6 +49,7 @@ from sheba.types import (
     LoadedConfig,
     MachineConfig,
     McpTransport,
+    MissingBindingError,
     PathError,
     ProjectionGeneration,
     ResourceKind,
@@ -186,6 +187,21 @@ def _plugin_toggles(resolution: EffectiveResolution) -> dict[str, dict[str, bool
                     code="agy_plugin_identity_collision",
                 )
             plugins[ref] = {"enabled": enabled}
+    excluded = {
+        decision.scope for decision in resolution.surface_decisions if decision.action == "excluded"
+    }
+    for plugin in resolution.plugins_disabled:
+        if f"plugin:{plugin.id}" not in excluded:
+            continue
+        bare, qualifier, _ = plugin.native_ref.partition("@")
+        if any(
+            value["enabled"] and (ref == bare or (not qualifier and ref.partition("@")[0] == bare))
+            for ref, value in plugins.items()
+        ):
+            raise ConflictOrDeniedError(
+                "surface-excluded AGY plugin has an enabled native alias",
+                code="agy_plugin_identity_collision",
+            )
     return plugins
 
 
@@ -500,6 +516,40 @@ class AgyAdapter(HostAdapter):
             host_binary_version=version,
         )
 
+    def observe_launch_readonly(
+        self,
+        cwd: str,
+        env: dict[str, str],
+        loaded_config: LoadedConfig | None,
+        resolution: EffectiveResolution,
+    ) -> NativeObservation:
+        if not resolution.public_only:
+            self.native_config_root(
+                cwd, env, loaded_config, authorized_instance=resolution.instance
+            )
+        machine = loaded_config.machine_config if loaded_config is not None else None
+        try:
+            binary = resolve_trusted_host_binary(
+                self.host_id,
+                self.binary_name,
+                cwd,
+                env,
+                machine,
+                authorized_instance=resolution.instance,
+            )
+            with open_digest_pinned_binary(binary, _PINNED_SHA256) as fd:
+                if fd is not None:
+                    return NativeObservation(
+                        host_binary_status="available", host_binary_version=_PINNED_VERSION
+                    )
+        except HostUnavailableError:
+            return NativeObservation(host_binary_status="missing")
+        except (InvalidInputError, ConflictOrDeniedError) as exc:
+            return NativeObservation(blockers=(exc.code,))
+        except (PathError, OSError) as exc:
+            safeio.reraise_if_io_error(exc)
+        return NativeObservation()
+
     def observe_readonly(
         self,
         cwd: str,
@@ -558,7 +608,20 @@ class AgyAdapter(HostAdapter):
         env: dict[str, str],
         loaded_config: LoadedConfig | None,
         resolution: EffectiveResolution,
+        parsed: ParsedHostArgs | None = None,
     ) -> NativeReadiness:
+        if parsed is not None:
+            if resolution.public_only and resolution.instance is None:
+                return NativeReadiness(blockers=("missing_public_agy_root",))
+            try:
+                self.build_launch_projection(
+                    parsed, resolution, env, loaded_config, self.binary_name
+                )
+            except (ConflictOrDeniedError, InvalidInputError, MissingBindingError) as exc:
+                if exc.code == "projected_root_reuse_denied":
+                    raise
+                return NativeReadiness(blockers=(exc.code,))
+            return NativeReadiness()
         self.native_config_root(
             cwd,
             env,
@@ -579,6 +642,7 @@ class AgyAdapter(HostAdapter):
         selectors = {}
         joined_selectors: set[str] = set()
         disables_slash_commands = False
+        prompt_options = set()
         pending = iter(host_args[int(acp) :])
         for raw in pending:
             name, equals, value = raw.partition("=")
@@ -603,6 +667,8 @@ class AgyAdapter(HostAdapter):
                 value = value if equals else next(pending, "")
                 if not value or (not equals and value.startswith("--")):
                     raise InvalidInputError(f"{option} requires a value", code="invalid_arguments")
+                if option in {"--print", "--prompt-interactive"}:
+                    prompt_options.add(option)
                 if option in _SELECTORS:
                     selectors[option] = value
                     if equals:
@@ -629,6 +695,8 @@ class AgyAdapter(HostAdapter):
                 raise InvalidInputError(f"invalid AGY {name} selection", code="invalid_arguments")
         if "--agent" in selectors and not ID_RE.fullmatch(selectors["--agent"]):
             raise InvalidInputError("invalid AGY --agent selection", code="invalid_arguments")
+        if len(prompt_options) > 1:
+            raise InvalidInputError("conflicting AGY prompt modes", code="invalid_arguments")
         if disables_slash_commands:
             args.append("--disable-slash-commands")
         return _AgyArgs(
@@ -638,6 +706,8 @@ class AgyAdapter(HostAdapter):
             effective_cwd=default_cwd,
             cli_model=selectors.get("--model"),
             passthrough_args=tuple(args),
+            agy_print="--print" in prompt_options,
+            agy_interactive="--prompt-interactive" in prompt_options,
             joined_selectors=frozenset(joined_selectors),
             effort=selectors.get("--effort"),
             mode=selectors.get("--mode"),
