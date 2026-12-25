@@ -92,6 +92,12 @@
 
 ---
 
+### v0.3.1 Day-0 onboarding
+
+The standard starter kit supplies a `clean` and a `daily` profile for Pi, Codex, and AGY. `bootstrap` initializes trusted layers and publishes their default and named launchers after preview. DSH export requires `--include-unverified`. Safe `import --apply` adds verified binding definitions without granting project access.
+
+Managed AGY standalone isolation, live T3 Code selection, and Pi daily Guardrails integration have separate verification gates. The manual v0.1 walkthrough and the Pi Lite r1 workflow remain available.
+
 ## v0.4 · `sheba.nvim` Interactive Management Frontend
 
 - **Goal**: Provide a fast, modular, interactive management UI inside Neovim (`0.10+`) over the `sheba` CLI consuming the exact same JSON capability & error model so developers can inspect and manage all Sheba resources without leaving their editor.
