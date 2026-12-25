@@ -52,6 +52,7 @@ from conftest import (
     read_prod_exec_strace,
     read_server_file_audit,
     run_cli_with_dual_audit,
+    run_sheba_subprocess,
     wrap_production_exec_launcher_with_strace,
 )
 from sheba import config as sheba_config
@@ -283,8 +284,10 @@ def audit_cli(
         if result.strace_available:
             assert result.strace_opens, "strace recorded no open events"
             if stop_at_binary is not None and result.returncode == 0:
-                assert result.strace_handoff, (
-                    "strace missed the CLI process handing off to the host"
+                tail = args[args.index("--") + 1 :] if "--" in args else ()
+                exact_probe = tail in (("--version",), ("-V",), ("--help",), ("-h",))
+                assert result.strace_handoff is not exact_probe, (
+                    "strace must delimit normal host handoffs and keep exact probes in scope"
                 )
         else:
             assert result.strace_blocked_reason
@@ -508,15 +511,14 @@ def test_strace_keeps_child_probe_and_failed_exec_opens(tmp_path: Path, handoff:
     )
 
     assert observed_handoff is handoff
-    assert locks == ([] if handoff else [lock_call])
-    assert mutations == ([] if handoff else ['unlink("child-tail") = 0'])
+    assert locks == [lock_call]
+    assert mutations == ['unlink("child-tail") = 0']
     expected = [
         (100, "openat", str(tmp_path / "cwd-file"), False),
         (200, "openat", str(opened_dir / "child-file"), False),
         (100, "openat2", str(opened_dir / "after-failure"), True),
     ]
-    if not handoff:
-        expected.append((200, "open", str(tmp_path / "child-tail"), True))
+    expected.append((200, "open", str(tmp_path / "child-tail"), True))
     assert [(e.pid, e.event, e.resolved_path, e.write_capable) for e in events] == expected
 
 
@@ -8200,3 +8202,577 @@ def test_v031_surface_public_preview_avoids_standalone_native_config(
     _assert_snapshot_preserved(henv, before)
     if not result.strace_available:
         pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
+
+
+@pytest.mark.parametrize("layer", ["Python audit hook", "strace"])
+def test_v031_surface_child_process_canary_and_inode_positive_control(
+    boundary_env: HermeticEnv, canaries: CanaryFiles, layer: str
+) -> None:
+    canary = canaries.pi_auth
+    alias = boundary_env.root / "unprotected name"
+    info = canary.stat()
+    identity = (info.st_dev, info.st_ino)
+    result = run_cli_with_dual_audit(
+        ["completion", "bash"],
+        boundary_env.env,
+        cwd=boundary_env.root,
+        subprocess_setup=dedent(f"""\
+            child = os.fork()
+            if not child:
+                os.close(os.open({str(canary)!r}, os.O_RDONLY))
+                os.link({str(canary)!r}, {str(alias)!r})
+                directory = os.open({str(alias.parent)!r}, os.O_RDONLY | os.O_DIRECTORY)
+                os.fchdir(os.dup(directory))
+                fd = os.open({alias.name!r}, os.O_RDONLY)
+                os.unlink({alias.name!r})
+                os.fstat(fd)
+                os.close(fd)
+                os._exit(0)
+            assert os.waitpid(child, 0)[1] == 0
+        """),
+    )
+    assert result.returncode == 0, result.stderr
+    if layer == "strace":
+        _require_strace(result)
+    events = result.audit_events if layer == "Python audit hook" else result.strace_events
+    hits = [event for event in events if event.identity == identity]
+    assert {event.resolved_path for event in hits} == {str(canary), str(alias)}
+    assert len({event.pid for event in hits}) == 1
+    assert hits[0].pid != events[0].pid
+    with pytest.raises(AssertionError, match=f"{layer} opened a protected path"):
+        _assert_no_canary_opens(result, canaries, layer=layer)
+    alias_only = [event for event in events if event.resolved_path == str(alias)]
+    with pytest.raises(AssertionError, match="unprotected name"):
+        _assert_no_canary_opens(
+            replace(result, audit_events=alias_only, strace_events=alias_only),
+            canaries,
+            layer=layer,
+            forbidden_identities=(identity,),
+        )
+
+
+def test_v031_surface_strace_open_through_unlinked_child_symlink(
+    boundary_env: HermeticEnv, canaries: CanaryFiles
+) -> None:
+    canary = canaries.pi_auth
+    alias = boundary_env.root / "temporary symlink"
+    result = run_cli_with_dual_audit(
+        ["completion", "bash"],
+        boundary_env.env,
+        cwd=boundary_env.root,
+        subprocess_setup=dedent(f"""\
+            child = os.fork()
+            if not child:
+                os.symlink({str(canary)!r}, {str(alias)!r})
+                os.close(os.open({str(alias)!r}, os.O_RDONLY))
+                os.unlink({str(alias)!r})
+                os._exit(0)
+            assert os.waitpid(child, 0)[1] == 0
+        """),
+    )
+    assert result.returncode == 0, result.stderr
+    _require_strace(result)
+    assert not alias.is_symlink()
+    (opened,) = [event for event in result.strace_events if event.path == str(alias)]
+    assert opened.resolved_path == str(canary)
+    assert opened.pid != result.strace_events[0].pid
+    with pytest.raises(AssertionError, match="strace opened a protected path"):
+        _assert_no_canary_opens(result, canaries, layer="strace")
+
+
+@pytest.mark.parametrize(
+    "truncated",
+    [
+        "openat",
+        'openat(AT_FDCWD, "truncated"..., O_RDONLY) = 3',
+        'openat(AT_FDCWD, "truncated", O_RDONLY',
+        'openat2(AT_FDCWD, "truncated", {flags=O_RDONLY, ...}',
+        'open("truncated"...',
+        'creat("truncated"...',
+        'open("x", ...) = 3',
+        'openat(AT_FDCWD, "x", ...) = 3',
+        'openat2(AT_FDCWD, "x", ..., 24) = 3',
+        'openat2(AT_FDCWD, "x", {flags=O_RDONLY, ...}, 24) = 3',
+        'creat("x", ...) = 3',
+    ],
+)
+def test_v031_surface_strict_strace_rejects_truncated_opens(tmp_path: Path, truncated: str) -> None:
+    trace = tmp_path / "trace"
+    trace.write_text(
+        '100 openat(AT_FDCWD, "first", O_RDONLY) = -1 ENOENT (No such file or directory)\n'
+        f"100 {truncated}\n"
+        "100 +++ exited with 0 +++\n"
+    )
+    with pytest.raises(AssertionError, match="Unparseable or truncated strace open"):
+        _parse_strace_opens_until_execve(trace, cwd=tmp_path, strict=True)
+
+
+@pytest.mark.parametrize(
+    ("body", "pattern"),
+    [
+        (
+            '100 openat(AT_FDCWD, "first", O_RDONLY) = -1 ENOENT (No such file or directory)\n'
+            '100 execve("/bin/target", <unfinished ...>\n'
+            "100 +++ exited with 0 +++\n",
+            "Unparseable or truncated strace exec",
+        ),
+        (
+            '100 openat(AT_FDCWD, "first", O_RDONLY) = -1 ENOENT (No such file or directory)\n'
+            '100 execveat(4</bin/target>, "", ["target"], <unfinished ...>\n'
+            "100 +++ exited with 0 +++\n",
+            "Unparseable or truncated strace exec",
+        ),
+        (
+            '100 openat(AT_FDCWD, "first", O_RDONLY) = -1 ENOENT (No such file or directory)\n'
+            '100 execve("host"..., ["host"], 0x1) = 0\n'
+            "100 +++ exited with 0 +++\n",
+            "Unparseable or truncated strace exec",
+        ),
+        (
+            '100 openat(AT_FDCWD, "first", O_RDONLY) = -1 ENOENT (No such file or directory)\n'
+            '100 execveat(4</bin/target>, "host"..., ["host"], 0x1, 0) = 0\n'
+            "100 +++ exited with 0 +++\n",
+            "Unparseable or truncated strace exec",
+        ),
+        (
+            '100 openat(AT_FDCWD, "first", O_RDONLY) = -1 ENOENT (No such file or directory)\n'
+            "100 +++ exited with \n",
+            "Unparseable or truncated strace exit record",
+        ),
+    ],
+    ids=[
+        "unresumed-execve",
+        "unresumed-execveat",
+        "truncated-execve-path",
+        "truncated-execveat-path",
+        "truncated-exit",
+    ],
+)
+def test_v031_surface_strict_strace_rejects_incomplete_exec_or_exit(
+    tmp_path: Path, body: str, pattern: str
+) -> None:
+    trace = tmp_path / "trace"
+    trace.write_text(body)
+    with pytest.raises(AssertionError, match=pattern):
+        _parse_strace_opens_until_execve(trace, cwd=tmp_path, strict=True)
+
+
+def test_v031_surface_strict_strace_rejects_execve_path_swapped_and_restored(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "host"
+    backup = tmp_path / "backup"
+    evil = tmp_path / "evil"
+    target.write_text("#!/bin/sh\nexit 0\n")
+    backup.write_text("#!/bin/sh\nexit 0\n")
+    evil.write_text("#!/bin/sh\nexit 0\n")
+    info = target.stat()
+    identity = (info.st_dev, info.st_ino)
+    trace = tmp_path / "trace"
+    trace.write_text(
+        "\n".join(
+            [
+                '100 execve("/bin/sheba", ["sheba"], 0x1 /* 2 vars */) = 0',
+                '100 openat(AT_FDCWD, "first", O_RDONLY) = -1 ENOENT (No such file or directory)',
+                f'100 rename("{evil}", "{target}") = 0',
+                f'100 execve("{target}", ["host"], 0x1 /* 2 vars */) = 0',
+                f'100 rename("{backup}", "{target}") = 0',
+                "100 +++ exited with 0 +++",
+            ]
+        )
+    )
+    with pytest.raises(AssertionError, match="Target binary identity changed before execve"):
+        _parse_strace_opens_until_execve(
+            trace,
+            target,
+            tmp_path,
+            initial_identities={str(target.resolve()): identity},
+            strict=True,
+        )
+
+
+@pytest.mark.parametrize("bare_fd", [False, True], ids=["annotated-fd", "bare-fd"])
+@pytest.mark.parametrize("flags", ["1", "2", "0x201"])
+@pytest.mark.parametrize("syscall", ["open", "openat", "openat2"])
+def test_v031_surface_strict_strace_numeric_write_flags_mark_write_and_invalidate(
+    tmp_path: Path, syscall: str, flags: str, bare_fd: bool
+) -> None:
+    target = tmp_path / "host"
+    target.write_text("#!/bin/sh\nexit 0\n")
+    info = target.stat()
+    identity = (info.st_dev, info.st_ino)
+    fd_result = "3" if bare_fd else f"3<{target}>"
+    if syscall == "open":
+        open_line = f'100 open("{target}", {flags}) = {fd_result}'
+    elif syscall == "openat":
+        open_line = f'100 openat(AT_FDCWD, "{target}", {flags}) = {fd_result}'
+    else:
+        open_line = (
+            f'100 openat2(AT_FDCWD, "{target}", {{flags={flags}, mode=000}}, 24) = {fd_result}'
+        )
+    trace = tmp_path / "trace"
+    trace.write_text(f"{open_line}\n100 +++ exited with 0 +++\n")
+    events, _ = _parse_strace_opens_until_execve(trace, cwd=tmp_path, strict=True)
+    assert len(events) == 1 and events[0].write_capable is True
+
+    trace.write_text(
+        "\n".join(
+            [
+                '100 execve("/bin/sheba", ["sheba"], 0x1 /* 2 vars */) = 0',
+                open_line,
+                f'100 execve("{target}", ["host"], 0x1 /* 2 vars */) = 0',
+                "100 +++ exited with 0 +++",
+            ]
+        )
+    )
+    with pytest.raises(AssertionError, match="Target binary identity changed before execve"):
+        _parse_strace_opens_until_execve(
+            trace,
+            target,
+            tmp_path,
+            initial_identities={str(target.resolve()): identity},
+            strict=True,
+        )
+
+
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [
+        (getattr(os, "O_TMPFILE", 0x410000), True),
+        (str(getattr(os, "O_TMPFILE", 0x410000)), True),
+        (hex(getattr(os, "O_TMPFILE", 0x410000)), True),
+        (f"0{getattr(os, 'O_TMPFILE', 0x410000):o}", True),
+        (oct(getattr(os, "O_TMPFILE", 0x410000)), True),
+        (f"O_RDONLY|{hex(getattr(os, 'O_TMPFILE', 0x410000))}", True),
+        (os.O_RDONLY | getattr(os, "O_DIRECTORY", 0x10000), False),
+        ("O_RDONLY|O_DIRECTORY", False),
+        (str(getattr(os, "O_DIRECTORY", 0x10000)), False),
+        (hex(getattr(os, "O_DIRECTORY", 0x10000)), False),
+        (f"0{getattr(os, 'O_DIRECTORY', 0x10000):o}", False),
+    ],
+)
+def test_v031_surface_open_event_tmpfile_vs_directory_write_capable(
+    flags: int | str, expected: bool
+) -> None:
+    from conftest import OpenEvent
+
+    event = OpenEvent(100, "openat", "/tmp", "/tmp", None, flags)
+    assert event.write_capable is expected
+
+
+@pytest.mark.parametrize("bare_fd", [False, True], ids=["annotated-dirfd", "bare-dirfd"])
+def test_v031_surface_strict_strace_renameat_dirfd_invalidates_target(
+    tmp_path: Path, bare_fd: bool
+) -> None:
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    other = staging / "other"
+    other.write_text("#!/bin/sh\nexit 0\n")
+    backup = tmp_path / "backup"
+    backup.write_text("#!/bin/sh\nexit 0\n")
+    target = tmp_path / "host"
+    target.write_text("#!/bin/sh\nexit 0\n")
+    info = target.stat()
+    identity = (info.st_dev, info.st_ino)
+    dir_result = "3" if bare_fd else f"3<{tmp_path}>"
+    trace = tmp_path / "trace"
+    trace.write_text(
+        "\n".join(
+            [
+                '100 execve("/bin/sheba", ["sheba"], 0x1 /* 2 vars */) = 0',
+                f'100 openat(AT_FDCWD, "{tmp_path}", O_RDONLY|O_DIRECTORY) = {dir_result}',
+                f'100 renameat(AT_FDCWD, "{other}", 3, "host") = 0',
+                f'100 execve("{target}", ["host"], 0x1 /* 2 vars */) = 0',
+                f'100 rename("{backup}", "{target}") = 0',
+                "100 +++ exited with 0 +++",
+            ]
+        )
+    )
+    with pytest.raises(AssertionError, match="Target binary identity changed before execve"):
+        _parse_strace_opens_until_execve(
+            trace,
+            target,
+            tmp_path,
+            initial_identities={str(target.resolve()): identity},
+            strict=True,
+        )
+
+
+@pytest.mark.parametrize(
+    "form",
+    ["at-fdcwd", "annotated-dirfd", "bare-tracked-dirfd"],
+)
+def test_v031_surface_strict_strace_pathname_execveat_tracks_handoff_and_drift(
+    tmp_path: Path, form: str
+) -> None:
+    target = tmp_path / "host"
+    target.write_text("#!/bin/sh\nexit 0\n")
+    info = target.stat()
+    identity = (info.st_dev, info.st_ino)
+    if form == "at-fdcwd":
+        setup_lines: list[str] = [
+            '100 openat(AT_FDCWD, "first", O_RDONLY) = -1 ENOENT (No such file or directory)'
+        ]
+        exec_line = f'100 execveat(AT_FDCWD, "{target}", ["host"], 0x1, 0) = 0'
+    elif form == "annotated-dirfd":
+        setup_lines = [f'100 openat(AT_FDCWD, "{tmp_path}", O_RDONLY|O_DIRECTORY) = 3<{tmp_path}>']
+        exec_line = f'100 execveat(3<{tmp_path}>, "host", ["host"], 0x1, 0) = 0'
+    else:
+        setup_lines = [f'100 openat(AT_FDCWD, "{tmp_path}", O_RDONLY|O_DIRECTORY) = 3']
+        exec_line = '100 execveat(3, "host", ["host"], 0x1, 0) = 0'
+    trace = tmp_path / "trace"
+    trace.write_text(
+        "\n".join(
+            [
+                '100 execve("/bin/sheba", ["sheba"], 0x1 /* 2 vars */) = 0',
+                *setup_lines,
+                exec_line,
+                "100 +++ exited with 0 +++",
+            ]
+        )
+    )
+    handoff_calls: list[tuple[int, str]] = []
+    _, handoff = _parse_strace_opens_until_execve(
+        trace,
+        target,
+        tmp_path,
+        initial_identities={str(target.resolve()): identity},
+        strict=True,
+        handoff_calls=handoff_calls,
+    )
+    assert handoff is True
+    assert handoff_calls == [(100, exec_line.removeprefix("100 "))]
+
+    trace.write_text(
+        "\n".join(
+            [
+                '100 execve("/bin/sheba", ["sheba"], 0x1 /* 2 vars */) = 0',
+                *setup_lines,
+                f'100 openat(AT_FDCWD, "{target}", 1) = 4',
+                exec_line,
+                "100 +++ exited with 0 +++",
+            ]
+        )
+    )
+    with pytest.raises(AssertionError, match="Target binary identity changed before execve"):
+        _parse_strace_opens_until_execve(
+            trace,
+            target,
+            tmp_path,
+            initial_identities={str(target.resolve()): identity},
+            strict=True,
+        )
+
+
+@pytest.mark.parametrize(
+    ("exec_line", "pattern"),
+    [
+        (
+            '100 execveat(9, "host", ["host"], 0x1, 0) = 0',
+            "Unresolved strace execveat target",
+        ),
+        (
+            '100 execveat(4, "", ["host"], 0x1, AT_EMPTY_PATH) = 0',
+            "Unresolved strace execveat descriptor",
+        ),
+        (
+            '100 execveat(4</bin/target>, "", ["host"], 0x1, 0) = 0',
+            "Unsupported successful empty-path strace execveat",
+        ),
+        (
+            '100 execveat(AT_FDCWD, "host", ["host"], 0x1, ...) = 0',
+            "Unparseable or truncated strace exec",
+        ),
+        (
+            '100 execveat(AT_FDCWD, "host", ["host"], 0xab) = 0',
+            "Unparseable or truncated strace exec",
+        ),
+        (
+            '100 execve("host", ["host"]) = 0',
+            "Unparseable or truncated strace exec",
+        ),
+    ],
+    ids=[
+        "unknown-dirfd",
+        "bare-empty-path-fd",
+        "empty-path-without-flag",
+        "truncated-flags",
+        "missing-execveat-flags",
+        "missing-execve-envp",
+    ],
+)
+def test_v031_surface_strict_strace_rejects_unresolvable_execveat(
+    tmp_path: Path, exec_line: str, pattern: str
+) -> None:
+    target = tmp_path / "host"
+    target.write_text("#!/bin/sh\nexit 0\n")
+    info = target.stat()
+    trace = tmp_path / "trace"
+    trace.write_text(
+        "\n".join(
+            [
+                '100 execve("/bin/sheba", ["sheba"], 0x1 /* 2 vars */) = 0',
+                '100 openat(AT_FDCWD, "first", O_RDONLY) = -1 ENOENT (No such file or directory)',
+                exec_line,
+                "100 +++ exited with 0 +++",
+            ]
+        )
+    )
+    with pytest.raises(AssertionError, match=pattern):
+        _parse_strace_opens_until_execve(
+            trace,
+            target,
+            tmp_path,
+            initial_identities={str(target.resolve()): (info.st_dev, info.st_ino)},
+            strict=True,
+        )
+
+
+@pytest.mark.parametrize("exec_fd, expected_inode", [(4, 12), (5, 12), (4, 99)])
+def test_v031_surface_fd_exec_handoff_tracks_child_tail(
+    tmp_path: Path, exec_fd: int, expected_inode: int
+) -> None:
+    binary = tmp_path / "native host"
+    target = str(binary)
+    wrong_target = tmp_path / "wrong host"
+    exec_target = target if exec_fd == 4 else str(wrong_target)
+    device = os.makedev(8, 1)
+    trace = tmp_path / "trace"
+    trace.write_text(
+        "\n".join(
+            [
+                '100 execve("/bin/sheba", ["sheba"], 0x1 /* 2 vars */) = 0',
+                "100 clone(child_stack=NULL, flags=SIGCHLD <unfinished ...>",
+                f'200 execve("{target}", ["host", "--version"], 0x1 /* 2 vars */) = 0',
+                f'200 openat(AT_FDCWD, "child-probe", O_RDONLY) = 3<{tmp_path}/child-probe>',
+                "100 <... clone resumed>) = 200",
+                f'100 openat(AT_FDCWD, "{target}", O_RDONLY) = 3<{target}>',
+                f'100 openat(AT_FDCWD, "previous-fd", O_RDONLY) = 4<{tmp_path}/previous-fd>',
+                f"100 dup2(3<{target}>, 4<{tmp_path}/previous-fd>) = 4<{target}>",
+                f"100 close(3<{target}>) = 0",
+                f"100 fstat(4<{target}>, "
+                "{st_dev=makedev(8, 1), st_ino=12, st_mode=S_IFREG|0500}) = 0",
+                f'100 execveat(4<{target}>, "", ["host"], 0x1, AT_EMPTY_PATH) = -1 EACCES',
+                f'100 openat(AT_FDCWD, "{wrong_target}", O_RDONLY) = 5<{wrong_target}>',
+                f'100 execveat({exec_fd}<{exec_target}>, "", ["{target}"], 0x1, AT_EMPTY_PATH '
+                "<unfinished ...>",
+                f'200 creat("child-tail", 0600) = 4<{tmp_path}/child-tail>',
+                "100 <... execveat resumed>) = 0",
+                f'100 openat(AT_FDCWD, "native-body", O_RDONLY) = 3<{tmp_path}/native-body>',
+                "200 ???? <unfinished ...>",
+                "200 +++ exited with 0 +++",
+                "100 +++ exited with 0 +++",
+            ]
+        )
+    )
+    native = []
+    handoff_calls = []
+    events, handoff = _parse_strace_opens_until_execve(
+        trace,
+        binary,
+        tmp_path,
+        initial_identities={target: (device, expected_inode)},
+        strict=True,
+        post_handoff=native,
+        handoff_calls=handoff_calls,
+    )
+    valid = exec_fd == 4 and expected_inode == 12
+    assert handoff is valid
+    assert handoff_calls == (
+        [(100, f'execveat(4<{target}>, "", ["{target}"], 0x1, AT_EMPTY_PATH) = 0')] if valid else []
+    )
+    assert "child-tail" in {event.path for event in events}
+    by_path = {event.path: event.identity for event in events}
+    assert by_path[target] == (device, 12)
+    assert by_path["previous-fd"] is None
+    assert [event.path for event in native] == (["native-body"] if valid else [])
+
+
+@pytest.mark.parametrize("host", ["pi", "codex", "agy"])
+@pytest.mark.parametrize("entry", ["default", "clean", "daily"])
+def test_v031_surface_exported_probe_keeps_private_paths_closed(
+    boundary_env: HermeticEnv, canaries: CanaryFiles, host: str, entry: str
+) -> None:
+    from conftest import make_fake_host_binary
+
+    henv = boundary_env
+    binary = make_fake_host_binary(henv.root / "tools", host, version_text="fixture-version")
+    project = henv.root / "sheba.toml"
+    project.write_text("invalid synthetic project")
+    henv.write_global_config(
+        f'[profiles.{host}-clean]\nhost = "{host}"\nshim_name = "{host}-clean"\n'
+        f'[profiles.{host}-daily]\nhost = "{host}"\nshim_name = "{host}-daily"\n'
+    )
+    henv.write_host_toml(f"[hosts.{host}]\nbinary = {json.dumps(str(binary))}\n")
+    artifacts = henv.root / "export"
+    setup = run_sheba_subprocess(["export-bin", "--bin-dir", str(artifacts)], henv.env, henv.home)
+    assert setup.returncode == 0, setup.stderr
+    name = f"sheba-{host}" if entry == "default" else f"{host}-{entry}"
+    result = run_cli_with_dual_audit(
+        ["--version"], henv.env, cwd=henv.root, launcher=artifacts / name
+    )
+    _require_strace(result)
+    assert (result.returncode, result.stdout, result.stderr) == (0, "fixture-version\n", "")
+    assert result.audit_events and result.strace_events
+    _assert_no_canary_opens(result, canaries, forbidden_paths=(project,))
+
+
+@pytest.mark.parametrize("entry", ["run", "sheba-pi", "pi-daily"])
+def test_v031_surface_rpc_launch_keeps_excluded_bodies_and_instances_closed(
+    boundary_env: HermeticEnv, configured_repo: Path, canaries: CanaryFiles, entry: str
+) -> None:
+    henv = boundary_env
+    binary = henv.root / "tools" / "pi"
+    rule = henv.root / "excluded-rule.md"
+    plugin = henv.root / "excluded-plugin.ts"
+    rule.write_text("synthetic excluded rule")
+    plugin.write_text("synthetic excluded extension")
+    instance = henv.root / "unused-instance"
+    instance.mkdir(mode=0o700)
+    private = instance / "settings.json"
+    private.write_text('{"defaultModel":"excluded-instance-model"}')
+    with (henv.sheba_config_dir / "host.toml").open("a") as config:
+        config.write(f"""
+[defaults.profiles]
+pi = "pi-daily"
+[profiles.pi-daily]
+host = "pi"
+shim_name = "pi-daily"
+plugins_enable = ["terminal"]
+rules = ["terminal"]
+[plugins.terminal]
+host = "pi"
+native_ref = {json.dumps(str(plugin))}
+visibility = "public"
+surfaces = ["terminal-tui"]
+[rules.terminal]
+path = {json.dumps(str(rule))}
+visibility = "public"
+surfaces = ["terminal-tui"]
+[hosts.pi.instances.unused]
+root_dir = {json.dumps(str(instance))}
+visibility = "granted-projects"
+""")
+    exported = run_sheba_subprocess(
+        ["export-bin", "--bin-dir", str(henv.sheba_bin_dir)], henv.env, configured_repo
+    )
+    assert exported.returncode == 0, exported.stderr
+    prefix = ["run", "pi", "--"] if entry == "run" else []
+    launcher = None if entry == "run" else henv.sheba_bin_dir / entry
+    for tail, code in ((["--mode=rpc"], 0), (["--mode=rpc", "-e", str(plugin)], 4)):
+        result = run_cli_with_dual_audit(
+            [*prefix, *tail],
+            henv.env,
+            cwd=configured_repo,
+            launcher=launcher,
+            stop_at_binary=binary,
+        )
+        _require_strace(result)
+        assert result.audit_opens and result.strace_opens
+        assert result.returncode == code, result.stderr
+        assert result.strace_handoff is (code == 0)
+        _assert_no_canary_opens(
+            result, canaries, forbidden_paths=(rule, plugin, private), forbidden_dirs=(instance,)
+        )
+        if code:
+            assert not result.stdout

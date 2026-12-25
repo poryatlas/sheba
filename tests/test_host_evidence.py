@@ -12,6 +12,7 @@ import re
 import selectors
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -25,7 +26,7 @@ from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import asdict, dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread
 from typing import Any
 from unittest.mock import patch
 
@@ -33,9 +34,10 @@ import pytest
 
 from conftest import (
     _STRACE_OPEN_FD_RE,
-    _STRACE_OPEN_RE,
     HermeticEnv,
     _decode_strace_path,
+    _match_strace_open,
+    _parse_strace_opens_until_execve,
     create_codex_fixture_marketplace,
     create_pi_fixture_extension,
     init_git_repo,
@@ -90,6 +92,15 @@ class _HostEvidence:
     target: str | None = None
     selection: str | None = None
     entry_mode: str = "standalone"
+    launch: _SurfaceEvidence | None = None
+
+
+@dataclass(frozen=True)
+class _SurfaceEvidence:
+    entry: str
+    surface: str
+    reused: bool
+    instance_scope: str
 
 
 def record_host_evidence(
@@ -112,6 +123,8 @@ def record_host_evidence(
     if evidence.selection is not None:
         record["selection"] = evidence.selection
         record["entry_mode"] = evidence.entry_mode
+    if evidence.launch is not None:
+        record.update(asdict(evidence.launch), entry_mode=evidence.entry_mode)
     _print_evidence(request, record)
 
 
@@ -139,8 +152,11 @@ def _host_evidence(
     selection: str | None = None,
     entry_mode: str = "standalone",
     success_reason: str | None = None,
+    launch: _SurfaceEvidence | None = None,
 ) -> Iterator[_HostEvidence]:
-    evidence = _HostEvidence(host, target=target, selection=selection, entry_mode=entry_mode)
+    evidence = _HostEvidence(
+        host, target=target, selection=selection, entry_mode=entry_mode, launch=launch
+    )
     try:
         yield evidence
     except _EvidenceUnavailable as exc:
@@ -473,6 +489,7 @@ class _Rpc:
         self.selector = selector
         self.buffer = bytearray()
         self.request_id = 0
+        self.frames: list[dict[str, Any]] = []
         selector.register(self.stdout, selectors.EVENT_READ)
 
     def send(self, message: dict[str, Any]) -> None:
@@ -492,7 +509,10 @@ class _Rpc:
             self.buffer.extend(chunk)
         line, _, self.buffer = self.buffer.partition(b"\n")
         assert line.startswith(b"{") and line.endswith(b"}"), f"Unexpected host stdout: {line!r}"
-        return json.loads(line)
+        frame = json.loads(line)
+        assert isinstance(frame, dict), frame
+        self.frames.append(frame)
+        return frame
 
     def _response(self, request_id: int | str) -> dict[str, Any]:
         deadline = time.monotonic() + _TIMEOUT
@@ -2397,7 +2417,7 @@ def _codex_resource_case(
 
 
 def _run_agy_auth_probe(
-    argv: Sequence[str | Path], env: dict[str, str], cwd: Path
+    argv: Sequence[str | Path], env: dict[str, str], cwd: Path, *, traced: bool = False
 ) -> subprocess.CompletedProcess[str]:
     """Run AGY --print and stop promptly once the 60s interactive OAuth prompt appears."""
     proc = subprocess.Popen(
@@ -2438,7 +2458,10 @@ def _run_agy_auth_probe(
                 ):
                     interrupted = True
                     with suppress(OSError):
-                        os.killpg(proc.pid, signal.SIGINT)
+                        if traced:
+                            os.kill(_surface_tracee_pid(proc.pid), signal.SIGINT)
+                        else:
+                            os.killpg(proc.pid, signal.SIGINT)
         returncode = proc.wait(timeout=5)
     finally:
         if proc.poll() is None:
@@ -3232,6 +3255,23 @@ class _PresetTerminal:
         termios.tcsetwinsize(self.master, (36, width))
         os.killpg(self.proc.pid, signal.SIGWINCH)
 
+    def output_chunks(self) -> Iterator[bytes]:
+        deadline = time.monotonic() + _TIMEOUT
+        with selectors.DefaultSelector() as selector:
+            selector.register(self.master, selectors.EVENT_READ)
+            while True:
+                remaining = deadline - time.monotonic()
+                assert remaining > 0 and selector.select(remaining), "Timed out reading PTY"
+                try:
+                    chunk = os.read(self.master, 65536)
+                except OSError as exc:
+                    if exc.errno != errno.EIO:
+                        raise
+                    return  # Linux signals PTY EOF with EIO.
+                if not chunk:
+                    return
+                yield chunk
+
     def expect(
         self, *markers: bytes, any_of: tuple[bytes, ...] = (), timeout: float = _TIMEOUT
     ) -> bytes:
@@ -3254,7 +3294,7 @@ class _PresetTerminal:
                 except OSError as exc:
                     if exc.errno == errno.EIO:
                         raise AssertionError(
-                            "Pi closed the terminal before rendering fixture markers"
+                            f"Terminal closed before {markers!r}: {visible[-1200:]!r}"
                         ) from None
                     raise
                 assert chunk, "Pi reached EOF before rendering fixture markers"
@@ -3264,14 +3304,26 @@ class _PresetTerminal:
 
 
 @contextmanager
-def _preset_terminal(argv, env, cwd, width=60) -> Iterator[_PresetTerminal]:
+def _preset_terminal(
+    argv, env, cwd, width=60, *, stdin_pipe=False, echo=True
+) -> Iterator[_PresetTerminal]:
     import pty
 
     master, slave = pty.openpty()
     try:
         termios.tcsetwinsize(slave, (36, width))
+        if not echo:
+            attrs = termios.tcgetattr(slave)
+            attrs[3] &= ~termios.ECHO
+            termios.tcsetattr(slave, termios.TCSANOW, attrs)
         proc = subprocess.Popen(
-            argv, cwd=cwd, env=env, stdin=slave, stdout=slave, stderr=slave, start_new_session=True
+            argv,
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.PIPE if stdin_pipe else slave,
+            stdout=slave,
+            stderr=slave,
+            start_new_session=True,
         )
     except BaseException:
         os.close(master)
@@ -3448,22 +3500,27 @@ def _preset_open_counts(
     """Count completed file opens for the disposable Pi fixtures."""
     counts = {target: _PresetOpenCounts() for target in targets}
     for _, call in _trace_calls(trace):
-        opened = _STRACE_OPEN_RE.match(call)
+        opened = _match_strace_open(call)
         if opened is None or (result := _TRACE_CALL.fullmatch(call)) is None:
             continue
-        if fd := _STRACE_OPEN_FD_RE.search(call):
+        groups = opened.groupdict()
+        if (fd := _STRACE_OPEN_FD_RE.search(call)) and fd["file"] is not None:
             # The returned descriptor identifies the actual target, including through aliases.
             path = Path(_decode_strace_path(fd["file"]))
         else:
-            path = Path(_decode_strace_path(opened["path"]))
-            if directory := opened["directory"]:
+            path = Path(_decode_strace_path(groups["path"]))
+            if directory := groups.get("directory"):
                 path = Path(_decode_strace_path(directory)) / path
-            elif opened["dirfd"] in (None, "AT_FDCWD"):
+            elif groups.get("dirfd") in (None, "AT_FDCWD"):
                 path = cwd / path
         fixture = counts.get(Path(os.path.normpath(path)))
         if fixture is None:
             continue
-        flags = set(opened["flags"].split("|"))
+        flags = set(
+            ("O_CREAT|O_WRONLY|O_TRUNC" if groups["event"] == "creat" else groups["flags"]).split(
+                "|"
+            )
+        )
         if result["result"].startswith("-"):
             fixture.failed += 1
         elif "O_PATH" in flags:
@@ -5078,3 +5135,1258 @@ def test_agy_print_options_reach_authentication_gate(
             "waiting for authentication" in output or "authentication required" in output
         ), output
         assert help_marker not in output
+
+
+@contextmanager
+def _surface_host(
+    request, henv, host, case, launch, *, entry_mode="standalone", success_reason=None
+):
+    from sheba.presets.inventory import PI_STANDALONE_DIGEST, PI_STANDALONE_VERSION
+    from sheba.presets.planning import host_identity
+
+    with _host_evidence(
+        request,
+        host,
+        target=case,
+        entry_mode=entry_mode,
+        launch=launch,
+        success_reason=success_reason or f"Verified assertions for {case}.",
+    ) as evidence:
+        variable = f"SHEBA_TEST_{host.upper()}_BIN"
+        configured = os.environ.get(variable)
+        digest = os.environ.get(f"SHEBA_TEST_{host.upper()}_EXPECTED_SHA256", "")
+        if (
+            not configured
+            or not Path(configured).is_absolute()
+            or not re.fullmatch("[0-9a-f]{64}", digest)
+        ):
+            raise _EvidenceUnavailable(
+                f"set {variable} to an absolute path and supply its SHA-256 pin"
+            )
+        binary = _host_binary(host).resolve()
+        version = {"pi": PI_STANDALONE_VERSION, "agy": _AGY_VERSION, "codex": _CODEX_VERSION}[host]
+        if host == "pi" and (
+            os.environ.get("SHEBA_TEST_PI_EXPECTED_VERSION") != version
+            or digest != PI_STANDALONE_DIGEST
+        ):
+            raise _EvidenceUnavailable("requires the pinned Pi 1.10.0 standalone distribution")
+        if host == "agy" and digest != _AGY_SHA256:
+            raise _EvidenceUnavailable("requires the pinned AGY 1.6.2 executable")
+        if (
+            sys.platform != "linux"
+            or os.geteuid() == 0
+            or {name for _, name in socket.if_nameindex()} != {"lo"}
+        ):
+            raise _EvidenceUnavailable(
+                "requires a non-root Linux network namespace with only loopback"
+            )
+        with socket.socket() as control:
+            try:
+                control.bind(("127.0.0.1", 0))
+            except OSError as exc:
+                raise _EvidenceUnavailable("isolated loopback is unavailable") from exc
+        env = _host_env(henv) | {
+            "PI_OFFLINE": "1",
+            "JITI_FS_CACHE": "0",
+            _MODEL_VAR: _synthetic_secret("surface"),
+        }
+        if host == "pi":
+            manifest = load_catalog("pi-lite").manifests[0]
+            if host_identity(str(binary), manifest.target) is None:
+                raise _EvidenceUnavailable(
+                    "Pi's standalone distribution failed release tree verification"
+                )
+        info = binary.stat()
+        identity = (info.st_dev, info.st_ino)
+        _verify_pin(evidence, binary, [], env, henv.root, version, expected_sha256=digest)
+        verified = binary.stat()
+        if (verified.st_dev, verified.st_ino) != identity:
+            raise _EvidenceUnavailable("host executable changed during pin verification")
+        _verified_adapter_capability(evidence)
+        repo = _git_repo(henv.root / "workspace", env)
+        strace = shutil.which("strace")
+        if strace is None:
+            raise _EvidenceUnavailable("strace is required for process-tree launch evidence")
+        log = henv.root / "surface.trace"
+        trace = [
+            strace,
+            "-f",
+            "-y",
+            "-s",
+            "4096",
+            "-e",
+            "trace=%process,%file,connect,fstat,statx,fchdir,dup,dup2,dup3,fcntl,close",
+            "-e",
+            "abbrev=!fstat,newfstatat,statx",
+            "-o",
+            str(log),
+            "--",
+        ]
+        probe = _run([*trace, "/bin/true"], env, repo)
+        if probe.returncode != 0 or not log.is_file() or not log.stat().st_size:
+            raise _EvidenceUnavailable("ptrace unavailable for process-tree launch evidence")
+        yield binary, env, repo, trace, _SurfaceTrace(log, binary, repo, identity)
+
+
+@dataclass(frozen=True)
+class _SurfaceTrace:
+    path: Path
+    binary: Path
+    cwd: Path
+    identity: tuple[int, int]
+
+    def audit(self, *, direct=False, cwd=None):
+        native, calls = [], []
+        launcher, handed_off = _parse_strace_opens_until_execve(
+            self.path,
+            self.binary,
+            cwd or self.cwd,
+            initial_identities={str(self.binary): self.identity},
+            strict=True,
+            post_handoff=native,
+            handoff_calls=calls,
+            allow_initial_exec=direct,
+        )
+        assert handed_off == bool(calls)
+        return launcher, native, calls
+
+    def execs(self, *, direct=False, cwd=None):
+        return [call for _, call in self.audit(direct=direct, cwd=cwd)[2]]
+
+    def partition(self):
+        launcher, native, calls = self.audit()
+        assert calls and native, "missing verified main-process handoff or native trace"
+        return launcher, native
+
+
+def _surface_run(host, *args, profile=None, instance=None):
+    selection = []
+    if profile is not None:
+        selection.extend(["--profile", profile])
+    if instance is not None:
+        selection.extend(["--instance", instance])
+    return [sys.executable, "-m", "sheba", "run", host, *selection, "--", *args]
+
+
+def _surface_pi_config(henv, binary, *, selection="", guardrails=False, extras=""):
+    henv.write_host_toml(f"""
+schema_version = 1
+[hosts.pi]
+binary = {json.dumps(str(binary))}
+[hosts.pi.instances.managed]
+root_dir = {json.dumps(str(henv.pi_agent_dir))}
+visibility = "public"
+[defaults.profiles]
+pi = "pi-daily"
+[profiles.pi-clean]
+host = "pi"
+shim_name = "pi-clean"
+instance_id = "managed"
+[profiles.pi-daily]
+host = "pi"
+shim_name = "pi-daily"
+instance_id = "managed"
+{selection}
+[profiles.pi-daily.pi]
+guardrails = {json.dumps(guardrails)}
+{extras}
+""")
+
+
+def _surface_pi_models(agent, origin, **settings):
+    (agent / "models.json").write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "fixture": {
+                        "api": "openai-completions",
+                        "baseUrl": f"{origin}/v1",
+                        "apiKey": "$" + _MODEL_VAR,
+                        "models": [{"id": _RESOURCE_NAME}],
+                    }
+                }
+            }
+        )
+    )
+    (agent / "settings.json").write_text(
+        json.dumps(
+            {
+                "defaultProvider": "fixture",
+                "defaultModel": _RESOURCE_NAME,
+                "defaultProjectTrust": "never",
+                **settings,
+            }
+        )
+    )
+
+
+_SURFACE_RPC = ("--mode", "rpc", "--no-session")
+_SURFACE_FOOTER = b"SHEBA_FIXTURE_FOOTER"
+
+
+def _surface_pi_extensions(henv):
+    normal = henv.root / "observe-mode.ts"
+    mode = henv.root / "mode.json"
+    normal.write_text(
+        """
+import { writeFileSync } from "node:fs";
+export default function(pi) {
+  const observe = (ctx) => writeFileSync(MARKER, JSON.stringify([ctx.mode, ctx.hasUI]));
+  pi.on("session_start", (_, ctx) => observe(ctx));
+  pi.registerCommand("fixture-surface-context", {handler: async (_, ctx) => observe(ctx)});
+}
+""".replace("MARKER", json.dumps(str(mode)))
+    )
+    ui = henv.pi_agent_dir / "extensions" / "fixture-ui.ts"
+    ui.parent.mkdir(exist_ok=True)
+    loaded = henv.root / "ui-loaded"
+    ui.write_text(
+        """
+import { writeFileSync } from "node:fs";
+export default function(pi) {
+  writeFileSync(MARKER, "loaded");
+  pi.on("session_start", async (_, ctx) => {
+    if (ctx.mode === "tui") ctx.ui.setStatus("sheba-fixture", "SHEBA_FIXTURE_FOOTER");
+    if (ctx.mode === "rpc") await ctx.ui.confirm("SHEBA_FIXTURE_UI", "Synthetic request");
+  });
+  pi.registerCommand("fixture-ui-positive", {handler: async (_, ctx) => {
+    await ctx.ui.confirm("SHEBA_FIXTURE_UI", "Synthetic request");
+  }});
+}
+""".replace("MARKER", json.dumps(str(loaded)))
+    )
+    registration = f"""
+[plugins.context]
+host = "pi"
+native_ref = {json.dumps(str(normal))}
+visibility = "public"
+enabled_by_default = true
+[plugins.ui]
+host = "pi"
+native_ref = {json.dumps(str(ui))}
+visibility = "public"
+surfaces = ["terminal-tui"]
+"""
+    return ui, mode, loaded, registration
+
+
+def _surface_no_ui(rpc):
+    assert not any(frame.get("type") == "extension_ui_request" for frame in rpc.frames)
+
+
+def _surface_pty_rpc_frames(term):
+    buffer = b""
+    for chunk in term.output_chunks():
+        buffer += chunk
+        while b"\n" in buffer:
+            line, _, buffer = buffer.partition(b"\n")
+            frame = json.loads(line)
+            assert isinstance(frame, dict), frame
+            yield frame
+    assert not buffer, f"Unterminated PTY RPC frame: {buffer!r}"
+
+
+def _surface_wait_event(rpc, event_type):
+    deadline = time.monotonic() + _TIMEOUT
+    while (event := rpc._read(deadline)) is not None:
+        if event.get("type") == event_type:
+            return event
+    pytest.fail(f"host closed before {event_type}")
+
+
+def test_v031_surface_p1_pi_handoff(hermetic_env, request):
+    from sheba.shims import _probe_env
+
+    henv = hermetic_env
+    with _surface_host(
+        request,
+        henv,
+        "pi",
+        "P1 handoff parity",
+        _SurfaceEvidence("sheba run pi", "t3-rpc", False, "managed"),
+        entry_mode="rpc",
+    ) as (binary, env, repo, trace, log):
+        _surface_pi_config(henv, binary)
+        _surface_pi_models(henv.pi_agent_dir, "http://127.0.0.1:1")
+        _export_shims(henv, repo, env)
+        direct = [binary]
+        wrapped = [
+            _surface_run("pi"),
+            *([henv.sheba_bin_dir / name] for name in ("sheba-pi", "pi-clean", "pi-daily")),
+        ]
+        for flag in ("--version", "-V", "--help", "-h"):
+            expected = _run([*direct, flag], _probe_env(env), repo)
+            assert expected.returncode == (1 if flag == "-V" else 0)
+            for entry in wrapped:
+                observed = _run([*trace, *entry, flag], env, repo)
+                assert (observed.returncode, observed.stdout, observed.stderr) == (
+                    expected.returncode,
+                    expected.stdout,
+                    expected.stderr,
+                ), (entry, flag, observed.stderr)
+        for entry in (direct, *wrapped):
+            with _rpc_process([*trace, *entry, *_SURFACE_RPC], env, repo) as rpc:
+                assert rpc.pi("get_state")["model"]["id"] == _RESOURCE_NAME
+            _surface_no_ui(rpc)
+            assert log.execs(direct=entry == direct)
+            if entry != direct:
+                log.partition()
+            with _preset_terminal([*trace, *entry, "--no-session"], env, repo) as terminal:
+                terminal.expect(_RESOURCE_NAME.encode())
+                terminal.send(b"\x04")
+                assert terminal.proc.wait(timeout=_TIMEOUT) == 0
+            assert log.execs(direct=entry == direct)
+
+        # Swap a disposable executable after Sheba plans the launch, before its native handoff.
+        staged = henv.root / "disposable-pi"
+        shutil.copytree(binary.parent, staged, symlinks=True)
+        staged_binary = staged / binary.name
+        replacement = staged / "replacement"
+        shutil.copy2("/bin/true", replacement)
+        _surface_pi_config(henv, staged_binary)
+        worker = """
+import os
+import sys
+from sheba import cli, shims
+
+handoff = shims._handoff_launch
+replacement, target, *args = sys.argv[1:]
+def swap_then_handoff(adapter, plan, env):
+    assert plan.argv[0] == target and plan.pi_standalone
+    os.replace(replacement, target)
+    return handoff(adapter, plan, env)
+
+shims._handoff_launch = swap_then_handoff
+raise SystemExit(cli.main(args))
+"""
+        original = staged_binary.stat()
+        denied = _run(
+            [
+                *trace,
+                sys.executable,
+                "-c",
+                worker,
+                replacement,
+                staged_binary,
+                "run",
+                "pi",
+                "--",
+                *_SURFACE_RPC,
+            ],
+            env,
+            repo,
+        )
+        assert not replacement.exists()
+        assert staged_binary.stat().st_ino != original.st_ino
+        assert denied.returncode == 5 and "invalid_host_binary" in denied.stderr, denied
+        swapped = _SurfaceTrace(log.path, staged_binary, repo, (original.st_dev, original.st_ino))
+        assert not swapped.execs()
+
+
+def test_v031_surface_p2_pi_terminal_footer(hermetic_env, request):
+    henv = hermetic_env
+    with _surface_host(
+        request,
+        henv,
+        "pi",
+        "P2 terminal profile and Guardrails denial",
+        _SurfaceEvidence("pi-daily", "terminal-tui", False, "managed"),
+    ) as (binary, env, repo, trace, log):
+        _, mode, loaded, plugins = _surface_pi_extensions(henv)
+        _surface_pi_models(henv.pi_agent_dir, "http://127.0.0.1:1")
+        _surface_pi_config(henv, binary, selection='plugins_enable = ["ui"]', extras=plugins)
+        _export_shims(henv, repo, env)
+        with _preset_terminal(
+            [*trace, henv.sheba_bin_dir / "pi-daily", "--no-session"], env, repo
+        ) as term:
+            term.expect(_SURFACE_FOOTER)
+            assert json.loads(mode.read_text()) == ["tui", True]
+            term.send(b"\x04")
+            assert term.proc.wait(timeout=_TIMEOUT) == 0
+        assert log.execs()
+        loaded.unlink()
+        with _preset_terminal(
+            [*trace, henv.sheba_bin_dir / "pi-clean", "--no-session"], env, repo
+        ) as term:
+            visible = term.expect(_RESOURCE_NAME.encode())
+            assert _SURFACE_FOOTER not in visible
+            term.send(b"\x04")
+            assert term.proc.wait(timeout=_TIMEOUT) == 0
+        assert not loaded.exists()
+        _surface_pi_config(henv, binary, guardrails=True)
+        with _preset_terminal([*trace, *_surface_run("pi", "--no-session")], env, repo) as term:
+            term.expect(b"pi_guardrails_unverified")
+            assert term.proc.wait(timeout=_TIMEOUT) == 4
+        assert not log.execs()
+
+
+def _surface_guardrails_source(request, henv, binary):
+    from sheba.presets.inventory import verify_object
+
+    pinned, digest = _preset_pi_artifact("BIN", executable=True)
+    if not binary.samefile(pinned) or digest != os.environ["SHEBA_TEST_PI_EXPECTED_SHA256"]:
+        raise _EvidenceUnavailable("r1 input does not identify the verified standalone Pi")
+    configured = os.environ.get("SHEBA_TEST_PI_PRESET_ARCHIVES")
+    if not configured:
+        raise _EvidenceUnavailable(
+            "set SHEBA_TEST_PI_PRESET_ARCHIVES to pinned archives or restored source"
+        )
+    source = Path(configured)
+    if not source.is_absolute() or not source.is_dir():
+        raise _EvidenceUnavailable("r1 input directory is missing")
+    manifest = load_catalog("pi-lite").manifests[0]
+    if (source / "node_modules").is_dir():
+        verify_object(manifest.object, source, excluded=[henv.root])
+        return source
+    request.getfixturevalue("monkeypatch").syspath_prepend(
+        str(Path(__file__).resolve().parents[1] / "scripts")
+    )
+    from prepare_pi_offline import prepare
+
+    restored = henv.root / "offline-guardrails"
+    proof = prepare(source, binary.parent, restored)
+    assert proof["object_digest"] == manifest.object.tree_digest
+    return restored
+
+
+def test_v031_surface_p3_pi_rpc_filtering(hermetic_env, request):
+    from sheba.surfaces import GUARDRAILS_ENTRYPOINTS
+
+    henv = hermetic_env
+    with _surface_host(
+        request,
+        henv,
+        "pi",
+        "P3 RPC filtering and re-injection",
+        _SurfaceEvidence("pi-daily", "t3-rpc", False, "managed"),
+        entry_mode="rpc",
+    ) as (binary, env, repo, trace, log):
+        ui, mode, loaded, plugins = _surface_pi_extensions(henv)
+        source = _surface_guardrails_source(request, henv, binary)
+        package = source / "node_modules" / "@aliou" / "pi-guardrails"
+        _surface_pi_models(henv.pi_agent_dir, "http://127.0.0.1:1", packages=[str(package)])
+        forbidden = {str(ui), *(str(package / file) for file in GUARDRAILS_ENTRYPOINTS)}
+        for intent in (False, True):
+            _surface_pi_config(
+                henv, binary, selection='plugins_enable = ["ui"]', guardrails=intent, extras=plugins
+            )
+            _export_shims(henv, repo, env)
+            runs = (
+                _surface_run("pi", *_SURFACE_RPC),
+                [henv.sheba_bin_dir / "sheba-pi", "--mode=rpc", "--no-session"],
+                [henv.sheba_bin_dir / "pi-daily", *_SURFACE_RPC],
+            )
+            for entry in runs:
+                mode.unlink(missing_ok=True)
+                assert not loaded.exists()
+                with _rpc_process([*trace, *entry], env, repo) as rpc:
+                    assert rpc.pi("get_state")["model"]["id"] == _RESOURCE_NAME
+                    names = {command["name"] for command in rpc.pi("get_commands")["commands"]}
+                    assert "fixture-surface-context" in names and "fixture-ui-positive" not in names
+                    assert json.loads(mode.read_text()) == ["rpc", True]
+                _surface_no_ui(rpc)
+                assert not loaded.exists()
+                prior, native = log.partition()
+                forbidden_opens = [
+                    (event.path, event.flags)
+                    for event in [*prior, *native]
+                    if event.resolved_path in forbidden and "O_PATH" not in event.flags.split("|")
+                ]
+                assert not forbidden_opens, forbidden_opens
+            mode.unlink(missing_ok=True)
+            assert not loaded.exists()
+            with _preset_terminal([*trace, *runs[-1]], env, repo, echo=False) as term:
+                term.send(b'{"id":"pty","type":"get_state"}\r')
+                responded = False
+                for frame in _surface_pty_rpc_frames(term):
+                    assert frame.get("type") != "extension_ui_request", frame
+                    if frame.get("id") == "pty":
+                        assert not responded and frame["type"] == "response"
+                        assert frame["success"] is True, frame
+                        assert frame["data"]["model"]["id"] == _RESOURCE_NAME
+                        term.send(b"\x04")
+                        responded = True
+                assert responded, "PTY reached EOF before the get_state response"
+                assert term.proc.wait(timeout=_TIMEOUT) == 0
+            assert json.loads(mode.read_text()) == ["rpc", True]
+            assert not loaded.exists()
+            log.partition()
+        for path in forbidden:
+            result = _run([*trace, *_surface_run("pi", *_SURFACE_RPC, "-e", path)], env, repo)
+            assert result.returncode == 4 and "unauthorized_plugin_override" in result.stderr
+            assert not result.stdout and not log.execs()
+
+
+class _SurfaceTurnHandler(_FixtureHandler):
+    def do_POST(self):
+        assert self.path == "/v1/chat/completions"
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        server = self.server
+        server.model_requests.append(body)
+        if "wait for abort" in json.dumps(body["messages"][-1]):
+            server.delayed.set()
+            assert server.release.wait(_TIMEOUT)
+            with suppress(BrokenPipeError, ConnectionResetError):
+                self._send(200, _pi_response(), "text/event-stream")
+            return
+        if len(server.model_requests) != 1:
+            self._send(200, _pi_response(), "text/event-stream")
+            return
+        chunk = json.loads(_pi_response().splitlines()[0].removeprefix(b"data: "))
+        chunk["choices"] = [
+            {
+                "index": 0,
+                "delta": {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "index": 0,
+                            "id": "call_read_fixture",
+                            "type": "function",
+                            "function": {"name": "read", "arguments": '{"path":"fixture.txt"}'},
+                        }
+                    ],
+                },
+                "finish_reason": "tool_calls",
+            }
+        ]
+        data = f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode()
+        self._send(200, data, "text/event-stream")
+
+
+@contextmanager
+def _surface_turn_server():
+    with _FixtureServer() as server:
+        server.RequestHandlerClass = _SurfaceTurnHandler
+        server.delayed, server.release = Event(), Event()
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield server
+        finally:
+            server.release.set()
+            server.shutdown()
+            thread.join(timeout=2)
+
+
+def test_v031_surface_p4_pi_first_turn_abort_and_eof(hermetic_env, request):
+    henv = hermetic_env
+    with (
+        _surface_host(
+            request,
+            henv,
+            "pi",
+            "P4 first turn, tool, abort and EOF",
+            _SurfaceEvidence("sheba run pi", "t3-rpc", False, "managed"),
+            entry_mode="rpc",
+        ) as (binary, env, repo, trace, log),
+        _surface_turn_server() as server,
+    ):
+        ui, _, _, plugins = _surface_pi_extensions(henv)
+        _surface_pi_models(henv.pi_agent_dir, server.origin)
+        (repo / "fixture.txt").write_text("SYNTHETIC_TOOL_READ")
+        skill = henv.root / "skill"
+        skill.mkdir()
+        (skill / "SKILL.md").write_text(
+            "---\nname: fixture\ndescription: Synthetic turn skill\n---\nSYNTHETIC_SKILL_BODY\n"
+        )
+        _surface_pi_config(
+            henv,
+            binary,
+            selection='plugins_enable = ["ui"]\nskills = ["fixture"]\nrules = ["fixture"]',
+            extras=plugins
+            + f"""
+[skills.fixture]
+path = {json.dumps(str(skill))}
+visibility = "public"
+[rules.fixture]
+text = "SYNTHETIC_RULE_BODY"
+visibility = "public"
+""",
+        )
+        with _rpc_process([*trace, *_surface_run("pi", *_SURFACE_RPC)], env, repo) as rpc:
+            assert rpc.pi("get_state")["model"]["id"] == _RESOURCE_NAME
+            commands = rpc.pi("get_commands")["commands"]
+            assert any(command["name"] == "skill:fixture" for command in commands)
+            rpc.send({"id": "first", "type": "prompt", "message": "/skill:fixture inspect fixture"})
+            assert rpc._response("first")["success"]
+            assert _MODEL_MARKER in json.dumps(_surface_wait_event(rpc, "agent_end"))
+            assert {"tool_execution_start", "tool_execution_end"} <= {
+                frame["type"] for frame in rpc.frames
+            }
+            requests = json.dumps(server.model_requests)
+            assert all(
+                marker in requests
+                for marker in ("SYNTHETIC_TOOL_READ", "SYNTHETIC_SKILL_BODY", "SYNTHETIC_RULE_BODY")
+            )
+            rpc.send({"id": "delayed", "type": "prompt", "message": "wait for abort"})
+            assert rpc._response("delayed")["success"]
+            assert server.delayed.wait(_TIMEOUT)
+            rpc.send({"id": "abort", "type": "abort"})
+            assert rpc._response("abort")["success"]
+            server.release.set()
+            assert not rpc.pi("get_state")["isStreaming"]
+        _surface_no_ui(rpc)
+        assert log.execs()
+        observed = log.path.read_text()
+        _guardrails_assert_connections(observed, server.origin)
+        _assert_contained_writes(observed, repo, henv.root)
+
+        # Caller templates use a separate legal launch. Resource projection owns the
+        # context paths in the combined case and must refuse a competing template.
+        template = henv.root / "fixture-template.md"
+        template.write_text("SYNTHETIC_TEMPLATE_BODY")
+        args = (*_SURFACE_RPC, "--append-system-prompt", str(template))
+        denied = _run([*trace, *_surface_run("pi", *args)], env, repo)
+        assert denied.returncode == 4 and not denied.stdout and not log.execs()
+        with _rpc_process([*trace, *_surface_run("pi", *args, profile="clean")], env, repo) as rpc:
+            rpc.send({"id": "template", "type": "prompt", "message": "observe template"})
+            assert rpc._response("template")["success"]
+            assert _MODEL_MARKER in json.dumps(_surface_wait_event(rpc, "agent_end"))
+        _surface_no_ui(rpc)
+        assert "SYNTHETIC_TEMPLATE_BODY" in json.dumps(server.model_requests[-1])
+
+        # Deliberately produce a UI request outside Sheba, then terminate without replying.
+        class UiDetected(Exception):
+            pass
+
+        with (
+            pytest.raises(UiDetected),
+            _rpc_process(
+                [binary, *_SURFACE_RPC, "--no-extensions", "-e", ui], env, repo
+            ) as control,
+        ):
+            _surface_wait_event(control, "extension_ui_request")
+            with pytest.raises(AssertionError):
+                _surface_no_ui(control)
+            raise UiDetected
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("-p",),
+        ("--print",),
+        ("--mode", "json"),
+        ("--mode", "text"),
+    ],
+    ids=["short-print", "long-print", "json", "redirected-text"],
+)
+def test_v031_surface_p5_pi_headless_formats(hermetic_env, request, args):
+    henv = hermetic_env
+    with (
+        _surface_host(
+            request,
+            henv,
+            "pi",
+            "P5 headless format",
+            _SurfaceEvidence(
+                "sheba run pi",
+                "headless-json" if "json" in args else "headless-print",
+                False,
+                "managed",
+            ),
+        ) as (binary, env, repo, trace, log),
+        _fixture_server() as server,
+    ):
+        _, mode, loaded, plugins = _surface_pi_extensions(henv)
+        _surface_pi_models(henv.pi_agent_dir, server.origin)
+        _surface_pi_config(henv, binary, selection='plugins_enable = ["ui"]', extras=plugins)
+        argv = [*trace, *_surface_run("pi", *args, "--no-session")]
+        if args == ("--mode", "text"):
+            with _preset_terminal(argv, env, repo, stdin_pipe=True) as term:
+                assert term.proc.stdin is not None
+                term.proc.stdin.write(b"fixture prompt\n")
+                term.proc.stdin.close()
+                stdout = b"".join(term.output_chunks()).decode()
+                assert term.proc.wait(timeout=_TIMEOUT) == 0, stdout
+        else:
+            result = _run([*argv, "fixture prompt"], env, repo)
+            assert result.returncode == 0 and not result.stderr, result.stderr
+            stdout = result.stdout
+        assert _MODEL_MARKER in stdout and "\x1b" not in stdout
+        assert not loaded.exists()
+        assert json.loads(mode.read_text())[1] is False
+        if "json" in args:
+            events = [json.loads(line) for line in stdout.splitlines()]
+            assert any(event["type"] == "agent_end" for event in events)
+            assert not any(event["type"] == "extension_ui_request" for event in events)
+        else:
+            assert stdout.strip() == _MODEL_MARKER
+        assert log.execs() and len(server.model_requests) == 1
+        if args == ("-p",):
+            repeated = _run(
+                [
+                    *trace,
+                    *_surface_run("pi", "--mode=rpc", "--mode=json", "--no-session", "repeat"),
+                ],
+                env,
+                repo,
+            )
+            assert repeated.returncode == 0 and not repeated.stderr, repeated.stderr
+            frames = [json.loads(line) for line in repeated.stdout.splitlines()]
+            assert any(frame["type"] == "agent_end" for frame in frames)
+            assert log.execs()
+            literal = _run(
+                [*trace, *_surface_run("pi", "--name=--print", "-p", "--no-session", "literal")],
+                env,
+                repo,
+            )
+            assert literal.returncode == 0 and literal.stdout.strip() == _MODEL_MARKER
+
+
+def test_v031_surface_p6_pi_authorization_and_endpoint_lock(hermetic_env, request):
+    henv = hermetic_env
+    with _surface_host(
+        request,
+        henv,
+        "pi",
+        "P6 authorization and endpoint lock",
+        _SurfaceEvidence("sheba run pi", "t3-rpc", False, "managed"),
+        entry_mode="rpc",
+    ) as (binary, env, repo, trace, log):
+        other = _git_repo(henv.root / "other", env)
+        private = henv.root / "private"
+        private.mkdir(mode=0o700)
+        _surface_pi_models(private, "http://127.0.0.1:1")
+        _surface_pi_config(
+            henv,
+            binary,
+            extras=f"""
+[hosts.pi.instances.private]
+root_dir = {json.dumps(str(private))}
+visibility = "granted-projects"
+""",
+        )
+        assert run_sheba_subprocess(["grant"], env, repo).returncode == 0
+        launch = _surface_run("pi", *_SURFACE_RPC, instance="private")
+        with _rpc_process([*trace, *launch], env, repo) as rpc:
+            assert rpc.pi("get_state")["model"]["id"] == _RESOURCE_NAME
+        _surface_no_ui(rpc)
+        for cwd, argv in (
+            (other, launch),
+            (repo, _surface_run("pi", *_SURFACE_RPC, "--cwd", str(other), instance="private")),
+            (repo, _surface_run("pi", "--mode=rpc", "--continue", instance="private")),
+        ):
+            result = _run([*trace, *argv], env, cwd)
+            assert result.returncode == 4 and not result.stdout, result.stderr
+            assert not log.execs(cwd=cwd)
+            assert str(private / "settings.json") not in log.path.read_text()
+        assert run_sheba_subprocess(["grant", "--revoke"], env, repo).returncode == 0
+        assert _run([*trace, *launch], env, repo).returncode == 4
+
+        ui, _, loaded, plugins = _surface_pi_extensions(henv)
+        origin = "http://127.0.0.1:1"
+        _surface_pi_models(
+            henv.pi_agent_dir, origin, defaultProvider="azure", defaultModel="fixture"
+        )
+        _surface_pi_config(
+            henv,
+            binary,
+            selection='plugins_enable = ["ui"]\nplugins_disable = ["context"]',
+            extras=plugins
+            + f"""
+[providers.azure]
+protocol = "openai-compatible"
+auth_kind = "api-key"
+env_var = "AZURE_OPENAI_API_KEY"
+base_url = "{origin}/openai/v1"
+allowed_origins = ["{origin}"]
+visibility = "public"
+""",
+        )
+        env |= {
+            "AZURE_OPENAI_BASE_URL": f"{origin}/openai/v1",
+            "AZURE_OPENAI_API_KEY": _synthetic_secret("azure"),
+        }
+        with _rpc_process([*trace, *_surface_run("pi", *_SURFACE_RPC)], env, repo) as rpc:
+            rpc.pi("get_commands")
+        _surface_no_ui(rpc)
+        assert not loaded.exists()
+        before, after = log.partition()
+        assert all(
+            event.resolved_path != str(ui) or "O_PATH" in event.flags.split("|")
+            for event in [*before, *after]
+        )
+        denied = _run(
+            [*trace, *_surface_run("pi", *_SURFACE_RPC)],
+            env | {"AZURE_OPENAI_BASE_URL": "http://127.0.0.1:2/openai/v1"},
+            repo,
+        )
+        assert denied.returncode == 2 and "endpoint_lock_violation" in denied.stderr
+        assert not log.execs()
+
+        config = henv.sheba_config_dir / "host.toml"
+        config.write_text(config.read_text().replace('plugins_disable = ["context"]', ""))
+        denied = _run([*trace, *_surface_run("pi", "--mode=rpc", "--continue")], env, repo)
+        assert denied.returncode == 2 and "endpoint_lock_violation" in denied.stderr
+        assert not log.execs()
+
+
+def _surface_preset_apply(source, env, repo):
+    args = ["preset", "apply", "pi-lite", "--source", str(source), "--json"]
+    preview = run_sheba_subprocess([*args, "--dry-run"], env, repo)
+    assert preview.returncode == 0, preview.stderr or preview.stdout
+    digest = json.loads(preview.stdout)["plan_digest"]
+    result = run_sheba_subprocess([*args, "--accept-plan", digest], env, repo)
+    assert result.returncode == 0, result.stderr or result.stdout
+    assert json.loads(result.stdout)["status"] == "applied"
+
+
+def test_v031_surface_r1_pi_lite_survives_ordinary_exports(hermetic_env, request):
+    from sheba.presets import store
+    from sheba.shims import _probe_env
+
+    henv = hermetic_env
+    with (
+        _surface_host(
+            request,
+            henv,
+            "pi",
+            "R1 Pi Lite after ordinary export",
+            _SurfaceEvidence("pi-lite", "terminal-tui", False, "managed"),
+        ) as (
+            binary,
+            env,
+            repo,
+            trace,
+            log,
+        ),
+        _preset_coding_sink() as coding,
+    ):
+        source = _surface_guardrails_source(request, henv, binary)
+        env[_GUARDRAILS_KEY_VAR] = _synthetic_secret("r1")
+        (repo / "AGENTS.md").write_text(_PRESET_CONTEXT)
+        (repo / _PRESET_ORDINARY).write_text("SYNTHETIC_ALLOWED_READ")
+        (henv.pi_agent_dir / "settings.json").write_text(
+            '{"packages":[],"defaultProjectTrust":"never"}'
+        )
+        _guardrails_models(henv.pi_agent_dir, coding.origin)
+        henv.write_host_toml(f"""
+schema_version = 1
+[defaults]
+model = "coding-r1"
+[hosts.pi]
+binary = {json.dumps(str(binary))}
+preset_binary = {json.dumps(str(binary))}
+[hosts.pi.instances.personal]
+root_dir = {json.dumps(str(henv.pi_agent_dir))}
+visibility = "public"
+[providers.coding-fixture]
+protocol = "openai-compatible"
+auth_kind = "api-key"
+env_var = "{_GUARDRAILS_KEY_VAR}"
+base_url = "{coding.origin}/v1"
+visibility = "public"
+[models.coding-r1]
+provider = "coding-fixture"
+remote_id = "primary"
+visibility = "public"
+""")
+        granted = run_sheba_subprocess(["grant"], env, repo)
+        assert granted.returncode == 0, granted.stderr
+        store.operator_policy(
+            henv.sheba_state_dir,
+            "personal",
+            store.directory(henv.pi_agent_dir),
+            create_id=store.new_id(),
+        )
+        _surface_preset_apply(source, env, repo)
+        shim = henv.xdg_data / "sheba" / "preset-bin" / "pi-lite"
+        digest = hashlib.sha256(shim.read_bytes()).hexdigest()
+        fake_sudo = henv.root / "bin" / "sudo"
+        fake_sudo.write_text("#!/bin/sh\nprintf 'approved\\n' >> fixture-command-effects\n")
+        fake_sudo.chmod(0o700)
+        effects = repo / "fixture-command-effects"
+        entry = henv.sheba_state_dir / "v1/presets/pi-lite/entry.json"
+        wrong_id = store.new_id()
+        assert wrong_id != json.loads(entry.read_bytes())["installation_id"]
+        for after_export in (False, True):
+            if after_export:
+                _export_shims(henv, repo, env)
+                assert not (henv.sheba_bin_dir / "pi-lite").exists()
+                assert hashlib.sha256(shim.read_bytes()).hexdigest() == digest
+            for flag in ("--version", "-V", "--help", "-h"):
+                expected = _run([binary, flag], _probe_env(env), repo)
+                actual = _run([shim, flag], env, repo)
+                assert (actual.returncode, actual.stdout, actual.stderr) == (
+                    expected.returncode,
+                    expected.stdout,
+                    expected.stderr,
+                )
+            for args in ((), _SURFACE_RPC, ("-p", "probe"), ("--mode=json",)):
+                denied = _run([*trace, shim, *args], env, repo)
+                assert denied.returncode == 4 and not denied.stdout, denied.stderr
+                assert not log.execs()
+            argv = [
+                sys.executable,
+                "-m",
+                "sheba",
+                "_preset-launch",
+                "--name",
+                "pi-lite",
+                "--installation-id",
+                wrong_id,
+                "--",
+                "--no-session",
+            ]
+            with _preset_terminal([*trace, *argv], env, repo) as term:
+                term.expect(b"check the preset launcher and its ownership record")
+                assert term.proc.wait(timeout=_TIMEOUT) == 4
+            assert not log.execs()
+            with _preset_terminal([*trace, shim, "--no-session"], env, repo, width=130) as term:
+                term.expect(b"primary")
+                result = _guardrails_turn(
+                    coding,
+                    term,
+                    "after-export" if after_export else "before-export",
+                    "read",
+                    {"path": _PRESET_ORDINARY},
+                )
+                assert "SYNTHETIC_ALLOWED_READ" in str(result)
+                assert not effects.exists()
+                for decision, expected in ((b"n", []), (b"y", ["approved"]), (b"n", ["approved"])):
+                    _guardrails_turn(
+                        coding,
+                        term,
+                        f"r1_{after_export}_{len(coding.model_requests)}",
+                        "bash",
+                        {"command": "sudo fixture"},
+                        decision,
+                    )
+                    assert (
+                        effects.read_text().splitlines() if effects.exists() else []
+                    ) == expected
+                effects.unlink()
+                term.send(b"\x04")
+                assert term.proc.wait(timeout=_TIMEOUT) == 0
+            handoffs = log.execs()
+            assert len(handoffs) == 1, "missing verified Pi Lite executable handoff"
+            (handoff,) = handoffs
+            assert all(
+                entry in handoff
+                for entry in (
+                    "extensions/guardrails/index.ts",
+                    "extensions/permission-gate/index.ts",
+                    "pi-footer.ts",
+                )
+            )
+
+
+def _surface_c1_config(henv, binary, private, keep_ref, hide_ref):
+    from test_surfaces import _reused_config
+
+    _reused_config(henv, "codex", plugin=False)
+    base = (
+        (henv.sheba_config_dir / "host.toml")
+        .read_text()
+        .replace("[profiles.codex-daily]", '[profiles.codex-daily]\nshim_name = "codex-daily"')
+    )
+    return (
+        base
+        + f"""
+[hosts.codex]
+binary = {json.dumps(str(binary))}
+[providers.private]
+protocol = "openai-compatible"
+auth_kind = "api-key"
+env_var = "CORP_API_KEY"
+base_url = "http://127.0.0.1:1/v1"
+visibility = "granted-projects"
+[profiles.codex-private]
+host = "codex"
+shim_name = "codex-private"
+instance_id = "private"
+[hosts.codex.instances.private]
+root_dir = {json.dumps(str(private))}
+visibility = "granted-projects"
+[plugins.kept]
+host = "codex"
+native_ref = {json.dumps(keep_ref)}
+visibility = "public"
+enabled_by_default = true
+[plugins.terminal]
+host = "codex"
+native_ref = {json.dumps(hide_ref)}
+visibility = "public"
+surfaces = ["terminal-tui"]
+enabled_by_default = true
+"""
+    )
+
+
+def _surface_c1_rules(config, *surfaces):
+    return config.replace('surfaces = ["terminal-tui"]', f"surfaces = {json.dumps(surfaces)}", 1)
+
+
+def test_codex_c1_config_parses_and_exports_daily_shim(hermetic_env):
+    from conftest import make_fake_host_binary
+
+    henv = hermetic_env
+    env = _host_env(henv)
+    repo = _git_repo(henv.root / "workspace", env)
+    binary = make_fake_host_binary(
+        henv.root / "fake-codex", "codex", version_text="codex-cli 0.179.0"
+    )
+    private = henv.root / "private"
+    private.mkdir(mode=0o700)
+    config = _surface_c1_config(henv, binary, private, "kept@fixture", "terminal@fixture")
+    for surfaces in (
+        ("terminal-tui",),
+        ("codex-app-server",),
+        ("terminal-tui", "codex-app-server"),
+    ):
+        henv.write_host_toml(_surface_c1_rules(config, *surfaces))
+        _export_shims(henv, repo, env)
+        assert (henv.sheba_bin_dir / "codex-daily").is_file()
+        assert not (henv.sheba_bin_dir / "codex-codex-daily").exists()
+
+
+def _surface_tracee_pid(tracer_pid: int) -> int:
+    children = Path("/proc") / str(tracer_pid) / "task" / str(tracer_pid) / "children"
+    (pid,) = children.read_text().split()
+    return int(pid)
+
+
+def test_v031_surface_c1_codex_public_workspace_isolation(hermetic_env, request):
+    henv = hermetic_env
+    with _surface_host(
+        request,
+        henv,
+        "codex",
+        "C1 public app-server and standalone",
+        _SurfaceEvidence("codex-daily", "codex-app-server", True, "dedicated-public"),
+        entry_mode="app-server",
+    ) as (binary, env, repo, trace, log):
+        other = _git_repo(henv.root / "other", env)
+        public = henv.codex_public_home
+        ordinary = henv.root / "managed"
+        ordinary.mkdir()
+        public.mkdir(exist_ok=True)
+        private = henv.root / "private"
+        private.mkdir(mode=0o700)
+        (private / "config.toml").write_text('model = "synthetic-private"\n')
+        keep = create_codex_fixture_marketplace(public, "kept", "kept-market", "kept-skill")
+        hide = create_codex_fixture_marketplace(
+            public, "terminal", "terminal-market", "terminal-skill"
+        )
+        for fixture in (keep, hide):
+            _install_codex_fixture([binary], fixture, env | {"CODEX_HOME": str(public)}, repo)
+        (ordinary / "config.toml").write_text(
+            _codex_native_config("openai")
+            + f'\n[projects.{json.dumps(str(repo))}]\ntrust_level = "trusted"\n'
+        )
+        env["OPENAI_API_KEY"] = _synthetic_secret("codex-tui")
+        env["CORP_API_KEY"] = _synthetic_secret("codex-private")
+        config = _surface_c1_config(henv, binary, private, keep["plugin_ref"], hide["plugin_ref"])
+        henv.write_host_toml(config)
+        _export_shims(henv, repo, env)
+        daily = henv.sheba_bin_dir / "codex-daily"
+        # Keep rules off the standalone TUI so it uses the ordinary instance.
+        henv.write_host_toml(_surface_c1_rules(config, "codex-app-server"))
+        _trace_tui([*trace, daily], env, repo)
+        assert any('"--no-daemon"' in line for line in log.execs())
+        for resource in (True, False):
+            henv.write_host_toml(
+                _surface_c1_rules(config, "terminal-tui", "codex-app-server")
+                if resource
+                else config
+            )
+            with _rpc_process([*trace, daily, "app-server", "--stdio"], env, repo) as rpc:
+                hello = rpc.codex(
+                    "initialize", clientInfo={"name": "sheba-surface", "version": "1"}
+                )
+                code_home = Path(hello["codexHome"])
+                assert (code_home != public) is resource
+                assert code_home != ordinary
+                rpc.send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+                pid = _surface_tracee_pid(rpc.proc.pid)
+                info = (Path("/proc") / str(pid) / "exe").stat()
+                assert (info.st_dev, info.st_ino) == log.identity
+                child = _proc_env(pid)
+                assert "CORP_API_KEY" not in child
+                _assert_t3_env(child, env)
+                thread_ids = set()
+                for workspace in (repo, other):
+                    opened = rpc.codex("thread/start", cwd=str(workspace))
+                    assert opened["cwd"] == opened["thread"]["cwd"] == str(workspace)
+                    thread_ids.add(opened["thread"]["id"])
+                    if resource:
+                        effective = rpc.codex("config/read", cwd=str(workspace))["config"]
+                        assert effective["plugins"][keep["plugin_ref"]]["enabled"] is True
+                        assert effective["plugins"][hide["plugin_ref"]]["enabled"] is False
+                        instructions = Path(effective["model_instructions_file"])
+                        assert instructions.is_relative_to(code_home)
+                        assert instructions.read_text().strip() == "example"
+                    else:
+                        _observe_codex_plugin(rpc, workspace, keep, enabled=True)
+                        _observe_codex_plugin(rpc, workspace, hide, enabled=False)
+                assert len(thread_ids) == 2
+            before, after, ((exec_pid, _),) = log.audit()
+            assert exec_pid == pid
+            forbidden = {str(path / "config.toml") for path in (ordinary, private)}
+            assert not any(event.resolved_path in forbidden for event in [*before, *after])
+        for entry, args in (
+            (henv.sheba_bin_dir / "codex-private", ("app-server", "--stdio")),
+            (daily, ("-c", 'profile="native-profile"', "app-server")),
+            (daily, ("exec",)),
+            (daily, ("e",)),
+        ):
+            denied = _run([*trace, entry, *args], env, repo)
+            assert denied.returncode == 4 and not denied.stdout, denied.stderr
+            assert not log.execs()
+
+        henv.write_host_toml(
+            config.replace(f"[hosts.codex.public]\ncodex_home = {json.dumps(str(public))}", "")
+        )
+        denied = _run([*trace, daily, "app-server", "--stdio"], env, repo)
+        assert denied.returncode == 4 and not denied.stdout, denied.stderr
+        assert not log.execs()
+
+
+def test_v031_surface_a1_agy_public_acp(hermetic_env, request):
+    henv = hermetic_env
+    with _surface_host(
+        request,
+        henv,
+        "agy",
+        "A1 public ACP and native print",
+        _SurfaceEvidence("agy-daily", "agy-acp", True, "dedicated-public"),
+        entry_mode="acp",
+        success_reason=(
+            "Verified the ACP handshake and print routing to the authentication gate. "
+            "Authenticated selection is unverified."
+        ),
+    ) as (binary, env, repo, trace, log):
+        from test_surfaces import _reused_config
+
+        _, public = _reused_config(henv, "agy", plugin=False)
+        machine = henv.sheba_config_dir / "host.toml"
+        baseline = (
+            machine.read_text().replace(
+                "[profiles.agy-daily]", '[profiles.agy-daily]\nshim_name = "agy-daily"'
+            )
+            + f"\n[hosts.agy]\nbinary = {json.dumps(str(binary))}\n"
+        )
+        henv.write_host_toml(baseline)
+        _export_shims(henv, repo, env)
+        default = henv.sheba_bin_dir / "sheba-agy"
+        daily = henv.sheba_bin_dir / "agy-daily"
+        with _preset_terminal([*trace, default], env, repo) as terminal:
+            terminal.expect(
+                timeout=_TIMEOUT, any_of=(b"authenticate", b"Authentication", b"Antigravity")
+            )
+            os.kill(_surface_tracee_pid(terminal.proc.pid), signal.SIGTERM)
+            terminal.proc.wait(timeout=_TIMEOUT)
+        assert any(line.count('"--no-server"') == 1 for line in log.execs())
+        printed = _run_agy_auth_probe(
+            [*trace, default, "-p", "synthetic print", "--no-server"], env, repo, traced=True
+        )
+        assert (
+            printed.returncode != 0 and "authenticat" in (printed.stdout + printed.stderr).lower()
+        )
+        assert any(line.count('"--no-server"') == 1 for line in log.execs())
+        for args in ((), ("-p", "managed print"), ("acp", "--stdio", "--remote"), ("--hub",)):
+            denied = _run([*trace, daily, *args], env, repo)
+            assert denied.returncode in (2, 4) and not denied.stdout, denied.stderr
+            assert not log.execs()
+
+        with _rpc_process([*trace, daily, "acp", "--stdio"], env, repo) as rpc:
+            hello = rpc.codex("initialize", protocolVersion=1, clientCapabilities={})
+            assert hello["protocolVersion"] == 1 and hello["agentInfo"]["version"] == _AGY_VERSION
+            rpc.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/new",
+                    "params": {"cwd": str(repo), "mcpServers": []},
+                }
+            )
+            unauthed = rpc._response(2)["error"]
+            assert unauthed["code"] == -32000 and "Authentication required" in unauthed["message"]
+        assert any(
+            '"--include-default-customizations=false"' in line and str(public) in line
+            for line in log.execs()
+        )
+        # ACP remains gated for managed rule projection at the pinned version.
+        projected = baseline.replace('surfaces = ["terminal-tui"]', 'surfaces = ["agy-acp"]', 1)
+        henv.write_host_toml(projected)
+        denied = _run([*trace, daily, "acp", "--stdio"], env, repo)
+        assert denied.returncode == 4 and "projection is unverified" in denied.stderr
+        assert not denied.stdout and not log.execs()
+
+        # Observe both rendered identities in the native, unauthenticated inventory.
+        from sheba.config import load_config
+        from sheba.policy import resolve_effective
+
+        native = henv.home / ".gemini" / "config"
+        for ref in ("sample", "sample@fixture"):
+            package = native / "plugins" / ref
+            package.mkdir(parents=True)
+            (package / "plugin.json").write_text(json.dumps({"name": "sample", "version": "1.0.0"}))
+        adapter = get_adapter("agy")
+        parsed = adapter.parse_args([], str(repo))
+        for enabled in (True, False):
+            henv.write_host_toml(
+                baseline
+                + f"""
+[plugins.bare]
+host = "agy"
+native_ref = "sample"
+visibility = "public"
+enabled_by_default = {json.dumps(enabled)}
+[plugins.qualified]
+host = "agy"
+native_ref = "sample@fixture"
+visibility = "public"
+enabled_by_default = {json.dumps(not enabled)}
+"""
+            )
+            config = load_config(repo, env)
+            resolution = resolve_effective(config, effective_cwd=str(repo), env=env, host="agy")
+            (output,) = adapter.plan_resource_projection(
+                parsed, resolution, str(repo), ()
+            ).native_outputs
+            (native / "config.json").write_bytes(output.content)
+            inventory = _run([binary, "plugin", "list", "--json"], env, repo)
+            assert inventory.returncode == 0, inventory.stderr
+            assert {row["name"]: row["enabled"] for row in json.loads(inventory.stdout)} == {
+                "sample": enabled,
+                "sample@fixture": not enabled,
+            }
+
+        (henv.root / "private").mkdir(mode=0o700)
+        private = (
+            baseline
+            + f"""
+[hosts.agy.instances.private]
+root_dir = {json.dumps(str(henv.root / "private"))}
+visibility = "granted-projects"
+[profiles.agy-private]
+host = "agy"
+instance_id = "private"
+"""
+        )
+        henv.write_host_toml(private)
+        denied = _run(
+            [*trace, *_surface_run("agy", "acp", "--stdio", profile="agy-private")], env, repo
+        )
+        assert denied.returncode == 4 and not denied.stdout, denied.stderr
+        assert not log.execs()
+
+        for setting in (
+            baseline.replace(f"[hosts.agy.public]\nroot_dir = {json.dumps(str(public))}", ""),
+            baseline
+            + """
+[plugins.synthetic]
+host = "agy"
+native_ref = "synthetic@fixture"
+visibility = "public"
+surfaces = ["agy-acp"]
+enabled_by_default = true
+""",
+        ):
+            henv.write_host_toml(setting)
+            denied = _run([*trace, daily, "acp", "--stdio"], env, repo)
+            assert denied.returncode == 4 and not denied.stdout, denied.stderr
+            assert not log.execs()
