@@ -157,9 +157,24 @@ def _parse_args(argv: list[str]):
     import_mode = native_import.add_mutually_exclusive_group()
     import_mode.add_argument("--dry-run", action="store_true")
     import_mode.add_argument("--apply", action="store_true")
-    consent = native_import.add_mutually_exclusive_group()
-    consent.add_argument("--yes", action="store_true")
-    consent.add_argument("--accept-plan", metavar="DIGEST")
+    bootstrap = commands.add_parser(
+        "bootstrap", help="prepare Day-0 host launchers", allow_abbrev=False
+    )
+    bootstrap.add_argument(
+        "host", nargs="?", type=HostId, choices=(HostId.PI, HostId.CODEX, HostId.AGY)
+    )
+    bootstrap.add_argument("--profile", choices=("clean", "daily"))
+    bootstrap.add_argument("--instance", choices=("native", "managed"))
+    bootstrap.add_argument("--instance-name", metavar="ID")
+    bootstrap.add_argument("--model", metavar="ID")
+    bootstrap.add_argument("--cwd", metavar="DIR")
+    bootstrap.add_argument("--guardrails", action="store_true")
+    bootstrap.add_argument("--dry-run", action="store_true")
+    bootstrap.add_argument("--json", action="store_true")
+    for command in (native_import, bootstrap):
+        consent = command.add_mutually_exclusive_group()
+        consent.add_argument("--yes", action="store_true")
+        consent.add_argument("--accept-plan", metavar="DIGEST")
     native_import.add_argument("--json", action="store_true")
     model = commands.add_parser(
         "model", help="inspect models or edit project preferences", allow_abbrev=False
@@ -221,7 +236,7 @@ def _parse_args(argv: list[str]):
     completion.add_argument("shell", choices=SHELLS)
 
     args = parser.parse_args(argv)
-    if args.command == "import":
+    if args.command in ("import", "bootstrap"):
         if getattr(args, "_duplicate_singleton", False):
             raise _invalid_arguments()
         if args.dry_run and (args.yes or args.accept_plan is not None):
@@ -243,6 +258,15 @@ def _parse_args(argv: list[str]):
         and args.host not in (HostId.PI, HostId.CODEX, HostId.AGY)
     ):
         raise _invalid_arguments()
+    if args.command == "bootstrap":
+        from sheba.types import ID_RE
+
+        if args.instance_name is not None and (
+            args.instance == "native" or not ID_RE.fullmatch(args.instance_name)
+        ):
+            raise _invalid_arguments()
+        if args.guardrails and (args.host not in (None, HostId.PI) or args.profile == "clean"):
+            raise _invalid_arguments()
     if args.command == "preset" or getattr(args, "preset", None) is not None:
         _validate_preset_args(args)
     return args
@@ -1243,9 +1267,12 @@ def _check(args) -> dict:
         action = [sheba_exe, "check"]
         repair_extra_unsearchable = True
         description = "re-verify host binary and launcher identity"
-    elif loaded_config is None:
-        action = [sheba_exe, "init"]
-        description = "create a minimal public sheba.toml"
+    elif host is not HostId.DSH and (
+        loaded_config is None
+        or (loaded_config.global_config is None and loaded_config.machine_config is None)
+    ):
+        action = [sheba_exe, "bootstrap", host.value]
+        description = "prepare host configuration and launchers"
     elif shim["status"] in ("missing", "stale"):
         action = [sheba_exe, "export-bin"]
         description = "generate host launcher shims"
@@ -1258,7 +1285,7 @@ def _check(args) -> dict:
         action.append("--include-unverified")
     sibling_conflicts: list[tuple[str, str | None]] = []
     sibling_conflicts_uninspectable = False
-    if action[1] == "export-bin" and not bin_dir_unsafe:
+    if action[1] in ("export-bin", "bootstrap") and not bin_dir_unsafe:
         sibling_conflicts, sibling_conflicts_uninspectable = (
             inspect_sibling_shim_conflicts_with_state_readonly(
                 env,
@@ -1266,8 +1293,13 @@ def _check(args) -> dict:
                 exclude_name=None if bin_dir_repair_mode is not None else shim["name"],
                 allow_repairable_mode=bin_dir_repair_mode is not None,
                 include_unverified=include_unverified,
+                include_starters=action[1] == "bootstrap",
             )
         )
+
+    if action[1] == "bootstrap" and (sibling_conflicts or sibling_conflicts_uninspectable):
+        action = [sheba_exe, "export-bin"]
+        description = "generate host launcher shims"
 
     def _append_option(cmd: list[str], flag: str, value: str) -> None:
         if value.startswith("-"):
@@ -2011,8 +2043,8 @@ def _init(cwd: str | None) -> dict[str, object]:
 def _setup_command(args) -> int:
     import json
 
-    from sheba.setup_plan import apply_setup_plan, plan_import
-    from sheba.types import ExitCode, ShebaError
+    from sheba.setup_plan import apply_setup_plan, plan_bootstrap, plan_import
+    from sheba.types import ConflictOrDeniedError, ExitCode, ShebaError
 
     env = _environment()
     interactive = (
@@ -2021,8 +2053,36 @@ def _setup_command(args) -> int:
         and sys.stderr.isatty()
     )
 
+    if args.command == "bootstrap":
+        from sheba.bootstrap import BootstrapOptions, choose_bootstrap_options
+
+        cwd = _resolve_cwd(args.cwd)
+        options = BootstrapOptions(
+            host=args.host,
+            profile=args.profile,
+            instance=args.instance,
+            instance_name=args.instance_name,
+            model=args.model,
+            guardrails=args.guardrails,
+            dry_run=args.dry_run,
+        )
+        if interactive:
+
+            def ask(prompt: str) -> str:
+                _write_text_checked(sys.stderr, prompt)
+                answer = sys.stdin.readline()
+                if not answer:
+                    raise ConflictOrDeniedError(
+                        "setup confirmation declined", code="setup_confirmation_declined"
+                    )
+                return answer.strip()
+
+            options = choose_bootstrap_options(cwd, env, options, ask)
+
     def rebuild():
-        return plan_import(env, host=args.host)
+        if args.command == "import":
+            return plan_import(env, host=args.host)
+        return plan_bootstrap(cwd, env, options=options)
 
     plan = rebuild()
     code = plan.exit_code
@@ -2710,8 +2770,9 @@ def main(argv: list[str] | None = None) -> int:
             from sheba.completion import emit_completion
 
             return emit_completion(args.shell)
-        if args.command == "import" and (
-            args.apply or (args.dry_run and args.json and args.host is not None)
+        if args.command == "bootstrap" or (
+            args.command == "import"
+            and (args.apply or (args.dry_run and args.json and args.host is not None))
         ):
             return _setup_command(args)
         if args.command == "import":

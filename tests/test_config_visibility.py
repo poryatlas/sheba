@@ -4318,7 +4318,7 @@ visibility = "public"
     assert not henv.sheba_state_dir.exists()
 
 
-@pytest.mark.parametrize("next_command", ["init", "export-bin", "check"])
+@pytest.mark.parametrize("next_command", ["bootstrap", "export-bin", "check"])
 @pytest.mark.parametrize("with_evidence", [False, True], ids=["no-evidence", "matching-evidence"])
 def test_check_redacts_credential_shaped_paths(
     hermetic_env: HermeticEnv, repo: Path, next_command: str, with_evidence: bool
@@ -4334,7 +4334,7 @@ def test_check_redacts_credential_shaped_paths(
     )
     _write_private_text(sensitive_repo / "pi-agent" / "settings.json", "{}")
     evidence = _evidence(sensitive_repo.resolve())
-    if next_command != "init":
+    if next_command != "bootstrap":
         henv.write_global_config(
             _CONFIG_V1
             + f"""
@@ -4400,6 +4400,8 @@ visibility = "public"
     assert report["shim"]["path"] == str(display_cwd / "data" / "sheba" / "bin" / "sheba-pi")
     assert report["shim"]["status"] == ("current" if next_command == "check" else "missing")
     expected_command = [str(Path(sys.executable).with_name("sheba")), next_command]
+    if next_command == "bootstrap":
+        expected_command.append("pi")
     if next_command == "check":
         expected_command.extend(("--json", *_PI_ARGS))
     assert _next_action_argv(report) == expected_command
@@ -11729,7 +11731,7 @@ def test_zero_config_ready_shim_prompts_for_runtime_evidence(
         report = _report(_diagnose(henv, repo, command, *_PI_ARGS))
         assert report["declared"] is None
         assert report["shim"]["status"] == "missing"
-        assert _next_action_argv(report) == [sheba_bin, "init"]
+        assert _next_action_argv(report) == [sheba_bin, "bootstrap", "pi"]
 
     _assert_exit(run_sheba_subprocess(["export-bin"], henv.env, cwd=repo), 0)
 
@@ -11946,6 +11948,7 @@ def test_check_export_next_action_runs_in_explicit_cwd(
     hermetic_env: HermeticEnv, repo: Path, shim_status: str
 ) -> None:
     henv = hermetic_env
+    henv.write_global_config(_CONFIG_V1)
     subdir = repo / "owner's workspace"
     subdir.mkdir()
     linked_cwd = henv.root / "linked worktree"
@@ -12831,7 +12834,7 @@ def test_diagnostics_export_next_action_resolves_sheba_executable(
 
 @pytest.mark.skipif(os.name != "posix", reason="requires a POSIX shell")
 @pytest.mark.parametrize("diagnostic", ["check", "doctor"])
-@pytest.mark.parametrize("action", ["init", "export-bin"])
+@pytest.mark.parametrize("action", ["bootstrap", "export-bin"])
 def test_module_diagnostics_next_action_runs_without_sheba_on_path(
     hermetic_env: HermeticEnv, repo: Path, diagnostic: str, action: str
 ) -> None:
@@ -12842,6 +12845,10 @@ def test_module_diagnostics_next_action_runs_without_sheba_on_path(
 
     if action == "export-bin":
         _write_project(repo, "")
+        henv.write_global_config(_CONFIG_V1)
+    else:
+        binary = _install_pi_package(henv)
+        henv.env["PATH"] = f"{binary.parent.parent / 'bin'}:{henv.env['PATH']}"
     args = (diagnostic, "--cwd", str(repo))
     report = _report(_diagnose(henv, henv.root, *args))
     assert report["shim"]["status"] == "missing"
@@ -12850,7 +12857,7 @@ def test_module_diagnostics_next_action_runs_without_sheba_on_path(
     assert shlex.join([str(sheba_bin), action]) in command
 
     result = run(
-        ["/bin/sh", "-c", command],
+        ["/bin/sh", "-c", command + (" --yes" if action == "bootstrap" else "")],
         cwd=henv.root,
         env=henv.env,
         capture_output=True,
@@ -12858,12 +12865,10 @@ def test_module_diagnostics_next_action_runs_without_sheba_on_path(
         timeout=20,
     )
     _assert_exit(result, 0)
-    if action == "init":
-        assert tomllib.loads((repo / "sheba.toml").read_text(encoding="utf-8")) == {
-            "schema_version": 1
-        }
-    else:
-        assert _report(_diagnose(henv, henv.root, *args))["shim"]["status"] == "current"
+    if action == "bootstrap":
+        assert "bootstrap pi" in command and "--yes" not in command
+        assert not (repo / "sheba.toml").exists()
+    assert _report(_diagnose(henv, henv.root, *args))["shim"]["status"] == "current"
 
 
 @pytest.mark.parametrize("diagnostic", ["check", "doctor"])
@@ -12899,6 +12904,7 @@ def test_check_plain_next_action_is_executable_under_ascii_locale(
     hermetic_env: HermeticEnv, repo: Path
 ) -> None:
     henv = hermetic_env
+    henv.write_global_config(_CONFIG_V1)
     worktree = henv.root / "café"
     _add_detached_worktree(henv, repo, worktree)
     henv.write_host_toml(_CONFIG_V1)
@@ -12975,6 +12981,7 @@ def test_diagnostics_plain_next_action_preserves_non_utf8_paths_under_lossy_utf8
     hermetic_env: HermeticEnv, repo: Path, diagnostic: str, errors: str
 ) -> None:
     henv = hermetic_env
+    henv.write_global_config(_CONFIG_V1)
     worktree = henv.root / os.fsdecode(b"repo-\xff")
     _add_detached_worktree(henv, repo, worktree)
     _write_project(worktree, "")

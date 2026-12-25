@@ -276,6 +276,32 @@ def export_shims(
     include_unverified: bool = False,
 ) -> ExportResult:
     """Plan or publish shims, limiting manifest changes to the selected directory."""
+    return _export_configured_shims(
+        _load_worktree_config(cwd, env),
+        env,
+        bin_dir=bin_dir,
+        dry_run=dry_run,
+        prune=prune,
+        force=force,
+        include_unverified=include_unverified,
+    )
+
+
+def _export_configured_shims(
+    config: LoadedConfig | None,
+    env: dict[str, str],
+    *,
+    bin_dir: str | None = None,
+    dry_run: bool = False,
+    prune: bool = False,
+    force: bool = False,
+    include_unverified: bool = False,
+    state_locked: bool = False,
+    fingerprint: dict[str, object] | None = None,
+    expected: dict[str, object] | None = None,
+    residuals: set[Path] | None = None,
+) -> ExportResult:
+    """Use the ordinary exporter with a prevalidated config and optional enclosing lock."""
     from sheba.config import resolve_config_dir, resolve_machine_config_path
     from sheba.shim_state import (
         _MANIFEST_PATH,
@@ -290,7 +316,6 @@ def export_shims(
         resolve_sheba_bin,
     )
 
-    config = _load_worktree_config(cwd, env)
     hosts = export_hosts(include_unverified=include_unverified)
     desired: dict[str, tuple[HostId, str | None]] = {
         f"sheba-{host.value}": (host, None) for host in hosts
@@ -374,6 +399,7 @@ def export_shims(
     entries: list[ExportEntry] = []
     preflight_identities: dict[str, tuple[int, int] | None] = {}
     preflight_snapshots: dict[str, tuple[bytes, int]] = {}
+    preflight_modes: dict[str, int] = {}
     pruned: dict[str, tuple[int, int]] = {}
     with ExitStack() as stack:
         dir_fd = None
@@ -383,7 +409,8 @@ def export_shims(
                 open_publish_dir(directory, require_exact_mode=required_mode)
             )
         if not dry_run:
-            stack.enter_context(acquire_state_lock(state_dir))
+            if not state_locked:
+                stack.enter_context(acquire_state_lock(state_dir))
             manifest = export_manifest()
             payload = _export_manifest_payload(manifest, dir_key, records, prune=prune)
         existing = manifest.directories.get(dir_key, {})
@@ -397,6 +424,8 @@ def export_shims(
         for name, record in records.items():
             contents, info = _check_existing_shim(dir_fd, name, existing.get(name), force=force)
             preflight_identities[name] = _file_identity(info) if info is not None else None
+            if info is not None:
+                preflight_modes[name] = info.st_mode
             if info is not None and contents is not None:
                 preflight_snapshots[name] = (contents, stat.S_IMODE(info.st_mode))
             if info is None:
@@ -422,6 +451,32 @@ def export_shims(
                 if contents is not None:
                     preflight_snapshots[name] = (contents, stat.S_IMODE(info.st_mode))
 
+        if fingerprint is not None or expected is not None:
+            source = os.stat(sheba_bin)
+            observed = {
+                "directory": dir_key,
+                "manifest": sha256_bytes(serialize_shim_manifest(manifest)),
+                "planned_manifest": sha256_bytes(payload),
+                "source": (sheba_bin, _file_identity(source), source.st_mode, source.st_ctime_ns),
+                "entries": [
+                    (
+                        entry["path"],
+                        entry["host"],
+                        entry["profile"],
+                        entry["action"],
+                        preflight_identities[entry["name"]],
+                        preflight_modes.get(entry["name"]),
+                    )
+                    for entry in entries
+                ],
+            }
+            if fingerprint is not None:
+                fingerprint.update(observed)
+            if expected is not None and observed != expected:
+                raise ConflictOrDeniedError(
+                    "launcher setup plan changed", code="setup_plan_changed"
+                )
+
         if not dry_run:
             assert dir_fd is not None
             ensure_private_dir(state_dir / "v1")
@@ -429,8 +484,18 @@ def export_shims(
             def _revalidate_existing(
                 target_name: str, record: ShimRecord | None, expected: tuple[int, int]
             ) -> None:
-                _, current_info = _check_existing_shim(dir_fd, target_name, record, force=False)
-                if current_info is None or _file_identity(current_info) != expected:
+                current_bytes, current_info = _check_existing_shim(
+                    dir_fd, target_name, record, force=False
+                )
+                if (
+                    current_info is None
+                    or _file_identity(current_info) != expected
+                    or (
+                        residuals is not None
+                        and preflight_snapshots.get(target_name)
+                        != (current_bytes, stat.S_IMODE(current_info.st_mode))
+                    )
+                ):
                     raise ConflictOrDeniedError(
                         "existing shim changed during export", code="shim_conflict"
                     )
@@ -538,9 +603,17 @@ def export_shims(
                 nonlocal manifest_staged_identity
                 manifest_staged_identity = _file_identity(staged_info)
 
+            def _record_manifest_residuals() -> None:
+                if residuals is not None:
+                    # Keep this list available if a failure reaches the enclosing setup transaction.
+                    residuals.add(state_dir / _MANIFEST_PATH)
+                    residuals.update(directory / item[0] for item in published)
+                    residuals.update(directory / item[0] for item in unlinked)
+
             def _mark_manifest_committed(_info: os.stat_result) -> None:
                 nonlocal manifest_committed
                 manifest_committed = True
+                _record_manifest_residuals()
 
             def _manifest_commit_state() -> str:
                 if manifest_committed:
@@ -687,6 +760,8 @@ def export_shims(
                             )
                 except BaseException:
                     commit_state = _manifest_commit_state()
+                    if commit_state != "uncommitted":
+                        _record_manifest_residuals()
                     if commit_state == "unknown":
                         # Retain backups when manifest commit state is unknown.
                         retained_backups.update(name for name, _ in created_backups)
@@ -866,11 +941,30 @@ def export_shims(
                                     except (OSError, ShebaError):
                                         if attempt == 1:
                                             break
+                    if commit_state == "uncommitted" and residuals is not None:
+                        attempted = {item[0] for item in published}
+                        if in_flight is not None:
+                            attempted.add(in_flight[0])
+                        for name in attempted:
+                            try:
+                                contents, info = _read_existing_shim(
+                                    dir_fd, name, existing.get(name)
+                                )
+                                current = (
+                                    None if info is None else (contents, stat.S_IMODE(info.st_mode))
+                                )
+                                if current == preflight_snapshots.get(name):
+                                    continue
+                            except (OSError, ShebaError, KeyboardInterrupt):
+                                pass
+                            residuals.add(directory / name)
                     with defer_termination_signals():
                         for backup_name, original_identity in reversed(created_backups):
-                            if backup_name in retained_backups:
-                                continue
-                            _cleanup_backup(backup_name, original_identity)
+                            backup_remains = backup_name in retained_backups or not _cleanup_backup(
+                                backup_name, original_identity
+                            )
+                            if backup_remains and residuals is not None:
+                                residuals.add(directory / backup_name)
                     raise
 
     if prune:

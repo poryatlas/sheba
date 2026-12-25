@@ -25,12 +25,13 @@ _sheba_complete() {
     (( i += 1 ))
   done
   if (( index == 1 )); then
-    candidates='check doctor preset init grant export-bin claim release sync recover import model mux review completion --help -h'
+    candidates='check doctor preset init bootstrap grant export-bin claim release sync recover import model mux review completion --help -h'
   else
     case "$command" in
       check) candidates='--host --profile --model --preset --entry --evidence -C --cwd --json --help -h' ;;
       doctor) candidates='--host --profile --model --preset --entry --evidence -C --cwd --json --help -h' ;;
       init) candidates='--cwd --json --help -h' ;;
+      bootstrap) candidates='--profile --instance --instance-name --model --guardrails --cwd --dry-run --yes --accept-plan --json --help -h' ;;
       grant) candidates='--revoke --scope -C --cwd --json --help -h' ;;
       export-bin) candidates='--bin-dir --dry-run --prune --force --include-unverified --json --help -h' ;;
       claim) candidates='--host --target -C --cwd --json --accept-current --help -h' ;;
@@ -74,6 +75,9 @@ _sheba_complete() {
         fi
         ;;
     esac
+    if [[ "$command" == bootstrap ]] && (( index == 2 )); then
+      candidates='--profile --instance --instance-name --model --guardrails --cwd --dry-run --yes --accept-plan --json --help -h pi codex agy'
+    fi
     if [[ " $candidates " == *" $previous "* ]]; then
       case "$previous" in
         --host) candidates='pi codex dsh agy' ;;
@@ -94,7 +98,13 @@ _sheba_complete() {
             candidates='project_models project_settings user_config user_mcp_config user_plugins'
           fi
           ;;
-        --bin-dir|--cwd|-C|--profile|--model|--preset|--revision|--instance|--source|--review-model|--accept-plan|--entry|--size|--title|--base|--head|--path|--focus|--annotations) candidates='' ;;
+        --bin-dir|--cwd|-C|--profile|--model|--preset|--revision|--instance|--instance-name|--source|--review-model|--accept-plan|--entry|--size|--title|--base|--head|--path|--focus|--annotations) candidates='' ;;
+      esac
+    fi
+    if [[ "$command" == bootstrap ]]; then
+      case "$previous" in
+          --instance) candidates='native managed' ;;
+          --profile) candidates='clean daily' ;;
       esac
     fi
   fi
@@ -120,12 +130,13 @@ fi
     (( i += 1 ))
   done
   if (( index == 1 )); then
-    candidates='check doctor preset init grant export-bin claim release sync recover import model mux review completion --help -h'
+    candidates='check doctor preset init bootstrap grant export-bin claim release sync recover import model mux review completion --help -h'
   else
     case "$command" in
       check) candidates='--host --profile --model --preset --entry --evidence -C --cwd --json --help -h' ;;
       doctor) candidates='--host --profile --model --preset --entry --evidence -C --cwd --json --help -h' ;;
       init) candidates='--cwd --json --help -h' ;;
+      bootstrap) candidates='--profile --instance --instance-name --model --guardrails --cwd --dry-run --yes --accept-plan --json --help -h' ;;
       grant) candidates='--revoke --scope -C --cwd --json --help -h' ;;
       export-bin) candidates='--bin-dir --dry-run --prune --force --include-unverified --json --help -h' ;;
       claim) candidates='--host --target -C --cwd --json --accept-current --help -h' ;;
@@ -169,6 +180,9 @@ fi
         fi
         ;;
     esac
+    if [[ "$command" == bootstrap ]] && (( index == 2 )); then
+      candidates='--profile --instance --instance-name --model --guardrails --cwd --dry-run --yes --accept-plan --json --help -h pi codex agy'
+    fi
     if [[ " $candidates " == *" $previous "* ]]; then
       case "$previous" in
         --host) candidates='pi codex dsh agy' ;;
@@ -189,7 +203,13 @@ fi
             candidates='project_models project_settings user_config user_mcp_config user_plugins'
           fi
           ;;
-        --bin-dir|--cwd|-C|--profile|--model|--preset|--revision|--instance|--source|--review-model|--accept-plan|--entry|--size|--title|--base|--head|--path|--focus|--annotations) candidates='' ;;
+        --bin-dir|--cwd|-C|--profile|--model|--preset|--revision|--instance|--instance-name|--source|--review-model|--accept-plan|--entry|--size|--title|--base|--head|--path|--focus|--annotations) candidates='' ;;
+      esac
+    fi
+    if [[ "$command" == bootstrap ]]; then
+      case "$previous" in
+          --instance) candidates='native managed' ;;
+          --profile) candidates='clean daily' ;;
       esac
     fi
   fi
@@ -214,6 +234,8 @@ complete -F _sheba_complete sheba
         test (count $tokens) -ge 3
         and test "$tokens[2]" = "$argv[1]"
         and test "$tokens[3]" = "$argv[2]"
+    else if test "$argv[1]" = bootstrap-host
+        test (count $tokens) -eq 2; and test "$tokens[2]" = bootstrap
     else if contains -- "$argv[1]" model mux preset
         test (count $tokens) -eq 2; and test "$tokens[2]" = "$argv[1]"
     else
@@ -221,11 +243,12 @@ complete -F _sheba_complete sheba
     end
 end
 complete -c sheba -f
-complete -c sheba -n '__sheba_context root' -a 'check doctor preset init grant export-bin claim release sync recover import model mux review completion'
+complete -c sheba -n '__sheba_context root' -a 'check doctor preset init bootstrap grant export-bin claim release sync recover import model mux review completion'
 complete -c sheba -n '__sheba_context model' -a 'list status set'
 complete -c sheba -n '__sheba_context mux' -a 'status open run'
 complete -c sheba -n '__sheba_context preset' -a 'apply remove recover'
 complete -c sheba -n '__sheba_context completion' -a 'zsh bash fish'
+complete -c sheba -n '__sheba_context bootstrap-host' -a 'pi codex agy'
 complete -c sheba -n '__sheba_context root' -l help
 complete -c sheba -n '__sheba_context root' -s h
 complete -c sheba -n '__sheba_context check' -l host -r -f -a 'pi codex dsh agy'
@@ -256,6 +279,18 @@ complete -c sheba -n '__sheba_context init' -l cwd -r -f
 complete -c sheba -n '__sheba_context init' -l json
 complete -c sheba -n '__sheba_context init' -l help
 complete -c sheba -n '__sheba_context init' -s h
+complete -c sheba -n '__sheba_context bootstrap' -l profile -r -f -a 'clean daily'
+complete -c sheba -n '__sheba_context bootstrap' -l instance -r -f -a 'native managed'
+complete -c sheba -n '__sheba_context bootstrap' -l instance-name -r -f
+complete -c sheba -n '__sheba_context bootstrap' -l model -r -f
+complete -c sheba -n '__sheba_context bootstrap' -l guardrails
+complete -c sheba -n '__sheba_context bootstrap' -l cwd -r -f
+complete -c sheba -n '__sheba_context bootstrap' -l dry-run
+complete -c sheba -n '__sheba_context bootstrap' -l yes
+complete -c sheba -n '__sheba_context bootstrap' -l accept-plan -r -f
+complete -c sheba -n '__sheba_context bootstrap' -l json
+complete -c sheba -n '__sheba_context bootstrap' -l help
+complete -c sheba -n '__sheba_context bootstrap' -s h
 complete -c sheba -n '__sheba_context grant' -l revoke
 complete -c sheba -n '__sheba_context grant' -l scope -r -f
 complete -c sheba -n '__sheba_context grant' -s C -r -f

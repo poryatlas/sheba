@@ -568,6 +568,7 @@ def test_export_prefers_active_wheel_installation_over_path(
     isolated_cli: HermeticEnv, clone_a: Path
 ) -> None:
     henv = isolated_cli
+    henv.write_global_config("schema_version = 1\n")
     active, unrelated = _install_wheel_venvs(henv)
     python = active / "bin" / "python"
     console = active / "bin" / "sheba"
@@ -602,6 +603,7 @@ def test_export_preserves_console_through_symlinked_prefix_bin(
     isolated_cli: HermeticEnv, clone_a: Path
 ) -> None:
     henv = isolated_cli
+    henv.write_global_config("schema_version = 1\n")
     active, _ = _install_wheel_venvs(henv)
     bin_dir = active / "bin"
     shared = bin_dir.rename(henv.root / "shared")
@@ -636,6 +638,7 @@ def test_export_next_action_prefers_active_wheel_over_hardlinked_launcher(
     isolated_cli: HermeticEnv, clone_a: Path
 ) -> None:
     henv = isolated_cli
+    henv.write_global_config("schema_version = 1\n")
     active, unrelated = _install_wheel_venvs(henv)
     console = active / "bin" / "sheba"
     path_console = unrelated / "bin" / "sheba"
@@ -666,6 +669,7 @@ def test_export_next_action_keeps_active_wheel_with_relative_path_entry(
     isolated_cli: HermeticEnv, clone_a: Path, diagnostic: str
 ) -> None:
     henv = isolated_cli
+    henv.write_global_config("schema_version = 1\n")
     active, _ = _install_wheel_venvs(henv, unrelated=clone_a / ".venv")
     console = active / "bin" / "sheba"
     caller = henv.root / "caller"

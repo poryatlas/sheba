@@ -2034,15 +2034,14 @@ def test_user_site_wheel_next_actions_work_without_sheba_on_path(
     project = repo / "sheba.toml"
     assert not project.exists()
     report = json.loads(run_installed(*module, diagnostic, "--json"))
-    _, init, _ = report["next_action"].split("`")
-    assert shlex.split(init) == [str(console), "init"]
-    run_installed("/bin/sh", "-c", init)
-    assert project.read_text(encoding="utf-8") == _CONFIG_V1
+    from test_bootstrap import fake_pi
 
-    report = json.loads(run_installed(*module, "check", "--json"))
-    _, export, _ = report["next_action"].split("`")
-    assert shlex.split(export) == [str(console), "export-bin"]
-    run_installed("/bin/sh", "-c", export)
+    _, bootstrap, _ = report["next_action"].split("`")
+    assert shlex.split(bootstrap) == [str(console), "bootstrap", "pi"]
+    env["PATH"] = fake_pi(boundary_env)["PATH"]
+    run_installed("/bin/sh", "-c", bootstrap + " --yes")
+    assert not project.exists()
+
     report = json.loads(run_installed(*module, "check", "--json"))
     assert report["shim"]["status"] == "current"
     run_installed(*module, "export-bin", "--json")
@@ -7769,6 +7768,61 @@ def test_model_inspection_keeps_secrets_and_state_lock_closed(
     _assert_snapshot_preserved(henv, before)
     if not result.strace_available:
         pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        (("import", "--apply", "--host", "pi", "--yes", "--json"), 0),
+        (("import", "--apply", "--host", "pi", "--json"), 4),
+        (("bootstrap", "pi", "--dry-run", "--json"), 0),
+        (("bootstrap", "pi", "--yes", "--json"), 0),
+        (("bootstrap", "pi", "--instance", "managed", "--yes", "--json"), 5),
+    ],
+)
+def test_setup_keeps_canaries_closed(
+    audit_cli: AuditCLI,
+    boundary_env: HermeticEnv,
+    canaries: CanaryFiles,
+    command: tuple[str, ...],
+    expected: int,
+) -> None:
+    from test_bootstrap import fake_pi
+
+    boundary_env.env.update(fake_pi(boundary_env, "0.0.0" if expected == 5 else "1.10.0"))
+    gateway = {"baseUrl": "https://setup.example.invalid/v1", "api": "openai-completions"}
+    inline, *_ = canaries.all_tokens
+    (boundary_env.pi_agent_dir / "models.json").write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "public-looking": {
+                        **gateway,
+                        "apiKey": inline,
+                        "models": [{"id": "secret-model"}],
+                    },
+                    "gateway": {
+                        **gateway,
+                        "apiKey": "$SETUP_KEY",
+                        "models": [{"id": "example-model"}],
+                    },
+                }
+            }
+        )
+    )
+    result = audit_cli(*command)
+    assert result.returncode == expected, (result.stdout, result.stderr)
+    for directory in (
+        boundary_env.sheba_config_dir,
+        boundary_env.sheba_bin_dir,
+        boundary_env.sheba_state_dir,
+    ):
+        for file in directory.rglob("*"):
+            if file.is_file():
+                data = file.read_bytes()
+                assert all(token.encode() not in data for token in canaries.all_tokens)
+    if "bootstrap" in command and "--dry-run" in command or expected in (4, 5):
+        assert not boundary_env.sheba_state_dir.exists()
 
 
 def test_setup_rejects_a_native_config_target_before_open(

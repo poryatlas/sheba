@@ -192,6 +192,7 @@ def _plugin_toggles(resolution: EffectiveResolution) -> dict[str, dict[str, bool
 def _validate_standalone_plugins(
     loaded_config: LoadedConfig | None, resolution: EffectiveResolution
 ) -> None:
+    _plugin_toggles(resolution)
     if unauthorized_host_plugins(loaded_config, resolution):
         raise ConflictOrDeniedError(
             "AGY standalone cannot suppress an unauthorized native plugin",
@@ -201,6 +202,16 @@ def _validate_standalone_plugins(
         raise ConflictOrDeniedError(
             "AGY standalone plugin isolation is unverified for configured plugin selections",
             code="agy_standalone_isolation_unverified",
+        )
+
+
+def _validate_acp_plugin_projection(resolution: EffectiveResolution) -> None:
+    if _plugin_toggles(resolution) and not (
+        resolution.skills_enabled or resolution.mcps_enabled or resolution.rules_enabled
+    ):
+        raise ConflictOrDeniedError(
+            "AGY ACP plugin toggles require isolated resource rendering",
+            code="agy_plugin_projection_unverified",
         )
 
 
@@ -557,7 +568,6 @@ class AgyAdapter(HostAdapter):
             else None,
         )
         try:
-            _plugin_toggles(resolution)
             _validate_standalone_plugins(loaded_config, resolution)
         except ConflictOrDeniedError as exc:
             return NativeReadiness(blockers=(exc.code,))
@@ -710,12 +720,8 @@ class AgyAdapter(HostAdapter):
                     raise ConflictOrDeniedError(
                         "AGY public paths cannot be verified", code="unsafe_public_agy_root"
                     ) from None
+            _validate_acp_plugin_projection(resolution)
             if not active:
-                if plugins:
-                    raise ConflictOrDeniedError(
-                        "AGY ACP plugin toggles require isolated resource rendering",
-                        code="agy_plugin_projection_unverified",
-                    )
                 args.extend(_acp_root_args(empty_root, public.root_dir))
         else:
             if not parsed_args.is_standalone_probe:

@@ -39,11 +39,25 @@ _PRESET_OPTIONS = {
     "remove": _PRESET_CHANGE,
     "recover": _PRESET_CHANGE,
 }
+_BOOTSTRAP_HOSTS = ("pi", "codex", "agy")
+_BOOTSTRAP_ENUMS = {"--instance": ("native", "managed"), "--profile": ("clean", "daily")}
 _PUBLIC_OPTIONS = {
     "check": _CHECK,
     "doctor": _CHECK,
     "preset": (),
     "init": _CWD_JSON,
+    "bootstrap": (
+        "--profile",
+        "--instance",
+        "--instance-name",
+        "--model",
+        "--guardrails",
+        "--cwd",
+        "--dry-run",
+        "--yes",
+        "--accept-plan",
+        "--json",
+    ),
     "grant": ("--revoke", "--scope", "-C", *_CWD_JSON),
     "export-bin": (
         "--bin-dir",
@@ -99,6 +113,7 @@ _FREE_FORM_OPTIONS = (
     "--preset",
     "--revision",
     "--instance",
+    "--instance-name",
     "--source",
     "--review-model",
     "--accept-plan",
@@ -149,6 +164,10 @@ def _bash_or_zsh(shell: str) -> str:
         for flag, values in _ENUMS.items()
         if flag not in {"--scope", "--target"}
     )
+    local_enums = "\n".join(
+        f"          {flag}) candidates='{' '.join(values)}' ;;"
+        for flag, values in _BOOTSTRAP_ENUMS.items()
+    )
     body = f"""  if (( index == 1 )); then
     candidates='{commands}'
   else
@@ -157,6 +176,9 @@ def _bash_or_zsh(shell: str) -> str:
       completion) candidates='{shells} {help_options}' ;;
 {nested_options}
     esac
+    if [[ "$command" == bootstrap ]] && (( index == 2 )); then
+      candidates='{" ".join((*_PUBLIC_OPTIONS["bootstrap"], *_HELP, *_BOOTSTRAP_HOSTS))}'
+    fi
     if [[ " $candidates " == *" $previous "* ]]; then
       case "$previous" in
 {enums}
@@ -174,6 +196,11 @@ def _bash_or_zsh(shell: str) -> str:
           fi
           ;;
         {"|".join(_FREE_FORM_OPTIONS)}) candidates='' ;;
+      esac
+    fi
+    if [[ "$command" == bootstrap ]]; then
+      case "$previous" in
+{local_enums}
       esac
     fi
   fi
@@ -249,6 +276,8 @@ def _fish() -> str:
         test (count $tokens) -ge 3
         and test "$tokens[2]" = "$argv[1]"
         and test "$tokens[3]" = "$argv[2]"
+    else if test "$argv[1]" = bootstrap-host
+        test (count $tokens) -eq 2; and test "$tokens[2]" = bootstrap
     else if contains -- "$argv[1]" model mux preset
         test (count $tokens) -eq 2; and test "$tokens[2]" = "$argv[1]"
     else
@@ -261,6 +290,7 @@ end""",
         f"complete -c sheba -n '__sheba_context mux' -a '{' '.join(_MUX_OPTIONS)}'",
         f"complete -c sheba -n '__sheba_context preset' -a '{' '.join(_PRESET_OPTIONS)}'",
         f"complete -c sheba -n '__sheba_context completion' -a '{' '.join(SHELLS)}'",
+        f"complete -c sheba -n '__sheba_context bootstrap-host' -a '{' '.join(_BOOTSTRAP_HOSTS)}'",
     ]
     command_options = {
         "root": (),
@@ -275,7 +305,9 @@ end""",
             if flag in _TAKES_VALUE:
                 option += " -r -f"
             values = _ENUMS.get(flag)
-            if command == "grant" and flag == "--scope":
+            if command == "bootstrap" and flag in _BOOTSTRAP_ENUMS:
+                values = _BOOTSTRAP_ENUMS[flag]
+            elif command == "grant" and flag == "--scope":
                 values = None
             elif command == "review" and flag == "--target":
                 values = _REVIEW_TARGETS

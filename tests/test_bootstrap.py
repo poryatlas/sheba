@@ -1,0 +1,765 @@
+import json
+import stat
+
+import pytest
+
+from conftest import run_sheba_subprocess
+
+
+def fake_pi(henv, version="1.10.0"):
+    binary = henv.root / "pi-distribution" / "pi"
+    binary.parent.mkdir(exist_ok=True)
+    binary.write_text("#!/bin/sh\nexit 99\n")
+    binary.chmod(0o700)
+    (binary.parent / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "@earendil-works/pi-coding-agent",
+                "version": version,
+                "bin": {"pi": "pi"},
+            }
+        )
+    )
+    return henv.env | {"PATH": f"{binary.parent}:{henv.env['PATH']}"}
+
+
+def test_managed_bootstrap_lifecycle(v02_env):
+    env = fake_pi(v02_env)
+    args = [
+        "bootstrap",
+        "pi",
+        "--profile",
+        "daily",
+        "--instance",
+        "managed",
+        "--instance-name",
+        "personal",
+        "--guardrails",
+        "--model",
+        "pi-sonnet",
+        "--json",
+    ]
+    preview = run_sheba_subprocess([*args, "--dry-run"], env, cwd=v02_env.root)
+    assert preview.returncode == 0, (preview.stdout, preview.stderr)
+    report = json.loads(preview.stdout)
+    assert report["status"] == "preview"
+    assert report["guardrails_status"] == "unverified"
+    root = v02_env.xdg_data / "sheba" / "instances" / "pi" / "personal"
+    assert not root.exists()
+    assert not v02_env.sheba_state_dir.exists()
+    applied = run_sheba_subprocess(
+        [*args, "--accept-plan", report["plan_digest"]], env, cwd=v02_env.root
+    )
+    assert applied.returncode == 0, (applied.stdout, applied.stderr)
+    assert json.loads(applied.stdout)["status"] == "applied"
+    assert stat.S_IMODE(root.stat().st_mode) == 0o700
+    assert stat.S_IMODE((root / "settings.json").stat().st_mode) == 0o600
+    assert stat.S_IMODE((v02_env.sheba_config_dir / "host.toml").stat().st_mode) == 0o600
+    assert len(list(v02_env.sheba_bin_dir.iterdir())) == 9
+    assert not (v02_env.root / "sheba.toml").exists()
+    (root / "settings.json").write_text('{"keep": true}\n')
+    repeat = run_sheba_subprocess([*args, "--yes"], env, cwd=v02_env.root)
+    assert repeat.returncode == 0, (repeat.stdout, repeat.stderr)
+    assert json.loads(repeat.stdout)["status"] == "unchanged"
+    assert (root / "settings.json").read_text() == '{"keep": true}\n'
+
+
+def test_native_bootstrap_and_wrong_pin(v02_env):
+    env = fake_pi(v02_env, "1.0.0")
+    args = ["bootstrap", "pi", "--instance", "native", "--yes", "--json"]
+    result = run_sheba_subprocess(args, env, cwd=v02_env.root)
+    assert result.returncode == 5, (result.stdout, result.stderr)
+    assert not v02_env.sheba_state_dir.exists()
+    env = fake_pi(v02_env)
+    settings = v02_env.pi_agent_dir / "settings.json"
+    settings.write_text('{"keep": true}\n')
+    result = run_sheba_subprocess(args, env, cwd=v02_env.root)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert json.loads(result.stdout)["instance"] == "native"
+    assert settings.read_text() == '{"keep": true}\n'
+
+
+def test_managed_bootstrap_refuses_unrecorded_root_and_keeps_local_shim(v02_env):
+    env = fake_pi(v02_env)
+    root = v02_env.xdg_data / "sheba" / "instances" / "pi" / "default"
+    root.mkdir(parents=True)
+    args = ["bootstrap", "pi", "--instance", "managed", "--yes", "--json"]
+    result = run_sheba_subprocess(args, env, cwd=v02_env.root)
+    assert result.returncode == 4
+    assert "setup_root_conflict" in result.stderr
+    root.rmdir()
+    v02_env.sheba_bin_dir.mkdir(mode=0o700)
+    unmanaged = v02_env.sheba_bin_dir / "pi-daily"
+    unmanaged.write_text("local script")
+    result = run_sheba_subprocess(args, env, cwd=v02_env.root)
+    assert result.returncode == 4
+    assert "shim_conflict" in result.stderr
+    assert unmanaged.read_text() == "local script"
+    assert not (v02_env.sheba_config_dir / "host.toml").exists()
+
+
+@pytest.mark.parametrize("instance", ["native", "managed"])
+def test_bootstrap_codex_has_an_independent_public_home(v02_env, instance):
+    import tomllib
+
+    binary = v02_env.root / "codex-package" / "bin" / "codex"
+    binary.parent.mkdir(parents=True)
+    binary.write_text("#!/bin/sh\nexit 99\n")
+    binary.chmod(0o700)
+    (binary.parent.parent / "codex-package.json").write_text(
+        json.dumps(
+            {
+                "layoutVersion": 1,
+                "variant": "codex",
+                "entrypoint": "bin/codex",
+                "version": "0.179.0",
+            }
+        )
+    )
+    env = v02_env.env | {"PATH": f"{binary.parent}:{v02_env.env['PATH']}"}
+    result = run_sheba_subprocess(
+        ["bootstrap", "codex", "--instance", instance, "--yes", "--json"], env, cwd=v02_env.root
+    )
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    config = tomllib.loads((v02_env.sheba_config_dir / "host.toml").read_text())
+    host = config["hosts"]["codex"]
+    if instance == "managed":
+        assert host["public"]["codex_home"] != host["instances"]["default"]["root_dir"]
+    assert host["public"]["codex_home"] != str(v02_env.codex_home)
+    repeat = run_sheba_subprocess(
+        ["bootstrap", "codex", "--instance", instance, "--yes", "--json"], env, cwd=v02_env.root
+    )
+    assert repeat.returncode == 0, repeat
+    assert json.loads(repeat.stdout)["status"] == "unchanged"
+
+
+def test_bootstrap_preserves_recorded_dsh_launcher(v02_env):
+    env = fake_pi(v02_env)
+    old = run_sheba_subprocess(["export-bin", "--include-unverified"], env, cwd=v02_env.root)
+    assert old.returncode == 0, old.stderr
+    dsh = v02_env.sheba_bin_dir / "sheba-dsh"
+    before = (dsh.stat().st_ino, dsh.read_bytes())
+    result = run_sheba_subprocess(["bootstrap", "pi", "--yes"], env, cwd=v02_env.root)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert (dsh.stat().st_ino, dsh.read_bytes()) == before
+    manifest = json.loads((v02_env.sheba_state_dir / "v1" / "shims.json").read_text())
+    assert "sheba-dsh" in manifest["directories"][str(v02_env.sheba_bin_dir)]
+
+
+@pytest.fixture
+def agy_binary(v02_env, monkeypatch):
+    import hashlib
+
+    from sheba.hosts import agy
+
+    binary = v02_env.root / "tools" / "agy"
+    binary.write_text("#!/bin/sh\nprintf '1.6.2\\n'\n")
+    binary.chmod(0o700)
+    monkeypatch.setattr(agy, "_PINNED_SHA256", hashlib.sha256(binary.read_bytes()).hexdigest())
+    return binary
+
+
+@pytest.mark.parametrize("instance", ["native", "managed"])
+def test_bootstrap_agy_repeat_and_custom_root_readiness(v02_env, agy_binary, instance):
+    from sheba.bootstrap import BootstrapOptions
+    from sheba.setup_plan import apply_setup_plan, plan_bootstrap
+    from sheba.types import HostId
+
+    env = v02_env.env
+    cwd = str(v02_env.root)
+    if instance == "native":
+        root = v02_env.root / "custom-agy"
+        root.mkdir()
+        v02_env.write_host_toml(f'[hosts.agy]\nroot_dir = "{root}"\n')
+
+    def rebuild():
+        return plan_bootstrap(
+            cwd, env, options=BootstrapOptions(host=HostId.AGY, instance=instance)
+        )
+
+    result = apply_setup_plan(rebuild(), rebuild=rebuild, env=env)
+    assert result["status"] == "applied"
+    assert result["entry_readiness"]["standalone"] == "unverified"
+    assert result["t3_candidate"] is None
+    assert result["entry_readiness"]["standalone_blocker"] == "agy_standalone_isolation_unverified"
+    instance_dir = v02_env.xdg_data / "sheba" / "instances"
+    installed = [
+        instance_dir / "agy-public" / "antigravity-cli" / "settings.json",
+    ]
+    if instance == "managed":
+        installed.append(instance_dir / "agy" / "default" / "antigravity-cli" / "settings.json")
+    assert apply_setup_plan(rebuild(), rebuild=rebuild, env=env)["status"] == "unchanged"
+    assert all(
+        path.read_bytes() == b"{}\n" and path.stat().st_mode & 0o777 == 0o600 for path in installed
+    )
+
+
+def test_bootstrap_materialization_keeps_effective_profile(v02_env):
+    import tomllib
+
+    env = fake_pi(v02_env)
+    profile = (
+        'host = "pi"\nshim_name = "my-daily"\ndefault_model = "custom"\n'
+        'plugins_disable = ["example"]\narg_precedence = "caller-wins"\n'
+    )
+    config = v02_env.write_global_config(
+        '[providers.sample]\nprotocol = "anthropic-messages"\nauth_kind = "none"\n'
+        'base_url = "https://example.invalid"\nvisibility = "public"\n'
+        '[models.custom]\nprovider = "sample"\nremote_id = "custom-model"\nvisibility = "public"\n'
+        '[plugins.example]\nhost = "pi"\nnative_ref = "example"\nvisibility = "public"\n'
+        f"[profiles.pi-daily]\n{profile}[profiles.pi-daily.pi]\nguardrails = true\n"
+    )
+    before = tomllib.loads(config.read_text())["profiles"]["pi-daily"]
+    result = run_sheba_subprocess(
+        ["bootstrap", "pi", "--profile", "daily", "--instance", "managed", "--yes", "--json"],
+        env,
+        cwd=v02_env.root,
+    )
+    assert result.returncode == 0, result
+    machine = tomllib.loads((v02_env.sheba_config_dir / "host.toml").read_text())
+    assert machine["profiles"]["pi-daily"] == before | {"instance_id": "default"}
+
+
+@pytest.mark.parametrize("after_callback", [False, True])
+def test_post_manifest_rename_reports_every_residual(v02_env, monkeypatch, after_callback):
+    import errno
+    import os
+
+    from sheba import shims
+    from sheba.bootstrap import BootstrapOptions
+    from sheba.setup_plan import apply_setup_plan, plan_bootstrap
+    from sheba.types import HostId, StateIOError
+
+    env = fake_pi(v02_env)
+    manifest = v02_env.sheba_state_dir / "v1" / "shims.json"
+    atomic_write = shims.atomic_write_bytes
+
+    def fail_after_rename(root, relpath, *args, **kwargs):
+        atomic_write(root, relpath, *args, **kwargs)
+        if root / relpath == manifest:
+            raise OSError(errno.EIO, "injected post-manifest rename failure")
+
+    if after_callback:
+        monkeypatch.setattr(shims, "atomic_write_bytes", fail_after_rename)
+    else:
+        replace_entry = os.replace
+
+        def fail_after_replace(source, target, **kwargs):
+            replace_entry(source, target, **kwargs)
+            if target == manifest.name:
+                raise OSError(errno.EIO, "injected manifest rename error")
+
+        monkeypatch.setattr(os, "replace", fail_after_replace)
+
+    def rebuild():
+        return plan_bootstrap(str(v02_env.root), env, options=BootstrapOptions(host=HostId.PI))
+
+    with pytest.raises(StateIOError, match="preview setup again") as caught:
+        apply_setup_plan(rebuild(), rebuild=rebuild, env=env)
+    assert caught.value.code == "setup_compensation_incomplete"
+    shims_left = list(v02_env.sheba_bin_dir.iterdir())
+    assert len(shims_left) == 9 and manifest.exists()
+    assert all(str(path) in str(caught.value) for path in [manifest, *shims_left])
+    assert not (v02_env.sheba_global_dir / "config.toml").exists()
+    assert not (v02_env.sheba_config_dir / "host.toml").exists()
+
+
+def test_bootstrap_accept_plan_binds_shim_mode(v02_env):
+    env = fake_pi(v02_env)
+    args = ["bootstrap", "pi", "--json"]
+    installed = run_sheba_subprocess([*args, "--yes"], env, cwd=v02_env.root)
+    assert installed.returncode == 0, installed
+    preview = run_sheba_subprocess([*args, "--dry-run"], env, cwd=v02_env.root)
+    assert preview.returncode == 0, preview
+    digest = json.loads(preview.stdout)["plan_digest"]
+    shim = v02_env.sheba_bin_dir / "pi-clean"
+    inode = shim.stat().st_ino
+    shim.chmod(0o600)
+    accepted = run_sheba_subprocess([*args, "--accept-plan", digest], env, cwd=v02_env.root)
+    assert accepted.returncode == 4, accepted
+    assert "setup_plan_changed" in accepted.stdout
+    assert shim.stat().st_ino == inode and stat.S_IMODE(shim.stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize("error_code", [5, 6])
+def test_bootstrap_agy_probe_errors_are_controlled(v02_env, agy_binary, monkeypatch, error_code):
+    import errno
+    import subprocess
+
+    from sheba.bootstrap import BootstrapOptions
+    from sheba.hosts.agy import AgyAdapter
+    from sheba.setup_plan import plan_bootstrap
+    from sheba.types import HostId, ShebaError
+
+    def probe(*args):
+        if error_code == 6:
+            raise OSError(errno.EIO, "injected AGY probe failure")
+        raise subprocess.TimeoutExpired("agy", 1)
+
+    monkeypatch.setattr(AgyAdapter, "_probe_pinned_version", probe)
+    with pytest.raises(ShebaError) as caught:
+        plan_bootstrap(str(v02_env.root), v02_env.env, options=BootstrapOptions(host=HostId.AGY))
+    assert caught.value.exit_code == error_code
+
+
+def test_bootstrap_redacts_launcher_path_components(v02_env, monkeypatch):
+    from sheba import bootstrap
+    from sheba.types import HostId
+
+    env = fake_pi(v02_env)
+    export = bootstrap._export_configured_shims
+
+    def export_with_synthetic_entry(*args, **kwargs):
+        result = export(*args, **kwargs)
+        entry = next(entry for entry in result.entries if entry["profile"] == "pi-clean")
+        entry["name"] = "pi-key-sample"
+        entry["path"] = str(v02_env.sheba_bin_dir / entry["name"])
+        return result
+
+    monkeypatch.setattr(bootstrap, "_export_configured_shims", export_with_synthetic_entry)
+    options = bootstrap.BootstrapOptions(host=HostId.PI, dry_run=True)
+    report = bootstrap.build_bootstrap_plan(str(v02_env.root), env, options).report("preview")
+    assert "pi-key-sample" not in json.dumps(report)
+    assert report["t3_candidate"].endswith("/<redacted>")
+
+
+@pytest.mark.parametrize("identical", [True, False])
+def test_bootstrap_reuses_only_identical_starter_provider(v02_env, identical):
+    import tomllib
+
+    from sheba.starters import load_standard_starter
+    from sheba.tomledit import add_missing_toml_fields
+
+    env = fake_pi(v02_env)
+    starter = load_standard_starter()
+    fields = tomllib.loads(starter.catalog_bytes.decode())["providers"]["anthropic"]
+    if not identical:
+        fields["base_url"] = "https://other.example.invalid"
+    machine = v02_env.write_host_toml(
+        add_missing_toml_fields(
+            None, {("providers", "anthropic", k): v for k, v in fields.items()}
+        ).decode()
+    )
+    before = machine.read_bytes()
+    result = run_sheba_subprocess(
+        ["bootstrap", "pi", "--model", "pi-sonnet", "--yes", "--json"], env, cwd=v02_env.root
+    )
+    if identical:
+        assert result.returncode == 0, result
+        data = tomllib.loads(machine.read_text())
+        assert data["providers"] == {"anthropic": fields}
+        assert data["models"]["pi-sonnet"]["provider"] == "anthropic"
+    else:
+        assert result.returncode == 4, result
+        assert "setup_field_conflict" in result.stderr
+        assert machine.read_bytes() == before
+
+
+def test_bootstrap_repeat_checks_saved_model_credential(v02_env):
+    env = fake_pi(v02_env)
+    args = ["bootstrap", "pi", "--yes", "--json"]
+    for options in (["--model", "pi-sonnet"], []):
+        result = run_sheba_subprocess([*args, *options], env, cwd=v02_env.root)
+        assert result.returncode == 0, result
+        report = json.loads(result.stdout)
+        assert report["credential_required"] == "ANTHROPIC_API_KEY"
+        assert report["t3_candidate"] is None
+
+
+@pytest.mark.parametrize(
+    "launcher", ["pi-clean", "pi-daily", "codex-clean", "codex-daily", "agy-clean", "agy-daily"]
+)
+def test_zero_config_check_considers_every_starter_shim(v02_env, launcher):
+    env = fake_pi(v02_env)
+    v02_env.sheba_bin_dir.mkdir(mode=0o700)
+    target = v02_env.sheba_bin_dir / launcher
+    target.write_text("unmanaged fixture\n")
+    result = run_sheba_subprocess(["check", "--host", "pi", "--json"], env, cwd=v02_env.root)
+    report = json.loads(result.stdout)
+    assert " bootstrap " not in report["next_action"]
+    assert launcher in report["next_action"]
+    assert target.read_text() == "unmanaged fixture\n"
+
+
+@pytest.mark.parametrize("root_base", ["process", "effective"])
+def test_relative_native_root_is_forbidden_setup_target(v02_env, root_base):
+    env = fake_pi(v02_env)
+    process = v02_env.root / "process"
+    effective = v02_env.root / "effective"
+    process.mkdir()
+    effective.mkdir()
+    native = {"process": process, "effective": effective}[root_base] / "native"
+    native.mkdir()
+    target = native / "config.toml"
+    target.write_text("# preserve\n")
+    v02_env.write_host_toml('[hosts.codex]\ncodex_home = "native"\n')
+
+    result = run_sheba_subprocess(
+        ["bootstrap", "pi", "--cwd", str(effective), "--dry-run", "--json"],
+        env | {"SHEBA_GLOBAL_CONFIG": str(target)},
+        cwd=process,
+    )
+    assert result.returncode == 2, result
+    assert "unsafe_setup_target" in result.stderr
+    assert target.read_text() == "# preserve\n"
+
+
+@pytest.mark.parametrize("output", [[], ["--json"]], ids=["text", "json"])
+def test_bootstrap_redacts_managed_instance_in_setup_report(v02_env, output):
+    result = run_sheba_subprocess(
+        ["bootstrap", "pi", "--instance-name", "pi-key-sample", "--dry-run", *output],
+        fake_pi(v02_env),
+        cwd=v02_env.root,
+    )
+    assert result.returncode == 0, result
+    assert "pi-key-sample" not in result.stdout + result.stderr
+    report = json.loads(result.stdout)
+    assert any(
+        change["key"] == "hosts.pi.instances.<redacted>.root_dir" for change in report["changes"]
+    )
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_bootstrap_agy_catalog_plugin_blocks_standalone_and_acp(v02_env, agy_binary, enabled):
+    from sheba.bootstrap import BootstrapOptions
+    from sheba.setup_plan import plan_bootstrap
+    from sheba.types import HostId
+
+    (v02_env.home / ".gemini").mkdir()
+    v02_env.write_global_config(
+        '[plugins.fixture]\nhost = "agy"\nnative_ref = "fixture"\n'
+        f'visibility = "public"\nenabled_by_default = {str(enabled).lower()}\n'
+    )
+    report = plan_bootstrap(
+        str(v02_env.root), v02_env.env, options=BootstrapOptions(host=HostId.AGY, instance="native")
+    ).report("preview")
+    assert report["entry_readiness"]["standalone"] == "unverified"
+    assert report["entry_readiness"]["standalone_blocker"] == "agy_standalone_isolation_unverified"
+    assert report["entry_readiness"]["t3_blocker"] == "agy_plugin_projection_unverified"
+    assert report["t3_candidate"] is None
+
+
+def test_bootstrap_requires_machine_env_var_binding_for_global_api_key_provider(v02_env):
+    env = fake_pi(v02_env)
+    v02_env.write_global_config(
+        '[providers.fixture]\nprotocol = "openai-compatible"\nauth_kind = "api-key"\n'
+        'base_url = "https://public.example.invalid/v1"\nvisibility = "public"\n'
+        '[models.fixture]\nprovider = "fixture"\nremote_id = "fixture"\nvisibility = "public"\n'
+    )
+    result = run_sheba_subprocess(
+        ["bootstrap", "pi", "--model", "fixture", "--dry-run", "--json"], env, cwd=v02_env.root
+    )
+    assert result.returncode == 0, result
+    report = json.loads(result.stdout)
+    assert report["entry_readiness"]["standalone_blocker"] == "missing_env_var_binding"
+    assert report["entry_readiness"]["t3_blocker"] == "missing_env_var_binding"
+    assert report["t3_candidate"] is None
+    assert "env_var in Machine config" in report["next_action"]
+
+
+@pytest.mark.parametrize(
+    "relative_native_root",
+    ["data/sheba/instances/pi/default", "data/sheba/bin"],
+    ids=["managed-instance", "launcher-bin"],
+)
+def test_bootstrap_rejects_process_cwd_relative_native_root_overlap(v02_env, relative_native_root):
+    process = v02_env.root / "process-cwd"
+    target_cwd = v02_env.root / "target-cwd"
+    process.mkdir()
+    target_cwd.mkdir()
+    env = {
+        **fake_pi(v02_env),
+        "XDG_DATA_HOME": str(process / "data"),
+        "PI_CODING_AGENT_DIR": relative_native_root,
+    }
+
+    result = run_sheba_subprocess(
+        [
+            "bootstrap",
+            "pi",
+            "--cwd",
+            str(target_cwd),
+            "--instance",
+            "managed",
+            "--dry-run",
+            "--json",
+        ],
+        env,
+        cwd=process,
+    )
+
+    assert result.returncode == 4, result
+    assert json.loads(result.stderr)["error"]["code"] == "setup_root_conflict"
+    assert not (process / "data").exists()
+
+
+@pytest.mark.parametrize("instance", ["native", "managed"])
+def test_bootstrap_rejects_codex_literal_tilde_bin_dir_overlap(v02_env, instance):
+    binary = v02_env.root / "codex-tilde" / "bin" / "codex"
+    binary.parent.mkdir(parents=True)
+    binary.write_text("#!/bin/sh\nexit 99\n")
+    binary.chmod(0o700)
+    (binary.parent.parent / "codex-package.json").write_text(
+        json.dumps(
+            {
+                "layoutVersion": 1,
+                "variant": "codex",
+                "entrypoint": "bin/codex",
+                "version": "0.179.0",
+            }
+        )
+    )
+    codex_dir = v02_env.root / "~" / "bin"
+    codex_dir.mkdir(parents=True, mode=0o700)
+    marker = codex_dir / "config.toml"
+    marker.write_text("# preserve\n")
+    v02_env.write_host_toml('[export]\nbin_dir = "~/bin"\n')
+    env = v02_env.env | {
+        "PATH": f"{binary.parent}:{v02_env.env['PATH']}",
+        "CODEX_HOME": "~/bin",
+    }
+
+    for flag in ("--dry-run", "--yes"):
+        result = run_sheba_subprocess(
+            ["bootstrap", "codex", "--instance", instance, flag, "--json"],
+            env,
+            cwd=v02_env.root,
+        )
+        assert result.returncode == 4, result
+        assert json.loads(result.stderr)["error"]["code"] == "setup_root_conflict"
+    assert list(codex_dir.iterdir()) == [marker]
+    assert marker.read_text() == "# preserve\n"
+
+
+@pytest.mark.parametrize("instance", ["native", "managed"])
+def test_bootstrap_rejects_state_dir_overlapping_relative_native_root(v02_env, instance):
+    process = v02_env.root / "state-process"
+    target_cwd = v02_env.root / "state-target"
+    process.mkdir()
+    target_cwd.mkdir()
+    env = {
+        **fake_pi(v02_env),
+        "XDG_STATE_HOME": str(process / "state"),
+        "PI_CODING_AGENT_DIR": "state/sheba/v1",
+    }
+
+    for flag in ("--dry-run", "--yes"):
+        result = run_sheba_subprocess(
+            [
+                "bootstrap",
+                "pi",
+                "--cwd",
+                str(target_cwd),
+                "--instance",
+                instance,
+                flag,
+                "--json",
+            ],
+            env,
+            cwd=process,
+        )
+        assert result.returncode == 4, result
+        assert json.loads(result.stderr)["error"]["code"] == "setup_root_conflict"
+    assert not (process / "state").exists()
+
+
+@pytest.mark.parametrize("section", ["private-instance", "public-root"])
+@pytest.mark.parametrize("instance", ["native", "managed"])
+def test_bootstrap_and_import_reject_state_dir_overlapping_codex_roots(v02_env, section, instance):
+    state_home = v02_env.root / "codex-state"
+    conflict_root = state_home / "sheba" / "v1"
+    conflict_root.mkdir(parents=True, mode=0o700)
+    if section == "private-instance":
+        v02_env.write_host_toml(
+            f'[hosts.codex.instances.work]\nroot_dir = "{conflict_root}"\n'
+            'visibility = "granted-projects"\n'
+        )
+    else:
+        v02_env.write_host_toml(f'[hosts.codex.public]\ncodex_home = "{conflict_root}"\n')
+    env = fake_pi(v02_env) | {"XDG_STATE_HOME": str(state_home)}
+
+    for flag in ("--dry-run", "--yes"):
+        result = run_sheba_subprocess(
+            ["bootstrap", "pi", "--instance", instance, flag, "--json"],
+            env,
+            cwd=v02_env.root,
+        )
+        assert result.returncode == 4, result
+        assert json.loads(result.stderr)["error"]["code"] == "setup_root_conflict"
+    for output in ([], ["--json"]):
+        import_result = run_sheba_subprocess(
+            ["import", "--host", "pi", "--dry-run", *output],
+            env,
+            cwd=v02_env.root,
+        )
+        assert import_result.returncode == 4, import_result
+        if output:
+            assert json.loads(import_result.stderr)["error"]["code"] == "setup_root_conflict"
+        else:
+            assert "state directory overlaps an active root" in import_result.stderr
+    assert list(conflict_root.iterdir()) == []
+    assert not (state_home / "sheba" / ".setup.lock").exists()
+
+
+@pytest.mark.parametrize("instance", ["native", "managed"])
+def test_bootstrap_rejects_relative_home_effective_cwd_bin_dir_overlap(v02_env, instance):
+    process = v02_env.root / "rel-home-process"
+    effective = v02_env.root / "rel-home-effective"
+    process.mkdir()
+    effective.mkdir()
+    codex_dir = effective / "home" / ".codex"
+    codex_dir.mkdir(parents=True, mode=0o700)
+    marker = codex_dir / "config.toml"
+    marker.write_text("# preserve\n")
+    binary = v02_env.root / "codex-rel-home" / "bin" / "codex"
+    binary.parent.mkdir(parents=True)
+    binary.write_text("#!/bin/sh\nexit 99\n")
+    binary.chmod(0o700)
+    (binary.parent.parent / "codex-package.json").write_text(
+        json.dumps(
+            {
+                "layoutVersion": 1,
+                "variant": "codex",
+                "entrypoint": "bin/codex",
+                "version": "0.179.0",
+            }
+        )
+    )
+    v02_env.write_host_toml(f'[export]\nbin_dir = "{codex_dir}"\n')
+    env = {
+        key: value
+        for key, value in v02_env.env.items()
+        if key not in {"CODEX_HOME", "PI_CODING_AGENT_DIR"}
+    } | {
+        "HOME": "home",
+        "PATH": f"{binary.parent}:{v02_env.env['PATH']}",
+    }
+
+    for flag in ("--dry-run", "--yes"):
+        result = run_sheba_subprocess(
+            [
+                "bootstrap",
+                "codex",
+                "--cwd",
+                str(effective),
+                "--instance",
+                instance,
+                flag,
+                "--json",
+            ],
+            env,
+            cwd=process,
+        )
+        assert result.returncode == 4, result
+        assert json.loads(result.stderr)["error"]["code"] == "setup_root_conflict"
+    assert list(codex_dir.iterdir()) == [marker]
+    assert marker.read_text() == "# preserve\n"
+
+
+@pytest.mark.parametrize("instance", ["native", "managed"])
+def test_bootstrap_rejects_project_native_dir_bin_dir_overlap(v02_env, instance):
+    project = v02_env.root / "project"
+    project_pi = project / ".pi"
+    project_pi.mkdir(parents=True, mode=0o700)
+    marker = project_pi / "settings.json"
+    marker.write_text('{"keep": true}\n')
+    v02_env.write_host_toml('[export]\nbin_dir = "project/.pi"\n')
+    env = fake_pi(v02_env)
+
+    for flag in ("--dry-run", "--yes"):
+        result = run_sheba_subprocess(
+            [
+                "bootstrap",
+                "pi",
+                "--cwd",
+                str(project),
+                "--instance",
+                instance,
+                flag,
+                "--json",
+            ],
+            env,
+            cwd=v02_env.root,
+        )
+        assert result.returncode == 4, result
+        assert json.loads(result.stderr)["error"]["code"] == "setup_root_conflict"
+    assert list(project_pi.iterdir()) == [marker]
+    assert marker.read_text() == '{"keep": true}\n'
+
+
+@pytest.mark.parametrize("instance", ["native", "managed"])
+def test_bootstrap_and_import_reject_worktree_root_symlink_native_dir(v02_env, instance):
+    project = v02_env.root / "wt-project"
+    sub = project / "src"
+    sub.mkdir(parents=True)
+    (project / ".git").mkdir()
+    export_dir = v02_env.root / "symlinked-export"
+    export_dir.mkdir(mode=0o700)
+    (project / ".pi").symlink_to(export_dir, target_is_directory=True)
+    v02_env.write_host_toml(f'[export]\nbin_dir = "{export_dir}"\n')
+    env = fake_pi(v02_env)
+
+    for flag in ("--dry-run", "--yes"):
+        result = run_sheba_subprocess(
+            [
+                "bootstrap",
+                "pi",
+                "--cwd",
+                str(sub),
+                "--instance",
+                instance,
+                flag,
+                "--json",
+            ],
+            env,
+            cwd=v02_env.root,
+        )
+        assert result.returncode == 4, result
+        assert json.loads(result.stderr)["error"]["code"] == "setup_root_conflict"
+    assert list(export_dir.iterdir()) == []
+
+    state_home = v02_env.root / "wt-state"
+    (state_home / "sheba").mkdir(parents=True, mode=0o700)
+    (project / ".pi").unlink()
+    (project / ".pi").symlink_to(state_home / "sheba", target_is_directory=True)
+    (v02_env.pi_agent_dir / "models.json").write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "gw": {
+                        "baseUrl": "https://gw.example.invalid/v1",
+                        "apiKey": "GW_API_KEY",
+                        "models": [{"id": "gw-1"}],
+                    }
+                }
+            }
+        )
+    )
+    import_env = env | {"XDG_STATE_HOME": str(state_home)}
+    import_result = run_sheba_subprocess(
+        ["import", "--host", "pi", "--apply", "--yes", "--json"],
+        import_env,
+        cwd=sub,
+    )
+    assert import_result.returncode == 4, import_result
+    assert json.loads(import_result.stderr)["error"]["code"] == "setup_root_conflict"
+    assert list((state_home / "sheba").iterdir()) == []
+
+
+def test_bootstrap_treats_empty_native_root_env_var_as_unset(v02_env):
+    import shutil
+
+    shutil.rmtree(v02_env.home / ".pi")
+    env = fake_pi(v02_env) | {"PI_CODING_AGENT_DIR": ""}
+    result = run_sheba_subprocess(
+        ["bootstrap", "pi", "--dry-run", "--json"],
+        env,
+        cwd=v02_env.root,
+    )
+    assert result.returncode == 0, result
+    report = json.loads(result.stdout)
+    assert report["instance"] == "managed"
+    assert (
+        str(v02_env.root) not in report["instance_root"]
+        or "instances/pi/default" in report["instance_root"]
+    )

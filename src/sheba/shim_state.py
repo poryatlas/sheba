@@ -2091,6 +2091,7 @@ def inspect_sibling_shim_conflicts_with_state_readonly(
     exclude_name: str | None = None,
     allow_repairable_mode: bool = False,
     include_unverified: bool = False,
+    include_starters: bool = False,
 ) -> tuple[list[tuple[str, str | None]], bool]:
     """Report conflicting launchers plus whether the export directory could not be inspected."""
     directory, required_mode = resolve_bin_dir(env, loaded_config)
@@ -2102,6 +2103,11 @@ def inspect_sibling_shim_conflicts_with_state_readonly(
         for profile in sorted(loaded_config.profiles.values(), key=lambda item: item.name):
             if profile.host in hosts:
                 targets.setdefault(profile.shim_name, (profile.host, profile))
+    if include_starters:
+        from sheba.starters import load_standard_starter
+
+        for profile in load_standard_starter().global_config.profiles.values():
+            targets.setdefault(profile.shim_name, (profile.host, profile))
     manifest = load_shim_manifest_readonly(resolve_state_dir(env))
     dir_records = manifest.directories.get(str(directory), {}) if manifest else {}
     conflicts: list[tuple[str, str | None]] = []

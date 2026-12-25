@@ -444,6 +444,55 @@ sys.addaudithook(require_read_only)
         for key in ("skill_index_bytes", "skill_body_bytes")
     }
 
+    from test_bootstrap import fake_pi
+
+    bootstrap_env = fake_pi(env)
+    args = [str(console), "bootstrap", "pi", "--instance", "managed", "--json"]
+
+    def bootstrap(*flags):
+        result = subprocess.run(
+            [*args, *flags],
+            cwd=outside,
+            env=bootstrap_env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=20,
+        )
+        assert result.returncode == 0, (result.stdout, result.stderr)
+        return json.loads(result.stdout)
+
+    before = _filesystem_metadata(env.root)
+    preview = bootstrap("--dry-run")
+    assert preview["status"] == "preview"
+    assert _filesystem_metadata(env.root) == before
+    assert bootstrap("--accept-plan", preview["plan_digest"])["status"] == "applied"
+    assert bootstrap("--yes")["status"] == "unchanged"
+    assert {path.name for path in env.sheba_bin_dir.iterdir()} == {
+        "sheba-pi",
+        "sheba-codex",
+        "sheba-agy",
+        "pi-clean",
+        "pi-daily",
+        "codex-clean",
+        "codex-daily",
+        "agy-clean",
+        "agy-daily",
+    }
+    assert stat.S_IMODE((env.sheba_config_dir / "host.toml").stat().st_mode) == 0o600
+    assert stat.S_IMODE((env.sheba_global_dir / "config.toml").stat().st_mode) == 0o600
+    for shell in ("bash", "zsh", "fish"):
+        result = subprocess.run(
+            [str(console), "completion", shell],
+            cwd=outside,
+            env=isolated_env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=20,
+        )
+        assert result.returncode == 0 and "bootstrap" in result.stdout
+
 
 def test_collect_curated_skill_preserves_attribution_outside_footprint(tmp_path: Path) -> None:
     from sheba.resources.collect import collect_skill
@@ -2921,6 +2970,7 @@ def test_phase6_completion_is_static_and_public(v02_env, monkeypatch, capsys, sh
         "check",
         "doctor",
         "init",
+        "bootstrap",
         "grant",
         "export-bin",
         "claim",
@@ -2942,6 +2992,8 @@ def test_phase6_completion_is_static_and_public(v02_env, monkeypatch, capsys, sh
         "dry-run",
         "apply",
         "accept-plan",
+        "instance-name",
+        "guardrails",
         "scope",
         "include-unverified",
     ):
