@@ -57,11 +57,24 @@ sheba bootstrap pi --profile daily --dry-run --json
 sheba bootstrap pi --profile daily
 ```
 
-For automation, pass `--accept-plan DIGEST` from the preview, or use `--yes` to approve the current plan. Use `--instance native` to reuse a native root and `--instance managed --instance-name ID` for an isolated instance. The default profile is `clean` unless a standard profile is already selected. `--model` opts into a specific model. `--guardrails` records intent for Pi daily and reports it as unverified.
+For automation, pass `--accept-plan DIGEST` from the preview, or use `--yes` to approve the current plan. Use `--instance native` to reuse a native root and `--instance managed --instance-name ID` for an isolated instance. A fresh bootstrap selects `daily` by default and preserves an existing selection. `--model` opts into a specific model. `--guardrails` records intent for Pi daily and reports it as unverified.
 
 The default launchers are `sheba-pi`, `sheba-codex`, and `sheba-agy`. Use `sheba export-bin --include-unverified` to explicitly export DSH. Codex app-server and AGY ACP use separate public roots. Managed AGY standalone remains unverified and its launch protection returns exit 4. Complete Pi login from the chosen interactive launcher and use the native Codex login flow with the corresponding `CODEX_HOME`.
 
 To inspect native bindings, run `sheba import --dry-run --host pi --json`. Use `sheba import --apply --host pi` to preview and confirm the verified subset. Unknown gateways are written to Machine configuration with grant-scoped visibility. Import leaves default selections and project grants under your control.
+
+## Launch and Inspect
+
+Use `sheba run` directly, or use the same `$XDG_DATA_HOME/sheba/bin` launcher for a terminal and T3 Code. An unset `XDG_DATA_HOME` defaults to `$HOME/.local/share`. The `clean` profile retains applicable native discovery and user configuration.
+
+```sh
+sheba run pi --profile daily -- --mode rpc --no-session
+sheba run codex --profile daily -- app-server
+sheba run agy --profile daily -- acp --stdio
+sheba doctor --host pi --profile daily --instance work --surface t3-rpc --json
+```
+
+`--instance` selects an existing ID under the usual precedence and grant rules. Trusted v1 plugins and resources can use `surfaces` to limit where they run. `check` and `doctor` preview filtering and approval ownership. Pi RPC approval belongs to the RPC client and remains unverified by Sheba. Codex app-server and AGY ACP use dedicated public mappings. Pi Lite r1 retains its separate terminal launcher and qualification. See the [shared launcher design](docs/DESIGN.md#32-t3-code-exported-launchers-sheba-export-bin--invocation-topologies).
 
 ## Day-1 Workflow (`v0.1`)
 
@@ -75,8 +88,6 @@ sheba init
 # 3. Preview and export T3-Code-callable shims, printing copy-ready absolute paths
 sheba export-bin --dry-run
 sheba export-bin
-# -> /home/<user>/.local/share/sheba/bin/sheba-pi
-# -> /home/<user>/.local/share/sheba/bin/sheba-codex
 
 # 4. Paste the absolute shim path into T3 Code, then inspect entry evidence
 sheba check --host pi --entry t3:sheba-pi --json
@@ -205,7 +216,7 @@ Smart approval will require separate consent in each worktree. Stale consent blo
 | **[`v0.2`](ROADMAP.md#v02--unified-skill--mcp--rule-dsh--agy--bundled-workflow-skills)** | Unified `skill`/`mcp`/`rule` + revocable private projection, `dsh` & `agy` adapters + shims, `import --dry-run`, `model set`, static `completion`, and bundled workflow skills. |
 | **[`v0.3`](ROADMAP.md#v03--pluggable-multiplexer-bridge--neovim-ai-diff-review-interface)** | Multiplexer evaluation benchmark, pluggable `MuxAdapter` (`rex` & `tmux` first-class; `zellij` slot), and `ReviewBridge v1` for custom Neovim AI diff review plugins. |
 | **[`v0.4`](ROADMAP.md#v04--shebanvim-interactive-management-frontend)** | `sheba.nvim` (`0.10+`) interactive management UI over `sheba --json`. |
-| **[`Future`](ROADMAP.md#future--team-ci-pinned-skills-additional-backends--hardening)** | Possible future candidates (not yet committed): `sheba check --ci`, pinned `sheba skill add <repo>@<sha>`, `zellij` / `herdr-core`, worktree-mux binding, named proxies, `prompt`/`hook`/`subagent`, experimental OSC 7501, explicit `sheba run`, and OS hardening. |
+| **[`Future`](ROADMAP.md#future--team-ci-pinned-skills-additional-backends--hardening)** | Possible future candidates (not yet committed): `sheba check --ci`, pinned `sheba skill add <repo>@<sha>`, `zellij` / `herdr-core`, worktree-mux binding, named proxies, `prompt`/`hook`/`subagent`, experimental OSC 7501, external secret-manager integration (for example, `op run`-style injection), and OS hardening. |
 
 See [docs/DESIGN.md](docs/DESIGN.md) for the authoritative architecture and contracts, and [ROADMAP.md](ROADMAP.md) for milestone exit gates.
 

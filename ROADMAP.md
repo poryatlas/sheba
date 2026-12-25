@@ -14,7 +14,7 @@
 | **[v0.2](#v02--unified-skill--mcp--rule-dsh--agy--bundled-workflow-skills)** | Complete 4-host coverage, unified revocable resources, ergonomic onboarding & workflow skills | Unified `skill`/`mcp`/`rule` + revocable private projection + byte footprints + flat presets, `dsh` & `agy` adapters + shims, `import --dry-run`, `model set`, static `completion`, bundled skills |
 | **[v0.3](#v03--pluggable-multiplexer-bridge--neovim-ai-diff-review-interface)** | Bridge agents and developers through a fast, AI-operable multiplexer and custom Neovim diff review plugin | Multiplexer selection rubric & benchmark, `MuxAdapter` (`rex` & `tmux` first-class; `zellij` slot), `ReviewBridge v1` contract (`sheba mux`, `sheba review`) |
 | **[v0.4](#v04--shebanvim-interactive-management-frontend)** | Rich visual management inside Neovim consuming the same CLI read/error model | `sheba.nvim` (`0.10+`) modular UI frontend over `sheba --json` for configs, models, plugins, resources, visibility, shims, and review launch |
-| **[Future](#future--team-ci-pinned-skills-additional-backends--hardening)** | Exploratory candidates (possible future support, not yet committed) | Uncommitted candidates: `check --ci`, `skill add <repo>@<sha>`, `zellij` / `herdr-core`, worktree-mux binding, named proxies, `prompt`/`hook`/`subagent`, experimental OSC 7501, explicit `sheba run` & OS hardening |
+| **[Future](#future--team-ci-pinned-skills-additional-backends--hardening)** | Exploratory candidates (possible future support, not yet committed) | Uncommitted candidates: `check --ci`, `skill add <repo>@<sha>`, `zellij` / `herdr-core`, worktree-mux binding, named proxies, `prompt`/`hook`/`subagent`, experimental OSC 7501, external secret-manager integration (for example, `op run`-style injection) & OS hardening |
 
 **v0.3 supplement** · [Daily presets](docs/daily-presets.md) admits the reversible Pi Lite r1 manual terminal setup for the pinned Linux x86_64 Pi 1.10.0 standalone with Guardrails 0.24.2. [Smart approval for Pi and DSH](docs/daily-presets.md#4-smart-approval-for-pi-and-dsh) has separate opt-in and acceptance tests per host. DSH requires a qualified stable native release first. The v0.3 release gate and v0.4 scope stay unchanged.
 
@@ -98,6 +98,16 @@ The standard starter kit supplies a `clean` and a `daily` profile for Pi, Codex,
 
 Managed AGY standalone isolation, live T3 Code selection, and Pi daily Guardrails integration have separate verification gates. The manual v0.1 walkthrough and the Pi Lite r1 workflow remain available.
 
+#### v0.3.1 shared launch surfaces
+
+PR 2 delivers `sheba run`, shared terminal and T3 Code launchers, read-only surface and instance previews, and v1 plugin and resource surface limits. Codex app-server and AGY ACP use dedicated public mappings. Pi RPC approval belongs to the client and stays unverified by Sheba. The existing Pi Lite r1 qualification applies to its separate manual terminal contract.
+
+The L2 surface cases in [the host evidence suite](tests/test_host_evidence.py) use pinned artifacts, disposable HOME and XDG roots, and a non-root Linux network namespace with loopback as its only interface. The test runner supplies the binary and SHA-256 through the host's `SHEBA_TEST_*_BIN` and `SHEBA_TEST_*_EXPECTED_SHA256` variables. Cases that require unavailable pins or isolation are `BLOCKED / unverified`.
+
+The isolated PR 2 run observed Pi 1.10.0 launch, terminal, RPC, print, and authorization cases plus the Pi Lite r1 export regression. AGY 1.6.2 reached protocol 1 and the unauthenticated gates. Native plugin inventory verified the rendered toggles, and authenticated selection stays `unverified`. The Codex 0.179.0 matrix is `BLOCKED / unverified` until a permitted pinned binary is available.
+
+PR 3 owns Pi Daily's additive skills, rules and templates, the `grep`, `find`, `ls` and `codemode` tool additions, standalone Footer and optional Guardrails. PR 4 owns Codex stable homes, further AGY verification, and real T3 Code continuity through first use, cancellation, replacement, resume and restarts. Real T3 Code L3 remains `NOT RUN / unverified`. The isolated pinned-host matrix does not complete the release gates.
+
 ## v0.4 · `sheba.nvim` Interactive Management Frontend
 
 - **Goal**: Provide a fast, modular, interactive management UI inside Neovim (`0.10+`) over the `sheba` CLI consuming the exact same JSON capability & error model so developers can inspect and manage all Sheba resources without leaving their editor.
@@ -132,4 +142,4 @@ Managed AGY standalone isolation, live T3 Code selection, and Pi daily Guardrail
 - **Additional Configurable Resources**: Static prompt templates (`prompt`) first; executable `hook` and `subagent` abstractions only after host trigger timing and permission-inheritance behavior are empirically verified.
 - **Experimental Agent-State Signaling (OSC 7501)**: Display-only pane status indicator (`working` / `waiting` / `done`) — never driving authorization or proving task completion.
 - **Additional Hosts & Cross-OS Cold Install**: Optional adapters (e.g., Claude Code, OpenCode) and verified clean cold-install matrices across Linux & macOS.
-- **OS Hardening, Explicit `sheba run` Secret Backends & Structured Usage Views**: Linux `openat2` / `STATX_MNT_ID`, FD-bound ACLs, `setgid`/`fchown`, power-loss `fsync` proofs; independent explicit `sheba run` integration for external secret managers (`1Password`/`pass`/`age`); and read-only usage views consuming **only user-supplied structured stats** (explicitly rejecting session-transcript scanning, guessed billing/tokens, automatic import write-back, auto-executing remote skills, or resident workbench daemons).
+- **OS Hardening, External Secret Backends & Structured Usage Views**: Linux `openat2` / `STATX_MNT_ID`, FD-bound ACLs, `setgid`/`fchown`, power-loss `fsync` proofs; a separate launch integration for external secret managers (`1Password`/`pass`/`age`); and read-only usage views consuming **only user-supplied structured stats** (explicitly rejecting session-transcript scanning, guessed billing/tokens, automatic import write-back, auto-executing remote skills, or resident workbench daemons).
