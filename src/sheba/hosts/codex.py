@@ -5673,8 +5673,35 @@ class CodexAdapter(HostAdapter):
             native_providers = import_table(config.get("model_providers"))
             servers = config.get("mcp_servers")
             providers = {}
+            auth_fields = _AUTH_KEYS | {
+                "auth",
+                "aws",
+                "credential_file",
+                "env_http_headers",
+                "gateway_oauth",
+                "http_headers",
+                "oauth",
+            }
+            profile_name = config.get("profile")
+            profile = (
+                import_table(import_table(config.get("profiles")).get(profile_name))
+                if isinstance(profile_name, str)
+                else {}
+            )
+            inherited = config | profile
+            unverified_auth = (
+                bool((auth_fields | {"env_key"}) & inherited.keys())
+                or inherited.get("requires_openai_auth", False) is not False
+            )
             for name, route in builder.entries(native_providers, "model_providers"):
                 field = f"model_providers.{name}"
+                if "env_key" in route and (
+                    unverified_auth
+                    or auth_fields & route.keys()
+                    or route.get("requires_openai_auth", False) is not False
+                ):
+                    builder.diagnostic(field, "native_auth_unverified")
+                    continue
                 inline_key = next((key for key in sorted(_AUTH_KEYS) if key in route), None)
                 credential = builder.credential(
                     field + "." + (inline_key or "credential"),
@@ -5690,6 +5717,13 @@ class CodexAdapter(HostAdapter):
                     field,
                     url=route.get("base_url"),
                     credential=credential,
+                    verified_env=(
+                        set(route)
+                        <= {"name", "base_url", "env_key", "wire_api", "requires_openai_auth"}
+                        and route.get("wire_api", "responses") == "responses"
+                        and credential is not None
+                        and credential == route.get("env_key")
+                    ),
                     protocol="codex-native"
                     if route.get("requires_openai_auth") is True
                     else "openai-compatible",
@@ -6065,7 +6099,21 @@ class CodexAdapter(HostAdapter):
         native_route = (
             definitions.get(native_provider_id) if isinstance(definitions, dict) else None
         )
-        if not config_unverified and isinstance(native_route, dict):
+        # The pinned view can select a different binding than Sheba's declared defaults.
+        native_authorized = not config_unverified
+        if native_authorized and isinstance(native_route, dict) and loaded_config is not None:
+            try:
+                _authorize_native_candidate(
+                    pinned_config,
+                    loaded_config,
+                    resolution,
+                    model_override=overrides.get("model"),
+                    requirements=_enforced_requirements(views[-1][1]),
+                )
+            except (ConflictOrDeniedError, InvalidInputError, MissingBindingError) as exc:
+                blockers.add(exc.code)
+                native_authorized = False
+        if native_authorized and isinstance(native_route, dict):
             if "env_key" in native_route:
                 env_key = native_route["env_key"]
                 if _valid_native_env_var_name(env_key):
@@ -6097,13 +6145,12 @@ class CodexAdapter(HostAdapter):
                 reraise_if_io_error(exc)
                 return NativeReadiness(blockers=("native_config_unverified",))
 
-        matched: dict[str, ProviderRoute] = {}
+        matched = {route.id: route for route in explicit_providers}
         for candidates, layers in views:
             requirements = _enforced_requirements(layers)
             provider_ids = tuple(map(_effective_native_provider_id, candidates))
             routes = _matching_native_providers(loaded_config, *provider_ids)
             primary_routes = tuple(dict.fromkeys((*explicit_providers, *routes)))
-            matched.update((route.id, route) for route in primary_routes)
             # Launch locks every selected route against its primary view and verifies alternate
             # project views against the route each selects.
             endpoint_views = ((candidates[0], primary_routes),) + tuple(
@@ -6121,6 +6168,10 @@ class CodexAdapter(HostAdapter):
                     )
                 except (ConflictOrDeniedError, InvalidInputError, MissingBindingError) as exc:
                     blockers.add(exc.code)
+                else:
+                    provider_id = _effective_native_provider_id(native_config)
+                    if route := loaded_config.providers.get(provider_id):
+                        matched[provider_id] = route
                 for route in view_routes:
                     if not route.allowed_origins:
                         continue
@@ -6140,6 +6191,15 @@ class CodexAdapter(HostAdapter):
             providers=providers,
             blockers=tuple(sorted(blockers)),
             native_env_vars=native_env_vars,
+            provider_env_keys=tuple(
+                (provider_id, key)
+                for provider_id, definition in definitions.items()
+                if provider_id in loaded_config.providers
+                and isinstance(definition, dict)
+                and _valid_native_env_var_name(key := definition.get("env_key"))
+            )
+            if not config_unverified and isinstance(definitions, dict)
+            else (),
             startup_env_updates=tuple(startup_updates.items()),
         )
 

@@ -79,7 +79,6 @@ _MARKER = "# managed-by: sheba export-bin"
 _DEFAULT_SHIMS = {
     "sheba-pi": "pi",
     "sheba-codex": "codex",
-    "sheba-dsh": "dsh",
     "sheba-agy": "agy",
 }
 _PROBES = ("--version", "-V", "--help", "-h")
@@ -452,6 +451,52 @@ def test_check_redacts_credential_shaped_shim_name(isolated_cli: HermeticEnv) ->
     assert b"Launcher shim <redacted>" in plain.stdout
 
 
+@pytest.mark.parametrize("name", ["tok-fixture", "key-fixture", "sq0fixture"])
+def test_check_redacts_entry_and_sibling_launcher_conflict(
+    isolated_cli: HermeticEnv, name: str
+) -> None:
+    henv = isolated_cli
+    sibling = f"pi-{name}"
+    henv.write_host_toml(_CONFIG_V1 + _shim_profile(name, sibling))
+    henv.sheba_bin_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    (henv.sheba_bin_dir / sibling).write_text("local launcher")
+    sheba = henv.root / "tools" / "sheba"
+
+    for entry in (name, sibling):
+        result = _run(sheba, henv, "check", "--host", "pi", "--entry", entry, "--json")
+        report = _report(result)
+        assert name.encode() not in result.stdout + result.stderr
+        assert report["entry"] == "<redacted>"
+        assert "sibling launcher <redacted>" in report["next_action"].lower()
+        assert "--entry" not in report["next_action"]
+
+
+@pytest.mark.parametrize("name", ["tok-fixture", "key-fixture", "sq0fixture"])
+def test_check_redacts_independent_host_prefixed_shim_name(
+    isolated_cli: HermeticEnv, name: str
+) -> None:
+    henv = isolated_cli
+    sibling = f"pi-{name}"
+    henv.write_host_toml(_CONFIG_V1 + _shim_profile("daily", sibling))
+    henv.sheba_bin_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    (henv.sheba_bin_dir / sibling).write_text("local launcher")
+    sheba = henv.root / "tools" / "sheba"
+
+    selected = _run(sheba, henv, "check", "--profile", "daily", "--json")
+    selected_report = _report(selected)
+    assert name.encode() not in selected.stdout + selected.stderr
+    assert selected_report["entry"] == selected_report["shim"]["name"] == "<redacted>"
+    assert selected_report["shim"]["path"] == str(henv.sheba_bin_dir / "<redacted>")
+
+    for entry in (sibling, f"t3:{sibling}"):
+        result = _run(sheba, henv, "check", "--host", "pi", "--entry", entry, "--json")
+        report = _report(result)
+        assert name.encode() not in result.stdout + result.stderr
+        assert report["entry"] == "<redacted>"
+        assert "sibling launcher <redacted>" in report["next_action"].lower()
+        assert "--entry" not in report["next_action"]
+
+
 def test_export_through_symlinked_sheba_entry_is_current(isolated_cli: HermeticEnv) -> None:
     henv = isolated_cli
     sheba = henv.root / "tools" / "sheba"
@@ -523,6 +568,7 @@ def test_export_prefers_active_wheel_installation_over_path(
     isolated_cli: HermeticEnv, clone_a: Path
 ) -> None:
     henv = isolated_cli
+    henv.write_global_config("schema_version = 1\n")
     active, unrelated = _install_wheel_venvs(henv)
     python = active / "bin" / "python"
     console = active / "bin" / "sheba"
@@ -557,6 +603,7 @@ def test_export_preserves_console_through_symlinked_prefix_bin(
     isolated_cli: HermeticEnv, clone_a: Path
 ) -> None:
     henv = isolated_cli
+    henv.write_global_config("schema_version = 1\n")
     active, _ = _install_wheel_venvs(henv)
     bin_dir = active / "bin"
     shared = bin_dir.rename(henv.root / "shared")
@@ -591,6 +638,7 @@ def test_export_next_action_prefers_active_wheel_over_hardlinked_launcher(
     isolated_cli: HermeticEnv, clone_a: Path
 ) -> None:
     henv = isolated_cli
+    henv.write_global_config("schema_version = 1\n")
     active, unrelated = _install_wheel_venvs(henv)
     console = active / "bin" / "sheba"
     path_console = unrelated / "bin" / "sheba"
@@ -621,6 +669,7 @@ def test_export_next_action_keeps_active_wheel_with_relative_path_entry(
     isolated_cli: HermeticEnv, clone_a: Path, diagnostic: str
 ) -> None:
     henv = isolated_cli
+    henv.write_global_config("schema_version = 1\n")
     active, _ = _install_wheel_venvs(henv, unrelated=clone_a / ".venv")
     console = active / "bin" / "sheba"
     caller = henv.root / "caller"
@@ -3229,6 +3278,102 @@ scopes = {json.dumps(scopes or ("*",))}
 """,
     )
     return clone_id
+
+
+def _write_mixed_case_pi_provider(
+    henv: HermeticEnv, visibility: str, settings: dict, *, endpoint: str | None = None
+) -> None:
+    lock = (
+        'base_url = "https://acme.example.invalid/v1"\n'
+        'allowed_origins = ["https://acme.example.invalid"]\n'
+        if endpoint is not None
+        else ""
+    )
+    henv.write_host_toml(
+        _CONFIG_V1
+        + f"""
+[providers.acme]
+protocol = "openai-compatible"
+auth_kind = "none"
+visibility = "{visibility}"
+{lock}
+[models.acme-model]
+provider = "acme"
+remote_id = "fixture-model"
+visibility = "{visibility}"
+"""
+    )
+    henv.env["ACME_FIXTURE_KEY"] = "synthetic"
+    (henv.pi_agent_dir / "settings.json").write_text(json.dumps(settings))
+    (henv.pi_agent_dir / "models.json").write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "Acme": {
+                        "baseUrl": endpoint or "https://acme.example.invalid/v1",
+                        "api": "openai-completions",
+                        "apiKey": "$ACME_FIXTURE_KEY",
+                        "models": [{"id": "fixture-model"}],
+                    }
+                }
+            }
+        )
+    )
+
+
+@pytest.mark.parametrize("visibility", ["granted-projects", "project-opt-in"])
+@pytest.mark.parametrize("scoped", [True, False], ids=["scoped", "fallback"])
+def test_pi_mixed_case_native_candidate_requires_authorization(
+    isolated_cli: HermeticEnv,
+    clone_a: Path,
+    pinned_pi_host: FakeHost,
+    visibility: str,
+    scoped: bool,
+) -> None:
+    henv = isolated_cli
+    sheba = henv.root / "tools" / "sheba"
+    launch_args = ("_launch", "--host", "pi", "--", "--print")
+    settings = {"enabledModels": ["Acme/fixture-model"]} if scoped else {}
+    _write_mixed_case_pi_provider(henv, visibility, settings)
+
+    result = _run(sheba, henv, *launch_args, cwd=clone_a)
+    _assert_no_handoff(henv, pinned_pi_host, result, ExitCode.CONFLICT_OR_DENIED)
+    assert _launch_error(henv, "pi", clone_a, ("--print",)).code == "native_default_denied"
+
+    if visibility == "granted-projects":
+        _grant_clone(henv, clone_a)
+    else:
+        (clone_a / "sheba.toml").write_text('schema_version = 1\ndefault_model = "acme-model"\n')
+    _assert_handoff(henv, pinned_pi_host, _run(sheba, henv, *launch_args, cwd=clone_a))
+
+
+@pytest.mark.parametrize("visibility", ["public", "granted-projects"])
+@pytest.mark.parametrize("allowed", [True, False], ids=["allowed-origin", "disallowed-origin"])
+def test_pi_mixed_case_native_provider_endpoint_lock(
+    isolated_cli: HermeticEnv,
+    clone_a: Path,
+    pinned_pi_host: FakeHost,
+    visibility: str,
+    allowed: bool,
+) -> None:
+    henv = isolated_cli
+    sheba = henv.root / "tools" / "sheba"
+    launch_args = ("_launch", "--host", "pi", "--", "--print")
+    host = "acme" if allowed else "other"
+    _write_mixed_case_pi_provider(
+        henv,
+        visibility,
+        {"defaultProvider": "Acme", "defaultModel": "fixture-model"},
+        endpoint=f"https://{host}.example.invalid/v1",
+    )
+    if visibility == "granted-projects":
+        _grant_clone(henv, clone_a)
+    result = _run(sheba, henv, *launch_args, cwd=clone_a)
+    if allowed:
+        _assert_handoff(henv, pinned_pi_host, result)
+    else:
+        _assert_no_handoff(henv, pinned_pi_host, result, ExitCode.INVALID_INPUT_OR_SECURITY)
+        assert _launch_error(henv, "pi", clone_a, ("--print",)).code == "endpoint_lock_violation"
 
 
 def test_generated_shims_quote_the_sheba_path_and_omit_credentials_and_urls(
@@ -15061,17 +15206,22 @@ enabled_by_default = true
         assert _snapshot(env.root) == before
 
 
-def test_phase5_export_all_hosts_and_profiles_without_native_installations(isolated_cli):
+@pytest.mark.parametrize("include_unverified", [False, True])
+def test_phase5_export_all_hosts_and_profiles_without_native_installations(
+    isolated_cli, include_unverified
+):
     env = isolated_cli
     env.write_global_config(
         _CONFIG_V1
         + "".join(
             _shim_profile(f"{host}-profile", f"{host}-named", host)
-            for host in _DEFAULT_SHIMS.values()
+            for host in (*_DEFAULT_SHIMS.values(), "dsh")
         )
     )
-    report = _report(_export(env, "--json"))
-    expected = _DEFAULT_SHIMS | {f"{host}-named": host for host in _DEFAULT_SHIMS.values()}
+    flags = ("--include-unverified",) if include_unverified else ()
+    report = _report(_export(env, "--json", *flags))
+    hosts = _DEFAULT_SHIMS | ({"sheba-dsh": "dsh"} if include_unverified else {})
+    expected = hosts | {f"{host}-named": host for host in hosts.values()}
     assert {entry["name"]: entry["host"] for entry in report["entries"]} == expected
     records = _manifest(env)["directories"][str(env.sheba_bin_dir)]
     assert set(records) == expected.keys()
@@ -15368,7 +15518,7 @@ visibility = "granted-projects"
 """
     )
     fake = _fake_host(env, host, "1.6.2")
-    _assert_exit(_export(env), 0)
+    _assert_exit(_export(env, "--include-unverified"), 0)
     _assert_no_handoff(
         env, fake, _run_shim(env, "sheba-private", clone_a, "--version", "--help"), 4
     )
@@ -17308,3 +17458,56 @@ def test_pi_models_store_uses_distribution_freshness_cutoff(
     )
     (catalog,) = _native_model_catalogs(None, str(tmp_path), generated_at=generated_at)
     assert any(model.id == "fixture-midpoint" for model in catalog.models["openai"]) is fresh
+
+
+def test_legacy_dsh_export_refresh_and_directory_local_prune(isolated_cli):
+    env = isolated_cli
+    env.write_global_config(_CONFIG_V1)
+    diagnostics = _report(
+        run_sheba_subprocess(["check", "--host", "dsh", "--json"], env.env, cwd=env.root)
+    )
+    assert "export-bin --include-unverified" in diagnostics["next_action"]
+    dsh = env.sheba_bin_dir / "sheba-dsh"
+    other = env.root / "alternate-shims"
+    _assert_exit(_export(env, "--include-unverified"), 0)
+    _assert_exit(_export(env, "--include-unverified", "--bin-dir", str(other)), 0)
+    before = dsh.stat()
+    saved = dsh.read_bytes()
+    record = _manifest(env)["directories"][str(env.sheba_bin_dir)]["sheba-dsh"]
+    default = _report(_export(env, "--json"))
+    assert "sheba-dsh" not in {entry["name"] for entry in default["entries"]}
+    assert dsh.stat().st_ino == before.st_ino and dsh.read_bytes() == saved
+    assert _manifest(env)["directories"][str(env.sheba_bin_dir)]["sheba-dsh"] == record
+    dsh.chmod(0o600)
+    refresh = _report(_export(env, "--include-unverified", "--json"))
+    [entry] = [entry for entry in refresh["entries"] if entry["name"] == "sheba-dsh"]
+    assert entry["action"] == "update"
+    assert stat.S_IMODE(dsh.stat().st_mode) == 0o700
+    preview = _report(_export(env, "--dry-run", "--prune", "--json"))
+    assert preview["pruned"] == ["sheba-dsh"]
+    assert dsh.read_bytes() == saved
+    assert _manifest(env)["directories"][str(env.sheba_bin_dir)]["sheba-dsh"] == record
+    actual = _report(_export(env, "--prune", "--json"))
+    assert actual["pruned"] == ["sheba-dsh"]
+    assert not dsh.exists()
+    assert (other / dsh.name).read_bytes()
+    assert dsh.name not in _manifest(env)["directories"][str(env.sheba_bin_dir)]
+    assert dsh.name in _manifest(env)["directories"][str(other)]
+
+
+@pytest.mark.parametrize("flags", [("--prune",), ("--dry-run", "--prune")])
+def test_legacy_dsh_prune_obeys_ownership(isolated_cli, flags):
+    env = isolated_cli
+    _assert_exit(_export(env), 0)
+    dsh = env.sheba_bin_dir / "sheba-dsh"
+    dsh.write_text("untracked file\n")
+    _assert_exit(_export(env, *flags), 0)
+    assert dsh.read_text() == "untracked file\n"
+    dsh.unlink()
+    _assert_exit(_export(env, "--include-unverified"), 0)
+    with dsh.open("a") as stream:
+        stream.write("# locally modified\n")
+    before = dsh.read_bytes(), _manifest_path(env).read_bytes()
+    _assert_exit(_export(env), 0)
+    _assert_exit(_export(env, *flags), 4)
+    assert (dsh.read_bytes(), _manifest_path(env).read_bytes()) == before

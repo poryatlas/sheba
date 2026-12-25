@@ -15661,6 +15661,7 @@ _T031_PUBLIC_COMMANDS = {
     "doctor",
     "preset",
     "init",
+    "bootstrap",
     "grant",
     "export-bin",
     *_T031_NATIVE_COMMANDS,
@@ -15764,6 +15765,8 @@ def _t031_fish_declarations(script: str) -> dict[tuple[str, ...], set[str]]:
         helper, *scope = shlex.split(args[args.index("-n") + 1])
         assert helper == "__sheba_context" and scope
         context = () if scope == ["root"] else tuple(scope)
+        if context == ("bootstrap-host",):
+            context = ("bootstrap",)
         options = [
             prefix + args[args.index(option) + 1]
             for option, prefix in (("-s", "-"), ("-l", "--"))
@@ -15847,7 +15850,45 @@ def _t031_completion_cases() -> dict[tuple[str, ...], set[str]]:
         ("preset", "remove"): preset_change,
         ("preset", "recover"): preset_change,
         ("preset", "apply", "--approval"): {"manual", "smart"},
-        ("model",): {"set", *_T031_HELP},
+        ("bootstrap",): {
+            "pi",
+            "codex",
+            "agy",
+            "--profile",
+            "--instance",
+            "--instance-name",
+            "--model",
+            "--guardrails",
+            "--cwd",
+            "--dry-run",
+            "--yes",
+            "--accept-plan",
+            "--json",
+            *_T031_HELP,
+        },
+        ("bootstrap", "--profile"): {"clean", "daily"},
+        ("bootstrap", "--instance"): {"native", "managed"},
+        ("import",): {
+            "--host",
+            "--dry-run",
+            "--apply",
+            "--yes",
+            "--accept-plan",
+            "--json",
+            *_T031_HELP,
+        },
+        ("model",): {"list", "status", "set", *_T031_HELP},
+        ("model", "list"): {"--host", "--cwd", "--json", *_T031_HELP},
+        ("model", "status"): {"--host", "--cwd", "--json", *_T031_HELP},
+        ("export-bin",): {
+            "--bin-dir",
+            "--dry-run",
+            "--prune",
+            "--force",
+            "--include-unverified",
+            "--json",
+            *_T031_HELP,
+        },
         ("completion",): {*_T031_SHELLS, *_T031_HELP},
         ("mux",): {"status", "open", "run", *_T031_HELP},
         ("mux", "status"): mux_flags,

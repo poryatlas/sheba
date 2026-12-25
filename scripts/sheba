@@ -21,26 +21,31 @@ _sheba_complete() {
     (( i += 1 ))
   done
   if (( index == 1 )); then
-    candidates='"'"'check doctor preset init grant export-bin claim release sync recover import model mux review completion --help -h'"'"'
+    candidates='"'"'check doctor preset init bootstrap grant export-bin claim release sync recover import model mux review completion --help -h'"'"'
   else
     case "$command" in
       check) candidates='"'"'--host --profile --model --preset --entry --evidence -C --cwd --json --help -h'"'"' ;;
       doctor) candidates='"'"'--host --profile --model --preset --entry --evidence -C --cwd --json --help -h'"'"' ;;
       init) candidates='"'"'--cwd --json --help -h'"'"' ;;
+      bootstrap) candidates='"'"'--profile --instance --instance-name --model --guardrails --cwd --dry-run --yes --accept-plan --json --help -h'"'"' ;;
       grant) candidates='"'"'--revoke --scope -C --cwd --json --help -h'"'"' ;;
-      export-bin) candidates='"'"'--bin-dir --dry-run --prune --force --json --help -h'"'"' ;;
+      export-bin) candidates='"'"'--bin-dir --dry-run --prune --force --include-unverified --json --help -h'"'"' ;;
       claim) candidates='"'"'--host --target -C --cwd --json --accept-current --help -h'"'"' ;;
       release) candidates='"'"'--host --target -C --cwd --json --help -h'"'"' ;;
       sync) candidates='"'"'--host --target -C --cwd --json --yes --profile --prune-retired-tombstones --help -h'"'"' ;;
       recover) candidates='"'"'--host --target -C --cwd --json --help -h'"'"' ;;
-      import) candidates='"'"'--host --dry-run --json --help -h'"'"' ;;
+      import) candidates='"'"'--host --dry-run --apply --yes --accept-plan --json --help -h'"'"' ;;
       review) candidates='"'"'--base --head --path --focus --annotations --target --backend --cwd -C --wait --json --help -h'"'"' ;;
       completion) candidates='"'"'zsh bash fish --help -h'"'"' ;;
       model)
         if (( index == 2 )); then
-          candidates='"'"'set --help -h'"'"'
-        elif [[ "$subcommand" == set ]]; then
-          candidates='"'"'--scope --host --cwd --json --help -h'"'"'
+          candidates='"'"'list status set --help -h'"'"'
+        else
+          case "$subcommand" in
+            list) candidates='"'"'--host --cwd --json --help -h'"'"' ;;
+            status) candidates='"'"'--host --cwd --json --help -h'"'"' ;;
+            set) candidates='"'"'--scope --host --cwd --json --help -h'"'"' ;;
+          esac
         fi
         ;;
       mux)
@@ -66,6 +71,9 @@ _sheba_complete() {
         fi
         ;;
     esac
+    if [[ "$command" == bootstrap ]] && (( index == 2 )); then
+      candidates='"'"'--profile --instance --instance-name --model --guardrails --cwd --dry-run --yes --accept-plan --json --help -h pi codex agy'"'"'
+    fi
     if [[ " $candidates " == *" $previous "* ]]; then
       case "$previous" in
         --host) candidates='"'"'pi codex dsh agy'"'"' ;;
@@ -75,7 +83,7 @@ _sheba_complete() {
         --approval) candidates='"'"'manual smart'"'"' ;;
         --scope)
           candidates='"'"''"'"'
-          if [[ "$command" == model && "$subcommand" == set ]]; then
+          if [[ "$command" == model ]]; then
             candidates='"'"'project'"'"'
           fi
           ;;
@@ -86,7 +94,13 @@ _sheba_complete() {
             candidates='"'"'project_models project_settings user_config user_mcp_config user_plugins'"'"'
           fi
           ;;
-        --bin-dir|--cwd|-C|--profile|--model|--preset|--revision|--instance|--source|--review-model|--accept-plan|--entry|--size|--title|--base|--head|--path|--focus|--annotations) candidates='"'"''"'"' ;;
+        --bin-dir|--cwd|-C|--profile|--model|--preset|--revision|--instance|--instance-name|--source|--review-model|--accept-plan|--entry|--size|--title|--base|--head|--path|--focus|--annotations) candidates='"'"''"'"' ;;
+      esac
+    fi
+    if [[ "$command" == bootstrap ]]; then
+      case "$previous" in
+          --instance) candidates='"'"'native managed'"'"' ;;
+          --profile) candidates='"'"'clean daily'"'"' ;;
       esac
     fi
   fi
@@ -112,26 +126,31 @@ fi
     (( i += 1 ))
   done
   if (( index == 1 )); then
-    candidates='"'"'check doctor preset init grant export-bin claim release sync recover import model mux review completion --help -h'"'"'
+    candidates='"'"'check doctor preset init bootstrap grant export-bin claim release sync recover import model mux review completion --help -h'"'"'
   else
     case "$command" in
       check) candidates='"'"'--host --profile --model --preset --entry --evidence -C --cwd --json --help -h'"'"' ;;
       doctor) candidates='"'"'--host --profile --model --preset --entry --evidence -C --cwd --json --help -h'"'"' ;;
       init) candidates='"'"'--cwd --json --help -h'"'"' ;;
+      bootstrap) candidates='"'"'--profile --instance --instance-name --model --guardrails --cwd --dry-run --yes --accept-plan --json --help -h'"'"' ;;
       grant) candidates='"'"'--revoke --scope -C --cwd --json --help -h'"'"' ;;
-      export-bin) candidates='"'"'--bin-dir --dry-run --prune --force --json --help -h'"'"' ;;
+      export-bin) candidates='"'"'--bin-dir --dry-run --prune --force --include-unverified --json --help -h'"'"' ;;
       claim) candidates='"'"'--host --target -C --cwd --json --accept-current --help -h'"'"' ;;
       release) candidates='"'"'--host --target -C --cwd --json --help -h'"'"' ;;
       sync) candidates='"'"'--host --target -C --cwd --json --yes --profile --prune-retired-tombstones --help -h'"'"' ;;
       recover) candidates='"'"'--host --target -C --cwd --json --help -h'"'"' ;;
-      import) candidates='"'"'--host --dry-run --json --help -h'"'"' ;;
+      import) candidates='"'"'--host --dry-run --apply --yes --accept-plan --json --help -h'"'"' ;;
       review) candidates='"'"'--base --head --path --focus --annotations --target --backend --cwd -C --wait --json --help -h'"'"' ;;
       completion) candidates='"'"'zsh bash fish --help -h'"'"' ;;
       model)
         if (( index == 2 )); then
-          candidates='"'"'set --help -h'"'"'
-        elif [[ "$subcommand" == set ]]; then
-          candidates='"'"'--scope --host --cwd --json --help -h'"'"'
+          candidates='"'"'list status set --help -h'"'"'
+        else
+          case "$subcommand" in
+            list) candidates='"'"'--host --cwd --json --help -h'"'"' ;;
+            status) candidates='"'"'--host --cwd --json --help -h'"'"' ;;
+            set) candidates='"'"'--scope --host --cwd --json --help -h'"'"' ;;
+          esac
         fi
         ;;
       mux)
@@ -157,6 +176,9 @@ fi
         fi
         ;;
     esac
+    if [[ "$command" == bootstrap ]] && (( index == 2 )); then
+      candidates='"'"'--profile --instance --instance-name --model --guardrails --cwd --dry-run --yes --accept-plan --json --help -h pi codex agy'"'"'
+    fi
     if [[ " $candidates " == *" $previous "* ]]; then
       case "$previous" in
         --host) candidates='"'"'pi codex dsh agy'"'"' ;;
@@ -166,7 +188,7 @@ fi
         --approval) candidates='"'"'manual smart'"'"' ;;
         --scope)
           candidates='"'"''"'"'
-          if [[ "$command" == model && "$subcommand" == set ]]; then
+          if [[ "$command" == model ]]; then
             candidates='"'"'project'"'"'
           fi
           ;;
@@ -177,7 +199,13 @@ fi
             candidates='"'"'project_models project_settings user_config user_mcp_config user_plugins'"'"'
           fi
           ;;
-        --bin-dir|--cwd|-C|--profile|--model|--preset|--revision|--instance|--source|--review-model|--accept-plan|--entry|--size|--title|--base|--head|--path|--focus|--annotations) candidates='"'"''"'"' ;;
+        --bin-dir|--cwd|-C|--profile|--model|--preset|--revision|--instance|--instance-name|--source|--review-model|--accept-plan|--entry|--size|--title|--base|--head|--path|--focus|--annotations) candidates='"'"''"'"' ;;
+      esac
+    fi
+    if [[ "$command" == bootstrap ]]; then
+      case "$previous" in
+          --instance) candidates='"'"'native managed'"'"' ;;
+          --profile) candidates='"'"'clean daily'"'"' ;;
       esac
     fi
   fi
@@ -202,6 +230,8 @@ complete -F _sheba_complete sheba
         test (count $tokens) -ge 3
         and test "$tokens[2]" = "$argv[1]"
         and test "$tokens[3]" = "$argv[2]"
+    else if test "$argv[1]" = bootstrap-host
+        test (count $tokens) -eq 2; and test "$tokens[2]" = bootstrap
     else if contains -- "$argv[1]" model mux preset
         test (count $tokens) -eq 2; and test "$tokens[2]" = "$argv[1]"
     else
@@ -209,11 +239,12 @@ complete -F _sheba_complete sheba
     end
 end
 complete -c sheba -f
-complete -c sheba -n '"'"'__sheba_context root'"'"' -a '"'"'check doctor preset init grant export-bin claim release sync recover import model mux review completion'"'"'
-complete -c sheba -n '"'"'__sheba_context model'"'"' -a set
+complete -c sheba -n '"'"'__sheba_context root'"'"' -a '"'"'check doctor preset init bootstrap grant export-bin claim release sync recover import model mux review completion'"'"'
+complete -c sheba -n '"'"'__sheba_context model'"'"' -a '"'"'list status set'"'"'
 complete -c sheba -n '"'"'__sheba_context mux'"'"' -a '"'"'status open run'"'"'
 complete -c sheba -n '"'"'__sheba_context preset'"'"' -a '"'"'apply remove recover'"'"'
 complete -c sheba -n '"'"'__sheba_context completion'"'"' -a '"'"'zsh bash fish'"'"'
+complete -c sheba -n '"'"'__sheba_context bootstrap-host'"'"' -a '"'"'pi codex agy'"'"'
 complete -c sheba -n '"'"'__sheba_context root'"'"' -l help
 complete -c sheba -n '"'"'__sheba_context root'"'"' -s h
 complete -c sheba -n '"'"'__sheba_context check'"'"' -l host -r -f -a '"'"'pi codex dsh agy'"'"'
@@ -244,6 +275,18 @@ complete -c sheba -n '"'"'__sheba_context init'"'"' -l cwd -r -f
 complete -c sheba -n '"'"'__sheba_context init'"'"' -l json
 complete -c sheba -n '"'"'__sheba_context init'"'"' -l help
 complete -c sheba -n '"'"'__sheba_context init'"'"' -s h
+complete -c sheba -n '"'"'__sheba_context bootstrap'"'"' -l profile -r -f -a '"'"'clean daily'"'"'
+complete -c sheba -n '"'"'__sheba_context bootstrap'"'"' -l instance -r -f -a '"'"'native managed'"'"'
+complete -c sheba -n '"'"'__sheba_context bootstrap'"'"' -l instance-name -r -f
+complete -c sheba -n '"'"'__sheba_context bootstrap'"'"' -l model -r -f
+complete -c sheba -n '"'"'__sheba_context bootstrap'"'"' -l guardrails
+complete -c sheba -n '"'"'__sheba_context bootstrap'"'"' -l cwd -r -f
+complete -c sheba -n '"'"'__sheba_context bootstrap'"'"' -l dry-run
+complete -c sheba -n '"'"'__sheba_context bootstrap'"'"' -l yes
+complete -c sheba -n '"'"'__sheba_context bootstrap'"'"' -l accept-plan -r -f
+complete -c sheba -n '"'"'__sheba_context bootstrap'"'"' -l json
+complete -c sheba -n '"'"'__sheba_context bootstrap'"'"' -l help
+complete -c sheba -n '"'"'__sheba_context bootstrap'"'"' -s h
 complete -c sheba -n '"'"'__sheba_context grant'"'"' -l revoke
 complete -c sheba -n '"'"'__sheba_context grant'"'"' -l scope -r -f
 complete -c sheba -n '"'"'__sheba_context grant'"'"' -s C -r -f
@@ -255,6 +298,7 @@ complete -c sheba -n '"'"'__sheba_context export-bin'"'"' -l bin-dir -r -f
 complete -c sheba -n '"'"'__sheba_context export-bin'"'"' -l dry-run
 complete -c sheba -n '"'"'__sheba_context export-bin'"'"' -l prune
 complete -c sheba -n '"'"'__sheba_context export-bin'"'"' -l force
+complete -c sheba -n '"'"'__sheba_context export-bin'"'"' -l include-unverified
 complete -c sheba -n '"'"'__sheba_context export-bin'"'"' -l json
 complete -c sheba -n '"'"'__sheba_context export-bin'"'"' -l help
 complete -c sheba -n '"'"'__sheba_context export-bin'"'"' -s h
@@ -292,6 +336,9 @@ complete -c sheba -n '"'"'__sheba_context recover'"'"' -l help
 complete -c sheba -n '"'"'__sheba_context recover'"'"' -s h
 complete -c sheba -n '"'"'__sheba_context import'"'"' -l host -r -f -a '"'"'pi codex dsh agy'"'"'
 complete -c sheba -n '"'"'__sheba_context import'"'"' -l dry-run
+complete -c sheba -n '"'"'__sheba_context import'"'"' -l apply
+complete -c sheba -n '"'"'__sheba_context import'"'"' -l yes
+complete -c sheba -n '"'"'__sheba_context import'"'"' -l accept-plan -r -f
 complete -c sheba -n '"'"'__sheba_context import'"'"' -l json
 complete -c sheba -n '"'"'__sheba_context import'"'"' -l help
 complete -c sheba -n '"'"'__sheba_context import'"'"' -s h
@@ -314,6 +361,16 @@ complete -c sheba -n '"'"'__sheba_context review'"'"' -l help
 complete -c sheba -n '"'"'__sheba_context review'"'"' -s h
 complete -c sheba -n '"'"'__sheba_context completion'"'"' -l help
 complete -c sheba -n '"'"'__sheba_context completion'"'"' -s h
+complete -c sheba -n '"'"'__sheba_context model list'"'"' -l host -r -f -a '"'"'pi codex dsh agy'"'"'
+complete -c sheba -n '"'"'__sheba_context model list'"'"' -l cwd -r -f
+complete -c sheba -n '"'"'__sheba_context model list'"'"' -l json
+complete -c sheba -n '"'"'__sheba_context model list'"'"' -l help
+complete -c sheba -n '"'"'__sheba_context model list'"'"' -s h
+complete -c sheba -n '"'"'__sheba_context model status'"'"' -l host -r -f -a '"'"'pi codex dsh agy'"'"'
+complete -c sheba -n '"'"'__sheba_context model status'"'"' -l cwd -r -f
+complete -c sheba -n '"'"'__sheba_context model status'"'"' -l json
+complete -c sheba -n '"'"'__sheba_context model status'"'"' -l help
+complete -c sheba -n '"'"'__sheba_context model status'"'"' -s h
 complete -c sheba -n '"'"'__sheba_context model set'"'"' -l scope -r -f -a '"'"'project'"'"'
 complete -c sheba -n '"'"'__sheba_context model set'"'"' -l host -r -f -a '"'"'pi codex dsh agy'"'"'
 complete -c sheba -n '"'"'__sheba_context model set'"'"' -l cwd -r -f

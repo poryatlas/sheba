@@ -34,11 +34,26 @@ Sheba 提供一套离线优先、不修改上游宿主二进制、不向 Git 泄
 
 - **三层配置与可见性治理（`v0.1`）**：组合 **Git 同步全局默认层**、**`0600` 机器本地私有层（`host.toml`）** 与 **项目级配置（`sheba.toml`）**，通过 `public` / `granted-projects`（私有项默认闭失败）/ `project-opt-in` 与防复制 clone/worktree 授权控制各项目可见资源。
 - **多宿主配置、默认模型与插件管理（`v0.1`–`v0.2`）**：`v0.1` 率先支持 **Pi** 与 **Codex**，`v0.2` 扩展至 **dsh** 与 **agy**；优先通过启动期投影生效，共享原生文件写入按 `host@version × target` 独立验收开放并带三向漂移保护。
-- **导出 T3 Code 可直接调用的启动器（`v0.1`–`v0.2`）**：通过 `sheba export-bin` 同时导出默认宿主入口（`v0.1`：`sheba-pi`、`sheba-codex`；`v0.2`：`sheba-dsh`、`sheba-agy`）与命名 profile 入口（如 `pi-corp`、`codex-fast`），输出可直接填入 T3 Code 的绝对路径，并以 `execve` 透明拉起原生宿主。
+- **导出 T3 Code 可直接调用的启动器（`v0.1`–`v0.2`）**：通过 `sheba export-bin` 同时导出默认宿主入口（`sheba-pi`、`sheba-codex`、`sheba-agy`）与命名 profile 入口（如 `pi-corp`、`codex-fast`），输出可直接填入 T3 Code 的绝对路径，并以 `execve` 透明拉起原生宿主。DSH 尚未验证，保留的 `sheba-dsh` 入口需通过 `--include-unverified` 显式导出。
 - **统一 `skill` / `mcp` / `rule` 与内置协作技能（`v0.2`）**：单一规范注册表、可撤销的私有授权隔离投影、平铺 preset、诚实字节占用报告，以及内置多模型协作（`multi-model-collab`）、对抗评审与 AI diff review 技能。
 - **可插拔终端复用器桥接与 AI Diff Review 接口（`v0.3`）**：先围绕“AI 可操作、高性能、低资源开销与远程接续”完成多路复用器选型评估，首批并行落地 `rex`（跨设备/内置 Tailscale 首选）与 `tmux`（开源/纯 SSH 基线）双一等后端（显式选择、不静默回退）并预留 `zellij` 接口插槽；通过零注入 `ReviewBridge v1` 契约对接自研 Neovim AI diff review 插件。
 - **Neovim 交互式管理前端（`v0.4`）**：基于 `sheba --json` 构建轻量 `sheba.nvim`（`0.10+`）管理界面，不重复实现配置核心逻辑，不做独立全屏 TUI。
 - **零秘密打开与诚实证据边界**。Git 仓库与导出启动器零明文密钥，凭据、会话记录文件与用户自有会话目录始终保持关闭。Sheba 仅在清理退役投影时枚举该投影的临时会话目录。执行状态与能力状态分别记录。
+
+## 初次设置
+
+在准备启动宿主的工作树运行 `sheba bootstrap pi`，也可以选择 `codex` 或 `agy`。Bootstrap 验证固定版本、添加标准 `clean` 和 `daily` profile，并在确认后发布启动器。它默认复用现有原生目录，或初始化一个空的托管实例。新建托管实例对项目可见。
+
+```sh
+sheba bootstrap pi --profile daily --dry-run --json
+sheba bootstrap pi --profile daily
+```
+
+自动化可用 `--accept-plan DIGEST` 确认预览中的计划，或用 `--yes` 确认当前计划。用 `--instance native` 复用原生目录，用 `--instance managed --instance-name ID` 创建隔离实例。默认使用 `clean`，已有标准默认 profile 时沿用。用 `--model` 显式选择模型。Pi daily 的 `--guardrails` 记录启用意图，状态仍为 `unverified`。
+
+默认发布 `sheba-pi`、`sheba-codex` 和 `sheba-agy`。DSH 需显式使用 `sheba export-bin --include-unverified` 导出。Codex app-server 和 AGY ACP 使用各自独立的 public 目录。托管 AGY 独立启动仍未验证，启动保护返回退出码 4。
+
+运行 `sheba import --dry-run --host pi --json` 查看原生配置候选。用 `sheba import --apply --host pi` 预览并确认可安全写入的绑定。未知网关按授权项目可见性写入 Machine，默认选择和项目授权由用户管理。
 
 ## 首日使用路径（`v0.1`）
 

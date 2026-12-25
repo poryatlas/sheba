@@ -26,15 +26,23 @@ exclude = ["/src/sheba/presets/catalog/**"]
 "src/sheba/presets/catalog/pi-lite.json" = "sheba/presets/catalog/pi-lite.json"
 "src/sheba/presets/catalog/pi-footer.ts" = "sheba/presets/catalog/pi-footer.ts"
 "src/sheba/presets/catalog/pi-footer-v2.ts" = "sheba/presets/catalog/pi-footer-v2.ts"
+"starters/standard-v1/catalog.toml" = "sheba/_bundled_starters/standard-v1/catalog.toml"
+"starters/standard-v1/examples/private-gateway.toml" = "sheba/_bundled_starters/standard-v1/examples/private-gateway.toml"
+"starters/standard-v1/global/config.toml" = "sheba/_bundled_starters/standard-v1/global/config.toml"
 
 [tool.hatch.build.targets.wheel.shared-scripts]
 "scripts/sheba" = "sheba"
 "scripts/.sheba-python" = ".sheba-python"
 
 [tool.hatch.build.targets.sdist]
-# Retain the default VCS-filtered files and explicitly include the skill catalog.
+# Retain VCS-filtered files and allowlist the starter assets separately.
 include = ["**", "/skills/"]
-exclude = ["/.specify/feature.json"]
+exclude = ["/.specify/feature.json", "/starters/"]
+
+[tool.hatch.build.targets.sdist.force-include]
+"starters/standard-v1/catalog.toml" = "starters/standard-v1/catalog.toml"
+"starters/standard-v1/examples/private-gateway.toml" = "starters/standard-v1/examples/private-gateway.toml"
+"starters/standard-v1/global/config.toml" = "starters/standard-v1/global/config.toml"
 
 [tool.ruff]
 target-version = "py312"

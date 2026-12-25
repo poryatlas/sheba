@@ -86,7 +86,7 @@ from test_presets import demo as demo
 _CONFIG_V1 = "schema_version = 1\n"
 _HOST_VERSIONS = {"pi": "pi 1.10.0", "codex": "codex-cli 0.179.0"}
 _BOUNDARY_ORIGIN = "https://boundary.example.invalid"
-_DEFAULT_SHIM_NAMES = {"sheba-pi", "sheba-codex", "sheba-dsh", "sheba-agy"}
+_DEFAULT_SHIM_NAMES = {"sheba-pi", "sheba-codex", "sheba-agy"}
 _SHIM_NAMES = _DEFAULT_SHIM_NAMES | {"sheba-pi-boundary"}
 _FILE_FAULTS = ("symlink", "hardlink", "fifo")
 
@@ -1159,7 +1159,7 @@ def test_check_pi_native_env_key_keeps_auth_json_closed(
     henv = boundary_env
     env_var = "PI_FIXTURE_API_KEY"
     settings = henv.pi_agent_dir / "settings.json"
-    settings.write_text('{"defaultProvider":"openai","defaultModel":"gpt-4"}', encoding="utf-8")
+    settings.write_text('{"defaultProvider":"openai","defaultModel":"gpt-4o"}', encoding="utf-8")
     registry = henv.pi_agent_dir / "models.json"
     registry.write_text(
         '{"providers":{"openai":{"apiKey":"$PI_FIXTURE_API_KEY"}}}', encoding="utf-8"
@@ -1236,7 +1236,8 @@ def test_pi_diagnostics_keep_auth_json_closed_during_native_fallback(
         {"name": "AUDIT_KEY", "present": True},
         {"name": "AUDIT_HEADER", "present": False},
     ]
-    assert report["blockers"] == ["missing_env_var:AUDIT_HEADER"]
+    assert report["readiness"]["candidate_env_vars"] == report["readiness"]["env_vars"]
+    assert report["blockers"] == []
     _assert_no_echo(result, "synthetic-pi-key")
     _assert_no_write_opens(result)
     _assert_snapshot_preserved(henv, before)
@@ -1317,7 +1318,11 @@ base_url = "https://alpha.example.invalid/v1"
     assert {
         item["name"]: item["present"] for item in report["readiness"]["env_vars"]
     } == dict.fromkeys(missing, False) | {"BETA_HEADER": True}
-    assert report["blockers"] == [f"missing_env_var:{name}" for name in missing]
+    assert report["blockers"] == [f"missing_env_var:{name}" for name in missing if declare_binding]
+    if stored and not declare_binding:
+        assert {"name": "ALPHA_HEADER", "present": False} in report["readiness"][
+            "candidate_env_vars"
+        ]
     _assert_no_echo(result, "synthetic-beta-key", "synthetic-beta-header")
     _assert_no_write_opens(result)
     _assert_snapshot_preserved(henv, before)
@@ -1365,7 +1370,6 @@ def test_pi_vertex_fallback_keeps_adc_and_auth_json_closed(
         if adc_exists:
             adc.touch(mode=0o600)
             env_vars["VERTEX_HEADER"] = False
-            blockers.append("missing_env_var:VERTEX_HEADER")
         result = audit_cli(command, "--host", "pi", "--json", cwd=repo, forbidden_paths=(adc,))
 
         assert result.returncode == 0, result.stderr
@@ -1406,7 +1410,8 @@ def test_pi_diagnostics_keep_auth_json_closed_with_literal_whitespace_keys(
     assert result.returncode == 0, result.stderr
     report = json.loads(result.stdout)
     assert report["readiness"]["env_vars"] == [{"name": "ACTIVE_HEADER", "present": False}]
-    assert report["blockers"] == ["missing_env_var:ACTIVE_HEADER"]
+    assert report["readiness"]["candidate_env_vars"] == report["readiness"]["env_vars"]
+    assert report["blockers"] == []
     _assert_no_write_opens(result)
     _assert_snapshot_preserved(henv, before)
     expected_reads = {str(settings), str(registry)}
@@ -2029,15 +2034,14 @@ def test_user_site_wheel_next_actions_work_without_sheba_on_path(
     project = repo / "sheba.toml"
     assert not project.exists()
     report = json.loads(run_installed(*module, diagnostic, "--json"))
-    _, init, _ = report["next_action"].split("`")
-    assert shlex.split(init) == [str(console), "init"]
-    run_installed("/bin/sh", "-c", init)
-    assert project.read_text(encoding="utf-8") == _CONFIG_V1
+    from test_bootstrap import fake_pi
 
-    report = json.loads(run_installed(*module, "check", "--json"))
-    _, export, _ = report["next_action"].split("`")
-    assert shlex.split(export) == [str(console), "export-bin"]
-    run_installed("/bin/sh", "-c", export)
+    _, bootstrap, _ = report["next_action"].split("`")
+    assert shlex.split(bootstrap) == [str(console), "bootstrap", "pi"]
+    env["PATH"] = fake_pi(boundary_env)["PATH"]
+    run_installed("/bin/sh", "-c", bootstrap + " --yes")
+    assert not project.exists()
+
     report = json.loads(run_installed(*module, "check", "--json"))
     assert report["shim"]["status"] == "current"
     run_installed(*module, "export-bin", "--json")
@@ -7733,3 +7737,102 @@ def test_preset_disclosure_recipient_and_payload_controls(
         for marker in forbidden:
             with pytest.raises(AssertionError):
                 verify(json.dumps(allowed | {"unapproved": marker}))
+
+
+@pytest.mark.parametrize("command", ["list", "status"])
+@pytest.mark.parametrize("host", ["pi", "codex", "agy", "dsh"])
+def test_model_inspection_keeps_secrets_and_state_lock_closed(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, configured_repo: Path, command, host
+):
+    henv = boundary_env
+    lock = henv.sheba_state_dir / "state.lock"
+    forbidden = (lock,)
+    if host == "agy":
+        settings = henv.home / ".gemini" / "antigravity-cli" / "settings.json"
+        settings.parent.mkdir(mode=0o700, parents=True)
+        settings.write_text('{"model":"agy-fixture"}')
+        credential = settings.with_name("auth.json")
+        credential.write_text(json.dumps({"access_token": CANARY_AUTH_TOKEN}))
+        forbidden += (credential,)
+    before = _snapshot(henv)
+    result = audit_cli(
+        "model", command, "--host", host, "--json", cwd=configured_repo, forbidden_paths=forbidden
+    )
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["runtime_observed"] == {"status": "unverified"}
+    assert ("models" in report) == (command == "list")
+    if host == "agy":
+        assert report["on_disk"]["model"] == "agy-fixture"
+    _assert_no_write_opens(result)
+    _assert_snapshot_preserved(henv, before)
+    if not result.strace_available:
+        pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        (("import", "--apply", "--host", "pi", "--yes", "--json"), 0),
+        (("import", "--apply", "--host", "pi", "--json"), 4),
+        (("bootstrap", "pi", "--dry-run", "--json"), 0),
+        (("bootstrap", "pi", "--yes", "--json"), 0),
+        (("bootstrap", "pi", "--instance", "managed", "--yes", "--json"), 5),
+    ],
+)
+def test_setup_keeps_canaries_closed(
+    audit_cli: AuditCLI,
+    boundary_env: HermeticEnv,
+    canaries: CanaryFiles,
+    command: tuple[str, ...],
+    expected: int,
+) -> None:
+    from test_bootstrap import fake_pi
+
+    boundary_env.env.update(fake_pi(boundary_env, "0.0.0" if expected == 5 else "1.10.0"))
+    gateway = {"baseUrl": "https://setup.example.invalid/v1", "api": "openai-completions"}
+    inline, *_ = canaries.all_tokens
+    (boundary_env.pi_agent_dir / "models.json").write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "public-looking": {
+                        **gateway,
+                        "apiKey": inline,
+                        "models": [{"id": "secret-model"}],
+                    },
+                    "gateway": {
+                        **gateway,
+                        "apiKey": "$SETUP_KEY",
+                        "models": [{"id": "example-model"}],
+                    },
+                }
+            }
+        )
+    )
+    result = audit_cli(*command)
+    assert result.returncode == expected, (result.stdout, result.stderr)
+    for directory in (
+        boundary_env.sheba_config_dir,
+        boundary_env.sheba_bin_dir,
+        boundary_env.sheba_state_dir,
+    ):
+        for file in directory.rglob("*"):
+            if file.is_file():
+                data = file.read_bytes()
+                assert all(token.encode() not in data for token in canaries.all_tokens)
+    if "bootstrap" in command and "--dry-run" in command or expected in (4, 5):
+        assert not boundary_env.sheba_state_dir.exists()
+
+
+def test_setup_rejects_a_native_config_target_before_open(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv
+) -> None:
+    native = boundary_env.pi_agent_dir / "settings.json"
+    native.write_text("{}\n")
+    boundary_env.env["SHEBA_GLOBAL_CONFIG"] = str(native)
+    result = audit_cli(
+        "import", "--apply", "--host", "pi", "--yes", "--json", forbidden_paths=(native,)
+    )
+    assert result.returncode == 2 and "unsafe_setup_target" in result.stderr
+    assert not boundary_env.sheba_state_dir.exists()

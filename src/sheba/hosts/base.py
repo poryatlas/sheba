@@ -143,6 +143,7 @@ class NativeReadiness:
     providers: tuple[ProviderRoute, ...] = ()
     blockers: tuple[str, ...] = ()
     native_env_vars: tuple[tuple[str, bool], ...] = ()
+    provider_env_keys: tuple[tuple[str, str], ...] = ()
     startup_env_updates: tuple[tuple[str, str], ...] = ()
     extra_scrub_vars: frozenset[str] = frozenset()
 

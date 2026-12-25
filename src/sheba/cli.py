@@ -19,7 +19,6 @@ if TYPE_CHECKING:
         InvalidInputError,
         LoadedConfig,
         ModelSetResult,
-        ProvenanceField,
         ResourceDeclaration,
         ResourceKind,
         ShebaError,
@@ -127,7 +126,7 @@ def _parse_args(argv: list[str]):
     grant_action.add_argument("--revoke", action="store_true")
     export = commands.add_parser("export-bin", help="export host launchers", allow_abbrev=False)
     export.add_argument("--bin-dir", metavar="DIR")
-    for flag in ("--dry-run", "--prune", "--force"):
+    for flag in ("--dry-run", "--prune", "--force", "--include-unverified"):
         export.add_argument(flag, action="store_true")
     grant.add_argument("--cwd", "-C", metavar="DIR")
     init.add_argument("--cwd", metavar="DIR")
@@ -154,11 +153,38 @@ def _parse_args(argv: list[str]):
     native_import = commands.add_parser(
         "import", help="propose configuration from native settings", allow_abbrev=False
     )
-    native_import.add_argument("--host", choices=list(HostId), type=HostId)
-    native_import.add_argument("--dry-run", action="store_true")
+    native_import.add_argument("--host", choices=list(HostId), type=HostId, action=_SingletonOption)
+    import_mode = native_import.add_mutually_exclusive_group()
+    import_mode.add_argument("--dry-run", action="store_true")
+    import_mode.add_argument("--apply", action="store_true")
+    bootstrap = commands.add_parser(
+        "bootstrap", help="prepare Day-0 host launchers", allow_abbrev=False
+    )
+    bootstrap.add_argument(
+        "host", nargs="?", type=HostId, choices=(HostId.PI, HostId.CODEX, HostId.AGY)
+    )
+    bootstrap.add_argument("--profile", choices=("clean", "daily"))
+    bootstrap.add_argument("--instance", choices=("native", "managed"))
+    bootstrap.add_argument("--instance-name", metavar="ID")
+    bootstrap.add_argument("--model", metavar="ID")
+    bootstrap.add_argument("--cwd", metavar="DIR")
+    bootstrap.add_argument("--guardrails", action="store_true")
+    bootstrap.add_argument("--dry-run", action="store_true")
+    bootstrap.add_argument("--json", action="store_true")
+    for command in (native_import, bootstrap):
+        consent = command.add_mutually_exclusive_group()
+        consent.add_argument("--yes", action="store_true")
+        consent.add_argument("--accept-plan", metavar="DIGEST")
     native_import.add_argument("--json", action="store_true")
-    model = commands.add_parser("model", help="edit project model preferences", allow_abbrev=False)
+    model = commands.add_parser(
+        "model", help="inspect models or edit project preferences", allow_abbrev=False
+    )
     model_commands = model.add_subparsers(dest="model_command", required=True)
+    for name in ("list", "status"):
+        inspect = model_commands.add_parser(name, allow_abbrev=False)
+        inspect.add_argument("--host", choices=list(HostId), type=HostId)
+        inspect.add_argument("--cwd", metavar="DIR")
+        inspect.add_argument("--json", action="store_true")
     model_set = model_commands.add_parser("set", allow_abbrev=False)
     model_set.add_argument("model")
     model_set.add_argument("--scope", choices=["project"], required=True)
@@ -210,6 +236,37 @@ def _parse_args(argv: list[str]):
     completion.add_argument("shell", choices=SHELLS)
 
     args = parser.parse_args(argv)
+    if args.command in ("import", "bootstrap"):
+        if getattr(args, "_duplicate_singleton", False):
+            raise _invalid_arguments()
+        if args.dry_run and (args.yes or args.accept_plan is not None):
+            raise _invalid_arguments()
+        if args.accept_plan is not None:
+            import re
+
+            if not re.fullmatch(r"[0-9a-f]{64}", args.accept_plan):
+                raise _invalid_arguments()
+    if args.command == "import" and not (args.dry_run or args.apply):
+        from sheba.types import InvalidInputError
+
+        raise InvalidInputError(
+            "sheba import requires --dry-run or --apply", code="import_mode_required"
+        )
+    if (
+        args.command == "import"
+        and args.apply
+        and args.host not in (HostId.PI, HostId.CODEX, HostId.AGY)
+    ):
+        raise _invalid_arguments()
+    if args.command == "bootstrap":
+        from sheba.types import ID_RE
+
+        if args.instance_name is not None and (
+            args.instance == "native" or not ID_RE.fullmatch(args.instance_name)
+        ):
+            raise _invalid_arguments()
+        if args.guardrails and (args.host not in (None, HostId.PI) or args.profile == "clean"):
+            raise _invalid_arguments()
     if args.command == "preset" or getattr(args, "preset", None) is not None:
         _validate_preset_args(args)
     return args
@@ -614,23 +671,13 @@ def _runtime_readout(
     }, blocker
 
 
-def _redact_scoped_label(label: str) -> str:
-    from sheba.safeio import redact_secret_component
-
-    _, separator, name = label.partition(":")
-    if separator:
-        redacted = redact_secret_component(name)
-        if redacted != name:
-            return redacted
-    return redact_secret_component(label)
-
-
 def _declared_report(
     resolution: EffectiveResolution,
     config: LoadedConfig,
     visible_resources: set[tuple[ResourceKind, str]],
 ) -> dict[str, object]:
     from sheba.policy import effective_visibility, resource_key_for_scope
+    from sheba.provenance import provenance_source, redact_identifier, redact_scoped_label
     from sheba.safeio import redact_secret_component
 
     model, provider, grant = resolution.model, resolution.provider, resolution.grant
@@ -647,13 +694,13 @@ def _declared_report(
             continue
         value: object = field.value
         if isinstance(value, str):
-            value = redact_secret_component(value)
+            value = redact_identifier(value)
         elif isinstance(value, (list, tuple)):
             value = [
                 redact_secret_component(item) if isinstance(item, str) else item for item in value
             ]
-        label = _redact_scoped_label(key)
-        source = _provenance_source(field)
+        label = redact_scoped_label(key)
+        source = provenance_source(field)
         if resource_key is None:
             source.pop("source_field")
         provenance[key if label == key else f"{label}:{index}"] = {
@@ -662,14 +709,14 @@ def _declared_report(
         }
 
     return {
-        "provider": redact_secret_component(provider.id) if provider is not None else None,
-        "model": redact_secret_component(model.id) if model is not None else None,
+        "provider": redact_identifier(provider.id) if provider is not None else None,
+        "model": redact_identifier(model.id) if model is not None else None,
         "visibility": visibility.value if visibility is not None else None,
         "grant": (
             {
                 "clone_id": grant.clone_id,
                 "scopes": [
-                    _redact_scoped_label(scope) for scope in grant.scopes if scope_visible(scope)
+                    redact_scoped_label(scope) for scope in grant.scopes if scope_visible(scope)
                 ],
                 "granted_at": grant.granted_at,
             }
@@ -686,40 +733,6 @@ def _declared_report(
     }
 
 
-def _redact_field_path(source_field: str | None) -> str | None:
-    from sheba.safeio import redact_secret_component
-
-    if source_field is None:
-        return None
-    first, sep, rest = source_field.partition(".")
-    if sep:
-        middle, last_sep, leaf = rest.rpartition(".")
-        if (
-            first in {"profiles", "skills", "mcps", "rules", "plugins", "clone_overrides"}
-            and last_sep
-        ):
-            return f"{first}.{redact_secret_component(middle)}.{redact_secret_component(leaf)}"
-        if first == "hosts" and ".instances." in rest:
-            host_part, _, inst_rest = rest.partition(".instances.")
-            inst_id, inst_sep, inst_leaf = inst_rest.rpartition(".")
-            if inst_sep:
-                return (
-                    f"hosts.{host_part}.instances.{redact_secret_component(inst_id)}."
-                    f"{redact_secret_component(inst_leaf)}"
-                )
-    if redact_secret_component(source_field) != source_field:
-        return "<redacted>"
-    return ".".join(redact_secret_component(part) for part in source_field.split("."))
-
-
-def _provenance_source(field: ProvenanceField) -> dict[str, str | None]:
-    return {
-        "source_layer": field.source_layer.value,
-        "source_label": _redact_scoped_label(field.source_label),
-        "source_field": _redact_field_path(field.source_field),
-    }
-
-
 def _resource_report(
     visible: tuple[ResourceDeclaration, ...],
     resolution: EffectiveResolution,
@@ -729,6 +742,7 @@ def _resource_report(
 ) -> dict[str, object]:
     from dataclasses import asdict
 
+    from sheba.provenance import provenance_source
     from sheba.resources.collect import collect_rule, collect_skill, sum_footprints
     from sheba.safeio import redact_secret_path
     from sheba.types import (
@@ -752,7 +766,7 @@ def _resource_report(
     for item in sorted(visible, key=lambda item: (item.kind, item.id)):
         active = (item.kind, item.id) in active_keys
         preference = resolution.provenance.get(f"{item.kind}:{item.id}")
-        activation = _provenance_source(preference) if active and preference is not None else None
+        activation = provenance_source(preference) if active and preference is not None else None
         wire_footprint: dict[str, object] | None
         try:
             if isinstance(item, SkillResource):
@@ -960,17 +974,15 @@ def _verify_configured_mux_sockets_readonly(
 
 def _check(args) -> dict:
     import re
-    from inspect import Parameter, signature
     from shlex import join, quote
 
-    from sheba.config import load_config
-    from sheba.git_identity import resolve_worktree_details
     from sheba.hosts import get_adapter
-    from sheba.policy import resolve_effective, visible_resources
+    from sheba.inspection import observe_host, resolve_inspection
+    from sheba.policy import visible_resources
+    from sheba.provenance import redact_identifier, redact_launcher_label
     from sheba.resources import bundled_skills
     from sheba.safeio import (
         is_host_env_value_usable,
-        native_root_env_var,
         path_to_utf8_surrogateescape,
         redact_env_var_name,
         redact_host_version,
@@ -984,7 +996,6 @@ def _check(args) -> dict:
         inspect_shim_status_with_issue_readonly,
         inspect_sibling_shim_conflicts_with_state_readonly,
         inspect_unsearchable_recorded_shim_dirs_readonly,
-        redact_shim_name,
     )
     from sheba.state import BaselineEvaluation, evaluate_baseline_readonly, load_ledger_readonly
     from sheba.types import (
@@ -1003,26 +1014,19 @@ def _check(args) -> dict:
     evidence = _read_evidence(args.evidence)
 
     env = _environment()
-    worktree = resolve_worktree_details(cwd)
-    worktree_root = worktree[0].worktree_root if worktree is not None else None
-    loaded_config = load_config(cwd, env, worktree_root=worktree_root)
-    _verify_configured_mux_sockets_readonly(loaded_config, env)
-    resolution = resolve_effective(
-        loaded_config,
-        effective_cwd=cwd,
-        env=env,
+    loaded_config, resolution, worktree = resolve_inspection(
+        cwd,
+        env,
         host=args.host,
-        cli_profile=args.profile,
-        cli_model=args.model,
-        enforce_required_env_vars=False,
-        raise_on_denied=True,
-        strict_missing_when_unconfigured=True,
+        profile=args.profile,
+        model=args.model,
+        validate_config=_verify_configured_mux_sockets_readonly,
     )
+    worktree_root = worktree[0].worktree_root if worktree is not None else None
     host = resolution.host
     selected_profile = resolution.profile
     provider = resolution.provider
     model = resolution.model
-    authorized_instance = resolution.instance
     verified_worktree = (
         worktree_root if worktree is not None and worktree[0].reverse_gitdir_valid else None
     )
@@ -1041,14 +1045,30 @@ def _check(args) -> dict:
         hidden_ids = set()
         declared = None
 
+    private_labels = set(hidden_ids)
+    if loaded_config is not None:
+        for profile in loaded_config.profiles.values():
+            if redact_identifier(profile.name) != profile.name:
+                private_labels.add(profile.name)
+                if profile.name in profile.shim_name:
+                    private_labels.add(profile.shim_name)
+            if redact_launcher_label(profile.shim_name) != profile.shim_name:
+                private_labels.add(profile.shim_name)
+
     def redact_label(label: str) -> str:
-        if hidden_ids:
+        if private_labels:
             label = re.sub(
                 r"[A-Za-z0-9._-]+",
-                lambda match: "<redacted>" if match[0] in hidden_ids else match[0],
+                lambda match: "<redacted>" if match[0] in private_labels else match[0],
                 label,
             )
         return redact_secret_component(label)
+
+    def redact_launcher(name: str) -> str:
+        redacted = redact_launcher_label(name)
+        if redacted != name:
+            return redacted
+        return redact_label(name)
 
     def redact_path(path: str) -> str:
         return redact_label(redact_secret_path(path))
@@ -1060,20 +1080,7 @@ def _check(args) -> dict:
     entry = raw_entry if raw_entry is not None else shim_entry
     adapter = get_adapter(host)
     capability = adapter.capability()
-    observe = adapter.observe_readonly
-    parameters = signature(observe).parameters
-    accepts_kwargs = any(p.kind is Parameter.VAR_KEYWORD for p in parameters.values())
-    if "authorized_instance" in parameters or accepts_kwargs:
-        observe_kwargs: dict[str, object] = {"authorized_instance": authorized_instance}
-        if "scrubbed_vars" in parameters or accepts_kwargs:
-            observe_kwargs["scrubbed_vars"] = resolution.env_vars_to_scrub
-        observation = observe(cwd, env, loaded_config, **observe_kwargs)
-    else:
-        observation_env = env
-        instance_var = native_root_env_var(host)
-        if authorized_instance is not None and instance_var is not None:
-            observation_env = env | {instance_var: authorized_instance.root_dir}
-        observation = observe(cwd, observation_env, loaded_config)
+    observation = observe_host(adapter, cwd, env, loaded_config, resolution)
     ledger = load_ledger_readonly(resolve_state_dir(env))
     target_relpath = observation.observed_target_relpath
     if target_relpath is None:
@@ -1179,12 +1186,22 @@ def _check(args) -> dict:
             blockers.append(
                 f"missing_env_var:{redact_env_var_name(env_var)}" if env_var else "missing_env_var"
             )
+    required_names = {name for name, required in native_env_vars if required}
+    required_names.update(
+        route.env_var
+        for route in effective_providers.values()
+        if route.env_var and route.auth_kind == "api-key"
+    )
+    required_display = {redact_env_var_name(name) for name in required_names}
+    candidate_display = set()
     for env_var, required in native_env_vars:
         if not env_var:
             continue
         present = _env_present(env_var)
         display_name = redact_env_var_name(env_var)
         env_vars[display_name] = env_vars.get(display_name, True) and present
+        if env_var not in required_names:
+            candidate_display.add(display_name)
         if required and not present:
             blockers.append(f"missing_env_var:{display_name}")
 
@@ -1250,9 +1267,12 @@ def _check(args) -> dict:
         action = [sheba_exe, "check"]
         repair_extra_unsearchable = True
         description = "re-verify host binary and launcher identity"
-    elif loaded_config is None:
-        action = [sheba_exe, "init"]
-        description = "create a minimal public sheba.toml"
+    elif host is not HostId.DSH and (
+        loaded_config is None
+        or (loaded_config.global_config is None and loaded_config.machine_config is None)
+    ):
+        action = [sheba_exe, "bootstrap", host.value]
+        description = "prepare host configuration and launchers"
     elif shim["status"] in ("missing", "stale"):
         action = [sheba_exe, "export-bin"]
         description = "generate host launcher shims"
@@ -1260,17 +1280,26 @@ def _check(args) -> dict:
         action = [sheba_exe, "check", "--json"]
         description = "re-verify host configuration state"
 
+    include_unverified = host is HostId.DSH
+    if action[1] == "export-bin" and include_unverified:
+        action.append("--include-unverified")
     sibling_conflicts: list[tuple[str, str | None]] = []
     sibling_conflicts_uninspectable = False
-    if action[1] == "export-bin" and not bin_dir_unsafe:
+    if action[1] in ("export-bin", "bootstrap") and not bin_dir_unsafe:
         sibling_conflicts, sibling_conflicts_uninspectable = (
             inspect_sibling_shim_conflicts_with_state_readonly(
                 env,
                 loaded_config,
                 exclude_name=None if bin_dir_repair_mode is not None else shim["name"],
                 allow_repairable_mode=bin_dir_repair_mode is not None,
+                include_unverified=include_unverified,
+                include_starters=action[1] == "bootstrap",
             )
         )
+
+    if action[1] == "bootstrap" and (sibling_conflicts or sibling_conflicts_uninspectable):
+        action = [sheba_exe, "export-bin"]
+        description = "generate host launcher shims"
 
     def _append_option(cmd: list[str], flag: str, value: str) -> None:
         if value.startswith("-"):
@@ -1283,21 +1312,17 @@ def _check(args) -> dict:
     if action[1] == "check":
         if (
             args.profile is not None
-            and redact_shim_name(args.profile) == args.profile
+            and redact_identifier(args.profile) == args.profile
             and redact_label(args.profile) == args.profile
         ):
             _append_option(action, "--profile", args.profile)
         if (
             args.model is not None
-            and redact_secret_component(args.model) == args.model
+            and redact_identifier(args.model) == args.model
             and redact_label(args.model) == args.model
         ):
             _append_option(action, "--model", args.model)
-        if (
-            raw_entry is not None
-            and redact_shim_name(raw_entry) == raw_entry
-            and redact_label(raw_entry) == raw_entry
-        ):
+        if raw_entry is not None and redact_launcher(raw_entry) == raw_entry:
             _append_option(action, "--entry", raw_entry)
 
     canonical_cwd = path_to_utf8_surrogateescape(cwd)
@@ -1379,12 +1404,12 @@ def _check(args) -> dict:
         return f"`{safe_command}`", sheba_exe_redacted
 
     obstructed_siblings = [
-        redact_label(redact_shim_name(name))
+        redact_launcher(name)
         for name, kind in sibling_conflicts
         if kind in ("shim_entry_dir", "shim_entry_unsafe")
     ]
     edited_siblings = [
-        redact_label(redact_shim_name(name))
+        redact_launcher(name)
         for name, kind in sibling_conflicts
         if kind not in ("shim_entry_dir", "shim_entry_unsafe")
     ]
@@ -1429,21 +1454,17 @@ def _check(args) -> dict:
             _append_option(recheck, "--host", args.host)
         if (
             args.profile is not None
-            and redact_shim_name(args.profile) == args.profile
+            and redact_identifier(args.profile) == args.profile
             and redact_label(args.profile) == args.profile
         ):
             _append_option(recheck, "--profile", args.profile)
         if (
             args.model is not None
-            and redact_secret_component(args.model) == args.model
+            and redact_identifier(args.model) == args.model
             and redact_label(args.model) == args.model
         ):
             _append_option(recheck, "--model", args.model)
-        if (
-            raw_entry is not None
-            and redact_shim_name(raw_entry) == raw_entry
-            and redact_label(raw_entry) == raw_entry
-        ):
+        if raw_entry is not None and redact_launcher(raw_entry) == raw_entry:
             _append_option(recheck, "--entry", raw_entry)
         if display_cwd != canonical_cwd:
             return f"`{join(recheck)}` from the target working directory"
@@ -1732,17 +1753,15 @@ def _check(args) -> dict:
                 "Clear enabled and disabled AGY plugin selections to use standalone launch. "
                 + next_action
             )
-    display_shim_name = redact_label(shim["name"])
+    display_shim_name = redact_launcher(shim["name"])
     shim = {**shim, "name": display_shim_name}
     return {
         "schema_version": 1,
         "host": host,
-        "profile": redact_label(redact_shim_name(selected_profile.name))
+        "profile": redact_label(redact_identifier(selected_profile.name))
         if selected_profile is not None
         else None,
-        "entry": display_shim_name
-        if entry == shim_entry
-        else redact_label(redact_shim_name(entry)),
+        "entry": display_shim_name if entry == shim_entry else redact_launcher(entry),
         "effective_cwd": display_cwd,
         "declared": declared,
         "resources": resource_report,
@@ -1794,6 +1813,11 @@ def _check(args) -> dict:
                 {"name": redact_env_var_name(name), "present": present}
                 for name, present in env_vars.items()
             ],
+            "candidate_env_vars": [
+                {"name": name, "present": present}
+                for name, present in env_vars.items()
+                if name in candidate_display - required_display
+            ],
             "native_oauth": "unverified",
             "native_trust": {
                 "verdict": observation.native_trust_verdict,
@@ -1840,9 +1864,18 @@ def _print_check(report: dict) -> None:
     print(f"Host binary {binary['status']} (version {binary['version']!r})")
     if readiness["provider_url_missing"]:
         print("Provider URL is missing.")
+    optional = (
+        {item["name"]: item["present"] for item in readiness["candidate_env_vars"]}
+        if report["host"] == "pi"
+        else {}
+    )
     for env_var in readiness["env_vars"]:
+        if env_var["name"] in optional:
+            continue
         status = "present" if env_var["present"] else "missing"
         print(f"Environment variable {env_var['name']} is {status}.")
+    if missing := sum(not present for present in optional.values()):
+        print(f"{missing} optional model credentials unavailable. Run sheba model list --host pi.")
     print(f"Native trust {readiness['native_trust']['verdict']}")
     print(f"Host-managed policy {readiness['host_managed_policy']['status']}")
     session = f", session {runtime['session_id']!r}" if runtime["session_id"] is not None else ""
@@ -1866,8 +1899,8 @@ def _print_check(report: dict) -> None:
 
 
 def _preset_diagnostics(args, report: dict, cwd: str, evidence: dict | None) -> dict:
+    from sheba.provenance import redact_launcher_label, redact_scoped_label
     from sheba.safeio import path_to_utf8_surrogateescape, redact_secret_path
-    from sheba.shim_state import redact_shim_name
     from sheba.types import CapabilityState, HostId
 
     preset = report["preset"]
@@ -1883,7 +1916,7 @@ def _preset_diagnostics(args, report: dict, cwd: str, evidence: dict | None) -> 
         visible_resources={
             (item["kind"], item["id"]) for item in report["resources"].get("catalog", ())
         },
-        redact_label=_redact_scoped_label,
+        redact_label=redact_scoped_label,
     )
     blockers = list(report["blockers"])
     if blocker is not None:
@@ -1891,7 +1924,7 @@ def _preset_diagnostics(args, report: dict, cwd: str, evidence: dict | None) -> 
     if runtime["status"] is CapabilityState.FAILED:
         blockers.append("runtime_mismatch")
     return report | {
-        "entry": redact_shim_name(entry),
+        "entry": redact_launcher_label(entry),
         "effective_cwd": redact_secret_path(path_to_utf8_surrogateescape(cwd)),
         "runtime_observed": runtime,
         "blockers": list(dict.fromkeys(blockers)),
@@ -2007,21 +2040,135 @@ def _init(cwd: str | None) -> dict[str, object]:
     }
 
 
-def _import_native(args) -> int:
-    from sheba.types import ExitCode, HostId, ImportReport, InvalidInputError, ShebaError
+def _setup_command(args) -> int:
+    import json
 
-    if not args.dry_run:
-        raise InvalidInputError(
-            "sheba import requires --dry-run because automatic write-back is unsupported in v0.2",
-            code="import_requires_dry_run",
+    from sheba.setup_plan import apply_setup_plan, plan_bootstrap, plan_import
+    from sheba.types import ConflictOrDeniedError, ExitCode, ShebaError
+
+    env = _environment()
+    interactive = (
+        not (args.json or args.dry_run or args.yes or args.accept_plan)
+        and sys.stdin.isatty()
+        and sys.stderr.isatty()
+    )
+
+    if args.command == "bootstrap":
+        from sheba.bootstrap import BootstrapOptions, choose_bootstrap_options
+
+        cwd = _resolve_cwd(args.cwd)
+        options = BootstrapOptions(
+            host=args.host,
+            profile=args.profile,
+            instance=args.instance,
+            instance_name=args.instance_name,
+            model=args.model,
+            guardrails=args.guardrails,
+            dry_run=args.dry_run,
         )
+        if interactive:
+
+            def ask(prompt: str) -> str:
+                _write_text_checked(sys.stderr, prompt)
+                answer = sys.stdin.readline()
+                if not answer:
+                    raise ConflictOrDeniedError(
+                        "setup confirmation declined", code="setup_confirmation_declined"
+                    )
+                return answer.strip()
+
+            options = choose_bootstrap_options(cwd, env, options, ask)
+
+    def rebuild():
+        if args.command == "import":
+            return plan_import(env, host=args.host)
+        return plan_bootstrap(cwd, env, options=options)
+
+    plan = rebuild()
+    code = plan.exit_code
+    status = "blocked" if plan.blockers else "preview" if plan.changes else "unchanged"
+    if not plan.blockers and not args.dry_run:
+        if args.accept_plan is not None and args.accept_plan != plan.digest:
+            plan.blockers.append("setup_plan_changed")
+        elif plan.changes and not (args.yes or args.accept_plan):
+            if not interactive:
+                plan.blockers.append("setup_confirmation_required")
+            else:
+                _write_text_checked(
+                    sys.stderr,
+                    json.dumps(plan.report("preview"), indent=2) + "\nApply these changes? [y/N] ",
+                )
+                if sys.stdin.readline().strip().lower() not in {"y", "yes"}:
+                    plan.blockers.append("setup_confirmation_declined")
+        if plan.blockers:
+            status, code = "blocked", ExitCode.CONFLICT_OR_DENIED
+        elif plan.changes:
+            try:
+                status = apply_setup_plan(plan, rebuild=rebuild, env=env)["status"]
+            except ShebaError as exc:
+                if exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
+                    raise
+                plan.blockers.append(exc.code)
+                status, code = "blocked", exc.exit_code
+    report = plan.report(status)
+    if args.command == "import":
+        report = {
+            **plan.details,
+            "dry_run": args.dry_run,
+            "plan": {
+                k: v for k, v in report.items() if k not in plan.details or k == "schema_version"
+            },
+        }
+    _emit_stdout(lambda: print(json.dumps(report, indent=None if args.json else 2)))
+    return int(code)
+
+
+def _import_native(args) -> int:
     from dataclasses import asdict
 
     from sheba.config import load_trusted_catalogs
     from sheba.hosts import get_adapter
     from sheba.hosts.import_config import run_import_hosts
+    from sheba.types import ExitCode, HostId, ImportReport, InvalidInputError, ShebaError
 
     env = _environment()
+    if args.host is not None:
+        from sheba.setup_plan import plan_import
+
+        plan = plan_import(env, host=args.host)
+        hosts_data = plan.details.get("hosts", ())
+
+        def emit_single() -> None:
+            for proposal in hosts_data:
+                status = (
+                    "blocked"
+                    if plan.blockers and proposal["status"] == "ok"
+                    else proposal["status"]
+                )
+                print(f"{proposal['host']} import {status}")
+                for diagnostic in proposal["diagnostics"]:
+                    print(f"  {diagnostic['field']} {diagnostic['code']}")
+                    if "hint" in diagnostic:
+                        print(f"  {diagnostic['hint']}")
+                for redaction in proposal["redactions"]:
+                    placeholder = redaction.get("suggested_env_var")
+                    suffix = f" ({placeholder})" if placeholder is not None else ""
+                    print(f"  {redaction['field']} {redaction['reason']}{suffix}")
+                if proposal["proposal_toml"] is not None:
+                    for layer, snippet in proposal["proposal_toml"].items():
+                        print(f"  Proposed {layer} TOML")
+                        print(snippet, end="")
+            diagnostic_codes = {
+                item["code"] for proposal in hosts_data for item in proposal["diagnostics"]
+            }
+            for blocker in plan.blockers:
+                if blocker not in diagnostic_codes:
+                    print(f"  {blocker}")
+            if plan.blockers and plan.next_action:
+                print(f"  {plan.next_action}")
+
+        _emit_stdout(emit_single)
+        return int(plan.exit_code)
     try:
         config, _ = load_trusted_catalogs(env)
     except ShebaError as exc:
@@ -2031,7 +2178,7 @@ def _import_native(args) -> int:
     machine = config.machine_config if config is not None else None
     global_config = config.global_config if config is not None else None
     hosts = run_import_hosts(
-        tuple(get_adapter(host) for host in ((args.host,) if args.host is not None else HostId)),
+        tuple(get_adapter(host) for host in HostId),
         env,
         machine,
         global_config,
@@ -2072,6 +2219,7 @@ def _model_set(args) -> ModelSetResult:
     from sheba.config import load_config, require_project_write_destination
     from sheba.git_identity import resolve_worktree_identity
     from sheba.policy import resolve_effective
+    from sheba.provenance import provenance_source
     from sheba.tomledit import edit_project_model
     from sheba.types import (
         ID_RE,
@@ -2169,7 +2317,7 @@ def _model_set(args) -> ModelSetResult:
             "host": resolution.host.value,
             "model": safeio.redact_secret_component(resolution.model.id),
             "provider": safeio.redact_secret_component(resolution.provider.id),
-            **_provenance_source(source),
+            **provenance_source(source),
         },
         shadowed=source.source_layer is not SourceLayer.PROJECT or source.source_field != key,
     )
@@ -2622,6 +2770,11 @@ def main(argv: list[str] | None = None) -> int:
             from sheba.completion import emit_completion
 
             return emit_completion(args.shell)
+        if args.command == "bootstrap" or (
+            args.command == "import"
+            and (args.apply or (args.dry_run and args.json and args.host is not None))
+        ):
+            return _setup_command(args)
         if args.command == "import":
             return _import_native(args)
         if args.command in _NATIVE_COMMANDS:
@@ -2641,6 +2794,7 @@ def main(argv: list[str] | None = None) -> int:
                     dry_run=args.dry_run,
                     prune=args.prune,
                     force=args.force,
+                    include_unverified=args.include_unverified,
                 )
             )
             format_path = path_to_utf8_surrogateescape if args.json else (lambda value: value)
@@ -2656,7 +2810,17 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "model":
             from dataclasses import asdict
 
-            report = asdict(_model_set(args))
+            if args.model_command == "set":
+                report = asdict(_model_set(args))
+            else:
+                from sheba.model_catalog import inspect_models
+
+                report = inspect_models(
+                    _resolve_cwd(args.cwd),
+                    _environment(),
+                    host=args.host,
+                    include_catalog=args.model_command == "list",
+                ).as_report()
         else:
             report = _check(args)
 
@@ -2680,7 +2844,12 @@ def main(argv: list[str] | None = None) -> int:
                 if "running_processes_note" in report:
                     print(report["running_processes_note"])
             elif args.command == "model":
-                _print_model_set(report)
+                if args.model_command == "set":
+                    _print_model_set(report)
+                else:
+                    from sheba.model_catalog import print_model_report
+
+                    print_model_report(report)
             else:
                 _print_check(report)
 

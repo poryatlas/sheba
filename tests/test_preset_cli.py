@@ -313,3 +313,28 @@ def test_codex_guidance_separates_terminal_commands_and_resume(entry, v02_env, m
     assert cli.main([*args, "--json"]) == 0
     structured = json.loads(capsys.readouterr().out)
     assert structured["schema_version"] == 1 and structured["next_action"] in plain
+
+
+@pytest.mark.parametrize("cmd", ["check", "doctor"])
+@pytest.mark.parametrize(
+    "entry",
+    ["tok-fixture", "key-fixture", "sq0fixture", "pi-tok-fixture", "t3:pi-key-fixture"],
+)
+def test_preset_diagnostics_redact_credential_shaped_entry(
+    cmd, entry, v02_env, monkeypatch, capsys
+):
+    monkeypatch.setattr(cli, "_environment", lambda: v02_env.env)
+    monkeypatch.chdir(v02_env.root)
+    args = [cmd, "--preset", "pi-lite", "--entry", entry]
+
+    assert cli.main([*args, "--json"]) == 0
+    raw_json = capsys.readouterr()
+    assert not raw_json.err
+    assert entry not in raw_json.out
+    assert json.loads(raw_json.out)["entry"] == "<redacted>"
+
+    assert cli.main(args) == 0
+    plain = capsys.readouterr()
+    assert not plain.err
+    assert entry not in plain.out
+    assert "'<redacted>'" in plain.out

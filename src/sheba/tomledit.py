@@ -230,7 +230,9 @@ def _format_field(name: str, value: object) -> str:
 
 def _format_inline_value(value: object) -> str:
     if isinstance(value, dict):
-        body = ", ".join(_format_field(name, field) for name, field in value.items())
+        body = ", ".join(
+            f"{_format_key(name)} = {_format_inline_value(field)}" for name, field in value.items()
+        )
         return f"{{ {body} }}" if body else "{}"
     return _format_toml_value(value)
 
@@ -830,3 +832,85 @@ def commit_host_toml_edits(
         return False
     atomic_write_bytes(config_dir, "host.toml", new_bytes, mode=0o600)
     return True
+
+
+def add_missing_toml_fields(raw: bytes | None, additions: dict[tuple[str, ...], object]) -> bytes:
+    """Insert fields without replacing any existing semantic value."""
+    text = decode_host_toml_bytes(raw or b"")
+    bom = "\ufeff" if text.startswith("\ufeff") else ""
+    text = text.removeprefix(bom)
+    newline = "\r\n" if "\r\n" in text else "\n"
+    conflict = ConflictOrDeniedError(
+        "setup would change an existing TOML field", code="setup_field_conflict"
+    )
+    for path, value in sorted(additions.items()):
+        before = parse_native_toml(text)
+        existing = _value_at_path(before, path)
+        if _same_value(existing, value):
+            continue
+        if not path or existing is not _MISSING:
+            raise conflict
+        node = before
+        for key in path[:-1]:
+            node = node.setdefault(key, {})
+            if not isinstance(node, dict):
+                raise conflict
+        node[path[-1]] = value
+
+        scope = ()
+        scopes = {(): 0}
+        anchor = None
+        inline = None
+        start = 0
+        while start < len(text):
+            code = _HSPACE.match(text, start).end()
+            if code == len(text) or text[code] in "#\r\n":
+                start = _line_end(text, code)
+                continue
+            stmt = _scan_statement(text, start, code)
+            start = stmt.end
+            parts = _statement_path(text, stmt, parse_native_toml)
+            if stmt.equals is None:
+                scope = parts
+                scopes[scope] = stmt.end
+            else:
+                scopes[scope] = stmt.end
+                full = scope + parts
+                if path[: len(full)] == full:
+                    inline = full, stmt
+                elif (
+                    len(scope) < len(path) - 1
+                    and path[: len(scope)] == scope
+                    and full[: len(path) - 1] == path[:-1]
+                ):
+                    anchor = scope
+
+        if inline is not None:
+            prefix, stmt = inline
+            old = parse_native_toml(text)
+            start, end, encoded = _inline_patch(
+                text, stmt, _value_at_path(old, prefix), _value_at_path(before, prefix)
+            )
+        else:
+            parent = path[:-1]
+            location = parent if parent in scopes else anchor
+            if location is not None:
+                start = end = scopes[location]
+                key = ".".join(map(_format_key, path[len(location) :]))
+                encoded = f"{key} = {_format_inline_value(value)}{newline}"
+            else:
+                start = end = len(text)
+                table = ".".join(map(_format_key, parent))
+                field = f"{_format_key(path[-1])} = {_format_inline_value(value)}"
+                encoded = f"{newline}[{table}]{newline}{field}{newline}"
+            if start and text[start - 1] != "\n":
+                encoded = newline + encoded
+        edited = text[:start] + encoded + text[end:]
+        try:
+            verified = _same_value(parse_native_toml(edited), before)
+        except (InvalidInputError, ValueError):
+            raise conflict from None
+        if not verified:
+            raise conflict
+        text = edited
+    return (bom + text).encode("utf-8")

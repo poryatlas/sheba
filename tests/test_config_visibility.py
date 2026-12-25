@@ -4301,7 +4301,7 @@ visibility = "public"
     shim_dir = tmp / "data" / "sheba" / "bin"
     assert preview["bin_dir"] == exported["bin_dir"] == str(shim_dir)
     shims = list(shim_dir.iterdir())
-    assert {shim.name for shim in shims} == {"sheba-pi", "sheba-codex", "sheba-dsh", "sheba-agy"}
+    assert {shim.name for shim in shims} == {"sheba-pi", "sheba-codex", "sheba-agy"}
     for shim in shims:
         assert shim.is_file() and shim.resolve() == shim and os.access(shim, os.X_OK)
     manifest = tmp / "state" / "sheba" / "v1" / "shims.json"
@@ -4318,7 +4318,7 @@ visibility = "public"
     assert not henv.sheba_state_dir.exists()
 
 
-@pytest.mark.parametrize("next_command", ["init", "export-bin", "check"])
+@pytest.mark.parametrize("next_command", ["bootstrap", "export-bin", "check"])
 @pytest.mark.parametrize("with_evidence", [False, True], ids=["no-evidence", "matching-evidence"])
 def test_check_redacts_credential_shaped_paths(
     hermetic_env: HermeticEnv, repo: Path, next_command: str, with_evidence: bool
@@ -4334,7 +4334,7 @@ def test_check_redacts_credential_shaped_paths(
     )
     _write_private_text(sensitive_repo / "pi-agent" / "settings.json", "{}")
     evidence = _evidence(sensitive_repo.resolve())
-    if next_command != "init":
+    if next_command != "bootstrap":
         henv.write_global_config(
             _CONFIG_V1
             + f"""
@@ -4400,6 +4400,8 @@ visibility = "public"
     assert report["shim"]["path"] == str(display_cwd / "data" / "sheba" / "bin" / "sheba-pi")
     assert report["shim"]["status"] == ("current" if next_command == "check" else "missing")
     expected_command = [str(Path(sys.executable).with_name("sheba")), next_command]
+    if next_command == "bootstrap":
+        expected_command.append("pi")
     if next_command == "check":
         expected_command.extend(("--json", *_PI_ARGS))
     assert _next_action_argv(report) == expected_command
@@ -7400,7 +7402,8 @@ def test_pi_diagnostics_report_env_refs_for_native_fallback(
             {"name": "AUDIT_KEY", "present": True},
             {"name": "AUDIT_HEADER", "present": False},
         ]
-        assert report["blockers"] == ["missing_env_var:AUDIT_HEADER"]
+        assert report["readiness"]["candidate_env_vars"] == report["readiness"]["env_vars"]
+        assert report["blockers"] == []
         _assert_no_echo(result, "synthetic-pi-key", "INACTIVE_HEADER")
 
 
@@ -7526,11 +7529,14 @@ base_url = "https://beta.example.invalid/v1"
         assert {
             item["name"]: item["present"] for item in report["readiness"]["env_vars"]
         } == expected_env
-        assert report["blockers"] == (
-            ["missing_env_var:ALPHA_BINDING", "missing_env_var:ALPHA_HEADER"]
-            if auth_state == "stored"
-            else []
-        )
+        if auth_state == "stored":
+            assert report["blockers"] == ["missing_env_var:ALPHA_BINDING"]
+            assert {item["name"] for item in report["readiness"]["candidate_env_vars"]} == {
+                "ALPHA_HEADER",
+                "BETA_HEADER",
+            }
+        else:
+            assert report["blockers"] == []
 
 
 def _pi_fixture_provider(provider: str, **settings: object) -> dict[str, object]:
@@ -8013,7 +8019,13 @@ def test_pi_diagnostics_skip_keyless_custom_provider_with_working_fallback(
         assert {
             item["name"]: item["present"] for item in report["readiness"]["env_vars"]
         } == dict.fromkeys(missing, False) | {"BETA_HEADER": True}
-        assert report["blockers"] == [f"missing_env_var:{name}" for name in missing]
+        assert report["blockers"] == [
+            f"missing_env_var:{name}" for name in missing if name != "ALPHA_HEADER"
+        ]
+        if missing:
+            assert {"name": "ALPHA_HEADER", "present": False} in report["readiness"][
+                "candidate_env_vars"
+            ]
         if not missing:
             _assert_no_echo(result, "ALPHA_BINDING", "ALPHA_HEADER")
 
@@ -8140,7 +8152,7 @@ enabled_by_default = true
 
     expected_env = {"ALPHA_HEADER": True}
     beta_checks = auth_case in {"opaque-store", "active-extension", "unverified-pin"}
-    beta_blockers = ["missing_env_var:BETA_BINDING", "missing_env_var:BETA_HEADER"]
+    beta_blockers = ["missing_env_var:BETA_BINDING"]
     if beta_checks:
         expected_env.update(BETA_BINDING=False, BETA_HEADER=False)
     for command in ("check", "doctor"):
@@ -8208,7 +8220,9 @@ def test_pi_diagnostics_report_missing_key_for_unambiguous_unavailable_model(
             [{"name": "ALPHA_BINDING", "present": False}] if expect_missing_key else []
         )
         assert report["blockers"] == (
-            ["missing_env_var:ALPHA_BINDING"] if expect_missing_key else []
+            ["missing_env_var:ALPHA_BINDING"]
+            if expect_missing_key and settings and "enabledModels" in settings
+            else []
         )
 
     henv.env["ALPHA_BINDING"] = "synthetic-alpha-key"
@@ -8263,9 +8277,8 @@ def test_pi_diagnostics_fall_back_when_enabled_models_scope_matches_nothing(
         assert report["readiness"]["env_vars"] == [
             {"name": name, "present": present} for name, present in expected_env.items()
         ]
-        assert report["blockers"] == [
-            f"missing_env_var:{name}" for name, present in expected_env.items() if not present
-        ]
+        assert report["readiness"]["candidate_env_vars"] == report["readiness"]["env_vars"]
+        assert report["blockers"] == []
 
 
 @pytest.mark.parametrize(
@@ -8327,7 +8340,12 @@ def test_pi_diagnostics_report_all_missing_composite_keys_for_unavailable_model(
     for command in ("check", "doctor"):
         report = _report(_diagnose(henv, repo, command, "--host", "pi"))
         assert report["readiness"]["env_vars"] == expected_env
-        assert report["blockers"] == [f"missing_env_var:{name}" for name in missing]
+        scope = settings.get("enabledModels")
+        if scope and settings != _PI_OBSOLETE_SCOPE:
+            assert report["blockers"] == [f"missing_env_var:{name}" for name in missing]
+        else:
+            assert report["readiness"]["candidate_env_vars"] == expected_env
+            assert report["blockers"] == []
 
 
 @pytest.mark.parametrize(
@@ -8470,7 +8488,10 @@ def test_pi_diagnostics_use_startup_environment_for_registry_auth_and_headers(
             "AI_AGENT": True,
             "ALPHA_HEADER": False,
         }
-        assert report["blockers"] == ["missing_env_var:ALPHA_HEADER"]
+        assert report["blockers"] == []
+        assert {"name": "ALPHA_HEADER", "present": False} in report["readiness"][
+            "candidate_env_vars"
+        ]
 
 
 def test_pi_diagnostics_check_vertex_headers_when_adc_path_exists(
@@ -8499,7 +8520,7 @@ def test_pi_diagnostics_check_vertex_headers_when_adc_path_exists(
         if adc_exists:
             _write_private_text(adc, "")
             env_vars["VERTEX_HEADER"] = False
-            blockers.append("missing_env_var:VERTEX_HEADER")
+
         for command in ("check", "doctor"):
             report = _report(_diagnose(henv, repo, command, "--host", "pi", unreadable=adc))
             assert {
@@ -8581,10 +8602,12 @@ def test_pi_diagnostics_distinguish_literal_and_environment_whitespace_keys(
         report = _report(_diagnose(henv, repo, command, "--host", "pi"))
         if env_reference:
             assert report["readiness"]["env_vars"] == [{"name": "KEY", "present": False}]
-            assert report["blockers"] == ["missing_env_var:KEY"]
+            assert report["blockers"] == []
+            assert report["readiness"]["candidate_env_vars"] == report["readiness"]["env_vars"]
         else:
             assert report["readiness"]["env_vars"] == [{"name": "ACTIVE_HEADER", "present": False}]
-            assert report["blockers"] == ["missing_env_var:ACTIVE_HEADER"]
+            assert report["blockers"] == []
+            assert report["readiness"]["candidate_env_vars"] == report["readiness"]["env_vars"]
 
 
 @pytest.mark.parametrize(
@@ -11708,7 +11731,7 @@ def test_zero_config_ready_shim_prompts_for_runtime_evidence(
         report = _report(_diagnose(henv, repo, command, *_PI_ARGS))
         assert report["declared"] is None
         assert report["shim"]["status"] == "missing"
-        assert _next_action_argv(report) == [sheba_bin, "init"]
+        assert _next_action_argv(report) == [sheba_bin, "bootstrap", "pi"]
 
     _assert_exit(run_sheba_subprocess(["export-bin"], henv.env, cwd=repo), 0)
 
@@ -11925,6 +11948,7 @@ def test_check_export_next_action_runs_in_explicit_cwd(
     hermetic_env: HermeticEnv, repo: Path, shim_status: str
 ) -> None:
     henv = hermetic_env
+    henv.write_global_config(_CONFIG_V1)
     subdir = repo / "owner's workspace"
     subdir.mkdir()
     linked_cwd = henv.root / "linked worktree"
@@ -12810,7 +12834,7 @@ def test_diagnostics_export_next_action_resolves_sheba_executable(
 
 @pytest.mark.skipif(os.name != "posix", reason="requires a POSIX shell")
 @pytest.mark.parametrize("diagnostic", ["check", "doctor"])
-@pytest.mark.parametrize("action", ["init", "export-bin"])
+@pytest.mark.parametrize("action", ["bootstrap", "export-bin"])
 def test_module_diagnostics_next_action_runs_without_sheba_on_path(
     hermetic_env: HermeticEnv, repo: Path, diagnostic: str, action: str
 ) -> None:
@@ -12821,6 +12845,10 @@ def test_module_diagnostics_next_action_runs_without_sheba_on_path(
 
     if action == "export-bin":
         _write_project(repo, "")
+        henv.write_global_config(_CONFIG_V1)
+    else:
+        binary = _install_pi_package(henv)
+        henv.env["PATH"] = f"{binary.parent.parent / 'bin'}:{henv.env['PATH']}"
     args = (diagnostic, "--cwd", str(repo))
     report = _report(_diagnose(henv, henv.root, *args))
     assert report["shim"]["status"] == "missing"
@@ -12829,7 +12857,7 @@ def test_module_diagnostics_next_action_runs_without_sheba_on_path(
     assert shlex.join([str(sheba_bin), action]) in command
 
     result = run(
-        ["/bin/sh", "-c", command],
+        ["/bin/sh", "-c", command + (" --yes" if action == "bootstrap" else "")],
         cwd=henv.root,
         env=henv.env,
         capture_output=True,
@@ -12837,12 +12865,10 @@ def test_module_diagnostics_next_action_runs_without_sheba_on_path(
         timeout=20,
     )
     _assert_exit(result, 0)
-    if action == "init":
-        assert tomllib.loads((repo / "sheba.toml").read_text(encoding="utf-8")) == {
-            "schema_version": 1
-        }
-    else:
-        assert _report(_diagnose(henv, henv.root, *args))["shim"]["status"] == "current"
+    if action == "bootstrap":
+        assert "bootstrap pi" in command and "--yes" not in command
+        assert not (repo / "sheba.toml").exists()
+    assert _report(_diagnose(henv, henv.root, *args))["shim"]["status"] == "current"
 
 
 @pytest.mark.parametrize("diagnostic", ["check", "doctor"])
@@ -12878,6 +12904,7 @@ def test_check_plain_next_action_is_executable_under_ascii_locale(
     hermetic_env: HermeticEnv, repo: Path
 ) -> None:
     henv = hermetic_env
+    henv.write_global_config(_CONFIG_V1)
     worktree = henv.root / "café"
     _add_detached_worktree(henv, repo, worktree)
     henv.write_host_toml(_CONFIG_V1)
@@ -12954,6 +12981,7 @@ def test_diagnostics_plain_next_action_preserves_non_utf8_paths_under_lossy_utf8
     hermetic_env: HermeticEnv, repo: Path, diagnostic: str, errors: str
 ) -> None:
     henv = hermetic_env
+    henv.write_global_config(_CONFIG_V1)
     worktree = henv.root / os.fsdecode(b"repo-\xff")
     _add_detached_worktree(henv, repo, worktree)
     _write_project(worktree, "")
@@ -14482,6 +14510,14 @@ def test_phase6_model_set_tracks_exact_shadowing_field(
     )
     assert _load_host_toml(project)["default_model"] == "public-fast"
 
+    result = run_sheba_subprocess(
+        ["model", "status", "--host", "pi", "--json"], hermetic_env.env, cwd=repo
+    )
+    assert result.returncode == 0, result.stderr
+    active = json.loads(result.stdout)["active"]
+    assert active["model"] == winner
+    assert active["provenance"]["model"]["source_field"] == source[1]
+
 
 @pytest.mark.parametrize(
     "layout", ["top", "host-table", "dotted", "inline", "new-host", "inline-insert"]
@@ -14853,3 +14889,48 @@ def test_codex_0179_schema_validates_native_and_managed_config(content, valid):
     assert _evaluate_policy_file("managed_config.toml", config) == (
         "enforced" if valid else "unverified"
     )
+
+
+@pytest.mark.parametrize("target", ["rules", "skills", "mcps", "plugins"])
+@pytest.mark.parametrize("selector", ["none", "project", "clone"])
+def test_implicit_global_profile_preserves_explicit_opt_in(hermetic_env, repo, target, selector):
+    from sheba.config import load_config
+    from sheba.policy import resolve_effective
+
+    henv = hermetic_env
+    tables = {
+        "rules": '[rules.fixture]\ntext = "Fixture"',
+        "skills": '[skills.fixture]\npath = "fixture"',
+        "mcps": '[mcps.fixture]\ntransport = "stdio"\ncommand = "fixture"',
+        "plugins": '[plugins.fixture]\nhost = "pi"\nnative_ref = "ext:fixture"',
+    }
+    selection = "plugins_enable" if target == "plugins" else target
+    henv.write_global_config(f"""schema_version = 1
+[defaults.profiles]
+pi = "daily"
+[profiles.daily]
+host = "pi"
+{selection} = ["fixture"]
+{tables[target]}
+visibility = "project-opt-in"
+""")
+    if target == "skills":
+        fixture = henv.sheba_global_dir / "fixture"
+        fixture.mkdir()
+        (fixture / "SKILL.md").write_text("---\nname: fixture\ndescription: Fixture\n---\n")
+    if selector == "project":
+        host_scope = "[hosts.pi]\n" if target == "plugins" else ""
+        (repo / "sheba.toml").write_text(
+            f'schema_version = 1\n{host_scope}{target}_enable = ["fixture"]\n'
+        )
+    if selector == "clone":
+        clone_id = _granted_clone(_grant(henv, repo), repo)
+        machine = henv.sheba_config_dir / "host.toml"
+        with machine.open("a") as stream:
+            stream.write(f'\n[clone_overrides."{clone_id}"]\n{target}_enable = ["fixture"]\n')
+    config = load_config(str(repo), henv.env, worktree_root=str(repo))
+    resolution = resolve_effective(
+        config, effective_cwd=str(repo), env=henv.env, raise_on_denied=False
+    )
+    expected = "denied" if selector == "none" else "allowed"
+    assert resolution.authorization_verdict == expected, resolution.denial_reason

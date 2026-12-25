@@ -62,9 +62,13 @@ from sheba.types import (
 
 _MANIFEST_PATH = "v1/shims.json"
 _MARKER_LINE = SHIM_MARKER.encode("utf-8")
-DEFAULT_SHIM_HOSTS = tuple(HostId)
+DEFAULT_SHIM_HOSTS = (HostId.PI, HostId.CODEX, HostId.AGY)
 _PI_PACKAGES = ("@earendil-works/pi-coding-agent", "@mariozechner/pi-coding-agent")
 _PI_VERSION_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?")
+
+
+def export_hosts(*, include_unverified: bool = False) -> tuple[HostId, ...]:
+    return tuple(HostId) if include_unverified else DEFAULT_SHIM_HOSTS
 
 
 def _corrupt_manifest() -> StateIOError:
@@ -2086,14 +2090,23 @@ def inspect_sibling_shim_conflicts_with_state_readonly(
     *,
     exclude_name: str | None = None,
     allow_repairable_mode: bool = False,
+    include_unverified: bool = False,
+    include_starters: bool = False,
 ) -> tuple[list[tuple[str, str | None]], bool]:
     """Report conflicting launchers plus whether the export directory could not be inspected."""
     directory, required_mode = resolve_bin_dir(env, loaded_config)
+    hosts = export_hosts(include_unverified=include_unverified)
     targets: dict[str, tuple[HostId, ProfileConfig | None]] = {
-        f"sheba-{host.value}": (host, None) for host in DEFAULT_SHIM_HOSTS
+        f"sheba-{host.value}": (host, None) for host in hosts
     }
     if loaded_config is not None:
         for profile in sorted(loaded_config.profiles.values(), key=lambda item: item.name):
+            if profile.host in hosts:
+                targets.setdefault(profile.shim_name, (profile.host, profile))
+    if include_starters:
+        from sheba.starters import load_standard_starter
+
+        for profile in load_standard_starter().global_config.profiles.values():
             targets.setdefault(profile.shim_name, (profile.host, profile))
     manifest = load_shim_manifest_readonly(resolve_state_dir(env))
     dir_records = manifest.directories.get(str(directory), {}) if manifest else {}

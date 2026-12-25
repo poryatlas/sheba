@@ -34,7 +34,7 @@ Sheba provides one clean, offline-first control plane without patching upstream 
 
 - **3-Tier Config & Visibility (`v0.1`)**: Compose **Git-synced Global defaults**, **`0600` Machine-Local bindings (`host.toml`)**, and **Project declarations (`sheba.toml`)** with fail-closed visibility (`public`, `granted-projects`, `project-opt-in`) and copy-safe clone/worktree grants.
 - **Multi-Host Config, Default Models & Plugins (`v0.1`–`v0.2`)**: Manage **Pi** & **Codex** first (`v0.1`), then **dsh** & **agy** (`v0.2`), preferring launch-time projection and unlocking shared native-file writes only per verified `host@version x target` with 3-way drift protection.
-- **T3 Code Exported Launchers (`v0.1`–`v0.2`)**: Export lightweight executable shims (`sheba export-bin`) for both default hosts (`sheba-pi`, `sheba-codex` in `v0.1`; `sheba-dsh`, `sheba-agy` in `v0.2`) and named profile entries (`pi-corp`, `codex-fast`) so T3 Code launches unmodified native hosts via clean `execve`.
+- **T3 Code Exported Launchers (`v0.1`–`v0.2`)**: Export lightweight executable shims (`sheba export-bin`) for both default hosts (`sheba-pi`, `sheba-codex`, and `sheba-agy`) and named profile entries (`pi-corp`, `codex-fast`) so T3 Code launches unmodified native hosts via clean `execve`. The reserved `sheba-dsh` launcher requires `--include-unverified` while DSH remains unverified.
 - **Unified `skill` / `mcp` / `rule` & Bundled Workflow Skills (`v0.2`)**: Maintain one canonical registry with revocable grant-scoped private projection, flat presets, honest byte-footprint reporting, and reusable workflow skills (`multi-model-collab`, `adversarial-review`, `ai-diff-review`).
 - **Pluggable Multiplexer Bridge & AI Diff Review Contract (`v0.3`)**: Open panes/windows on demand (`rex` & `tmux` first-class behind `MuxAdapter`, explicit backend selection with no silent fallback, plus a reserved `zellij` slot), view files/diffs in host-local Neovim, run visible commands, and integrate with a dedicated Neovim AI diff review plugin via injection-free `ReviewBridge v1`.
 - **Neovim Management Frontend (`v0.4`)**: Interactive `sheba.nvim` (`0.10+`) UI built over `sheba --json` — zero duplicated config logic, no standalone fullscreen TUI.
@@ -47,6 +47,21 @@ Sheba provides one clean, offline-first control plane without patching upstream 
 | **Global** | `$XDG_CONFIG_HOME/sheba/global/` | Yes | Shared defaults, portable model templates, named profiles, public plugins, canonical `skill`/`mcp`/`rule` definitions (zero secrets). |
 | **Machine-Local** | `$XDG_CONFIG_HOME/sheba/host.toml` (`0600`) | Never | Host binary paths, private endpoints, credential `env_var` names, visibility overrides, copy-safe clone `grants`, private per-clone overrides, mux/review-plugin settings. |
 | **Project** | `<worktree>/sheba.toml` | Yes | Repo default model/profile IDs, enabled/disabled plugins/skills/MCPs/rules, repo-local relative assets (untrusted input; cannot escalate visibility). |
+
+## Day-0 Setup
+
+Run `sheba bootstrap pi` from the worktree where you plan to launch. Use `codex` or `agy` for those hosts. Bootstrap checks the pinned binary, adds the standard `clean` and `daily` profiles, and prepares launcher paths after confirmation. It reuses an existing native root or initializes an empty managed instance. A newly created managed instance is public to projects.
+
+```sh
+sheba bootstrap pi --profile daily --dry-run --json
+sheba bootstrap pi --profile daily
+```
+
+For automation, pass `--accept-plan DIGEST` from the preview, or use `--yes` to approve the current plan. Use `--instance native` to reuse a native root and `--instance managed --instance-name ID` for an isolated instance. The default profile is `clean` unless a standard profile is already selected. `--model` opts into a specific model. `--guardrails` records intent for Pi daily and reports it as unverified.
+
+The default launchers are `sheba-pi`, `sheba-codex`, and `sheba-agy`. Use `sheba export-bin --include-unverified` to explicitly export DSH. Codex app-server and AGY ACP use separate public roots. Managed AGY standalone remains unverified and its launch protection returns exit 4. Complete Pi login from the chosen interactive launcher and use the native Codex login flow with the corresponding `CODEX_HOME`.
+
+To inspect native bindings, run `sheba import --dry-run --host pi --json`. Use `sheba import --apply --host pi` to preview and confirm the verified subset. Unknown gateways are written to Machine configuration with grant-scoped visibility. Import leaves default selections and project grants under your control.
 
 ## Day-1 Workflow (`v0.1`)
 

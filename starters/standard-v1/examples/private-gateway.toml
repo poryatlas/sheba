@@ -1,0 +1,16 @@
+schema_version = 1
+
+[providers.example-gateway]
+protocol = "openai-compatible"
+auth_kind = "api-key"
+base_url = "https://gateway.example.invalid/v1"
+allowed_origins = ["https://gateway.example.invalid"]
+env_var = "EXAMPLE_GATEWAY_API_KEY"
+hosts = ["pi"]
+visibility = "granted-projects"
+
+[models.example-private]
+provider = "example-gateway"
+remote_id = "example-model"
+hosts = ["pi"]
+visibility = "granted-projects"

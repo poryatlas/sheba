@@ -416,3 +416,11 @@ def bundled_base_urls(provider: str) -> tuple[str, ...]:
     if not models:
         return ()
     return tuple(dict.fromkeys(url for _, _, url in models if url))
+
+
+def is_bundled_model_id(provider: str | None, model: str | None) -> bool:
+    return (
+        provider is not None
+        and model is not None
+        and any(model == row[0] for row in bundled_model_details(provider.lower()))
+    )

@@ -1,0 +1,46 @@
+schema_version = 1
+
+[profiles.pi-clean]
+host = "pi"
+shim_name = "pi-clean"
+arg_precedence = "caller-wins"
+
+[profiles.pi-daily]
+host = "pi"
+shim_name = "pi-daily"
+arg_precedence = "caller-wins"
+
+[profiles.codex-clean]
+host = "codex"
+shim_name = "codex-clean"
+arg_precedence = "caller-wins"
+
+[profiles.codex-daily]
+host = "codex"
+shim_name = "codex-daily"
+arg_precedence = "caller-wins"
+
+[profiles.agy-clean]
+host = "agy"
+shim_name = "agy-clean"
+arg_precedence = "caller-wins"
+
+[profiles.agy-daily]
+host = "agy"
+shim_name = "agy-daily"
+arg_precedence = "caller-wins"
+
+[model_templates.pi-sonnet]
+remote_id = "claude-sonnet-4-6"
+
+[model_templates.pi-haiku]
+remote_id = "claude-haiku-4-5"
+
+[model_templates.pi-opus]
+remote_id = "claude-opus-5-5"
+
+[model_templates.pi-deepseek-pro]
+remote_id = "deepseek-v4-pro"
+
+[model_templates.pi-deepseek-flash]
+remote_id = "deepseek-flash"
