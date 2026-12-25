@@ -1911,6 +1911,8 @@ def _arg_groups(args: Sequence[str], *, allow_empty: bool = False) -> Iterator[_
         option = _LAUNCH_VALUE_OPTIONS.get(flag, flag)
         value = inline if equals else None
         prefixes = ("-", "@") if flag == "--list-models" else ("-",)
+        if equals and flag == "--export" and (inline.startswith("-") or "\0" in inline):
+            raise InvalidInputError("invalid Pi export value", code="invalid_arguments")
         if equals and flag == "--list-models" and inline.startswith(prefixes):
             # Pi would interpret this token as an option after splitting the equals form.
             yield arg, None, (arg,)
@@ -5847,6 +5849,9 @@ class PiAdapter(HostAdapter):
         extensions = []
         groups: list[_ArgGroup] = []
         mode_rpc = False
+        mode = "text"
+        has_mode = False
+        pi_print = False
         session_workspace_unverified = False
         has_no_session = False
         for option, value, raw in _arg_groups(host_args):
@@ -5886,8 +5891,15 @@ class PiAdapter(HostAdapter):
                 and option not in _NATIVE_SHORT_SWITCHES
             ):
                 raise InvalidInputError("unknown Pi short option", code="invalid_arguments")
-            if option == "--mode" and value in _VALID_MODES:
-                mode_rpc = value == "rpc"
+            if option == "--mode":
+                has_mode = True
+                if value is None:
+                    raise InvalidInputError("--mode requires a value", code="invalid_arguments")
+                if value in _VALID_MODES:
+                    mode = value
+                    mode_rpc = value == "rpc"
+            if option in ("-p", "--print"):
+                pi_print = True
             if option == "--extension" and value is not None:
                 extensions.append(value)
             if option in _SESSION_WORKSPACE_FLAGS:
@@ -5903,8 +5915,20 @@ class PiAdapter(HostAdapter):
             passthrough.extend(raw)
             groups.append((option, value, raw))
 
+        if has_mode and not any(
+            flag == "--mode" and value in _VALID_MODES for flag, value, _ in groups
+        ):
+            raise InvalidInputError("invalid Pi mode", code="invalid_arguments")
         if subcommand is None:
             _validate_assistant_args(groups, mode_rpc=mode_rpc)
+        export = next(
+            (
+                value
+                for flag, value, _ in reversed(groups)
+                if flag == "--export" and value is not None
+            ),
+            None,
+        )
 
         cwd = default_cwd
         if "--cwd" in selections:
@@ -5925,6 +5949,14 @@ class PiAdapter(HostAdapter):
             has_unverifiable_session_workspace=session_workspace_unverified,
             can_restore_session_model=session_workspace_unverified and not has_no_session,
             parsed_groups=tuple(groups),
+            pi_mode=mode,
+            pi_print=pi_print,
+            pi_assistant=subcommand is None
+            and not (export and _js_trim(export))
+            and not any(
+                flag in {"--version", "-v", "--help", "-h", "--list-models"}
+                for flag, _, _ in groups
+            ),
         )
 
     def build_launch_projection(

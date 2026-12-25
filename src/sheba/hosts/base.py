@@ -96,6 +96,13 @@ class ParsedHostArgs:
     can_restore_session_model: bool = False
     parsed_groups: tuple[tuple[str, str | None, tuple[str, ...]], ...] = ()
 
+    pi_mode: Literal["text", "json", "rpc"] = field(default="text", kw_only=True)
+    pi_print: bool = field(default=False, kw_only=True)
+    pi_assistant: bool = field(default=True, kw_only=True)
+    agy_print: bool = field(default=False, kw_only=True)
+    agy_interactive: bool = field(default=False, kw_only=True)
+    codex_exec: bool = field(default=False, kw_only=True)
+
     def __post_init__(self) -> None:
         if not _is_subcommand_kind(self.subcommand_kind):
             raise InvalidInputError(

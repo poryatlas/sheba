@@ -6616,6 +6616,7 @@ class CodexAdapter(HostAdapter):
             has_worktree="--worktree" in seen_options,
             has_no_daemon="--no-daemon" in seen_options,
             has_oss_or_local_provider=bool(seen_options & {"--oss", "--local-provider"}),
+            codex_exec=scope is not None and scope.split()[0] in {"exec", "e"},
             displays_metadata=displays_metadata,
             added_directories=tuple(added_directories),
             caller_overrides=tuple(caller_overrides),

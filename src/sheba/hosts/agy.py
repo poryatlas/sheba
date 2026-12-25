@@ -579,6 +579,7 @@ class AgyAdapter(HostAdapter):
         selectors = {}
         joined_selectors: set[str] = set()
         disables_slash_commands = False
+        prompt_options = set()
         pending = iter(host_args[int(acp) :])
         for raw in pending:
             name, equals, value = raw.partition("=")
@@ -603,6 +604,8 @@ class AgyAdapter(HostAdapter):
                 value = value if equals else next(pending, "")
                 if not value or (not equals and value.startswith("--")):
                     raise InvalidInputError(f"{option} requires a value", code="invalid_arguments")
+                if option in {"--print", "--prompt-interactive"}:
+                    prompt_options.add(option)
                 if option in _SELECTORS:
                     selectors[option] = value
                     if equals:
@@ -629,6 +632,8 @@ class AgyAdapter(HostAdapter):
                 raise InvalidInputError(f"invalid AGY {name} selection", code="invalid_arguments")
         if "--agent" in selectors and not ID_RE.fullmatch(selectors["--agent"]):
             raise InvalidInputError("invalid AGY --agent selection", code="invalid_arguments")
+        if len(prompt_options) > 1:
+            raise InvalidInputError("conflicting AGY prompt modes", code="invalid_arguments")
         if disables_slash_commands:
             args.append("--disable-slash-commands")
         return _AgyArgs(
@@ -638,6 +643,8 @@ class AgyAdapter(HostAdapter):
             effective_cwd=default_cwd,
             cli_model=selectors.get("--model"),
             passthrough_args=tuple(args),
+            agy_print="--print" in prompt_options,
+            agy_interactive="--prompt-interactive" in prompt_options,
             joined_selectors=frozenset(joined_selectors),
             effort=selectors.get("--effort"),
             mode=selectors.get("--mode"),

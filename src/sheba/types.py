@@ -157,6 +157,26 @@ def is_valid_host_version(value: object) -> bool:
     )
 
 
+class Surface(StrEnum):
+    TERMINAL_TUI = "terminal-tui"
+    T3_RPC = "t3-rpc"
+    HEADLESS_PRINT = "headless-print"
+    HEADLESS_JSON = "headless-json"
+    CODEX_APP_SERVER = "codex-app-server"
+    CODEX_EXEC = "codex-exec"
+    AGY_ACP = "agy-acp"
+
+
+@dataclass(frozen=True)
+class SurfaceContext:
+    host: HostId
+    surface: Surface | None
+    entry_mode: str | None
+    public_only: bool
+    stdin_tty: bool
+    stdout_tty: bool
+
+
 class ResourceKind(StrEnum):
     SKILL = "skill"
     MCP = "mcp"
