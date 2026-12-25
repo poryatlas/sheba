@@ -424,6 +424,11 @@ class SharedResourceSelection:
 
 
 @dataclass(frozen=True)
+class PiProfileConfig:
+    guardrails: bool = False
+
+
+@dataclass(frozen=True)
 class ProfileConfig:
     name: str
     host: HostId
@@ -440,6 +445,7 @@ class ProfileConfig:
     skills_disable: tuple[str, ...] = ()
     mcps_disable: tuple[str, ...] = ()
     rules_disable: tuple[str, ...] = ()
+    pi: PiProfileConfig | None = None
 
 
 @dataclass(frozen=True)
@@ -890,6 +896,7 @@ class GlobalConfig:
     skills: dict[str, SkillResource] = field(default_factory=dict)
     mcps: dict[str, McpResource] = field(default_factory=dict)
     rules: dict[str, RuleResource] = field(default_factory=dict)
+    default_profiles: dict[HostId, str] = field(default_factory=dict)
 
 
 # Machine-local configuration (003-v03-mux-review/data-model.md §2).
@@ -948,6 +955,7 @@ class MachineConfig:
     rules: dict[str, RuleResource] = field(default_factory=dict)
     mux: MuxConfig | None = None
     review_plugin: ReviewPluginConfig | None = None
+    default_profiles: dict[HostId, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
