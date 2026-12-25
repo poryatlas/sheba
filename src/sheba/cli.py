@@ -83,6 +83,17 @@ def _parse_args(argv: list[str]):
 
     parser = _ArgumentParser(prog="sheba", allow_abbrev=False)
     commands = parser.add_subparsers(dest="command", required=True)
+    run = commands.add_parser(
+        "run",
+        help="launch a configured host",
+        allow_abbrev=False,
+        add_help=False,
+        usage="%(prog)s [pi|codex|agy] [--profile NAME] [--instance ID] [-- [HOST_ARG ...]]",
+    )
+    run.add_argument("host", nargs="?", type=HostId, choices=(HostId.PI, HostId.CODEX, HostId.AGY))
+    run.add_argument("-h", "--help", action="store_true", help="show this help message and exit")
+    run.add_argument("--profile", metavar="NAME", action=_SingletonOption)
+    run.add_argument("--instance", metavar="ID", action=_SingletonOption)
     check = commands.add_parser(
         "check", aliases=["doctor"], help="inspect host configuration", allow_abbrev=False
     )
@@ -236,6 +247,17 @@ def _parse_args(argv: list[str]):
     completion.add_argument("shell", choices=SHELLS)
 
     args = parser.parse_args(argv)
+    if args.command == "run":
+        from sheba.types import ID_RE
+
+        if getattr(args, "_duplicate_singleton", False) or any(
+            value is not None and not ID_RE.fullmatch(value)
+            for value in (args.profile, args.instance)
+        ):
+            raise _invalid_arguments()
+    if args.command == "run" and args.help:
+        run.print_help()
+        raise SystemExit(0)
     if args.command in ("import", "bootstrap"):
         if getattr(args, "_duplicate_singleton", False):
             raise _invalid_arguments()
@@ -294,6 +316,20 @@ def _validate_preset_args(args) -> None:
         or args.source == ""
     ):
         raise _invalid_arguments()
+
+
+def _cmd_run(args, host_args: list[str]) -> NoReturn:
+    from sheba.shims import launch_host
+
+    return launch_host(
+        args.host,
+        args.profile,
+        host_args,
+        _environment(),
+        os.getcwd(),
+        cli_instance_id=args.instance,
+        public_selectors=True,
+    )
 
 
 def _cmd_launch(argv: list[str]) -> int:
@@ -2723,6 +2759,26 @@ def _print_error(exc: ShebaError, as_json: bool) -> int:
     return int(exc.exit_code)
 
 
+def _print_run_error(exc: ShebaError) -> int:
+    from sheba.provenance import redact_private_error_code, redact_scoped_label
+    from sheba.types import ExitCode, StateIOError
+
+    label = redact_private_error_code(exc.code)
+    if label == exc.code:
+        label = redact_scoped_label(label)
+    if exc.code in {"ambiguous_launch_host", "unsupported_run_host"}:
+        guidance = "Specify pi, codex or agy explicitly."
+    elif exc.code == "invalid_arguments":
+        guidance = "See sheba run --help."
+    else:
+        guidance = "Use sheba check or sheba doctor for diagnostics."
+    try:
+        _write_text_checked(sys.stderr, f"sheba: {label}. {guidance}\n")
+    except StateIOError:
+        return int(ExitCode.IO_OR_CORRUPT_STATE)
+    return int(exc.exit_code)
+
+
 def _print_output_error(*, as_json: bool) -> int:
     from sheba.types import StateIOError
 
@@ -2749,14 +2805,17 @@ def main(argv: list[str] | None = None) -> int:
 
     is_launch = arguments[:1] in (["_launch"], ["_preset-launch"])
     sheba_prefix = arguments[: arguments.index("--")] if "--" in arguments else arguments
-    errors_as_json = not is_launch and "--json" in sheba_prefix
+    is_run = arguments[:1] == ["run"]
+    errors_as_json = not (is_launch or is_run) and "--json" in sheba_prefix
     try:
         if is_launch:
             if arguments[0] == "_preset-launch":
                 return _cmd_preset_launch(arguments[1:])
             return _cmd_launch(arguments[1:])
         is_mux_run = arguments[:2] == ["mux", "run"]
-        args = _parse_args(sheba_prefix if is_mux_run else arguments)
+        args = _parse_args(sheba_prefix if is_mux_run or is_run else arguments)
+        if is_run:
+            return _cmd_run(args, arguments[len(sheba_prefix) + 1 :])
         if args.command == "preset" or getattr(args, "preset", None) is not None:
             return _cmd_preset(args)
         if args.command == "mux":
@@ -2859,10 +2918,12 @@ def main(argv: list[str] | None = None) -> int:
         else:
             _emit_stdout(_emit_report)
     except ShebaError as exc:
+        if is_run:
+            return _print_run_error(exc)
         return _print_error(exc, errors_as_json)
     except OSError:
         exc = StateIOError("filesystem operation failed", code="filesystem_error")
-        return _print_error(exc, errors_as_json)
+        return _print_run_error(exc) if is_run else _print_error(exc, errors_as_json)
     except SystemExit as exc:
         code = 0 if exc.code is None else int(exc.code)
         if code == 0:

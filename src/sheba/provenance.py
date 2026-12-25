@@ -62,6 +62,18 @@ def redact_scoped_label(label: str) -> str:
     return redact_identifier(label)
 
 
+def redact_private_error_code(code: str) -> str:
+    category, _, scope = code.partition(":")
+    kind, separator, _ = scope.partition(":")
+    if (
+        category in {"grant_required", "grant_scope_missing", "reused_daemon_requires_public"}
+        and separator
+        and kind in {"instance", "profile", "plugin"}
+    ):
+        return f"{category}:{kind}:<redacted>"
+    return code
+
+
 def _redact_field_path(source_field: str | None) -> str | None:
     if source_field is None or source_field in {"--profile", "--model", "--instance", "--provider"}:
         return source_field

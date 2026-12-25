@@ -311,7 +311,7 @@ def test_bootstrap_redacts_launcher_path_components(v02_env, monkeypatch):
 
     def export_with_synthetic_entry(*args, **kwargs):
         result = export(*args, **kwargs)
-        entry = next(entry for entry in result.entries if entry["profile"] == "pi-clean")
+        entry = next(entry for entry in result.entries if entry["profile"] == "pi-daily")
         entry["name"] = "pi-key-sample"
         entry["path"] = str(v02_env.sheba_bin_dir / entry["name"])
         return result
@@ -763,3 +763,60 @@ def test_bootstrap_treats_empty_native_root_env_var_as_unset(v02_env):
         str(v02_env.root) not in report["instance_root"]
         or "instances/pi/default" in report["instance_root"]
     )
+
+
+def test_v031_surface_bootstrap_default_daily_and_preserves_clean(v02_env):
+    from sheba.bootstrap import BootstrapOptions, choose_bootstrap_options
+
+    env = fake_pi(v02_env)
+    cwd = str(v02_env.root)
+    answers = []
+
+    def accept_defaults(prompt):
+        answers.append(prompt)
+        return ""
+
+    chosen = choose_bootstrap_options(cwd, env, BootstrapOptions(), accept_defaults)
+    assert chosen.profile is None and chosen.guardrails is False
+    assert "Profile (clean, daily) [daily]: " in answers
+    preview = run_sheba_subprocess(
+        ["bootstrap", "pi", "--dry-run", "--json"], env, cwd=v02_env.root
+    )
+    assert preview.returncode == 0, preview.stderr
+    assert json.loads(preview.stdout)["profile"] == "pi-daily"
+    clean = run_sheba_subprocess(
+        ["bootstrap", "pi", "--profile=clean", "--instance=native", "--yes", "--json"],
+        env,
+        cwd=v02_env.root,
+    )
+    assert clean.returncode == 0, clean.stderr
+    chosen = choose_bootstrap_options(cwd, env, BootstrapOptions(), accept_defaults)
+    assert chosen.profile is None and "Profile (clean, daily) [clean]: " in answers
+    repeat = run_sheba_subprocess(
+        ["bootstrap", "pi", "--instance=native", "--yes", "--json"], env, cwd=v02_env.root
+    )
+    assert repeat.returncode == 0, repeat.stderr
+    report = json.loads(repeat.stdout)
+    assert report["profile"] == "pi-clean" and report["status"] == "unchanged"
+
+
+def test_v031_surface_bootstrap_preserves_existing_custom_default(v02_env):
+    import tomllib
+
+    env = fake_pi(v02_env)
+    machine = v02_env.write_host_toml("""
+schema_version = 1
+[defaults.profiles]
+pi = "local-profile"
+[profiles.local-profile]
+host = "pi"
+shim_name = "my-pi"
+""")
+    result = run_sheba_subprocess(
+        ["bootstrap", "pi", "--instance=native", "--yes", "--json"], env, cwd=v02_env.root
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["profile"] == "local-profile"
+    data = tomllib.loads(machine.read_text())
+    assert data["defaults"]["profiles"]["pi"] == "local-profile"
+    assert data["profiles"]["local-profile"] == {"host": "pi", "shim_name": "my-pi"}

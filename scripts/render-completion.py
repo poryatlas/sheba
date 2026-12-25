@@ -16,6 +16,7 @@ _TARGET_IDS = (
 )
 _HELP = ("--help", "-h")
 _CWD_JSON = ("--cwd", "--json")
+_RUN = ("--profile", "--instance")
 _CHECK = ("--host", "--profile", "--model", "--preset", "--entry", "--evidence", "-C", *_CWD_JSON)
 _NATIVE = ("--host", "--target", "-C", *_CWD_JSON)
 _MUX_STATUS = ("--backend", "--cwd", "-C", "--json")
@@ -39,9 +40,11 @@ _PRESET_OPTIONS = {
     "remove": _PRESET_CHANGE,
     "recover": _PRESET_CHANGE,
 }
+_RUN_HOSTS = ("pi", "codex", "agy")
 _BOOTSTRAP_HOSTS = ("pi", "codex", "agy")
 _BOOTSTRAP_ENUMS = {"--instance": ("native", "managed"), "--profile": ("clean", "daily")}
 _PUBLIC_OPTIONS = {
+    "run": _RUN,
     "check": _CHECK,
     "doctor": _CHECK,
     "preset": (),
@@ -168,6 +171,7 @@ def _bash_or_zsh(shell: str) -> str:
         f"          {flag}) candidates='{' '.join(values)}' ;;"
         for flag, values in _BOOTSTRAP_ENUMS.items()
     )
+    value_options = "|".join(sorted(_TAKES_VALUE))
     body = f"""  if (( index == 1 )); then
     candidates='{commands}'
   else
@@ -178,6 +182,36 @@ def _bash_or_zsh(shell: str) -> str:
     esac
     if [[ "$command" == bootstrap ]] && (( index == 2 )); then
       candidates='{" ".join((*_PUBLIC_OPTIONS["bootstrap"], *_HELP, *_BOOTSTRAP_HOSTS))}'
+    fi
+    if [[ "$command" == run ]]; then
+      local expect='' seen_host='' token
+      for (( i = 2; i < index; i++ )); do
+        token="${{arguments[i + offset]}}"
+        if [[ -n "$expect" ]]; then
+          if [[ "$token" == = ]]; then
+            continue
+          fi
+          expect=''
+          continue
+        fi
+        case "$token" in
+          {value_options}) expect="$token" ;;
+          --*=*) ;;
+          {"|".join(_RUN_HOSTS)}) seen_host="$token" ;;
+        esac
+      done
+      previous="$expect"
+      if [[ "$current" == = && -n "$expect" ]]; then
+        current=''
+      fi
+      if [[ "$current" == --*=* ]] && [[ -z "$expect" ]]; then
+        previous="${{current%%=*}}"
+        prefix="$previous="
+        current="${{current#*=}}"
+      fi
+      if [[ "$command" == run && -z "$seen_host" && -z "$previous" ]]; then
+        candidates="$candidates {" ".join(_RUN_HOSTS)}"
+      fi
     fi
     if [[ " $candidates " == *" $previous "* ]]; then
       case "$previous" in
@@ -198,6 +232,13 @@ def _bash_or_zsh(shell: str) -> str:
         {"|".join(_FREE_FORM_OPTIONS)}) candidates='' ;;
       esac
     fi
+    if [[ "$command" == run ]]; then
+      if [[ "$previous" == --profile ]]; then
+        candidates='clean daily'
+      elif [[ -n "$prefix" && " $candidates " == *" $previous "* ]]; then
+        candidates=''
+      fi
+    fi
     if [[ "$command" == bootstrap ]]; then
       case "$previous" in
 {local_enums}
@@ -217,14 +258,19 @@ def _bash_or_zsh(shell: str) -> str:
 """
         return (
             """_sheba_complete() {
+  local -a arguments=("${COMP_WORDS[@]}")
+  local offset=0
   local index=$COMP_CWORD command="${COMP_WORDS[1]-}" subcommand="${COMP_WORDS[2]-}"
-  local previous="${COMP_WORDS[COMP_CWORD - 1]}" candidates=''
+  local previous="${COMP_WORDS[COMP_CWORD - 1]-}" candidates=''
+  local current="${COMP_WORDS[COMP_CWORD]-}" prefix='' match
 """
             + guard
             + body
             + """  COMPREPLY=()
   if [[ -n "$candidates" ]]; then
-    COMPREPLY=( $(compgen -W "$candidates" -- "${COMP_WORDS[COMP_CWORD]-}") ) || return 0
+    while IFS= read -r match; do
+      COMPREPLY+=("$prefix$match")
+    done < <(compgen -W "$candidates" -- "$current")
   fi
   return 0
 }
@@ -243,12 +289,19 @@ complete -F _sheba_complete sheba
         """#compdef sheba
 
 _sheba_complete() {
+  emulate -L zsh
+  local -a arguments=("${words[@]}")
+  local offset=1
   local index=$((CURRENT - 1)) command="${words[2]}" subcommand="${words[3]}"
   local previous="${words[CURRENT - 1]}" candidates=''
+  local current="${words[CURRENT]}" prefix=''
 """
         + guard
         + body
         + """  if [[ -n "$candidates" ]]; then
+    if [[ -n "$prefix" ]]; then
+      compset -P '*='
+    fi
     compadd -- ${=candidates}
   fi
 }
@@ -276,6 +329,19 @@ def _fish() -> str:
         test (count $tokens) -ge 3
         and test "$tokens[2]" = "$argv[1]"
         and test "$tokens[3]" = "$argv[2]"
+    else if test "$argv[1]" = run-host
+        test "$tokens[2]" = run; or return 1
+        set -l expect_value 0
+        for token in $tokens[3..-1]
+            if test $expect_value -eq 1
+                set expect_value 0
+            else if contains -- "$token" --profile --instance
+                set expect_value 1
+            else if contains -- "$token" pi codex agy
+                return 1
+            end
+        end
+        test $expect_value -eq 0
     else if test "$argv[1]" = bootstrap-host
         test (count $tokens) -eq 2; and test "$tokens[2]" = bootstrap
     else if contains -- "$argv[1]" model mux preset
@@ -290,6 +356,7 @@ end""",
         f"complete -c sheba -n '__sheba_context mux' -a '{' '.join(_MUX_OPTIONS)}'",
         f"complete -c sheba -n '__sheba_context preset' -a '{' '.join(_PRESET_OPTIONS)}'",
         f"complete -c sheba -n '__sheba_context completion' -a '{' '.join(SHELLS)}'",
+        f"complete -c sheba -n '__sheba_context run-host' -a '{' '.join(_RUN_HOSTS)}'",
         f"complete -c sheba -n '__sheba_context bootstrap-host' -a '{' '.join(_BOOTSTRAP_HOSTS)}'",
     ]
     command_options = {
@@ -307,6 +374,8 @@ end""",
             values = _ENUMS.get(flag)
             if command == "bootstrap" and flag in _BOOTSTRAP_ENUMS:
                 values = _BOOTSTRAP_ENUMS[flag]
+            elif command == "run" and flag == "--profile":
+                values = ("clean", "daily")
             elif command == "grant" and flag == "--scope":
                 values = None
             elif command == "review" and flag == "--target":

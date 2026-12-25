@@ -15657,6 +15657,7 @@ _T031_NATIVE_TARGETS = (
     "user_plugins",
 )
 _T031_PUBLIC_COMMANDS = {
+    "run",
     "check",
     "doctor",
     "preset",
@@ -15765,8 +15766,8 @@ def _t031_fish_declarations(script: str) -> dict[tuple[str, ...], set[str]]:
         helper, *scope = shlex.split(args[args.index("-n") + 1])
         assert helper == "__sheba_context" and scope
         context = () if scope == ["root"] else tuple(scope)
-        if context == ("bootstrap-host",):
-            context = ("bootstrap",)
+        if context in {("bootstrap-host",), ("run-host",)}:
+            context = (context[0].removesuffix("-host"),)
         options = [
             prefix + args[args.index(option) + 1]
             for option, prefix in (("-s", "-"), ("-l", "--"))
@@ -15842,6 +15843,10 @@ def _t031_completion_cases() -> dict[tuple[str, ...], set[str]]:
     preset_change = {"--dry-run", "--accept-plan", "--json", *_T031_HELP}
     return {
         (): _T031_PUBLIC_COMMANDS | _T031_HELP,
+        ("run",): {"pi", "codex", "agy", "--profile", "--instance", *_T031_HELP},
+        ("run", "--profile"): {"clean", "daily"},
+        ("run", "--instance"): set(),
+        ("run", "--"): set(),
         ("check",): diagnostic_flags,
         ("doctor",): diagnostic_flags,
         ("preset",): {"apply", "remove", "recover", *_T031_HELP},
@@ -15930,7 +15935,10 @@ def test_t031_static_completion_command_scopes(
     for words in (("mux", "status"), ("mux", "open"), ("mux", "run"), ("review",)):
         assert set(declarations[words[-1]].split()) == cases[words]
     candidate_sets = [set(value.split()) for value in re.findall(r"candidates='([^']*)'", script)]
-    assert all(expected in candidate_sets for expected in cases.values())
+    (run_hosts,) = re.findall(r'candidates="\$candidates ([^"]+)"', script)
+    (run_options,) = re.findall(r"(?m)^      run\) candidates='([^']*)' ;;$", script)
+    assert set(run_options.split()) | set(run_hosts.split()) == cases[("run",)]
+    assert all(expected in candidate_sets for words, expected in cases.items() if words != ("run",))
 
 
 @pytest.mark.parametrize("shell", _T031_SHELLS)

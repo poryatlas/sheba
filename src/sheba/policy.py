@@ -16,6 +16,7 @@ from sheba.config import (
     normalize_origin,
     plugin_native_key,
     resolve_config_dir,
+    select_host_profile,
     validate_explicit_config_env,
     validate_scope,
 )
@@ -606,6 +607,19 @@ def _authorize_project_model(
         )
 
 
+def select_configured_host(
+    config: LoadedConfig | None,
+    identity: WorktreeIdentity | None,
+    profile: str | None,
+) -> HostId:
+    """Choose the parser before considering native flags or opening host state."""
+    machine = config.machine_config if config is not None else None
+    clone_id, _, _ = _clone_authorization(identity, machine)
+    return select_host_profile(
+        config, None, profile, verified_clone_id=clone_id, allow_short=True, validate_binding=False
+    )[0]
+
+
 def resolve_effective(
     config: LoadedConfig | None,
     *,
@@ -623,6 +637,8 @@ def resolve_effective(
     strict_missing_when_unconfigured: bool = False,
     requested_project_model: str | None = None,
     surface_context: SurfaceContext | None = None,
+    allow_short_profile: bool = False,
+    expected_host: HostId | None = None,
 ) -> EffectiveResolution:
     """Authorize the merged bindings for the final host and worktree.
 
@@ -634,7 +650,11 @@ def resolve_effective(
     machine = config.machine_config if config is not None else None
     details = resolve_worktree_details(effective_cwd)
     identity = details[0] if details is not None else None
-    clone_id, grant, clone_denial_reason = _clone_authorization(identity, machine)
+    clone_id, grant, clone_denial_reason = (
+        (None, None, None)
+        if surface_context is not None and surface_context.public_only
+        else _clone_authorization(identity, machine)
+    )
     worktree_root = (
         identity.worktree_root if identity is not None and identity.reverse_gitdir_valid else None
     )
@@ -643,6 +663,20 @@ def resolve_effective(
         if config is not None and reused_daemon_public_only
         else config
     )
+    if expected_host is not None:
+        final_host, _, _ = select_host_profile(
+            effective_config,
+            host,
+            cli_profile,
+            verified_clone_id=clone_id,
+            allow_short=allow_short_profile,
+            validate_binding=False,
+        )
+        if final_host is not expected_host:
+            raise ConflictOrDeniedError(
+                "launch host changed after parsing; specify a host explicitly",
+                code="ambiguous_launch_host",
+            )
     merged = merge_preferences(
         effective_config,
         host,
@@ -651,6 +685,7 @@ def resolve_effective(
         cli_provider=cli_provider,
         cli_instance_id=cli_instance_id,
         verified_clone_id=None if reused_daemon_public_only else clone_id,
+        allow_short_profile=allow_short_profile,
     )
     if surface_context is not None and surface_context.host is not merged.host:
         raise InvalidInputError(

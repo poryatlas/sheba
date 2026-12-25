@@ -7836,3 +7836,31 @@ def test_setup_rejects_a_native_config_target_before_open(
     )
     assert result.returncode == 2 and "unsafe_setup_target" in result.stderr
     assert not boundary_env.sheba_state_dir.exists()
+
+
+@pytest.mark.parametrize("installed", [False, True])
+def test_v031_surface_default_run_probe_keeps_project_and_instance_closed(
+    audit_cli: AuditCLI, boundary_env: HermeticEnv, configured_repo: Path, installed: bool
+) -> None:
+    from conftest import make_fake_host_binary
+
+    henv = boundary_env
+    make_fake_host_binary(henv.root / "tools", "pi", version_text="fixture-probe")
+    project = configured_repo / "sheba.toml"
+    raw = henv.pi_agent_dir / "settings.json"
+    raw.write_text("{}")
+    henv.write_global_config('schema_version = 1\n[defaults]\nhost = "pi"\n')
+    result = audit_cli(
+        "run",
+        "--profile=missing",
+        "--instance=missing",
+        "--",
+        "--version",
+        cwd=configured_repo,
+        installed_console=installed,
+        forbidden_paths=(project, raw),
+    )
+    assert (result.returncode, result.stdout, result.stderr) == (0, "fixture-probe\n", "")
+    _assert_no_write_opens(result, allow_console_devices=installed)
+    if not result.strace_available:
+        pytest.skip(f"BLOCKED/unverified: {result.strace_blocked_reason}")

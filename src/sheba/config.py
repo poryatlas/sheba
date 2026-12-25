@@ -9,6 +9,7 @@ import tomllib
 from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass, replace
+from functools import partial
 from itertools import pairwise
 from pathlib import Path, PureWindowsPath
 from unicodedata import bidirectional, category, combining, normalize
@@ -1704,13 +1705,48 @@ def load_machine_host_settings(env: Mapping[str, str]) -> tuple[MachineConfig | 
     return (_parse_machine_host_settings(data) if data is not None else None), path
 
 
+def load_default_probe_settings(env: Mapping[str, str]) -> tuple[HostId, MachineConfig | None]:
+    """Select a trusted default and read its binary settings from the same Machine snapshot."""
+    machine, machine_path = _read_machine_config(env)
+    host = _default_probe_host(env, machine, machine_path)
+    return host, _parse_machine_probe_settings(machine, host)
+
+
+def _default_probe_host(
+    env: Mapping[str, str], machine: TomlTable | None, machine_path: Path
+) -> HostId:
+    if machine is not None:
+        _schema_version(machine)
+        defaults = _table(machine.get("defaults", {}), "defaults")
+        if "host" in defaults:
+            return _enum(defaults["host"], HostId, "default host")
+    global_settings = _table((machine or {}).get("global", {}), "global", {"dir"})
+    global_dir = _optional_path(global_settings, "dir")
+    path, required = _global_config_source(env, global_dir, machine_path)
+    data = _read_config(path, SourceLayer.GLOBAL, required=required)
+    if data is not None:
+        _schema_version(data)
+        defaults = _table(data.get("defaults", {}), "defaults")
+        if "host" in defaults:
+            return _enum(defaults["host"], HostId, "default host")
+    return HostId.PI
+
+
 def load_machine_probe_settings(
     env: Mapping[str, str], host: HostId, *, preset: bool = False
 ) -> tuple[MachineConfig | None, Path | None]:
     """Read trusted binary settings and best-effort private roots for a standalone probe."""
     data, path = _read_machine_config(env)
+    return _parse_machine_probe_settings(
+        data, host, preset=preset
+    ), path if data is not None else None
+
+
+def _parse_machine_probe_settings(
+    data: TomlTable | None, host: HostId, *, preset: bool = False
+) -> MachineConfig | None:
     if data is None:
-        return None, None
+        return None
     schema_version = _schema_version(data)
     hosts = data.get("hosts")
     host_configs: dict[HostId, HostHostConfig] = {}
@@ -1766,7 +1802,7 @@ def load_machine_probe_settings(
         hosts=host_configs,
         export_bin_dir=_optional_path(export, "bin_dir") if isinstance(export, dict) else None,
         mcp_env=mcp_env,
-    ), path
+    )
 
 
 def _require_binding[K, V](key: K | None, bindings: dict[K, V], kind: str) -> None:
@@ -1794,7 +1830,7 @@ def _validate_profile_shim_names(profiles: Mapping[str, ProfileConfig]) -> None:
         shim_names.add(profile.shim_name)
 
 
-def _validate_references(config: LoadedConfig) -> None:
+def _validate_references(config: LoadedConfig, *, defer_profile_defaults: bool = False) -> None:
     _validate_profile_shim_names(config.profiles)
     for profile in config.profiles.values():
         if profile.instance_id is not None:
@@ -1813,7 +1849,7 @@ def _validate_references(config: LoadedConfig) -> None:
             _require_binding(layer.default_model, config.models, "model")
 
     for trusted in (config.global_config, config.machine_config):
-        if trusted is None:
+        if trusted is None or defer_profile_defaults:
             continue
         for host, name in trusted.default_profiles.items():
             _require_binding(name, config.profiles, "profile")
@@ -1823,7 +1859,8 @@ def _validate_references(config: LoadedConfig) -> None:
     selections: list[tuple[HostId | None, ProjectHostSelection | CloneOverride]] = []
     if config.project_config is not None:
         project = config.project_config
-        _require_binding(project.default_profile, config.profiles, "profile")
+        if not defer_profile_defaults:
+            _require_binding(project.default_profile, config.profiles, "profile")
         for kind in ResourceKind:
             section = f"{kind}s"
             catalog = getattr(config, section)
@@ -1835,14 +1872,15 @@ def _validate_references(config: LoadedConfig) -> None:
             profile = (
                 config.profiles.get(selection.profile) if selection.profile is not None else None
             )
-            if profile is not None and profile.host is not host:
+            if not defer_profile_defaults and profile is not None and profile.host is not host:
                 raise MissingBindingError("project profile has no binding for the selected host")
             selections.append((host, selection))
     if config.machine_config is not None:
         selections.extend((None, clone) for clone in config.machine_config.clone_overrides.values())
     for host, selection in selections:
         _require_binding(selection.default_model, config.models, "model")
-        _require_binding(selection.profile, config.profiles, "profile")
+        if not defer_profile_defaults:
+            _require_binding(selection.profile, config.profiles, "profile")
         for plugin_id in (*selection.plugins_enable, *selection.plugins_disable):
             _require_plugin_binding(plugin_id, config.plugins, host)
         for kind in ResourceKind:
@@ -1873,6 +1911,7 @@ def _assemble_loaded_config(
     machine_path: Path | None,
     project_path: Path | None,
     validate_references: bool,
+    defer_profile_defaults: bool = False,
 ) -> LoadedConfig | None:
     from sheba.resources import BUNDLED_SKILL_IDS, bundled_skills
     from sheba.resources.registry import normalize_mcp_bindings
@@ -1937,7 +1976,7 @@ def _assemble_loaded_config(
         rules=rules,
     )
     if validate_references:
-        _validate_references(config)
+        _validate_references(config, defer_profile_defaults=defer_profile_defaults)
     return config
 
 
@@ -1949,6 +1988,8 @@ def load_config(
     project_bytes: bytes | None = None,
     validate_references: bool = True,
     input_digests: dict[str, str] | None = None,
+    defer_profile_defaults: bool = False,
+    include_project: bool = True,
 ) -> LoadedConfig | None:
     """Load the three layers and resolve references against the merged catalogs."""
     machine_data, machine_path = _read_machine_config(env, input_digests=input_digests)
@@ -1963,39 +2004,45 @@ def load_config(
     if machine is not None and _RESOURCE_TABLES & machine_data.keys():
         machine = _machine_resources(machine, machine_data, machine_path, global_config)
 
-    try:
-        project_path = Path(worktree_root or realpath_preserving_io(cwd)).absolute() / "sheba.toml"
-    except OSError as exc:
-        if is_io_oserror(exc):
-            raise PathError(
-                "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
-            ) from None
-        raise InvalidInputError("invalid project configuration directory") from None
-    except ValueError:
-        raise InvalidInputError("invalid project configuration directory") from None
-    if project_bytes is None:
-        project_data = _read_config(project_path, SourceLayer.PROJECT, input_digests=input_digests)
-    else:
+    project_path = project = None
+    if include_project:
         try:
-            project_data = _parse_toml(project_bytes.decode("utf-8"), SourceLayer.PROJECT)
-        except UnicodeDecodeError:
-            raise InvalidInputError("invalid UTF-8 in sheba.toml") from None
-    verified_worktree = None
-    if project_data is not None and (project_data.get("skills") or project_data.get("rules")):
-        from sheba.git_identity import resolve_worktree_identity
+            project_path = (
+                Path(worktree_root or realpath_preserving_io(cwd)).absolute() / "sheba.toml"
+            )
+        except OSError as exc:
+            if is_io_oserror(exc):
+                raise PathError(
+                    "filesystem operation failed", exit_code=ExitCode.IO_OR_CORRUPT_STATE
+                ) from None
+            raise InvalidInputError("invalid project configuration directory") from None
+        except ValueError:
+            raise InvalidInputError("invalid project configuration directory") from None
+        if project_bytes is None:
+            project_data = _read_config(
+                project_path, SourceLayer.PROJECT, input_digests=input_digests
+            )
+        else:
+            try:
+                project_data = _parse_toml(project_bytes.decode("utf-8"), SourceLayer.PROJECT)
+            except UnicodeDecodeError:
+                raise InvalidInputError("invalid UTF-8 in sheba.toml") from None
+        verified_worktree = None
+        if project_data is not None and (project_data.get("skills") or project_data.get("rules")):
+            from sheba.git_identity import resolve_worktree_identity
 
-        identity = resolve_worktree_identity(cwd)
-        if (
-            identity is not None
-            and identity.reverse_gitdir_valid
-            and Path(identity.worktree_root) == project_path.parent
-        ):
-            verified_worktree = identity.worktree_root
-    project = (
-        _parse_project(project_data, verified_worktree=verified_worktree)
-        if project_data is not None
-        else None
-    )
+            identity = resolve_worktree_identity(cwd)
+            if (
+                identity is not None
+                and identity.reverse_gitdir_valid
+                and Path(identity.worktree_root) == project_path.parent
+            ):
+                verified_worktree = identity.worktree_root
+        project = (
+            _parse_project(project_data, verified_worktree=verified_worktree)
+            if project_data is not None
+            else None
+        )
     return _assemble_loaded_config(
         global_config=global_config,
         machine=machine,
@@ -2006,6 +2053,7 @@ def load_config(
         machine_path=machine_path,
         project_path=project_path,
         validate_references=validate_references,
+        defer_profile_defaults=defer_profile_defaults,
     )
 
 
@@ -2104,32 +2152,45 @@ def _merge_resource_preferences(
     return preferences
 
 
-def merge_preferences(
+def _choose_preference(
+    provenance: dict[str, ProvenanceField], field: str, preferences: list[_Preference]
+) -> tuple[str | None, frozenset[SourceLayer]]:
+    for value, source, source_field in reversed(preferences):
+        if value is not None:
+            provenance[field] = ProvenanceField(value, *source, source_field)
+            return value, frozenset(layer for other, (layer, _), _ in preferences if other == value)
+    provenance.pop(field, None)
+    return None, frozenset()
+
+
+def resolve_profile_selector(
+    config: LoadedConfig | None, host: HostId, raw: str, *, allow_short: bool
+) -> str:
+    """Resolve a public short name or a profile bound to the selected host."""
+    profiles = config.profiles if config is not None else {}
+    candidate = f"{host}-{raw}"
+    if allow_short and raw in {"clean", "daily"} and candidate in profiles:
+        raw = candidate
+    _require_binding(raw, profiles, "profile")
+    if profiles[raw].host is not host:
+        raise MissingBindingError("profile has no binding for the selected host")
+    return raw
+
+
+def select_host_profile(
     config: LoadedConfig | None,
-    host: HostId | str | None = None,
+    host: HostId | str | None,
+    cli_profile: str | None,
     *,
-    cli_profile: str | None = None,
-    cli_model: str | None = None,
-    cli_provider: str | None = None,
-    cli_instance_id: str | None = None,
     verified_clone_id: str | None = None,
-    validate_references: bool = True,
-) -> MergedPreferences:
-    """Resolve desired settings and their sources before Phase 2 authorization."""
-    provenance: dict[str, ProvenanceField] = {}
-
-    def choose(
-        field: str, preferences: list[_Preference]
-    ) -> tuple[str | None, frozenset[SourceLayer]]:
-        for value, source, source_field in reversed(preferences):
-            if value is not None:
-                provenance[field] = ProvenanceField(value, *source, source_field)
-                return value, frozenset(
-                    layer for other, (layer, _), _ in preferences if other == value
-                )
-        provenance.pop(field, None)
-        return None, frozenset()
-
+    allow_short: bool = False,
+    validate_binding: bool = True,
+    provenance: dict[str, ProvenanceField] | None = None,
+) -> tuple[HostId, ProfileConfig | None, frozenset[SourceLayer]]:
+    """Select a host and profile without resolving native or resource bindings."""
+    if provenance is None:
+        provenance = {}
+    choose = partial(_choose_preference, provenance)
     machine = config.machine_config if config is not None else None
     project = config.project_config if config is not None else None
     global_config = config.global_config if config is not None else None
@@ -2155,10 +2216,6 @@ def merge_preferences(
     ]
     cli_host = _enum(host, HostId, "CLI host") if host is not None else None
     cli_profile = _text(cli_profile, "CLI profile") if cli_profile is not None else None
-    cli_model = _text(cli_model, "CLI model") if cli_model is not None else None
-    cli_provider = _text(cli_provider, "CLI provider") if cli_provider is not None else None
-    if cli_instance_id is not None:
-        cli_instance_id = _identifier(cli_instance_id, "CLI instance")
     host_name, _ = choose(
         "host",
         [
@@ -2172,7 +2229,7 @@ def merge_preferences(
 
     def choose_profile(
         selection: ProjectHostSelection | None,
-    ) -> tuple[ProfileConfig | None, frozenset[SourceLayer]]:
+    ) -> tuple[str | None, frozenset[SourceLayer]]:
         if selection is not None and selection.profile is not None:
             project_option = (selection.profile, project_source, f"hosts.{selected_host}.profile")
         else:
@@ -2201,15 +2258,91 @@ def merge_preferences(
                 (cli_profile, cli_source, "--profile"),
             ],
         )
-        _require_binding(name, profiles, "profile")
-        return (profiles[name] if name is not None else None), sources
+        return name, sources
 
-    profile, profile_sources = choose_profile(scoped)
-    if cli_host is None and profile is not None and profile.host is not selected_host:
-        # Host-specific choices must come from the same host as the effective profile.
-        selected_host = profile.host
-        scoped = project.hosts.get(selected_host) if project is not None else None
-        profile, profile_sources = choose_profile(scoped)
+    name, sources = choose_profile(scoped)
+    field = provenance.get("profile")
+    host_bound_default = (
+        field is not None
+        and field.source_field is not None
+        and (
+            field.source_field.startswith("defaults.profiles.")
+            or (field.source_field.startswith("hosts.") and field.source_field.endswith(".profile"))
+        )
+    )
+    if cli_host is None and not host_bound_default:
+        exact = (
+            profiles.get(name) if not (allow_short and cli_profile in {"clean", "daily"}) else None
+        )
+        if exact is not None and exact.host is not selected_host:
+            selected_host = exact.host
+            scoped = project.hosts.get(selected_host) if project is not None else None
+            name, sources = choose_profile(scoped)
+    if cli_profile is not None:
+        if validate_binding:
+            name = resolve_profile_selector(
+                config, selected_host, cli_profile, allow_short=allow_short
+            )
+        if name != cli_profile:
+            provenance["profile"] = replace(provenance["profile"], value=name)
+    elif validate_binding:
+        _require_binding(name, profiles, "profile")
+    profile = profiles.get(name)
+    if validate_binding and profile is not None and profile.host is not selected_host:
+        raise MissingBindingError("profile has no binding for the selected host")
+    return selected_host, profile, sources
+
+
+def merge_preferences(
+    config: LoadedConfig | None,
+    host: HostId | str | None = None,
+    *,
+    cli_profile: str | None = None,
+    cli_model: str | None = None,
+    cli_provider: str | None = None,
+    cli_instance_id: str | None = None,
+    verified_clone_id: str | None = None,
+    validate_references: bool = True,
+    allow_short_profile: bool = False,
+) -> MergedPreferences:
+    """Resolve desired settings and their sources before Phase 2 authorization."""
+    provenance: dict[str, ProvenanceField] = {}
+    choose = partial(_choose_preference, provenance)
+    machine = config.machine_config if config is not None else None
+    project = config.project_config if config is not None else None
+    global_config = config.global_config if config is not None else None
+    clone = (
+        machine.clone_overrides.get(verified_clone_id)
+        if config is not None
+        and not config.copy_detected
+        and machine is not None
+        and verified_clone_id is not None
+        else None
+    )
+    global_source = (SourceLayer.GLOBAL, "global:defaults")
+    machine_source = (SourceLayer.MACHINE, "host:defaults")
+    project_source = (SourceLayer.PROJECT, "project:sheba.toml")
+    clone_source = (SourceLayer.MACHINE_CLONE, "clone_override")
+    cli_source = (SourceLayer.CLI, "cli")
+    clone_prefix = f"clone_overrides.{verified_clone_id}."
+    defaults = [
+        (layer, source)
+        for layer, source in ((global_config, global_source), (machine, machine_source))
+        if layer is not None
+    ]
+    cli_model = _text(cli_model, "CLI model") if cli_model is not None else None
+    cli_provider = _text(cli_provider, "CLI provider") if cli_provider is not None else None
+    if cli_instance_id is not None:
+        cli_instance_id = _identifier(cli_instance_id, "CLI instance")
+    selected_host, profile, profile_sources = select_host_profile(
+        config,
+        host,
+        cli_profile,
+        verified_clone_id=verified_clone_id,
+        allow_short=allow_short_profile,
+        provenance=provenance,
+    )
+    scoped = project.hosts.get(selected_host) if project is not None else None
     profile_name = profile.name if profile is not None else None
     implicit_profile = profile is not None and provenance["profile"].source_layer in {
         SourceLayer.GLOBAL,
@@ -2222,13 +2355,10 @@ def merge_preferences(
     )
     profile_prefix = f"profiles.{profile_name}."
     host_prefix = f"hosts.{selected_host}."
-    if profile is not None:
-        if profile.host is not selected_host:
-            raise MissingBindingError("profile has no binding for the selected host")
-        if cli_host is None and not implicit_profile:
-            provenance["host"] = ProvenanceField(
-                selected_host, *profile_source, profile_prefix + "host"
-            )
+    if profile is not None and host is None and not implicit_profile:
+        provenance["host"] = ProvenanceField(
+            selected_host, *profile_source, profile_prefix + "host"
+        )
 
     if scoped is not None and scoped.default_model is not None:
         project_model = (scoped.default_model, project_source, host_prefix + "default_model")

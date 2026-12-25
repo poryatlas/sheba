@@ -11,8 +11,12 @@ if [ "$#" -eq 2 ] && [ "$1" = completion ] &&
                 zsh) completion='#compdef sheba
 
 _sheba_complete() {
+  emulate -L zsh
+  local -a arguments=("${words[@]}")
+  local offset=1
   local index=$((CURRENT - 1)) command="${words[2]}" subcommand="${words[3]}"
   local previous="${words[CURRENT - 1]}" candidates='"'"''"'"'
+  local current="${words[CURRENT]}" prefix='"'"''"'"'
   local i=2
   while (( i < CURRENT )); do
     if [[ "${words[i]}" == "--" ]]; then
@@ -21,9 +25,10 @@ _sheba_complete() {
     (( i += 1 ))
   done
   if (( index == 1 )); then
-    candidates='"'"'check doctor preset init bootstrap grant export-bin claim release sync recover import model mux review completion --help -h'"'"'
+    candidates='"'"'run check doctor preset init bootstrap grant export-bin claim release sync recover import model mux review completion --help -h'"'"'
   else
     case "$command" in
+      run) candidates='"'"'--profile --instance --help -h'"'"' ;;
       check) candidates='"'"'--host --profile --model --preset --entry --evidence -C --cwd --json --help -h'"'"' ;;
       doctor) candidates='"'"'--host --profile --model --preset --entry --evidence -C --cwd --json --help -h'"'"' ;;
       init) candidates='"'"'--cwd --json --help -h'"'"' ;;
@@ -74,6 +79,36 @@ _sheba_complete() {
     if [[ "$command" == bootstrap ]] && (( index == 2 )); then
       candidates='"'"'--profile --instance --instance-name --model --guardrails --cwd --dry-run --yes --accept-plan --json --help -h pi codex agy'"'"'
     fi
+    if [[ "$command" == run ]]; then
+      local expect='"'"''"'"' seen_host='"'"''"'"' token
+      for (( i = 2; i < index; i++ )); do
+        token="${arguments[i + offset]}"
+        if [[ -n "$expect" ]]; then
+          if [[ "$token" == = ]]; then
+            continue
+          fi
+          expect='"'"''"'"'
+          continue
+        fi
+        case "$token" in
+          --accept-plan|--annotations|--approval|--backend|--base|--bin-dir|--cwd|--entry|--evidence|--focus|--head|--host|--instance|--instance-name|--model|--path|--preset|--profile|--review-model|--revision|--scope|--size|--source|--split|--target|--title|-C) expect="$token" ;;
+          --*=*) ;;
+          pi|codex|agy) seen_host="$token" ;;
+        esac
+      done
+      previous="$expect"
+      if [[ "$current" == = && -n "$expect" ]]; then
+        current='"'"''"'"'
+      fi
+      if [[ "$current" == --*=* ]] && [[ -z "$expect" ]]; then
+        previous="${current%%=*}"
+        prefix="$previous="
+        current="${current#*=}"
+      fi
+      if [[ "$command" == run && -z "$seen_host" && -z "$previous" ]]; then
+        candidates="$candidates pi codex agy"
+      fi
+    fi
     if [[ " $candidates " == *" $previous "* ]]; then
       case "$previous" in
         --host) candidates='"'"'pi codex dsh agy'"'"' ;;
@@ -97,6 +132,13 @@ _sheba_complete() {
         --bin-dir|--cwd|-C|--profile|--model|--preset|--revision|--instance|--instance-name|--source|--review-model|--accept-plan|--entry|--size|--title|--base|--head|--path|--focus|--annotations) candidates='"'"''"'"' ;;
       esac
     fi
+    if [[ "$command" == run ]]; then
+      if [[ "$previous" == --profile ]]; then
+        candidates='"'"'clean daily'"'"'
+      elif [[ -n "$prefix" && " $candidates " == *" $previous "* ]]; then
+        candidates='"'"''"'"'
+      fi
+    fi
     if [[ "$command" == bootstrap ]]; then
       case "$previous" in
           --instance) candidates='"'"'native managed'"'"' ;;
@@ -105,6 +147,9 @@ _sheba_complete() {
     fi
   fi
   if [[ -n "$candidates" ]]; then
+    if [[ -n "$prefix" ]]; then
+      compset -P '"'"'*='"'"'
+    fi
     compadd -- ${=candidates}
   fi
 }
@@ -115,8 +160,11 @@ else
 fi
 ' ;;
                 bash) completion='_sheba_complete() {
+  local -a arguments=("${COMP_WORDS[@]}")
+  local offset=0
   local index=$COMP_CWORD command="${COMP_WORDS[1]-}" subcommand="${COMP_WORDS[2]-}"
-  local previous="${COMP_WORDS[COMP_CWORD - 1]}" candidates='"'"''"'"'
+  local previous="${COMP_WORDS[COMP_CWORD - 1]-}" candidates='"'"''"'"'
+  local current="${COMP_WORDS[COMP_CWORD]-}" prefix='"'"''"'"' match
   local i=1
   while (( i < index )); do
     if [[ "${COMP_WORDS[i]-}" == "--" ]]; then
@@ -126,9 +174,10 @@ fi
     (( i += 1 ))
   done
   if (( index == 1 )); then
-    candidates='"'"'check doctor preset init bootstrap grant export-bin claim release sync recover import model mux review completion --help -h'"'"'
+    candidates='"'"'run check doctor preset init bootstrap grant export-bin claim release sync recover import model mux review completion --help -h'"'"'
   else
     case "$command" in
+      run) candidates='"'"'--profile --instance --help -h'"'"' ;;
       check) candidates='"'"'--host --profile --model --preset --entry --evidence -C --cwd --json --help -h'"'"' ;;
       doctor) candidates='"'"'--host --profile --model --preset --entry --evidence -C --cwd --json --help -h'"'"' ;;
       init) candidates='"'"'--cwd --json --help -h'"'"' ;;
@@ -179,6 +228,36 @@ fi
     if [[ "$command" == bootstrap ]] && (( index == 2 )); then
       candidates='"'"'--profile --instance --instance-name --model --guardrails --cwd --dry-run --yes --accept-plan --json --help -h pi codex agy'"'"'
     fi
+    if [[ "$command" == run ]]; then
+      local expect='"'"''"'"' seen_host='"'"''"'"' token
+      for (( i = 2; i < index; i++ )); do
+        token="${arguments[i + offset]}"
+        if [[ -n "$expect" ]]; then
+          if [[ "$token" == = ]]; then
+            continue
+          fi
+          expect='"'"''"'"'
+          continue
+        fi
+        case "$token" in
+          --accept-plan|--annotations|--approval|--backend|--base|--bin-dir|--cwd|--entry|--evidence|--focus|--head|--host|--instance|--instance-name|--model|--path|--preset|--profile|--review-model|--revision|--scope|--size|--source|--split|--target|--title|-C) expect="$token" ;;
+          --*=*) ;;
+          pi|codex|agy) seen_host="$token" ;;
+        esac
+      done
+      previous="$expect"
+      if [[ "$current" == = && -n "$expect" ]]; then
+        current='"'"''"'"'
+      fi
+      if [[ "$current" == --*=* ]] && [[ -z "$expect" ]]; then
+        previous="${current%%=*}"
+        prefix="$previous="
+        current="${current#*=}"
+      fi
+      if [[ "$command" == run && -z "$seen_host" && -z "$previous" ]]; then
+        candidates="$candidates pi codex agy"
+      fi
+    fi
     if [[ " $candidates " == *" $previous "* ]]; then
       case "$previous" in
         --host) candidates='"'"'pi codex dsh agy'"'"' ;;
@@ -202,6 +281,13 @@ fi
         --bin-dir|--cwd|-C|--profile|--model|--preset|--revision|--instance|--instance-name|--source|--review-model|--accept-plan|--entry|--size|--title|--base|--head|--path|--focus|--annotations) candidates='"'"''"'"' ;;
       esac
     fi
+    if [[ "$command" == run ]]; then
+      if [[ "$previous" == --profile ]]; then
+        candidates='"'"'clean daily'"'"'
+      elif [[ -n "$prefix" && " $candidates " == *" $previous "* ]]; then
+        candidates='"'"''"'"'
+      fi
+    fi
     if [[ "$command" == bootstrap ]]; then
       case "$previous" in
           --instance) candidates='"'"'native managed'"'"' ;;
@@ -211,7 +297,9 @@ fi
   fi
   COMPREPLY=()
   if [[ -n "$candidates" ]]; then
-    COMPREPLY=( $(compgen -W "$candidates" -- "${COMP_WORDS[COMP_CWORD]-}") ) || return 0
+    while IFS= read -r match; do
+      COMPREPLY+=("$prefix$match")
+    done < <(compgen -W "$candidates" -- "$current")
   fi
   return 0
 }
@@ -230,6 +318,19 @@ complete -F _sheba_complete sheba
         test (count $tokens) -ge 3
         and test "$tokens[2]" = "$argv[1]"
         and test "$tokens[3]" = "$argv[2]"
+    else if test "$argv[1]" = run-host
+        test "$tokens[2]" = run; or return 1
+        set -l expect_value 0
+        for token in $tokens[3..-1]
+            if test $expect_value -eq 1
+                set expect_value 0
+            else if contains -- "$token" --profile --instance
+                set expect_value 1
+            else if contains -- "$token" pi codex agy
+                return 1
+            end
+        end
+        test $expect_value -eq 0
     else if test "$argv[1]" = bootstrap-host
         test (count $tokens) -eq 2; and test "$tokens[2]" = bootstrap
     else if contains -- "$argv[1]" model mux preset
@@ -239,14 +340,19 @@ complete -F _sheba_complete sheba
     end
 end
 complete -c sheba -f
-complete -c sheba -n '"'"'__sheba_context root'"'"' -a '"'"'check doctor preset init bootstrap grant export-bin claim release sync recover import model mux review completion'"'"'
+complete -c sheba -n '"'"'__sheba_context root'"'"' -a '"'"'run check doctor preset init bootstrap grant export-bin claim release sync recover import model mux review completion'"'"'
 complete -c sheba -n '"'"'__sheba_context model'"'"' -a '"'"'list status set'"'"'
 complete -c sheba -n '"'"'__sheba_context mux'"'"' -a '"'"'status open run'"'"'
 complete -c sheba -n '"'"'__sheba_context preset'"'"' -a '"'"'apply remove recover'"'"'
 complete -c sheba -n '"'"'__sheba_context completion'"'"' -a '"'"'zsh bash fish'"'"'
+complete -c sheba -n '"'"'__sheba_context run-host'"'"' -a '"'"'pi codex agy'"'"'
 complete -c sheba -n '"'"'__sheba_context bootstrap-host'"'"' -a '"'"'pi codex agy'"'"'
 complete -c sheba -n '"'"'__sheba_context root'"'"' -l help
 complete -c sheba -n '"'"'__sheba_context root'"'"' -s h
+complete -c sheba -n '"'"'__sheba_context run'"'"' -l profile -r -f -a '"'"'clean daily'"'"'
+complete -c sheba -n '"'"'__sheba_context run'"'"' -l instance -r -f
+complete -c sheba -n '"'"'__sheba_context run'"'"' -l help
+complete -c sheba -n '"'"'__sheba_context run'"'"' -s h
 complete -c sheba -n '"'"'__sheba_context check'"'"' -l host -r -f -a '"'"'pi codex dsh agy'"'"'
 complete -c sheba -n '"'"'__sheba_context check'"'"' -l profile -r -f
 complete -c sheba -n '"'"'__sheba_context check'"'"' -l model -r -f

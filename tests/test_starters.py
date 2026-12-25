@@ -273,3 +273,50 @@ def test_sdist_allowlists_only_packaged_starter_files(tmp_path):
             "starters/standard-v1/catalog.toml",
             "starters/standard-v1/examples/private-gateway.toml",
         }
+
+
+def test_v031_surface_explicit_short_names_and_implicit_sources(hermetic_env):
+    from sheba.config import resolve_profile_selector
+
+    hermetic_env.write_global_config("""
+schema_version = 1
+[defaults]
+host = "codex"
+[defaults.profiles]
+codex = "daily"
+[profiles.daily]
+host = "codex"
+[profiles.codex-daily]
+host = "codex"
+[profiles.clean]
+host = "codex"
+[profiles.pi-daily]
+host = "pi"
+""")
+    config = load_config(hermetic_env.root, hermetic_env.env)
+    assert resolve_profile_selector(config, HostId.CODEX, "clean", allow_short=True) == "clean"
+    assert resolve_profile_selector(config, HostId.CODEX, "daily", allow_short=False) == "daily"
+    implicit = merge_preferences(config, allow_short_profile=True)
+    explicit = merge_preferences(config, cli_profile="daily", allow_short_profile=True)
+    assert implicit.profile_name == "daily" and explicit.profile_name == "codex-daily"
+    assert implicit.provenance["profile"].source_layer is SourceLayer.GLOBAL
+    assert explicit.provenance["profile"].source_layer is SourceLayer.CLI
+    with pytest.raises(MissingBindingError):
+        resolve_profile_selector(config, HostId.CODEX, "pi-daily", allow_short=True)
+
+
+def test_v031_surface_winning_profile_bypasses_invalid_lower_default(hermetic_env):
+    hermetic_env.write_global_config("""
+schema_version = 1
+[defaults.profiles]
+pi = "missing"
+[profiles.pi-daily]
+host = "pi"
+""")
+    with pytest.raises(MissingBindingError):
+        load_config(hermetic_env.root, hermetic_env.env)
+    config = load_config(hermetic_env.root, hermetic_env.env, defer_profile_defaults=True)
+    merged = merge_preferences(config, cli_profile="daily", allow_short_profile=True)
+    assert merged.profile_name == "pi-daily"
+    with pytest.raises(MissingBindingError):
+        merge_preferences(config, allow_short_profile=True)
