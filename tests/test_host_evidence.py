@@ -405,8 +405,13 @@ def _git_repo(cwd: Path, env: dict[str, str]) -> Path:
         return init_git_repo(cwd)
 
 
-def _export_shims(henv: HermeticEnv, cwd: Path, env: dict[str, str]) -> None:
-    result = run_sheba_subprocess(["export-bin", "--bin-dir", str(henv.sheba_bin_dir)], env, cwd)
+def _export_shims(
+    henv: HermeticEnv, cwd: Path, env: dict[str, str], *, include_unverified: bool = False
+) -> None:
+    args = ["export-bin", "--bin-dir", str(henv.sheba_bin_dir)]
+    if include_unverified:
+        args.append("--include-unverified")
+    result = run_sheba_subprocess(args, env, cwd)
     assert result.returncode == 0, result.stderr
 
 
@@ -2827,7 +2832,7 @@ def test_pinned_native_selection_evidence(
         if host == "dsh":
             repo = _git_repo(henv.root / "repo", env)
             henv.write_host_toml(f"[hosts.dsh]\nbinary = {json.dumps(str(binary))}\n")
-            _export_shims(henv, repo, env)
+            _export_shims(henv, repo, env, include_unverified=True)
             probe = _run([*offline, henv.sheba_bin_dir / "sheba-dsh", "--version"], env, repo)
             assert probe.returncode == 0, probe.stderr
             raise _EvidenceUnavailable(

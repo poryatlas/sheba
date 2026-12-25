@@ -505,6 +505,42 @@ class AgyAdapter(HostAdapter):
             authorized_instance=authorized_instance,
         )
 
+    def observe_model_readonly(
+        self,
+        cwd: str,
+        env: dict[str, str],
+        config: LoadedConfig | None,
+        resolution: EffectiveResolution,
+    ) -> NativeObservation:
+        from sheba.jsonedit import parse_json_object
+
+        try:
+            root = self.native_config_root(
+                cwd, env, config, authorized_instance=resolution.instance
+            )
+            raw, _ = safeio.safe_read_bytes(root, "antigravity-cli/settings.json")
+            model = parse_json_object(raw).value.get("model")
+        except FileNotFoundError:
+            return NativeObservation()
+        except ConflictOrDeniedError as exc:
+            return NativeObservation(blockers=(exc.code,))
+        except (InvalidInputError, PathError, OSError, ValueError, RecursionError) as exc:
+            safeio.reraise_if_io_error(exc)
+            return NativeObservation(
+                config_observe_status=CapabilityState.FAILED,
+                blockers=("native_config_unverified",),
+            )
+        if model is None:
+            return NativeObservation()
+        if not isinstance(model, str):
+            return NativeObservation(
+                config_observe_status=CapabilityState.FAILED,
+                blockers=("native_config_unverified",),
+            )
+        return NativeObservation(
+            provider="agy-native", model=model, config_observe_status=CapabilityState.PASSED
+        )
+
     def effective_native_readiness_readonly(
         self,
         cwd: str,

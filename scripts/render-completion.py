@@ -45,7 +45,14 @@ _PUBLIC_OPTIONS = {
     "preset": (),
     "init": _CWD_JSON,
     "grant": ("--revoke", "--scope", "-C", *_CWD_JSON),
-    "export-bin": ("--bin-dir", "--dry-run", "--prune", "--force", "--json"),
+    "export-bin": (
+        "--bin-dir",
+        "--dry-run",
+        "--prune",
+        "--force",
+        "--include-unverified",
+        "--json",
+    ),
     "claim": (*_NATIVE, "--accept-current"),
     "release": _NATIVE,
     "sync": (*_NATIVE, "--yes", "--profile", "--prune-retired-tombstones"),
@@ -68,7 +75,11 @@ _PUBLIC_OPTIONS = {
     ),
     "completion": (),
 }
-_MODEL_SET = ("--scope", "--host", *_CWD_JSON)
+_MODEL_OPTIONS = {
+    "list": ("--host", *_CWD_JSON),
+    "status": ("--host", *_CWD_JSON),
+    "set": ("--scope", "--host", *_CWD_JSON),
+}
 _REVIEW_TARGETS = ("pane", "window", "direct")
 _ENUMS = {
     "--host": _HOST_IDS,
@@ -113,7 +124,11 @@ def _bash_or_zsh(shell: str) -> str:
         if command not in {"model", "mux", "preset", "completion"}
     )
     nested = []
-    for command, choices in (("mux", _MUX_OPTIONS), ("preset", _PRESET_OPTIONS)):
+    for command, choices in (
+        ("model", _MODEL_OPTIONS),
+        ("mux", _MUX_OPTIONS),
+        ("preset", _PRESET_OPTIONS),
+    ):
         subcommands = " ".join((*choices, *_HELP))
         suboptions = "\n".join(
             f"            {subcommand}) candidates='{' '.join((*flags, *_HELP))}' ;;"
@@ -140,13 +155,6 @@ def _bash_or_zsh(shell: str) -> str:
     case "$command" in
 {options}
       completion) candidates='{shells} {help_options}' ;;
-      model)
-        if (( index == 2 )); then
-          candidates='set {help_options}'
-        elif [[ "$subcommand" == set ]]; then
-          candidates='{" ".join((*_MODEL_SET, *_HELP))}'
-        fi
-        ;;
 {nested_options}
     esac
     if [[ " $candidates " == *" $previous "* ]]; then
@@ -154,7 +162,7 @@ def _bash_or_zsh(shell: str) -> str:
 {enums}
         --scope)
           candidates=''
-          if [[ "$command" == model && "$subcommand" == set ]]; then
+          if [[ "$command" == model ]]; then
             candidates='{" ".join(_ENUMS["--scope"])}'
           fi
           ;;
@@ -249,7 +257,7 @@ def _fish() -> str:
 end""",
         "complete -c sheba -f",
         f"complete -c sheba -n '__sheba_context root' -a '{' '.join(_PUBLIC_OPTIONS)}'",
-        "complete -c sheba -n '__sheba_context model' -a set",
+        f"complete -c sheba -n '__sheba_context model' -a '{' '.join(_MODEL_OPTIONS)}'",
         f"complete -c sheba -n '__sheba_context mux' -a '{' '.join(_MUX_OPTIONS)}'",
         f"complete -c sheba -n '__sheba_context preset' -a '{' '.join(_PRESET_OPTIONS)}'",
         f"complete -c sheba -n '__sheba_context completion' -a '{' '.join(SHELLS)}'",
@@ -257,7 +265,7 @@ end""",
     command_options = {
         "root": (),
         **_PUBLIC_OPTIONS,
-        "model set": _MODEL_SET,
+        **{f"model {subcommand}": options for subcommand, options in _MODEL_OPTIONS.items()},
         **{f"mux {subcommand}": options for subcommand, options in _MUX_OPTIONS.items()},
         **{f"preset {subcommand}": options for subcommand, options in _PRESET_OPTIONS.items()},
     }

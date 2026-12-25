@@ -32,6 +32,7 @@ from sheba.hosts._pi_catalog import (
     PI_PROVIDER_ENV_AUTH_GROUPS,
     bundled_model_details,
     bundled_provider_ids,
+    is_bundled_model_id,
 )
 from sheba.hosts.base import (
     AUTH_HEADERS,
@@ -5460,7 +5461,13 @@ class PiAdapter(HostAdapter):
         elif uncertain_trust and raw_selection != _native_default_selectors(merged_data):
             config_observe_status = CapabilityState.UNVERIFIED
         elif any(raw_selection):
-            provider, model = map(_sanitize_native_label, raw_selection)
+            raw_provider, raw_model = raw_selection
+            provider = _sanitize_native_label(raw_provider)
+            model = (
+                raw_model
+                if is_bundled_model_id(raw_provider, raw_model)
+                else _sanitize_native_label(raw_model)
+            )
             selection_source = (
                 _PROJECT_SETTINGS
                 if trust_verdict == "trusted" and any(_native_default_selectors(cwd_data))
@@ -5517,6 +5524,37 @@ class PiAdapter(HostAdapter):
             raise ConflictOrDeniedError(
                 "native instance root requires authorization", code="private_instance_denied"
             )
+
+    def inspect_agent_models_readonly(
+        self,
+        cwd: str,
+        env: dict[str, str],
+        config: LoadedConfig | None,
+        resolution: EffectiveResolution,
+    ) -> Iterator[tuple[str, str, tuple[tuple[str, ...], ...], tuple[str, ...]]]:
+        instance = resolution.instance
+        self.guard_native_write_roots(cwd, env, config, authorized_instance=instance)
+        machine = config.machine_config if config is not None else None
+        home = env.get("HOME") or os.path.expanduser("~")
+        agent_dir = _local_path(
+            _agent_dir_override(env, machine, instance) or os.path.join(home, ".pi", "agent"),
+            cwd,
+            home,
+        )
+        (catalog,) = _native_model_catalogs(None, agent_dir, include_store=False)
+        for provider, route in catalog.routes.items():
+            key = route.get("apiKey")
+            if isinstance(key, str):
+                names = tuple(dict.fromkeys(_pi_config_value_env_names(key)))
+                groups = (names,) if names else ()
+            else:
+                auth_id = "radius" if _uses_radius_catalog(provider, route) else provider
+                groups = PI_PROVIDER_ENV_AUTH_GROUPS.get(auth_id, ())
+            for model in catalog.models.get(provider, ()):
+                route_names = tuple(_pi_route_env_names(route, model.id, include_headers=True))
+                key_names = frozenset(_pi_route_env_names(route, None, include_headers=False))
+                headers = tuple(name for name in route_names if name not in key_names)
+                yield provider, model.id, groups, headers
 
     def effective_native_providers_readonly(
         self,

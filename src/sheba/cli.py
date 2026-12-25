@@ -19,7 +19,6 @@ if TYPE_CHECKING:
         InvalidInputError,
         LoadedConfig,
         ModelSetResult,
-        ProvenanceField,
         ResourceDeclaration,
         ResourceKind,
         ShebaError,
@@ -157,8 +156,15 @@ def _parse_args(argv: list[str]):
     native_import.add_argument("--host", choices=list(HostId), type=HostId)
     native_import.add_argument("--dry-run", action="store_true")
     native_import.add_argument("--json", action="store_true")
-    model = commands.add_parser("model", help="edit project model preferences", allow_abbrev=False)
+    model = commands.add_parser(
+        "model", help="inspect models or edit project preferences", allow_abbrev=False
+    )
     model_commands = model.add_subparsers(dest="model_command", required=True)
+    for name in ("list", "status"):
+        inspect = model_commands.add_parser(name, allow_abbrev=False)
+        inspect.add_argument("--host", choices=list(HostId), type=HostId)
+        inspect.add_argument("--cwd", metavar="DIR")
+        inspect.add_argument("--json", action="store_true")
     model_set = model_commands.add_parser("set", allow_abbrev=False)
     model_set.add_argument("model")
     model_set.add_argument("--scope", choices=["project"], required=True)
@@ -614,23 +620,13 @@ def _runtime_readout(
     }, blocker
 
 
-def _redact_scoped_label(label: str) -> str:
-    from sheba.safeio import redact_secret_component
-
-    _, separator, name = label.partition(":")
-    if separator:
-        redacted = redact_secret_component(name)
-        if redacted != name:
-            return redacted
-    return redact_secret_component(label)
-
-
 def _declared_report(
     resolution: EffectiveResolution,
     config: LoadedConfig,
     visible_resources: set[tuple[ResourceKind, str]],
 ) -> dict[str, object]:
     from sheba.policy import effective_visibility, resource_key_for_scope
+    from sheba.provenance import provenance_source, redact_identifier, redact_scoped_label
     from sheba.safeio import redact_secret_component
 
     model, provider, grant = resolution.model, resolution.provider, resolution.grant
@@ -647,13 +643,13 @@ def _declared_report(
             continue
         value: object = field.value
         if isinstance(value, str):
-            value = redact_secret_component(value)
+            value = redact_identifier(value)
         elif isinstance(value, (list, tuple)):
             value = [
                 redact_secret_component(item) if isinstance(item, str) else item for item in value
             ]
-        label = _redact_scoped_label(key)
-        source = _provenance_source(field)
+        label = redact_scoped_label(key)
+        source = provenance_source(field)
         if resource_key is None:
             source.pop("source_field")
         provenance[key if label == key else f"{label}:{index}"] = {
@@ -662,14 +658,14 @@ def _declared_report(
         }
 
     return {
-        "provider": redact_secret_component(provider.id) if provider is not None else None,
-        "model": redact_secret_component(model.id) if model is not None else None,
+        "provider": redact_identifier(provider.id) if provider is not None else None,
+        "model": redact_identifier(model.id) if model is not None else None,
         "visibility": visibility.value if visibility is not None else None,
         "grant": (
             {
                 "clone_id": grant.clone_id,
                 "scopes": [
-                    _redact_scoped_label(scope) for scope in grant.scopes if scope_visible(scope)
+                    redact_scoped_label(scope) for scope in grant.scopes if scope_visible(scope)
                 ],
                 "granted_at": grant.granted_at,
             }
@@ -686,40 +682,6 @@ def _declared_report(
     }
 
 
-def _redact_field_path(source_field: str | None) -> str | None:
-    from sheba.safeio import redact_secret_component
-
-    if source_field is None:
-        return None
-    first, sep, rest = source_field.partition(".")
-    if sep:
-        middle, last_sep, leaf = rest.rpartition(".")
-        if (
-            first in {"profiles", "skills", "mcps", "rules", "plugins", "clone_overrides"}
-            and last_sep
-        ):
-            return f"{first}.{redact_secret_component(middle)}.{redact_secret_component(leaf)}"
-        if first == "hosts" and ".instances." in rest:
-            host_part, _, inst_rest = rest.partition(".instances.")
-            inst_id, inst_sep, inst_leaf = inst_rest.rpartition(".")
-            if inst_sep:
-                return (
-                    f"hosts.{host_part}.instances.{redact_secret_component(inst_id)}."
-                    f"{redact_secret_component(inst_leaf)}"
-                )
-    if redact_secret_component(source_field) != source_field:
-        return "<redacted>"
-    return ".".join(redact_secret_component(part) for part in source_field.split("."))
-
-
-def _provenance_source(field: ProvenanceField) -> dict[str, str | None]:
-    return {
-        "source_layer": field.source_layer.value,
-        "source_label": _redact_scoped_label(field.source_label),
-        "source_field": _redact_field_path(field.source_field),
-    }
-
-
 def _resource_report(
     visible: tuple[ResourceDeclaration, ...],
     resolution: EffectiveResolution,
@@ -729,6 +691,7 @@ def _resource_report(
 ) -> dict[str, object]:
     from dataclasses import asdict
 
+    from sheba.provenance import provenance_source
     from sheba.resources.collect import collect_rule, collect_skill, sum_footprints
     from sheba.safeio import redact_secret_path
     from sheba.types import (
@@ -752,7 +715,7 @@ def _resource_report(
     for item in sorted(visible, key=lambda item: (item.kind, item.id)):
         active = (item.kind, item.id) in active_keys
         preference = resolution.provenance.get(f"{item.kind}:{item.id}")
-        activation = _provenance_source(preference) if active and preference is not None else None
+        activation = provenance_source(preference) if active and preference is not None else None
         wire_footprint: dict[str, object] | None
         try:
             if isinstance(item, SkillResource):
@@ -960,17 +923,15 @@ def _verify_configured_mux_sockets_readonly(
 
 def _check(args) -> dict:
     import re
-    from inspect import Parameter, signature
     from shlex import join, quote
 
-    from sheba.config import load_config
-    from sheba.git_identity import resolve_worktree_details
     from sheba.hosts import get_adapter
-    from sheba.policy import resolve_effective, visible_resources
+    from sheba.inspection import observe_host, resolve_inspection
+    from sheba.policy import visible_resources
+    from sheba.provenance import redact_identifier, redact_launcher_label
     from sheba.resources import bundled_skills
     from sheba.safeio import (
         is_host_env_value_usable,
-        native_root_env_var,
         path_to_utf8_surrogateescape,
         redact_env_var_name,
         redact_host_version,
@@ -984,7 +945,6 @@ def _check(args) -> dict:
         inspect_shim_status_with_issue_readonly,
         inspect_sibling_shim_conflicts_with_state_readonly,
         inspect_unsearchable_recorded_shim_dirs_readonly,
-        redact_shim_name,
     )
     from sheba.state import BaselineEvaluation, evaluate_baseline_readonly, load_ledger_readonly
     from sheba.types import (
@@ -1003,26 +963,19 @@ def _check(args) -> dict:
     evidence = _read_evidence(args.evidence)
 
     env = _environment()
-    worktree = resolve_worktree_details(cwd)
-    worktree_root = worktree[0].worktree_root if worktree is not None else None
-    loaded_config = load_config(cwd, env, worktree_root=worktree_root)
-    _verify_configured_mux_sockets_readonly(loaded_config, env)
-    resolution = resolve_effective(
-        loaded_config,
-        effective_cwd=cwd,
-        env=env,
+    loaded_config, resolution, worktree = resolve_inspection(
+        cwd,
+        env,
         host=args.host,
-        cli_profile=args.profile,
-        cli_model=args.model,
-        enforce_required_env_vars=False,
-        raise_on_denied=True,
-        strict_missing_when_unconfigured=True,
+        profile=args.profile,
+        model=args.model,
+        validate_config=_verify_configured_mux_sockets_readonly,
     )
+    worktree_root = worktree[0].worktree_root if worktree is not None else None
     host = resolution.host
     selected_profile = resolution.profile
     provider = resolution.provider
     model = resolution.model
-    authorized_instance = resolution.instance
     verified_worktree = (
         worktree_root if worktree is not None and worktree[0].reverse_gitdir_valid else None
     )
@@ -1041,14 +994,30 @@ def _check(args) -> dict:
         hidden_ids = set()
         declared = None
 
+    private_labels = set(hidden_ids)
+    if loaded_config is not None:
+        for profile in loaded_config.profiles.values():
+            if redact_identifier(profile.name) != profile.name:
+                private_labels.add(profile.name)
+                if profile.name in profile.shim_name:
+                    private_labels.add(profile.shim_name)
+            if redact_launcher_label(profile.shim_name) != profile.shim_name:
+                private_labels.add(profile.shim_name)
+
     def redact_label(label: str) -> str:
-        if hidden_ids:
+        if private_labels:
             label = re.sub(
                 r"[A-Za-z0-9._-]+",
-                lambda match: "<redacted>" if match[0] in hidden_ids else match[0],
+                lambda match: "<redacted>" if match[0] in private_labels else match[0],
                 label,
             )
         return redact_secret_component(label)
+
+    def redact_launcher(name: str) -> str:
+        redacted = redact_launcher_label(name)
+        if redacted != name:
+            return redacted
+        return redact_label(name)
 
     def redact_path(path: str) -> str:
         return redact_label(redact_secret_path(path))
@@ -1060,20 +1029,7 @@ def _check(args) -> dict:
     entry = raw_entry if raw_entry is not None else shim_entry
     adapter = get_adapter(host)
     capability = adapter.capability()
-    observe = adapter.observe_readonly
-    parameters = signature(observe).parameters
-    accepts_kwargs = any(p.kind is Parameter.VAR_KEYWORD for p in parameters.values())
-    if "authorized_instance" in parameters or accepts_kwargs:
-        observe_kwargs: dict[str, object] = {"authorized_instance": authorized_instance}
-        if "scrubbed_vars" in parameters or accepts_kwargs:
-            observe_kwargs["scrubbed_vars"] = resolution.env_vars_to_scrub
-        observation = observe(cwd, env, loaded_config, **observe_kwargs)
-    else:
-        observation_env = env
-        instance_var = native_root_env_var(host)
-        if authorized_instance is not None and instance_var is not None:
-            observation_env = env | {instance_var: authorized_instance.root_dir}
-        observation = observe(cwd, observation_env, loaded_config)
+    observation = observe_host(adapter, cwd, env, loaded_config, resolution)
     ledger = load_ledger_readonly(resolve_state_dir(env))
     target_relpath = observation.observed_target_relpath
     if target_relpath is None:
@@ -1297,21 +1253,17 @@ def _check(args) -> dict:
     if action[1] == "check":
         if (
             args.profile is not None
-            and redact_shim_name(args.profile) == args.profile
+            and redact_identifier(args.profile) == args.profile
             and redact_label(args.profile) == args.profile
         ):
             _append_option(action, "--profile", args.profile)
         if (
             args.model is not None
-            and redact_secret_component(args.model) == args.model
+            and redact_identifier(args.model) == args.model
             and redact_label(args.model) == args.model
         ):
             _append_option(action, "--model", args.model)
-        if (
-            raw_entry is not None
-            and redact_shim_name(raw_entry) == raw_entry
-            and redact_label(raw_entry) == raw_entry
-        ):
+        if raw_entry is not None and redact_launcher(raw_entry) == raw_entry:
             _append_option(action, "--entry", raw_entry)
 
     canonical_cwd = path_to_utf8_surrogateescape(cwd)
@@ -1393,12 +1345,12 @@ def _check(args) -> dict:
         return f"`{safe_command}`", sheba_exe_redacted
 
     obstructed_siblings = [
-        redact_label(redact_shim_name(name))
+        redact_launcher(name)
         for name, kind in sibling_conflicts
         if kind in ("shim_entry_dir", "shim_entry_unsafe")
     ]
     edited_siblings = [
-        redact_label(redact_shim_name(name))
+        redact_launcher(name)
         for name, kind in sibling_conflicts
         if kind not in ("shim_entry_dir", "shim_entry_unsafe")
     ]
@@ -1443,21 +1395,17 @@ def _check(args) -> dict:
             _append_option(recheck, "--host", args.host)
         if (
             args.profile is not None
-            and redact_shim_name(args.profile) == args.profile
+            and redact_identifier(args.profile) == args.profile
             and redact_label(args.profile) == args.profile
         ):
             _append_option(recheck, "--profile", args.profile)
         if (
             args.model is not None
-            and redact_secret_component(args.model) == args.model
+            and redact_identifier(args.model) == args.model
             and redact_label(args.model) == args.model
         ):
             _append_option(recheck, "--model", args.model)
-        if (
-            raw_entry is not None
-            and redact_shim_name(raw_entry) == raw_entry
-            and redact_label(raw_entry) == raw_entry
-        ):
+        if raw_entry is not None and redact_launcher(raw_entry) == raw_entry:
             _append_option(recheck, "--entry", raw_entry)
         if display_cwd != canonical_cwd:
             return f"`{join(recheck)}` from the target working directory"
@@ -1746,17 +1694,15 @@ def _check(args) -> dict:
                 "Clear enabled and disabled AGY plugin selections to use standalone launch. "
                 + next_action
             )
-    display_shim_name = redact_label(shim["name"])
+    display_shim_name = redact_launcher(shim["name"])
     shim = {**shim, "name": display_shim_name}
     return {
         "schema_version": 1,
         "host": host,
-        "profile": redact_label(redact_shim_name(selected_profile.name))
+        "profile": redact_label(redact_identifier(selected_profile.name))
         if selected_profile is not None
         else None,
-        "entry": display_shim_name
-        if entry == shim_entry
-        else redact_label(redact_shim_name(entry)),
+        "entry": display_shim_name if entry == shim_entry else redact_launcher(entry),
         "effective_cwd": display_cwd,
         "declared": declared,
         "resources": resource_report,
@@ -1894,8 +1840,8 @@ def _print_check(report: dict) -> None:
 
 
 def _preset_diagnostics(args, report: dict, cwd: str, evidence: dict | None) -> dict:
+    from sheba.provenance import redact_launcher_label, redact_scoped_label
     from sheba.safeio import path_to_utf8_surrogateescape, redact_secret_path
-    from sheba.shim_state import redact_shim_name
     from sheba.types import CapabilityState, HostId
 
     preset = report["preset"]
@@ -1911,7 +1857,7 @@ def _preset_diagnostics(args, report: dict, cwd: str, evidence: dict | None) -> 
         visible_resources={
             (item["kind"], item["id"]) for item in report["resources"].get("catalog", ())
         },
-        redact_label=_redact_scoped_label,
+        redact_label=redact_scoped_label,
     )
     blockers = list(report["blockers"])
     if blocker is not None:
@@ -1919,7 +1865,7 @@ def _preset_diagnostics(args, report: dict, cwd: str, evidence: dict | None) -> 
     if runtime["status"] is CapabilityState.FAILED:
         blockers.append("runtime_mismatch")
     return report | {
-        "entry": redact_shim_name(entry),
+        "entry": redact_launcher_label(entry),
         "effective_cwd": redact_secret_path(path_to_utf8_surrogateescape(cwd)),
         "runtime_observed": runtime,
         "blockers": list(dict.fromkeys(blockers)),
@@ -2100,6 +2046,7 @@ def _model_set(args) -> ModelSetResult:
     from sheba.config import load_config, require_project_write_destination
     from sheba.git_identity import resolve_worktree_identity
     from sheba.policy import resolve_effective
+    from sheba.provenance import provenance_source
     from sheba.tomledit import edit_project_model
     from sheba.types import (
         ID_RE,
@@ -2197,7 +2144,7 @@ def _model_set(args) -> ModelSetResult:
             "host": resolution.host.value,
             "model": safeio.redact_secret_component(resolution.model.id),
             "provider": safeio.redact_secret_component(resolution.provider.id),
-            **_provenance_source(source),
+            **provenance_source(source),
         },
         shadowed=source.source_layer is not SourceLayer.PROJECT or source.source_field != key,
     )
@@ -2685,7 +2632,17 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "model":
             from dataclasses import asdict
 
-            report = asdict(_model_set(args))
+            if args.model_command == "set":
+                report = asdict(_model_set(args))
+            else:
+                from sheba.model_catalog import inspect_models
+
+                report = inspect_models(
+                    _resolve_cwd(args.cwd),
+                    _environment(),
+                    host=args.host,
+                    include_catalog=args.model_command == "list",
+                ).as_report()
         else:
             report = _check(args)
 
@@ -2709,7 +2666,12 @@ def main(argv: list[str] | None = None) -> int:
                 if "running_processes_note" in report:
                     print(report["running_processes_note"])
             elif args.command == "model":
-                _print_model_set(report)
+                if args.model_command == "set":
+                    _print_model_set(report)
+                else:
+                    from sheba.model_catalog import print_model_report
+
+                    print_model_report(report)
             else:
                 _print_check(report)
 

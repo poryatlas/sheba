@@ -910,6 +910,19 @@ def _authorize_native_bindings(
     return route
 
 
+def model_visible_for_inspection(
+    model: ModelBinding, route: ProviderRoute, resolution: EffectiveResolution
+) -> bool:
+    if (model.hosts and resolution.host not in model.hosts) or (
+        route.hosts and resolution.host not in route.hosts
+    ):
+        return False
+    policy = _VisibilityPolicy(resolution.grant, None, False)
+    return policy.allows(f"model:{model.id}", model.visibility) and policy.allows(
+        f"provider:{route.id}", route.visibility
+    )
+
+
 def authorize_native_defaults(
     config: LoadedConfig | None,
     resolution: EffectiveResolution,
@@ -922,6 +935,10 @@ def authorize_native_defaults(
     """Authorize native selectors, optionally reusing Phase 2 for the selected bindings."""
     if config is None:
         return None, None
+
+    # Pi resolves native providers case-insensitively. Trusted IDs are lowercase.
+    if resolution.host is HostId.PI and native_provider is not None:
+        native_provider = native_provider.lower()
 
     policy = _VisibilityPolicy(resolution.grant, None, False)
     selected_provider, selected_model = resolution.provider, resolution.model

@@ -32,7 +32,7 @@ _sheba_complete() {
       doctor) candidates='--host --profile --model --preset --entry --evidence -C --cwd --json --help -h' ;;
       init) candidates='--cwd --json --help -h' ;;
       grant) candidates='--revoke --scope -C --cwd --json --help -h' ;;
-      export-bin) candidates='--bin-dir --dry-run --prune --force --json --help -h' ;;
+      export-bin) candidates='--bin-dir --dry-run --prune --force --include-unverified --json --help -h' ;;
       claim) candidates='--host --target -C --cwd --json --accept-current --help -h' ;;
       release) candidates='--host --target -C --cwd --json --help -h' ;;
       sync) candidates='--host --target -C --cwd --json --yes --profile --prune-retired-tombstones --help -h' ;;
@@ -42,9 +42,13 @@ _sheba_complete() {
       completion) candidates='zsh bash fish --help -h' ;;
       model)
         if (( index == 2 )); then
-          candidates='set --help -h'
-        elif [[ "$subcommand" == set ]]; then
-          candidates='--scope --host --cwd --json --help -h'
+          candidates='list status set --help -h'
+        else
+          case "$subcommand" in
+            list) candidates='--host --cwd --json --help -h' ;;
+            status) candidates='--host --cwd --json --help -h' ;;
+            set) candidates='--scope --host --cwd --json --help -h' ;;
+          esac
         fi
         ;;
       mux)
@@ -79,7 +83,7 @@ _sheba_complete() {
         --approval) candidates='manual smart' ;;
         --scope)
           candidates=''
-          if [[ "$command" == model && "$subcommand" == set ]]; then
+          if [[ "$command" == model ]]; then
             candidates='project'
           fi
           ;;
@@ -123,7 +127,7 @@ fi
       doctor) candidates='--host --profile --model --preset --entry --evidence -C --cwd --json --help -h' ;;
       init) candidates='--cwd --json --help -h' ;;
       grant) candidates='--revoke --scope -C --cwd --json --help -h' ;;
-      export-bin) candidates='--bin-dir --dry-run --prune --force --json --help -h' ;;
+      export-bin) candidates='--bin-dir --dry-run --prune --force --include-unverified --json --help -h' ;;
       claim) candidates='--host --target -C --cwd --json --accept-current --help -h' ;;
       release) candidates='--host --target -C --cwd --json --help -h' ;;
       sync) candidates='--host --target -C --cwd --json --yes --profile --prune-retired-tombstones --help -h' ;;
@@ -133,9 +137,13 @@ fi
       completion) candidates='zsh bash fish --help -h' ;;
       model)
         if (( index == 2 )); then
-          candidates='set --help -h'
-        elif [[ "$subcommand" == set ]]; then
-          candidates='--scope --host --cwd --json --help -h'
+          candidates='list status set --help -h'
+        else
+          case "$subcommand" in
+            list) candidates='--host --cwd --json --help -h' ;;
+            status) candidates='--host --cwd --json --help -h' ;;
+            set) candidates='--scope --host --cwd --json --help -h' ;;
+          esac
         fi
         ;;
       mux)
@@ -170,7 +178,7 @@ fi
         --approval) candidates='manual smart' ;;
         --scope)
           candidates=''
-          if [[ "$command" == model && "$subcommand" == set ]]; then
+          if [[ "$command" == model ]]; then
             candidates='project'
           fi
           ;;
@@ -214,7 +222,7 @@ complete -F _sheba_complete sheba
 end
 complete -c sheba -f
 complete -c sheba -n '__sheba_context root' -a 'check doctor preset init grant export-bin claim release sync recover import model mux review completion'
-complete -c sheba -n '__sheba_context model' -a set
+complete -c sheba -n '__sheba_context model' -a 'list status set'
 complete -c sheba -n '__sheba_context mux' -a 'status open run'
 complete -c sheba -n '__sheba_context preset' -a 'apply remove recover'
 complete -c sheba -n '__sheba_context completion' -a 'zsh bash fish'
@@ -259,6 +267,7 @@ complete -c sheba -n '__sheba_context export-bin' -l bin-dir -r -f
 complete -c sheba -n '__sheba_context export-bin' -l dry-run
 complete -c sheba -n '__sheba_context export-bin' -l prune
 complete -c sheba -n '__sheba_context export-bin' -l force
+complete -c sheba -n '__sheba_context export-bin' -l include-unverified
 complete -c sheba -n '__sheba_context export-bin' -l json
 complete -c sheba -n '__sheba_context export-bin' -l help
 complete -c sheba -n '__sheba_context export-bin' -s h
@@ -318,6 +327,16 @@ complete -c sheba -n '__sheba_context review' -l help
 complete -c sheba -n '__sheba_context review' -s h
 complete -c sheba -n '__sheba_context completion' -l help
 complete -c sheba -n '__sheba_context completion' -s h
+complete -c sheba -n '__sheba_context model list' -l host -r -f -a 'pi codex dsh agy'
+complete -c sheba -n '__sheba_context model list' -l cwd -r -f
+complete -c sheba -n '__sheba_context model list' -l json
+complete -c sheba -n '__sheba_context model list' -l help
+complete -c sheba -n '__sheba_context model list' -s h
+complete -c sheba -n '__sheba_context model status' -l host -r -f -a 'pi codex dsh agy'
+complete -c sheba -n '__sheba_context model status' -l cwd -r -f
+complete -c sheba -n '__sheba_context model status' -l json
+complete -c sheba -n '__sheba_context model status' -l help
+complete -c sheba -n '__sheba_context model status' -s h
 complete -c sheba -n '__sheba_context model set' -l scope -r -f -a 'project'
 complete -c sheba -n '__sheba_context model set' -l host -r -f -a 'pi codex dsh agy'
 complete -c sheba -n '__sheba_context model set' -l cwd -r -f

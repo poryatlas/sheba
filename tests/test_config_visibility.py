@@ -4301,7 +4301,7 @@ visibility = "public"
     shim_dir = tmp / "data" / "sheba" / "bin"
     assert preview["bin_dir"] == exported["bin_dir"] == str(shim_dir)
     shims = list(shim_dir.iterdir())
-    assert {shim.name for shim in shims} == {"sheba-pi", "sheba-codex", "sheba-dsh", "sheba-agy"}
+    assert {shim.name for shim in shims} == {"sheba-pi", "sheba-codex", "sheba-agy"}
     for shim in shims:
         assert shim.is_file() and shim.resolve() == shim and os.access(shim, os.X_OK)
     manifest = tmp / "state" / "sheba" / "v1" / "shims.json"
@@ -8218,7 +8218,9 @@ def test_pi_diagnostics_report_missing_key_for_unambiguous_unavailable_model(
             [{"name": "ALPHA_BINDING", "present": False}] if expect_missing_key else []
         )
         assert report["blockers"] == (
-            ["missing_env_var:ALPHA_BINDING"] if expect_missing_key else []
+            ["missing_env_var:ALPHA_BINDING"]
+            if expect_missing_key and settings and "enabledModels" in settings
+            else []
         )
 
     henv.env["ALPHA_BINDING"] = "synthetic-alpha-key"
@@ -8336,7 +8338,12 @@ def test_pi_diagnostics_report_all_missing_composite_keys_for_unavailable_model(
     for command in ("check", "doctor"):
         report = _report(_diagnose(henv, repo, command, "--host", "pi"))
         assert report["readiness"]["env_vars"] == expected_env
-        assert report["blockers"] == [f"missing_env_var:{name}" for name in missing]
+        scope = settings.get("enabledModels")
+        if scope and settings != _PI_OBSOLETE_SCOPE:
+            assert report["blockers"] == [f"missing_env_var:{name}" for name in missing]
+        else:
+            assert report["readiness"]["candidate_env_vars"] == expected_env
+            assert report["blockers"] == []
 
 
 @pytest.mark.parametrize(
@@ -8511,7 +8518,7 @@ def test_pi_diagnostics_check_vertex_headers_when_adc_path_exists(
         if adc_exists:
             _write_private_text(adc, "")
             env_vars["VERTEX_HEADER"] = False
-            blockers.append("missing_env_var:VERTEX_HEADER")
+
         for command in ("check", "doctor"):
             report = _report(_diagnose(henv, repo, command, "--host", "pi", unreadable=adc))
             assert {
@@ -14496,6 +14503,14 @@ def test_phase6_model_set_tracks_exact_shadowing_field(
     )
     assert _load_host_toml(project)["default_model"] == "public-fast"
 
+    result = run_sheba_subprocess(
+        ["model", "status", "--host", "pi", "--json"], hermetic_env.env, cwd=repo
+    )
+    assert result.returncode == 0, result.stderr
+    active = json.loads(result.stdout)["active"]
+    assert active["model"] == winner
+    assert active["provenance"]["model"]["source_field"] == source[1]
+
 
 @pytest.mark.parametrize(
     "layout", ["top", "host-table", "dotted", "inline", "new-host", "inline-insert"]
@@ -14867,3 +14882,48 @@ def test_codex_0179_schema_validates_native_and_managed_config(content, valid):
     assert _evaluate_policy_file("managed_config.toml", config) == (
         "enforced" if valid else "unverified"
     )
+
+
+@pytest.mark.parametrize("target", ["rules", "skills", "mcps", "plugins"])
+@pytest.mark.parametrize("selector", ["none", "project", "clone"])
+def test_implicit_global_profile_preserves_explicit_opt_in(hermetic_env, repo, target, selector):
+    from sheba.config import load_config
+    from sheba.policy import resolve_effective
+
+    henv = hermetic_env
+    tables = {
+        "rules": '[rules.fixture]\ntext = "Fixture"',
+        "skills": '[skills.fixture]\npath = "fixture"',
+        "mcps": '[mcps.fixture]\ntransport = "stdio"\ncommand = "fixture"',
+        "plugins": '[plugins.fixture]\nhost = "pi"\nnative_ref = "ext:fixture"',
+    }
+    selection = "plugins_enable" if target == "plugins" else target
+    henv.write_global_config(f"""schema_version = 1
+[defaults.profiles]
+pi = "daily"
+[profiles.daily]
+host = "pi"
+{selection} = ["fixture"]
+{tables[target]}
+visibility = "project-opt-in"
+""")
+    if target == "skills":
+        fixture = henv.sheba_global_dir / "fixture"
+        fixture.mkdir()
+        (fixture / "SKILL.md").write_text("---\nname: fixture\ndescription: Fixture\n---\n")
+    if selector == "project":
+        host_scope = "[hosts.pi]\n" if target == "plugins" else ""
+        (repo / "sheba.toml").write_text(
+            f'schema_version = 1\n{host_scope}{target}_enable = ["fixture"]\n'
+        )
+    if selector == "clone":
+        clone_id = _granted_clone(_grant(henv, repo), repo)
+        machine = henv.sheba_config_dir / "host.toml"
+        with machine.open("a") as stream:
+            stream.write(f'\n[clone_overrides."{clone_id}"]\n{target}_enable = ["fixture"]\n')
+    config = load_config(str(repo), henv.env, worktree_root=str(repo))
+    resolution = resolve_effective(
+        config, effective_cwd=str(repo), env=henv.env, raise_on_denied=False
+    )
+    expected = "denied" if selector == "none" else "allowed"
+    assert resolution.authorization_verdict == expected, resolution.denial_reason

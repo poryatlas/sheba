@@ -301,6 +301,9 @@ def test_offline_wheel_discovers_bundled_skills_outside_checkout(v02_env: Hermet
     env = v02_env
     install_root = env.root / "external-install"
     console = install_root / "bin" / "sheba"
+    starter_prefix = "sheba/_bundled_starters/standard-v1/"
+    starter_files = {"global/config.toml", "catalog.toml", "examples/private-gateway.toml"}
+    starter_source = _CHECKOUT / "starters" / "standard-v1"
     with TemporaryDirectory(dir=env.root) as dist:
         run_uv("build", "--offline", "--wheel", "--out-dir", dist)
         (wheel,) = Path(dist).glob("sheba-*.whl")
@@ -317,6 +320,13 @@ def test_offline_wheel_discovers_bundled_skills_outside_checkout(v02_env: Hermet
             } == expected
             for path in expected:
                 assert archive.read(prefix + path) == (_CHECKOUT / "skills" / path).read_bytes()
+            assert {
+                path.removeprefix(starter_prefix)
+                for path in archive.namelist()
+                if path.startswith(starter_prefix)
+            } == starter_files
+            for path in starter_files:
+                assert archive.read(starter_prefix + path) == (starter_source / path).read_bytes()
         run_uv("venv", "--offline", "--python", sys.executable, str(install_root))
         # A copied installation gives the descriptor reader regular, single-link skill files.
         run_uv(
@@ -389,6 +399,26 @@ sys.addaudithook(require_read_only)
         return json.loads(result.stdout)["resources"]
 
     _assert_inactive_bundled_catalog(check(outside), skills_root)
+    for path in starter_files:
+        installed = site_packages / starter_prefix / path
+        assert installed.read_bytes() == (starter_source / path).read_bytes()
+        assert installed.stat().st_nlink == 1
+    for command in ("list", "status"):
+        before = _filesystem_metadata(env.root)
+        result = subprocess.run(
+            [str(console), "model", command, "--json"],
+            cwd=outside,
+            env=isolated_env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=20,
+        )
+        assert result.returncode == 0, result.stderr
+        report = json.loads(result.stdout)
+        assert report["recommendations"]["main"] == "pi-sonnet"
+        assert ("models" in report) == (command == "list")
+        assert _filesystem_metadata(env.root) == before
     repo = init_git_repo(env.root / "external-worktree", env=env.env)
     skill_id = "adversarial-review"
     local_skill = make_skill_tree(repo / "local-example")
@@ -2899,11 +2929,20 @@ def test_phase6_completion_is_static_and_public(v02_env, monkeypatch, capsys, sh
         "sync",
         "import",
         "model",
+        "list",
+        "status",
         "set",
         "completion",
     ):
         assert command in script
-    for flag in ("target", "profile", "prune-retired-tombstones", "dry-run", "scope"):
+    for flag in (
+        "target",
+        "profile",
+        "prune-retired-tombstones",
+        "dry-run",
+        "scope",
+        "include-unverified",
+    ):
         assert flag in script
     for command in ("claim", "release", "recover", "sync"):
         required = (
