@@ -15898,6 +15898,46 @@ def test_phase5_pi_skill_requires_native_description(
 def test_phase5_pi_rejects_caller_discovery_flags(isolated_cli, args):
     env = isolated_cli
     _fake_host(env, "pi", "1.10.0")
+    env.write_global_config(
+        '[rules.fixture]\ntext = "Policy"\nenabled_by_default = true\n'
+        '[profiles.pi-isolated]\nhost = "pi"\n'
+        '[profiles.pi-isolated.pi]\nresource_loading = "isolated"\n'
+    )
+    error = _launch_error(env, "pi", env.root, ("--profile", "pi-isolated", *args))
+    assert error.exit_code == 4
+    assert error.code == "resource_discovery_override"
+    assert not env.sheba_state_dir.exists()
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("--skill=other",),
+        ("--skill", "other"),
+        ("--append-system-prompt", "other"),
+        ("--system-prompt=other",),
+        ("--prompt-template", "other"),
+        ("--no-skills",),
+        ("-ns",),
+        ("--no-prompt-templates",),
+        ("-np",),
+    ],
+)
+def test_pi_additive_allows_non_conflicting_caller_discovery_flags(isolated_cli, args):
+    env = isolated_cli
+    fake = _fake_host(env, "pi", "1.10.0")
+    env.write_global_config('[rules.fixture]\ntext = "Policy"\nenabled_by_default = true\n')
+    result = _launch(env, "pi", *args)
+    _assert_exit(result, 0)
+    argv = _capture(fake)["argv"]
+    assert "--no-skills" not in argv or args[0] in ("--no-skills", "-ns")
+    assert "--no-context-files" not in argv
+
+
+@pytest.mark.parametrize("args", [("--no-context-files",), ("-nc",)])
+def test_pi_additive_rejects_disable_conflicting_with_v1_rule(isolated_cli, args):
+    env = isolated_cli
+    _fake_host(env, "pi", "1.10.0")
     env.write_global_config('[rules.fixture]\ntext = "Policy"\nenabled_by_default = true\n')
     error = _launch_error(env, "pi", env.root, args)
     assert error.exit_code == 4

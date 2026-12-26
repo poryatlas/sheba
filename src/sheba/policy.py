@@ -639,6 +639,8 @@ def resolve_effective(
     surface_context: SurfaceContext | None = None,
     allow_short_profile: bool = False,
     expected_host: HostId | None = None,
+    pi_parsed_groups: Sequence[tuple[str, str | None, tuple[str, ...]]] = (),
+    pi_assistant: bool | None = None,
 ) -> EffectiveResolution:
     """Authorize the merged bindings for the final host and worktree.
 
@@ -911,6 +913,71 @@ def resolve_effective(
                 )
         except ConflictOrDeniedError as exc:
             denial = exc
+
+    if merged.host is HostId.PI and (
+        pi_assistant is not None
+        or pi_parsed_groups
+        or surface_context is not None
+        or (profile is not None and profile.pi is not None)
+    ):
+        from sheba.pi_daily import (
+            explicit_non_daily_skills,
+            is_daily_profile_only_skill,
+            resolve_pi_intent,
+        )
+
+        probe_resolution = EffectiveResolution(
+            effective_cwd=effective_cwd,
+            host=merged.host,
+            subcommand=subcommand,
+            provider=provider,
+            model=model,
+            instance=instance,
+            plugins_enabled=tuple(plugins_enabled),
+            plugins_disabled=tuple(plugins_disabled),
+            provenance=provenance,
+            env_vars_to_scrub=frozenset(),
+            authorization_verdict="allowed" if denial is None else "denied",
+            profile=profile,
+            surface_context=surface_context,
+            surface_decisions=decisions,
+            public_only=reused_daemon_public_only,
+        )
+        explicit_skills = explicit_non_daily_skills(
+            config, clone_id=clone_id, public_only=reused_daemon_public_only
+        )
+        enabled_skill_ids = [
+            item.id
+            for item in authorized_resources[ResourceKind.SKILL]
+            if is_daily_profile_only_skill(
+                item, profile, provenance, explicit_skills=explicit_skills
+            )
+        ]
+        pi_intent = resolve_pi_intent(
+            probe_resolution,
+            pi_parsed_groups,
+            is_assistant=pi_assistant,
+            surface_context=surface_context,
+            skill_ids_enabled=enabled_skill_ids,
+        )
+        if pi_intent.daily_skills_canceled:
+            canceled_set = set(pi_intent.daily_skills_canceled)
+            kept_skills = []
+            for item in authorized_resources[ResourceKind.SKILL]:
+                if item.id in canceled_set and is_daily_profile_only_skill(
+                    item, profile, provenance, explicit_skills=explicit_skills
+                ):
+                    disabled_resources[ResourceKind.SKILL].append(item)
+                else:
+                    kept_skills.append(item)
+            authorized_resources[ResourceKind.SKILL] = kept_skills
+            skill_decisions = [d for d in pi_intent.decisions if d.scope.startswith("skill:")]
+            if skill_decisions:
+                existing_scopes = {d.scope for d in skill_decisions}
+                decisions = (
+                    *(d for d in decisions if d.scope not in existing_scopes),
+                    *skill_decisions,
+                )
 
     resource_selections = {}
     required_private_scopes = {}

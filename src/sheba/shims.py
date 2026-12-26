@@ -1444,6 +1444,8 @@ def _plan_launch(
         reused_daemon_public_only=public_only,
         enforce_required_env_vars=False,
         raise_on_denied=True,
+        pi_parsed_groups=parsed.parsed_groups if adapter.host_id is HostId.PI else (),
+        pi_assistant=parsed.pi_assistant if adapter.host_id is HostId.PI else None,
     )
     if previous_resolution is not None and resolution != previous_resolution:
         raise _launch_inputs_changed()
@@ -1477,7 +1479,17 @@ def _plan_launch(
         decision.action == "excluded" and decision.scope.partition(":")[0] in ResourceKind
         for decision in resolution.surface_decisions
     )
-    if (active or excluded_codex_resources) and (
+    if adapter.host_id is HostId.PI and preset_instance is None:
+        from sheba.pi_daily import effective_resource_loading
+        from sheba.types import PiResourceLoading
+
+        pi_isolated = effective_resource_loading(resolution) is PiResourceLoading.ISOLATED
+        has_pi_cfg = resolution.profile is not None and resolution.profile.pi is not None
+        if parsed.pi_assistant and (active or pi_isolated or has_pi_cfg):
+            validate_pi = getattr(adapter, "validate_resource_args", None)
+            if validate_pi is not None:
+                validate_pi(parsed, resolution, loaded_config=config)
+    elif (active or excluded_codex_resources) and (
         validate_resource_args := getattr(adapter, "validate_resource_args", None)
     ):
         validate_resource_args(parsed)
@@ -1489,6 +1501,10 @@ def _plan_launch(
         native = adapter.build_launch_projection(
             parsed, resolution, launch_env, config, real_binary, isolated_home=True
         )
+    elif adapter.host_id is HostId.PI and preset_instance is not None:
+        native = adapter.build_launch_projection(
+            parsed, resolution, launch_env, config, real_binary, is_preset=True
+        )
     else:
         native = adapter.build_launch_projection(
             parsed, resolution, launch_env, config, real_binary
@@ -1498,7 +1514,32 @@ def _plan_launch(
     final_env = launch_env | native.env_updates
     generation = resources = None
     required_mcp_env: set[str | None] = set()
-    if active:
+    from sheba.pi_daily import PiDailyPlan
+    from sheba.types import PiResourceLoading
+
+    pi_daily_plan = (
+        native.pi_daily
+        if adapter.host_id is HostId.PI
+        and preset_instance is None
+        and isinstance(native.pi_daily, PiDailyPlan)
+        else None
+    )
+    pi_daily_enhanced = bool(
+        preset_instance is None
+        and parsed.pi_assistant
+        and pi_daily_plan is not None
+        and (
+            pi_daily_plan.tool_delta
+            or pi_daily_plan.intent.resource_loading is PiResourceLoading.ISOLATED
+            or pi_daily_plan.append_prefix
+            or pi_daily_plan.static_assets
+            or pi_daily_plan.extension_refs
+            or pi_daily_plan.guardrails
+            or pi_daily_plan.replay_codemode_builtin
+        )
+    )
+    project_resources = active if (adapter.host_id is not HostId.PI or parsed.pi_assistant) else ()
+    if project_resources or pi_daily_enhanced:
         from sheba.resources.projections import (
             build_projection_generation,
             canonical_rel_gen_dir,
@@ -1511,7 +1552,6 @@ def _plan_launch(
             read_host_package_version,
         )
 
-        assert config is not None
         cap = adapter.capability()
         entry_mode = (
             (surface_context.entry_mode if surface_context is not None else None)
@@ -1546,7 +1586,19 @@ def _plan_launch(
                 real_binary,
                 denied_roots=denied_roots,
             )
-        for item in active:
+        if pi_daily_enhanced and not project_resources:
+            state = cap.resource_state(observed_version, entry_mode, ResourceKind.SKILL)
+            if state is CapabilityState.UNMET:
+                raise HostUnavailableError(
+                    f"{adapter.host_id} does not support Pi Daily enhancements in {entry_mode}",
+                    code="resource_capability_unmet",
+                )
+            if state is not CapabilityState.PASSED:
+                raise ConflictOrDeniedError(
+                    f"{adapter.host_id} Pi Daily enhancements are {state} in {entry_mode}",
+                    code="resource_projection_unverified",
+                )
+        for item in project_resources:
             if isinstance(item, McpResource):
                 state = cap.mcp_transport_state(observed_version, entry_mode, item.transport)
                 detail = f"MCP transport {item.transport}"
@@ -1565,53 +1617,65 @@ def _plan_launch(
                     f"projection is {state} in {entry_mode}",
                     code="resource_projection_unverified",
                 )
-        if adapter.host_id is HostId.AGY and entry_mode == "standalone":
-            raise ConflictOrDeniedError(
-                "AGY standalone customization isolation is unverified",
-                code="agy_standalone_isolation_unverified",
+        if project_resources:
+            assert config is not None
+            if adapter.host_id is HostId.AGY and entry_mode == "standalone":
+                raise ConflictOrDeniedError(
+                    "AGY standalone customization isolation is unverified",
+                    code="agy_standalone_isolation_unverified",
+                )
+            assert observed_version is not None
+            item_keys = (
+                {(item.kind, item.id): item.item_key for item in previous_generation.items}
+                if previous_generation is not None
+                else None
             )
-        assert observed_version is not None
-        item_keys = (
-            {(item.kind, item.id): item.item_key for item in previous_generation.items}
-            if previous_generation is not None
-            else None
-        )
-        collected = collect_projection_inputs(
-            config, resolution, item_keys=item_keys, defer_missing_provider_env=True
-        )
-        generation = build_projection_generation(
-            host=adapter.host_id,
-            host_version=observed_version,
-            entry_mode=entry_mode,
-            renderer_format_version=cap.renderer_format_version,
-            profile_name=resolution.profile.name if resolution.profile is not None else None,
-            scope_dir=identity.worktree_root if identity is not None else resolution.effective_cwd,
-            items=tuple(entry.item for entry in collected),
-            host_writable_native=host_writable_native(
-                cap, observed_version, entry_mode, effective_uid_fn=effective_uid_fn
-            ),
-            identity=identity,
-            generation_id=previous_generation.generation
-            if previous_generation is not None
-            else None,
-        )
-        generation_root = (
-            resolve_state_dir(env).absolute() / "projected" / canonical_rel_gen_dir(generation)
-        )
-        resources = adapter.plan_resource_projection(
-            parsed, resolution, str(generation_root), collected
-        )
-        insert_at = 2 if adapter.host_id is HostId.AGY and parsed.subcommand == "acp" else 1
-        argv = (*native.argv[:insert_at], *resources.args, *native.argv[insert_at:])
-        final_env.update(resources.env_updates)
-        for entry in collected:
-            if entry.mcp is None:
-                continue
-            name = entry.mcp["credential_env_var"]
-            if isinstance(name, str):
-                required_mcp_env.add(name)
-            elif entry.mcp.get("auth_kind") == "api-key":
-                required_mcp_env.add(None)
+            collected = collect_projection_inputs(
+                config, resolution, item_keys=item_keys, defer_missing_provider_env=True
+            )
+            generation = build_projection_generation(
+                host=adapter.host_id,
+                host_version=observed_version,
+                entry_mode=entry_mode,
+                renderer_format_version=cap.renderer_format_version,
+                profile_name=resolution.profile.name if resolution.profile is not None else None,
+                scope_dir=identity.worktree_root
+                if identity is not None
+                else resolution.effective_cwd,
+                items=tuple(entry.item for entry in collected),
+                host_writable_native=host_writable_native(
+                    cap, observed_version, entry_mode, effective_uid_fn=effective_uid_fn
+                ),
+                identity=identity,
+                generation_id=previous_generation.generation
+                if previous_generation is not None
+                else None,
+            )
+            generation_root = (
+                resolve_state_dir(env).absolute() / "projected" / canonical_rel_gen_dir(generation)
+            )
+            resources = adapter.plan_resource_projection(
+                parsed, resolution, str(generation_root), collected
+            )
+            if adapter.host_id is HostId.PI:
+                from sheba.hosts.pi import _arg_groups
+                from sheba.pi_daily import splice_pi_resource_args
+
+                argv = splice_pi_resource_args(
+                    native.argv, _arg_groups, pi_daily_plan, resources.args
+                )
+            else:
+                insert_at = 2 if adapter.host_id is HostId.AGY and parsed.subcommand == "acp" else 1
+                argv = (*native.argv[:insert_at], *resources.args, *native.argv[insert_at:])
+            final_env.update(resources.env_updates)
+            for entry in collected:
+                if entry.mcp is None:
+                    continue
+                name = entry.mcp["credential_env_var"]
+                if isinstance(name, str):
+                    required_mcp_env.add(name)
+                elif entry.mcp.get("auth_kind") == "api-key":
+                    required_mcp_env.add(None)
 
     scrubbed = resolution.env_vars_to_scrub | native.extra_scrub_vars | filtered
     for key in scrubbed:
@@ -1700,8 +1764,14 @@ def _verify_launch_environment(plan: _LaunchPlan) -> None:
 def _handoff_launch(adapter: HostAdapter, plan: _LaunchPlan, env: dict[str, str]) -> NoReturn:
     _verify_launch_environment(plan)
     if adapter.host_id is HostId.PI:
+        from sheba.hosts.pi import verify_pi_daily_pre_handoff
+        from sheba.pi_daily import PiDailyPlan
         from sheba.shim_state import _denied_machine_instance_roots, open_pi_launch_binary
 
+        if isinstance(plan.native.pi_daily, PiDailyPlan) and not verify_pi_daily_pre_handoff(
+            plan.native.pi_daily
+        ):
+            raise _launch_inputs_changed()
         denied = _denied_machine_instance_roots(
             plan.machine, authorized_instance=plan.resolution.instance
         )
@@ -1840,8 +1910,11 @@ def launch_host(
         effective_uid_fn=uid,
     )
     plan = plan_launch()
+    from sheba.pi_daily import PiDailyPlan
+
     generation = plan.generation
-    if generation is None and not plan.grant_dependent:
+    needs_lock = isinstance(plan.native.pi_daily, PiDailyPlan) and plan.native.pi_daily.needs_lock
+    if generation is None and not plan.grant_dependent and not needs_lock:
         return _handoff_launch(adapter, plan, env)
 
     state_dir = resolve_state_dir(env).absolute()

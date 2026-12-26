@@ -84,6 +84,7 @@ from sheba.types import (
     PathError,
     PiModelNativeCompat,
     PiProfileConfig,
+    PiResourceLoading,
     PluginDeclaration,
     ProfileConfig,
     ProjectConfig,
@@ -942,6 +943,80 @@ def _resource_toggles(table: TomlTable, *, profile: bool = False) -> dict[str, t
     return toggles
 
 
+def _parse_pi_profile(name: str, host: HostId, raw: object) -> PiProfileConfig:
+    from sheba.pi_daily import (
+        PI_DAILY_PROFILE_ALLOWED_KEYS,
+        PI_DAILY_PROFILE_ID,
+        PI_DAILY_PROMPT_TEMPLATES_ORDER,
+        PI_DAILY_PROMPT_TEMPLATES_SET,
+        PI_DAILY_TOOLS_ORDER,
+        PI_DAILY_TOOLS_SET,
+        PI_PROFILE_ALLOWED_KEYS,
+    )
+
+    if host is not HostId.PI:
+        raise InvalidInputError("Pi profile settings are only supported for Pi profiles")
+    is_daily = name == PI_DAILY_PROFILE_ID
+    allowed = PI_DAILY_PROFILE_ALLOWED_KEYS if is_daily else PI_PROFILE_ALLOWED_KEYS
+    if not isinstance(raw, dict):
+        raise InvalidInputError("Pi profile settings must be a table")
+    if raw.keys() - allowed:
+        if not is_daily:
+            raise InvalidInputError("Pi Daily profile settings are only supported for pi-daily")
+        raise InvalidInputError("unknown key in Pi profile settings")
+    pi_table = _table(raw, "Pi profile settings", allowed)
+    resource_loading = (
+        _enum(pi_table["resource_loading"], PiResourceLoading, "resource_loading")
+        if "resource_loading" in pi_table
+        else PiResourceLoading.ADDITIVE
+    )
+    if not is_daily:
+        return PiProfileConfig(resource_loading=resource_loading)
+
+    guardrails = pi_table.get("guardrails", False)
+    if type(guardrails) is not bool:
+        raise InvalidInputError("guardrails must be a boolean")
+    engineering_rules = pi_table.get("engineering_rules", False)
+    if type(engineering_rules) is not bool:
+        raise InvalidInputError("engineering_rules must be a boolean")
+    footer = pi_table.get("footer", False)
+    if type(footer) is not bool:
+        raise InvalidInputError("footer must be a boolean")
+    footer_nerd_font = pi_table.get("footer_nerd_font", False)
+    if type(footer_nerd_font) is not bool:
+        raise InvalidInputError("footer_nerd_font must be a boolean")
+
+    tools_seen: set[str] = set()
+    for entry in _list(pi_table, "tools_add"):
+        if not isinstance(entry, str) or entry not in PI_DAILY_TOOLS_SET or entry in tools_seen:
+            raise InvalidInputError("invalid tools_add entry")
+        tools_seen.add(entry)
+    tools_add = tuple(tool for tool in PI_DAILY_TOOLS_ORDER if tool in tools_seen)
+
+    templates_seen: set[str] = set()
+    for entry in _list(pi_table, "prompt_templates"):
+        if (
+            not isinstance(entry, str)
+            or entry not in PI_DAILY_PROMPT_TEMPLATES_SET
+            or entry in templates_seen
+        ):
+            raise InvalidInputError("invalid prompt_templates entry")
+        templates_seen.add(entry)
+    prompt_templates = tuple(
+        template for template in PI_DAILY_PROMPT_TEMPLATES_ORDER if template in templates_seen
+    )
+
+    return PiProfileConfig(
+        guardrails=guardrails,
+        resource_loading=resource_loading,
+        tools_add=tools_add,
+        engineering_rules=engineering_rules,
+        prompt_templates=prompt_templates,
+        footer=footer,
+        footer_nerd_font=footer_nerd_font,
+    )
+
+
 def _profiles(data: TomlTable, layer: SourceLayer) -> dict[str, ProfileConfig]:
     profiles = {}
     keys = (
@@ -964,16 +1039,7 @@ def _profiles(data: TomlTable, layer: SourceLayer) -> dict[str, ProfileConfig]:
         if shim in RESERVED_DEFAULT_SHIM_NAMES:
             raise InvalidInputError("profile shim_name is reserved")
         enabled, disabled = _plugin_toggles(table)
-        pi = None
-        if "pi" in table:
-            if name != "pi-daily" or host is not HostId.PI:
-                raise InvalidInputError("Pi profile settings are only supported for pi-daily")
-            guardrails = _table(table["pi"], "Pi profile settings", {"guardrails"}).get(
-                "guardrails", False
-            )
-            if type(guardrails) is not bool:
-                raise InvalidInputError("guardrails must be a boolean")
-            pi = PiProfileConfig(guardrails=guardrails)
+        pi = _parse_pi_profile(name, host, table["pi"]) if "pi" in table else None
         profiles[name] = ProfileConfig(
             pi=pi,
             name=name,
@@ -1113,14 +1179,25 @@ def _machine_hosts(data: TomlTable) -> dict[HostId, HostHostConfig]:
         table = _table(value, "machine host", keys)
         binary = _host_binary(table)
         instances = {}
-        for name, instance in _entries(table, "instances", {"root_dir", "visibility"}):
+        instance_keys = (
+            {"root_dir", "visibility", "resource_loading"}
+            if host is HostId.PI
+            else {"root_dir", "visibility"}
+        )
+        for name, instance in _entries(table, "instances", instance_keys):
             if host is not HostId.PI and name == "public":
                 raise InvalidInputError(f"instance ID public is reserved for hosts.{host}.public")
+            resource_loading = (
+                _enum(instance["resource_loading"], PiResourceLoading, "resource_loading")
+                if host is HostId.PI and "resource_loading" in instance
+                else None
+            )
             instances[name] = HostInstance(
                 id=name,
                 host=host,
                 root_dir=_path(instance.get("root_dir"), "root_dir", canonical=True),
                 visibility=_visibility(instance, SourceLayer.MACHINE),
+                resource_loading=resource_loading,
             )
         codex_home = _optional_path(table, "codex_home")
         public_home = None

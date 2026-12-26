@@ -153,6 +153,7 @@ class NativeReadiness:
     provider_env_keys: tuple[tuple[str, str], ...] = ()
     startup_env_updates: tuple[tuple[str, str], ...] = ()
     extra_scrub_vars: frozenset[str] = frozenset()
+    pi_daily: object | None = None
 
 
 @dataclass(frozen=True)
@@ -167,6 +168,7 @@ class LaunchProjection:
     effective_providers: tuple[ProviderRoute, ...] = ()
     uses_clone_grant: bool = False
     extension_identities: tuple[tuple[str, int, int, int, int], ...] = ()
+    pi_daily: object | None = None
 
 
 @dataclass(frozen=True)
