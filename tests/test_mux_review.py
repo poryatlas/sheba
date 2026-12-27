@@ -9333,6 +9333,8 @@ def test_aba_cwd_swap_during_policy_evaluation_cannot_steal_grant(
                     ],
                     "windows": [{"window_id": "window:1", "focused_block_id": "block:init"}],
                     "exec_dir": str(exec_dir),
+                    # Fake Rex must not report success while the Python target is still running.
+                    "wait_for_completion": True,
                     "wait_rc": 0,
                     "wait_stdout": json.dumps({"exit_code": 0}),
                 }
@@ -9419,8 +9421,8 @@ def test_aba_cwd_swap_during_policy_evaluation_cannot_steal_grant(
                 ),
             ]
         )
-        capsys.readouterr()
-        assert rc == 0
+        captured = capsys.readouterr()
+        assert rc == 0, (captured.out, captured.err)
         assert positive_control_checked is True
         assert fd_open_during_launch is True
         assert json.loads(dump_file.read_text(encoding="utf-8"))["has_secret"] is False
