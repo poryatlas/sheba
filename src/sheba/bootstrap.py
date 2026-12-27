@@ -6,7 +6,7 @@ import hashlib
 import os
 import subprocess
 import tomllib
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from shlex import join
@@ -16,6 +16,7 @@ from sheba.config import _has_link, merge_preferences
 from sheba.hosts import get_adapter
 from sheba.hosts.agy import _validate_acp_plugin_projection, _validate_standalone_plugins
 from sheba.hosts.import_config import _HOME_DEFAULTS, _ROOT_FIELDS, _expand_home
+from sheba.pi_daily import PI_DAILY_PROFILE_ID, PI_DAILY_SKILL_IDS_SET
 from sheba.policy import resolve_effective
 from sheba.provenance import redact_identifier, redact_launcher_label, redact_path
 from sheba.setup_plan import (
@@ -39,6 +40,7 @@ from sheba.starters import load_standard_starter
 from sheba.tomledit import decode_host_toml_bytes
 from sheba.types import (
     ID_RE,
+    CapabilityState,
     ConflictOrDeniedError,
     HostId,
     HostUnavailableError,
@@ -68,6 +70,117 @@ class BootstrapOptions:
 
 
 _NATIVE_DIR_NAMES = frozenset({".pi", ".codex", ".gemini", "antigravity-cli"})
+_LEGACY_PI_DAILY_KEYS = frozenset(
+    {"host", "shim_name", "arg_precedence", "instance_id", "default_model", "pi"}
+)
+_PI_DAILY_PRESERVED_KEYS = frozenset({"instance_id", "default_model", "pi"})
+_PI_DAILY_PRESERVED_PI_KEYS = frozenset({"guardrails", "footer_nerd_font"})
+
+
+def _flatten_leaf_fields(
+    prefix: tuple[str, ...], table: Mapping[str, object]
+) -> dict[tuple[str, ...], object]:
+    """Expand nested TOML tables into leaf key tuples, preserving empty nested tables."""
+    leaves: dict[tuple[str, ...], object] = {}
+    for key, value in table.items():
+        path = (*prefix, key)
+        if isinstance(value, dict) and value:
+            leaves.update(_flatten_leaf_fields(path, value))
+        else:
+            leaves[path] = value
+    return leaves
+
+
+def _set_leaf_field(
+    fields: dict[tuple[str, ...], object], key: tuple[str, ...], value: object
+) -> None:
+    """Insert a leaf key and remove any empty ancestor table placeholder."""
+    for idx in range(1, len(key)):
+        if fields.get(key[:idx]) == {}:
+            fields.pop(key[:idx], None)
+    fields[key] = value
+
+
+def _prune_empty_ancestors(fields: dict[tuple[str, ...], object]) -> None:
+    """Remove empty table placeholders whenever a descendant leaf key is present."""
+    for key in list(fields):
+        for idx in range(1, len(key)):
+            ancestor = key[:idx]
+            if fields.get(ancestor) == {}:
+                fields.pop(ancestor, None)
+
+
+def _is_legacy_standard_pi_daily(table: object) -> bool:
+    """Match an unmodified PR 1/2 standard ``profiles.pi-daily`` table."""
+    if not isinstance(table, dict):
+        return False
+    if (
+        table.get("host") != "pi"
+        or table.get("shim_name") != "pi-daily"
+        or table.get("arg_precedence") != "caller-wins"
+    ):
+        return False
+    if not set(table.keys()).issubset(_LEGACY_PI_DAILY_KEYS):
+        return False
+    if "pi" in table:
+        pi_table = table["pi"]
+        if (
+            not isinstance(pi_table, dict)
+            or not pi_table
+            or set(pi_table.keys()) != {"guardrails"}
+            or type(pi_table["guardrails"]) is not bool
+        ):
+            return False
+    return True
+
+
+def _is_standard_pi_daily_current(table: object, starter_daily: Mapping[str, object]) -> bool:
+    """Return True when ``table`` matches the current starter Pi Daily defaults."""
+    if not isinstance(table, dict):
+        return False
+    expected_top = {
+        key: value for key, value in starter_daily.items() if key not in _PI_DAILY_PRESERVED_KEYS
+    }
+    actual_top = {key: value for key, value in table.items() if key not in _PI_DAILY_PRESERVED_KEYS}
+    if actual_top != expected_top:
+        return False
+    if not set(table.keys()).issubset(set(starter_daily) | _PI_DAILY_PRESERVED_KEYS):
+        return False
+    pi_table = table.get("pi")
+    starter_pi = starter_daily.get("pi")
+    if not isinstance(pi_table, dict) or not isinstance(starter_pi, dict):
+        return False
+    actual_pi = {
+        key: value for key, value in pi_table.items() if key not in _PI_DAILY_PRESERVED_PI_KEYS
+    }
+    if actual_pi != starter_pi:
+        return False
+    return set(pi_table.keys()).issubset(set(starter_pi) | _PI_DAILY_PRESERVED_PI_KEYS)
+
+
+def _missing_pi_daily_leaves(
+    table: Mapping[str, object], starter_daily: Mapping[str, object]
+) -> dict[tuple[str, ...], object]:
+    """Return leaf additions needed to upgrade a legacy standard ``pi-daily`` table."""
+    existing = _flatten_leaf_fields(("profiles", PI_DAILY_PROFILE_ID), table)
+    desired = _flatten_leaf_fields(("profiles", PI_DAILY_PROFILE_ID), starter_daily)
+    return {path: value for path, value in desired.items() if path not in existing}
+
+
+def _merged_legacy_pi_daily(
+    table: Mapping[str, object], starter_daily: Mapping[str, object]
+) -> dict[str, object]:
+    merged: dict[str, object] = dict(table)
+    for key, value in starter_daily.items():
+        if key == "pi" and isinstance(value, dict):
+            existing_pi = table.get("pi")
+            merged_pi = dict(existing_pi) if isinstance(existing_pi, dict) else {}
+            for subkey, subval in value.items():
+                merged_pi.setdefault(subkey, subval)
+            merged["pi"] = merged_pi
+        else:
+            merged.setdefault(key, value)
+    return merged
 
 
 def _has_native_dir_part(path: Path) -> bool:
@@ -304,32 +417,78 @@ def build_bootstrap_plan(cwd: str, env: dict[str, str], options: BootstrapOption
     machine_data = tomllib.loads(decode_host_toml_bytes(machine_snapshot.raw or b""))
     global_profiles = global_data.get("profiles", {})
     machine_profiles = machine_data.get("profiles", {})
+    starter_pi_daily = starter_data["profiles"][PI_DAILY_PROFILE_ID]
+    migrated_global_pi_daily: dict[str, object] | None = None
+    migrated_machine_pi_daily: dict[str, object] | None = None
 
     def materialize_profile(profile_id):
-        fields = (
-            machine_profiles.get(profile_id)
-            or global_profiles.get(profile_id)
-            or starter_data["profiles"][profile_id]
-        )
-        machine_fields.update(
-            {("profiles", profile_id, key): value for key, value in fields.items()}
-        )
+        if profile_id == PI_DAILY_PROFILE_ID and host is HostId.PI:
+            if migrated_machine_pi_daily is not None:
+                fields = migrated_machine_pi_daily
+            elif profile_id in machine_profiles:
+                fields = machine_profiles[profile_id]
+            elif migrated_global_pi_daily is not None:
+                fields = migrated_global_pi_daily
+            elif profile_id in global_profiles:
+                fields = global_profiles[profile_id]
+            else:
+                fields = starter_data["profiles"][profile_id]
+        else:
+            fields = (
+                machine_profiles.get(profile_id)
+                or global_profiles.get(profile_id)
+                or starter_data["profiles"][profile_id]
+            )
+        machine_fields.update(_flatten_leaf_fields(("profiles", profile_id), fields))
 
-    global_fields = {("schema_version",): 1}
+    global_fields: dict[tuple[str, ...], object] = {("schema_version",): 1}
     for section in ("profiles", "model_templates"):
-        global_fields.update(
-            {
-                (section, name, key): value
-                for name, item in starter_data[section].items()
-                if section != "profiles" or name not in global_profiles
-                for key, value in item.items()
-            }
-        )
-    machine_fields = {
+        for name, item in starter_data[section].items():
+            if section == "profiles" and name in global_profiles:
+                continue
+            global_fields.update(_flatten_leaf_fields((section, name), item))
+    machine_fields: dict[tuple[str, ...], object] = {
         ("schema_version",): 1,
         ("defaults", "profiles", host.value): selected,
         ("hosts", host.value, "binary"): binary,
     }
+    if host is HostId.PI:
+        global_daily_customized = False
+        if PI_DAILY_PROFILE_ID in global_profiles:
+            existing_global_daily = global_profiles[PI_DAILY_PROFILE_ID]
+            if _is_legacy_standard_pi_daily(existing_global_daily):
+                global_fields.update(
+                    _missing_pi_daily_leaves(existing_global_daily, starter_pi_daily)
+                )
+                migrated_global_pi_daily = _merged_legacy_pi_daily(
+                    existing_global_daily, starter_pi_daily
+                )
+            elif not _is_standard_pi_daily_current(existing_global_daily, starter_pi_daily):
+                global_daily_customized = True
+                plan.skipped.append(
+                    {
+                        "target": "global",
+                        "key": f"profiles.{PI_DAILY_PROFILE_ID}",
+                        "reason": "custom_profile_preserved",
+                    }
+                )
+        if PI_DAILY_PROFILE_ID in machine_profiles:
+            existing_machine_daily = machine_profiles[PI_DAILY_PROFILE_ID]
+            if not global_daily_customized and _is_legacy_standard_pi_daily(existing_machine_daily):
+                machine_fields.update(
+                    _missing_pi_daily_leaves(existing_machine_daily, starter_pi_daily)
+                )
+                migrated_machine_pi_daily = _merged_legacy_pi_daily(
+                    existing_machine_daily, starter_pi_daily
+                )
+            elif not _is_standard_pi_daily_current(existing_machine_daily, starter_pi_daily):
+                plan.skipped.append(
+                    {
+                        "target": "machine",
+                        "key": f"profiles.{PI_DAILY_PROFILE_ID}",
+                        "reason": "custom_profile_preserved",
+                    }
+                )
     settings = machine.hosts.get(host) if machine else None
     native_root = _native_root(host, settings, cwd, env)
     bound = loaded.profiles.get(selected) if loaded else None
@@ -483,10 +642,22 @@ def build_bootstrap_plan(cwd: str, env: dict[str, str], options: BootstrapOption
             )
     if options.guardrails:
         key = ("profiles", selected, "pi", "guardrails")
-        if machine_fields.get(key[:-1], {}).get("guardrails", True) is False:
+        existing_pi_dict = machine_fields.get(key[:-1])
+        explicit_false = machine_fields.get(key) is False or (
+            isinstance(existing_pi_dict, dict) and existing_pi_dict.get("guardrails") is False
+        )
+        if explicit_false:
             raise ConflictOrDeniedError("profile disables Guardrails", code="setup_field_conflict")
-        machine_fields[key] = True
+        if selected == PI_DAILY_PROFILE_ID and existing_pi_dict == {}:
+            _set_leaf_field(
+                machine_fields,
+                ("profiles", selected, "pi", "resource_loading"),
+                "additive",
+            )
+        _set_leaf_field(machine_fields, key, True)
 
+    _prune_empty_ancestors(global_fields)
+    _prune_empty_ancestors(machine_fields)
     merged = plan.configure(global_fields, machine_fields)
     state_dir = Path(os.path.abspath(safeio.resolve_state_dir(env)))
     bin_dir = Path(resolve_bin_dir(env, merged)[0])
@@ -615,6 +786,26 @@ def build_bootstrap_plan(cwd: str, env: dict[str, str], options: BootstrapOption
         if daemon_candidate
         else None,
     )
+    if host is HostId.PI and selected_profile.name == PI_DAILY_PROFILE_ID:
+        pi_cfg = selected_profile.pi
+        plan.details["pi_daily"] = {
+            "resource_loading": (
+                pi_cfg.resource_loading.value if pi_cfg is not None else "additive"
+            ),
+            "tools_add": list(pi_cfg.tools_add) if pi_cfg is not None else [],
+            "skills": [
+                skill_id
+                for skill_id in selected_profile.skills
+                if skill_id in PI_DAILY_SKILL_IDS_SET
+            ],
+            "prompt_templates": list(pi_cfg.prompt_templates) if pi_cfg is not None else [],
+            "engineering_rules": bool(pi_cfg and pi_cfg.engineering_rules),
+            "footer": bool(pi_cfg and pi_cfg.footer),
+            "footer_nerd_font": bool(pi_cfg and pi_cfg.footer_nerd_font),
+            "guardrails_requested": bool(pi_cfg and pi_cfg.guardrails),
+            "guardrails_materialization": "not_checked",
+            "guardrails_qualification": CapabilityState.UNVERIFIED.value,
+        }
     if missing_binding:
         plan.next_action = "Bind the provider's env_var in Machine config before launching."
     elif missing_credential:

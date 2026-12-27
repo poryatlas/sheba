@@ -1,0 +1,4 @@
+- Read project instructions and relevant code before editing.
+- Keep changes scoped and preserve unrelated work.
+- Keep secrets out of logs, prompts and patches.
+- Run focused checks and report failures and untested paths.

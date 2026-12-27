@@ -1990,7 +1990,12 @@ def _assemble_loaded_config(
     validate_references: bool,
     defer_profile_defaults: bool = False,
 ) -> LoadedConfig | None:
-    from sheba.resources import BUNDLED_SKILL_IDS, bundled_skills
+    from sheba.resources import (
+        BUNDLED_SKILL_IDS,
+        PI_DAILY_BUNDLED_SKILL_IDS,
+        bundled_skills,
+        pi_daily_bundled_skills,
+    )
     from sheba.resources.registry import normalize_mcp_bindings
 
     global_catalog = global_config or GlobalConfig()
@@ -2016,12 +2021,18 @@ def _assemble_loaded_config(
             if model.remote_id is None and model.template in templates:
                 models[name] = replace(model, remote_id=templates[model.template].remote_id)
 
-    skills = bundled_skills() | global_catalog.skills | machine_catalog.skills
+    skills = (
+        bundled_skills()
+        | pi_daily_bundled_skills()
+        | global_catalog.skills
+        | machine_catalog.skills
+    )
     mcps = global_catalog.mcps | machine_catalog.mcps
     rules = global_catalog.rules | machine_catalog.rules
     if project is not None:
         if (
-            project.skills.keys() & (skills.keys() | set(BUNDLED_SKILL_IDS))
+            project.skills.keys()
+            & (skills.keys() | set(BUNDLED_SKILL_IDS) | set(PI_DAILY_BUNDLED_SKILL_IDS))
             or project.rules.keys() & rules.keys()
         ):
             raise InvalidInputError("repo-local resource collides with a trusted catalog entry")

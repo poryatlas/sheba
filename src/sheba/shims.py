@@ -351,6 +351,8 @@ def _export_configured_shims(
         state_dir / "state.lock",
         state_dir / "v1",
         state_dir / "projected",
+        state_dir / "pi-daily",
+        state_dir / "presets",
         resolve_config_dir(env) / "host.toml",
         resolve_machine_config_path(env),
     )
@@ -1488,7 +1490,7 @@ def _plan_launch(
         if parsed.pi_assistant and (active or pi_isolated or has_pi_cfg):
             validate_pi = getattr(adapter, "validate_resource_args", None)
             if validate_pi is not None:
-                validate_pi(parsed, resolution, loaded_config=config)
+                validate_pi(parsed, resolution, loaded_config=config, env=env)
     elif (active or excluded_codex_resources) and (
         validate_resource_args := getattr(adapter, "validate_resource_args", None)
     ):
@@ -1694,13 +1696,15 @@ def _plan_launch(
             )
             or not final_env.keys().isdisjoint(resolution.grant_dependent_env_vars)
         )
+    from sheba.pi_daily import PI_FOOTER_NERD_FONT_ENV
+
     injected_env_vars = frozenset(
         key
         for key in (
             *native.env_updates,
             *(resources.env_updates if resources is not None else ()),
         )
-        if key not in env
+        if key not in env or (adapter.host_id is HostId.PI and key == PI_FOOTER_NERD_FONT_ENV)
     )
     return _LaunchPlan(
         parsed,
@@ -1759,6 +1763,20 @@ def _verify_launch_environment(plan: _LaunchPlan) -> None:
             "required MCP environment variable is missing after sanitization",
             code="missing_env_var",
         )
+    if host is HostId.PI:
+        from sheba.pi_daily import PI_FOOTER_NERD_FONT_ENV, PiDailyPlan
+
+        pi_daily = plan.native.pi_daily
+        if PI_FOOTER_NERD_FONT_ENV in plan.native.env_updates and (
+            not isinstance(pi_daily, PiDailyPlan)
+            or not pi_daily.footer_planned
+            or PI_FOOTER_NERD_FONT_ENV in plan.scrubbed
+            or plan.final_env.get(PI_FOOTER_NERD_FONT_ENV)
+            != ("1" if pi_daily.footer_nerd_font else "0")
+        ):
+            raise ConflictOrDeniedError(
+                "Pi footer environment binding mismatch", code="env_scrub_violation"
+            )
 
 
 def _handoff_launch(adapter: HostAdapter, plan: _LaunchPlan, env: dict[str, str]) -> NoReturn:
@@ -1769,7 +1787,7 @@ def _handoff_launch(adapter: HostAdapter, plan: _LaunchPlan, env: dict[str, str]
         from sheba.shim_state import _denied_machine_instance_roots, open_pi_launch_binary
 
         if isinstance(plan.native.pi_daily, PiDailyPlan) and not verify_pi_daily_pre_handoff(
-            plan.native.pi_daily
+            plan.native.pi_daily, state_dir=resolve_state_dir(env).absolute()
         ):
             raise _launch_inputs_changed()
         denied = _denied_machine_instance_roots(
@@ -1919,6 +1937,22 @@ def launch_host(
 
     state_dir = resolve_state_dir(env).absolute()
     state_lock = acquire_state_lock
+    has_pi_daily_assets = isinstance(plan.native.pi_daily, PiDailyPlan) and bool(
+        plan.native.pi_daily.static_assets
+    )
+    if has_pi_daily_assets:
+        from sheba.pi_daily_store import guard_store_destination, publish_public_assets_locked
+        from sheba.shim_state import _denied_machine_instance_roots
+
+        guard_store_destination(
+            state_dir,
+            config=plan.config,
+            env=env,
+            denied_roots=_denied_machine_instance_roots(
+                plan.machine, authorized_instance=plan.resolution.instance
+            ),
+            shim_dir=shim_dir,
+        )
     if generation is not None:
         from sheba.config import load_machine_config_for_mutation
         from sheba.resources.projections import (
@@ -1959,6 +1993,27 @@ def launch_host(
         verified = plan_launch(previous_generation=generation, previous_resolution=plan.resolution)
         if verified != plan:
             raise _launch_inputs_changed()
+        verified_pi_daily = (
+            verified.native.pi_daily if isinstance(verified.native.pi_daily, PiDailyPlan) else None
+        )
+        if verified_pi_daily is not None and verified_pi_daily.static_assets:
+            _verify_launch_environment(verified)
+            if uid() == 0:
+                raise ConflictOrDeniedError(
+                    "root execution is unsupported for writable projections",
+                    code="root_execution_unsupported_for_writable_projection",
+                )
+            publish_public_assets_locked(
+                state_dir,
+                [asset.relpath for asset in verified_pi_daily.static_assets],
+                config=verified.config,
+                env=env,
+                denied_roots=_denied_machine_instance_roots(
+                    verified.machine, authorized_instance=verified.resolution.instance
+                ),
+                shim_dir=shim_dir,
+                effective_uid_fn=uid,
+            )
         if generation is None:
             return _handoff_launch(adapter, verified, env)
 

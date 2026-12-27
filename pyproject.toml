@@ -18,7 +18,7 @@ dev = [
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/sheba"]
-exclude = ["/src/sheba/presets/catalog/**"]
+exclude = ["/src/sheba/presets/catalog/**", "/src/sheba/data/pi-daily/v1/**"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "src/00_sheba_no_bytecode.pth" = "00_sheba_no_bytecode.pth"
@@ -26,6 +26,17 @@ exclude = ["/src/sheba/presets/catalog/**"]
 "src/sheba/presets/catalog/pi-lite.json" = "sheba/presets/catalog/pi-lite.json"
 "src/sheba/presets/catalog/pi-footer.ts" = "sheba/presets/catalog/pi-footer.ts"
 "src/sheba/presets/catalog/pi-footer-v2.ts" = "sheba/presets/catalog/pi-footer-v2.ts"
+"src/sheba/data/pi-daily/v1/manifest.json" = "sheba/data/pi-daily/v1/manifest.json"
+"src/sheba/data/pi-daily/v1/rules/sheba-engineering.md" = "sheba/data/pi-daily/v1/rules/sheba-engineering.md"
+"src/sheba/data/pi-daily/v1/prompts/sheba-do.md" = "sheba/data/pi-daily/v1/prompts/sheba-do.md"
+"src/sheba/data/pi-daily/v1/prompts/sheba-review.md" = "sheba/data/pi-daily/v1/prompts/sheba-review.md"
+"src/sheba/data/pi-daily/v1/extensions/sheba-pi-footer.ts" = "sheba/data/pi-daily/v1/extensions/sheba-pi-footer.ts"
+"src/sheba/data/pi-daily/v1/skills/sheba-repo-navigation/SKILL.md" = "sheba/data/pi-daily/v1/skills/sheba-repo-navigation/SKILL.md"
+"src/sheba/data/pi-daily/v1/skills/sheba-repo-navigation/LICENSE" = "sheba/data/pi-daily/v1/skills/sheba-repo-navigation/LICENSE"
+"src/sheba/data/pi-daily/v1/skills/sheba-safe-scripting/SKILL.md" = "sheba/data/pi-daily/v1/skills/sheba-safe-scripting/SKILL.md"
+"src/sheba/data/pi-daily/v1/skills/sheba-safe-scripting/LICENSE" = "sheba/data/pi-daily/v1/skills/sheba-safe-scripting/LICENSE"
+"src/sheba/data/pi-daily/v1/skills/sheba-adversarial-review/SKILL.md" = "sheba/data/pi-daily/v1/skills/sheba-adversarial-review/SKILL.md"
+"src/sheba/data/pi-daily/v1/skills/sheba-adversarial-review/LICENSE" = "sheba/data/pi-daily/v1/skills/sheba-adversarial-review/LICENSE"
 "starters/standard-v1/catalog.toml" = "sheba/_bundled_starters/standard-v1/catalog.toml"
 "starters/standard-v1/examples/private-gateway.toml" = "sheba/_bundled_starters/standard-v1/examples/private-gateway.toml"
 "starters/standard-v1/global/config.toml" = "sheba/_bundled_starters/standard-v1/global/config.toml"
@@ -37,9 +48,20 @@ exclude = ["/src/sheba/presets/catalog/**"]
 [tool.hatch.build.targets.sdist]
 # Retain VCS-filtered files and allowlist the starter assets separately.
 include = ["**", "/skills/"]
-exclude = ["/.specify/feature.json", "/starters/"]
+exclude = ["/.specify/feature.json", "/starters/", "/src/sheba/data/pi-daily/v1/"]
 
 [tool.hatch.build.targets.sdist.force-include]
+"src/sheba/data/pi-daily/v1/manifest.json" = "src/sheba/data/pi-daily/v1/manifest.json"
+"src/sheba/data/pi-daily/v1/rules/sheba-engineering.md" = "src/sheba/data/pi-daily/v1/rules/sheba-engineering.md"
+"src/sheba/data/pi-daily/v1/prompts/sheba-do.md" = "src/sheba/data/pi-daily/v1/prompts/sheba-do.md"
+"src/sheba/data/pi-daily/v1/prompts/sheba-review.md" = "src/sheba/data/pi-daily/v1/prompts/sheba-review.md"
+"src/sheba/data/pi-daily/v1/extensions/sheba-pi-footer.ts" = "src/sheba/data/pi-daily/v1/extensions/sheba-pi-footer.ts"
+"src/sheba/data/pi-daily/v1/skills/sheba-repo-navigation/SKILL.md" = "src/sheba/data/pi-daily/v1/skills/sheba-repo-navigation/SKILL.md"
+"src/sheba/data/pi-daily/v1/skills/sheba-repo-navigation/LICENSE" = "src/sheba/data/pi-daily/v1/skills/sheba-repo-navigation/LICENSE"
+"src/sheba/data/pi-daily/v1/skills/sheba-safe-scripting/SKILL.md" = "src/sheba/data/pi-daily/v1/skills/sheba-safe-scripting/SKILL.md"
+"src/sheba/data/pi-daily/v1/skills/sheba-safe-scripting/LICENSE" = "src/sheba/data/pi-daily/v1/skills/sheba-safe-scripting/LICENSE"
+"src/sheba/data/pi-daily/v1/skills/sheba-adversarial-review/SKILL.md" = "src/sheba/data/pi-daily/v1/skills/sheba-adversarial-review/SKILL.md"
+"src/sheba/data/pi-daily/v1/skills/sheba-adversarial-review/LICENSE" = "src/sheba/data/pi-daily/v1/skills/sheba-adversarial-review/LICENSE"
 "starters/standard-v1/catalog.toml" = "starters/standard-v1/catalog.toml"
 "starters/standard-v1/examples/private-gateway.toml" = "starters/standard-v1/examples/private-gateway.toml"
 "starters/standard-v1/global/config.toml" = "starters/standard-v1/global/config.toml"

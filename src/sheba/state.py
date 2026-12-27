@@ -904,17 +904,18 @@ def _select_target(
         relative_path = _fallback_target_path(identity, relative_path, targets, ledger)
     elif (target_relpath is None and len(targets) > 1) or pinned_version is not None:
         try:
+            observe_method = (
+                adapter.observe_native_write_version
+                if target_relpath is not None and hasattr(adapter, "observe_native_write_version")
+                else adapter.observe_readonly
+            )
             observe_options = _write_window_options(
-                adapter.observe_readonly,
+                observe_method,
                 authorized_instance=authorized_instance,
                 scrubbed_vars=resolution.env_vars_to_scrub,
+                resolution=resolution,
             )
-            if target_relpath is not None and hasattr(adapter, "observe_native_write_version"):
-                observed = adapter.observe_native_write_version(
-                    effective_cwd, env, config, **observe_options
-                )
-            else:
-                observed = adapter.observe_readonly(effective_cwd, env, config, **observe_options)
+            observed = observe_method(effective_cwd, env, config, **observe_options)
         except (PathError, OSError, ValueError, RecursionError) as exc:
             reraise_if_io_error(exc)
             raise ConflictOrDeniedError(
@@ -961,6 +962,7 @@ def _observe_target_version(context: _TargetContext, env: dict[str, str]) -> _Ta
             resolution.instance if resolution.authorization_verdict == "allowed" else None
         ),
         scrubbed_vars=resolution.env_vars_to_scrub,
+        resolution=resolution,
     )
     observed = observe(context.effective_cwd, env, context.config, **kwargs)
     if "private_instance_denied" in observed.blockers:

@@ -820,3 +820,222 @@ shim_name = "my-pi"
     data = tomllib.loads(machine.read_text())
     assert data["defaults"]["profiles"]["pi"] == "local-profile"
     assert data["profiles"]["local-profile"] == {"host": "pi", "shim_name": "my-pi"}
+
+
+def test_p2_2_bootstrap_guardrails_drops_empty_pi_table_placeholder(v02_env):
+    import tomllib
+
+    from sheba.bootstrap import BootstrapOptions, build_bootstrap_plan
+    from sheba.types import HostId
+
+    env = fake_pi(v02_env)
+    v02_env.write_global_config(
+        "schema_version = 1\n"
+        "[profiles.pi-daily]\n"
+        'host = "pi"\n'
+        'shim_name = "pi-daily"\n'
+        'arg_precedence = "caller-wins"\n'
+        "[profiles.pi-daily.pi]\n"
+    )
+    plan = build_bootstrap_plan(
+        str(v02_env.root),
+        env,
+        BootstrapOptions(host=HostId.PI, profile="daily", instance="native", guardrails=True),
+    )
+    machine_fp = plan.fingerprint["machine"]
+    assert ["profiles", "pi-daily", "pi"] not in [
+        list(item[0]) if isinstance(item, (list, tuple)) else item for item in machine_fp
+    ]
+    assert not any(
+        change.get("key") == "profiles.pi-daily.pi" and change.get("target") == "machine"
+        for change in plan.changes
+    )
+    machine_write = next(write for write in plan.writes if write.target == "machine")
+    parsed = tomllib.loads(machine_write.content.decode("utf-8"))
+    assert parsed["profiles"]["pi-daily"]["pi"] == {
+        "guardrails": True,
+        "resource_loading": "additive",
+    }
+
+
+def test_p2_2r_bootstrap_guardrails_global_empty_pi_is_idempotent(v02_env):
+    import tomllib
+
+    env = fake_pi(v02_env)
+    global_cfg = v02_env.write_global_config(
+        "schema_version = 1\n"
+        "[profiles.pi-daily]\n"
+        'host = "pi"\n'
+        'shim_name = "pi-daily"\n'
+        'arg_precedence = "caller-wins"\n'
+        "[profiles.pi-daily.pi]\n"
+    )
+    global_before = global_cfg.read_text(encoding="utf-8")
+    daily_only_keys = {"skills", "tools_add", "engineering_rules", "prompt_templates", "footer"}
+
+    run1 = run_sheba_subprocess(
+        [
+            "bootstrap",
+            "pi",
+            "--profile",
+            "daily",
+            "--instance",
+            "managed",
+            "--guardrails",
+            "--yes",
+            "--json",
+        ],
+        env,
+        cwd=v02_env.root,
+    )
+    assert run1.returncode == 0, (run1.stdout, run1.stderr)
+    report1 = json.loads(run1.stdout)
+    assert report1["status"] == "applied"
+    assert any(
+        item
+        == {
+            "target": "global",
+            "key": "profiles.pi-daily",
+            "reason": "custom_profile_preserved",
+        }
+        for item in report1["skipped"]
+    )
+    machine = tomllib.loads((v02_env.sheba_config_dir / "host.toml").read_text(encoding="utf-8"))
+    machine_daily = machine["profiles"]["pi-daily"]
+    assert machine_daily["pi"] == {"guardrails": True, "resource_loading": "additive"}
+    assert daily_only_keys.isdisjoint(machine_daily)
+    assert daily_only_keys.isdisjoint(machine_daily["pi"])
+    global_after1 = tomllib.loads(global_cfg.read_text(encoding="utf-8"))
+    assert (
+        global_after1["profiles"]["pi-daily"]
+        == tomllib.loads(global_before)["profiles"]["pi-daily"]
+    )
+
+    run2 = run_sheba_subprocess(
+        [
+            "bootstrap",
+            "pi",
+            "--profile",
+            "daily",
+            "--instance",
+            "managed",
+            "--guardrails",
+            "--yes",
+            "--json",
+        ],
+        env,
+        cwd=v02_env.root,
+    )
+    assert run2.returncode == 0, (run2.stdout, run2.stderr)
+    report2 = json.loads(run2.stdout)
+    assert report2["status"] == "unchanged"
+    assert any(
+        item
+        == {
+            "target": "global",
+            "key": "profiles.pi-daily",
+            "reason": "custom_profile_preserved",
+        }
+        for item in report2["skipped"]
+    )
+    assert any(
+        item
+        == {
+            "target": "machine",
+            "key": "profiles.pi-daily",
+            "reason": "custom_profile_preserved",
+        }
+        for item in report2["skipped"]
+    )
+    machine_after = tomllib.loads(
+        (v02_env.sheba_config_dir / "host.toml").read_text(encoding="utf-8")
+    )
+    assert machine_after["profiles"]["pi-daily"] == machine_daily
+
+    run3 = run_sheba_subprocess(
+        ["bootstrap", "pi", "--profile", "daily", "--instance", "managed", "--yes", "--json"],
+        env,
+        cwd=v02_env.root,
+    )
+    assert run3.returncode == 0, (run3.stdout, run3.stderr)
+    assert json.loads(run3.stdout)["status"] == "unchanged"
+
+
+@pytest.mark.parametrize("pi_layout", ["table", "inline"])
+def test_p2_2r_bootstrap_guardrails_machine_empty_pi_is_idempotent(v02_env, pi_layout):
+    import tomllib
+
+    env = fake_pi(v02_env)
+    pi_block = "[profiles.pi-daily.pi]\n" if pi_layout == "table" else "pi = {}\n"
+    machine_cfg = v02_env.write_host_toml(
+        "schema_version = 1\n"
+        "[profiles.pi-daily]\n"
+        'host = "pi"\n'
+        'shim_name = "pi-daily"\n'
+        'arg_precedence = "caller-wins"\n'
+        f"{pi_block}"
+    )
+    daily_only_keys = {"skills", "tools_add", "engineering_rules", "prompt_templates", "footer"}
+
+    run1 = run_sheba_subprocess(
+        [
+            "bootstrap",
+            "pi",
+            "--profile",
+            "daily",
+            "--instance",
+            "native",
+            "--guardrails",
+            "--yes",
+            "--json",
+        ],
+        env,
+        cwd=v02_env.root,
+    )
+    assert run1.returncode == 0, (run1.stdout, run1.stderr)
+    report1 = json.loads(run1.stdout)
+    assert report1["status"] == "applied"
+    assert any(
+        item
+        == {
+            "target": "machine",
+            "key": "profiles.pi-daily",
+            "reason": "custom_profile_preserved",
+        }
+        for item in report1["skipped"]
+    )
+    machine1 = tomllib.loads(machine_cfg.read_text(encoding="utf-8"))
+    daily1 = machine1["profiles"]["pi-daily"]
+    assert daily1["pi"] == {"guardrails": True, "resource_loading": "additive"}
+    assert daily_only_keys.isdisjoint(daily1)
+    assert daily_only_keys.isdisjoint(daily1["pi"])
+
+    run2 = run_sheba_subprocess(
+        [
+            "bootstrap",
+            "pi",
+            "--profile",
+            "daily",
+            "--instance",
+            "native",
+            "--guardrails",
+            "--yes",
+            "--json",
+        ],
+        env,
+        cwd=v02_env.root,
+    )
+    assert run2.returncode == 0, (run2.stdout, run2.stderr)
+    report2 = json.loads(run2.stdout)
+    assert report2["status"] == "unchanged"
+    assert any(
+        item
+        == {
+            "target": "machine",
+            "key": "profiles.pi-daily",
+            "reason": "custom_profile_preserved",
+        }
+        for item in report2["skipped"]
+    )
+    machine2 = tomllib.loads(machine_cfg.read_text(encoding="utf-8"))
+    assert machine2["profiles"]["pi-daily"] == daily1

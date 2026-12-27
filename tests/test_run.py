@@ -376,6 +376,23 @@ surfaces = ["terminal-tui"]
             {"scope": "pi.guardrails", "action": "excluded", "reason": "terminal_ui_only"},
             {"scope": "rule:sample", "action": "excluded", "reason": "surface_excluded"},
         ],
+        "pi": {
+            "resource_loading": "additive",
+            "tools_add_requested": [],
+            "tools_add_planned": [],
+            "tools_skipped": [],
+            "engineering_rules": False,
+            "prompt_templates": [],
+            "footer": {"requested": False, "planned": False, "nerd_font": False},
+            "guardrails": {
+                "requested": True,
+                "planned": False,
+                "version": "0.24.2",
+                "materialization": "not_checked",
+                "qualification": "unverified",
+                "detail": None,
+            },
+        },
     }
     assert report["runtime_observed"]["surface_verified"] is False
     resource = next(item for item in report["resources"]["catalog"] if item["id"] == "sample")

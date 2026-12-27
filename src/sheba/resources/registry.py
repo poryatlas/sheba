@@ -17,7 +17,12 @@ from sheba.config import (
     _path,
     _visibility,
 )
-from sheba.resources import BUNDLED_SKILL_IDS, bundled_skill
+from sheba.resources import (
+    BUNDLED_SKILL_IDS,
+    PI_DAILY_BUNDLED_SKILL_IDS,
+    bundled_skill,
+    pi_daily_bundled_skill,
+)
 from sheba.safeio import contains_secret_component, is_protected_segment
 from sheba.surfaces import HOST_SURFACES, invalid_component_surfaces, parse_surfaces
 from sheba.types import (
@@ -257,7 +262,16 @@ def parse_resource_catalog(
                         "bundled skills only allow enabled_by_default, hosts and surfaces overrides"
                     )
                 original = original or bundled_skill(name)
-            parsed[name] = _declaration(kind, name, table, layer, asset_root, original)
+            elif bundle and name in PI_DAILY_BUNDLED_SKILL_IDS:
+                if table.keys() - {"enabled_by_default", "hosts", "surfaces"}:
+                    raise InvalidInputError(
+                        "bundled skills only allow enabled_by_default, hosts and surfaces overrides"
+                    )
+                original = original or pi_daily_bundled_skill(name)
+            parsed_item = _declaration(kind, name, table, layer, asset_root, original)
+            if bundle and name in PI_DAILY_BUNDLED_SKILL_IDS and parsed_item.hosts != (HostId.PI,):
+                raise InvalidInputError("Pi Daily bundled skills are restricted to host pi")
+            parsed[name] = parsed_item
         result[section] = parsed
     return result
 

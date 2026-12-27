@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
+from sheba.pi_daily import PI_DAILY_FOOTER_PIN
 from sheba.safeio import JS_TRIM_CHARS
 from sheba.types import (
     CapabilityState,
@@ -69,7 +70,16 @@ PI_FOOTER = BuiltinComponent(
     content_digest="f842b1a74b4cb51f869062f840c19be4bb2f5009417c64581a92c7ead0482981",
     content_size=6588,
 )
-BUILTIN_COMPONENTS = (PI_GUARDRAILS, PI_FOOTER)
+PI_DAILY_FOOTER = BuiltinComponent(
+    "pi.footer",
+    HostId.PI,
+    (Surface.TERMINAL_TUI,),
+    ("sheba-pi-footer.ts",),
+    CapabilityState.PASSED,
+    content_digest=PI_DAILY_FOOTER_PIN.sha256,
+    content_size=PI_DAILY_FOOTER_PIN.bytes,
+)
+BUILTIN_COMPONENTS = (PI_GUARDRAILS, PI_FOOTER, PI_DAILY_FOOTER)
 
 
 def guardrails_reference(ref: str) -> bool:

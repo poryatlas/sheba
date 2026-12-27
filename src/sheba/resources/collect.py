@@ -7,8 +7,10 @@ from collections.abc import Iterable
 from os import stat_result
 from pathlib import Path
 
+from sheba.pi_daily import PI_DAILY_FILES, PI_DAILY_SKILL_IDS_SET
 from sheba.safeio import MAX_DATA_FILE_BYTES, safe_read_bytes, safe_read_skill_tree, sha256_bytes
 from sheba.types import (
+    ConflictOrDeniedError,
     ExitCode,
     PathError,
     ResourceDeclaration,
@@ -90,6 +92,23 @@ def skill_snapshot(
         raise PathError("bundled skill package requires a top-level LICENSE")
     _require_utf8(markdown)
     index_bytes = _frontmatter_bytes(markdown)
+    if source_layer is SourceLayer.BUNDLED and skill_id in PI_DAILY_SKILL_IDS_SET:
+        expected_members = ("LICENSE", "SKILL.md")
+        if tuple(sorted(entry.relpath for entry in entries)) != expected_members:
+            raise ConflictOrDeniedError(
+                "Pi Daily skill member set mismatch", code="pi_daily_asset_invalid"
+            )
+        for entry in entries:
+            pin = PI_DAILY_FILES.get(f"skills/{skill_id}/{entry.relpath}")
+            if (
+                pin is None
+                or entry.exec_bits != pin.exec_bits
+                or len(entry.content) != pin.bytes
+                or entry.sha256 != pin.sha256
+            ):
+                raise ConflictOrDeniedError(
+                    "Pi Daily skill asset digest mismatch", code="pi_daily_asset_invalid"
+                )
     if source_layer is SourceLayer.BUNDLED and not index_bytes:
         raise PathError("bundled skill requires SKILL.md frontmatter")
     preimage = json.dumps(

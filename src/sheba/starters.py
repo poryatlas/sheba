@@ -9,9 +9,22 @@ from pathlib import Path
 
 from sheba.config import _assemble_loaded_config, _parse_global, _parse_machine
 from sheba.hosts._pi_catalog import bundled_model_details
+from sheba.pi_daily import (
+    PI_DAILY_PROMPT_TEMPLATES_ORDER,
+    PI_DAILY_SKILL_IDS,
+    PI_DAILY_TOOLS_ORDER,
+)
 from sheba.resources import _is_editable_sheba_checkout
 from sheba.safeio import safe_read_bytes
-from sheba.types import GlobalConfig, HostId, MachineConfig, ShebaError, StateIOError, Visibility
+from sheba.types import (
+    GlobalConfig,
+    HostId,
+    MachineConfig,
+    PiResourceLoading,
+    ShebaError,
+    StateIOError,
+    Visibility,
+)
 
 STANDARD_RECOMMENDATIONS = {"main": "pi-sonnet", "fast": "pi-haiku", "deep": "pi-opus"}
 
@@ -76,6 +89,22 @@ def load_standard_starter() -> StarterKit:
             or example.models.keys() != {"example-private"}
         ):
             raise StateIOError("invalid starter catalog structure")
+        pi_clean = config.profiles["pi-clean"]
+        pi_daily = config.profiles["pi-daily"]
+        if pi_clean.skills or pi_clean.pi is not None:
+            raise StateIOError("invalid starter pi-clean profile")
+        if (
+            pi_daily.skills != PI_DAILY_SKILL_IDS
+            or pi_daily.pi is None
+            or pi_daily.pi.resource_loading is not PiResourceLoading.ADDITIVE
+            or pi_daily.pi.tools_add != PI_DAILY_TOOLS_ORDER
+            or pi_daily.pi.engineering_rules is not True
+            or pi_daily.pi.prompt_templates != PI_DAILY_PROMPT_TEMPLATES_ORDER
+            or pi_daily.pi.footer is not True
+            or pi_daily.pi.footer_nerd_font is not False
+            or pi_daily.pi.guardrails is not False
+        ):
+            raise StateIOError("invalid starter pi-daily profile")
         if any(
             route.visibility is not Visibility.PUBLIC
             or route.auth_kind != "api-key"

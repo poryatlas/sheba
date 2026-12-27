@@ -254,14 +254,14 @@ def test_parse_args_splits_equals_and_preserves_flag_like_values_and_double_dash
 
 
 def test_policy_authorizes_before_stripping_daily_skills_on_caller_disable_or_probe(v02_env):
-    skill_dir = v02_env.sheba_global_dir / "skills" / "sheba-repo-navigation"
+    skill_dir = v02_env.sheba_global_dir / "skills" / "private-daily-skill"
     skill_dir.mkdir(parents=True)
     (skill_dir / "SKILL.md").write_text(
         "---\nname: s\ndescription: d\n---\nbody\n", encoding="utf-8"
     )
     v02_env.write_global_config(
-        _daily_global(skills=["sheba-repo-navigation"])
-        + '\n[skills.sheba-repo-navigation]\npath = "skills/sheba-repo-navigation"\n'
+        _daily_global(skills=["private-daily-skill"])
+        + '\n[skills.private-daily-skill]\npath = "skills/private-daily-skill"\n'
         'visibility = "granted-projects"\n'
     )
     cfg = load_config(v02_env.root, v02_env.env)
@@ -297,16 +297,7 @@ def test_policy_authorizes_before_stripping_daily_skills_on_caller_disable_or_pr
 
 
 def test_policy_strips_public_daily_skill_on_probe_export_list_models_and_caller_ns(v02_env):
-    skill_dir = v02_env.sheba_global_dir / "skills" / "sheba-repo-navigation"
-    skill_dir.mkdir(parents=True)
-    (skill_dir / "SKILL.md").write_text(
-        "---\nname: s\ndescription: d\n---\nbody\n", encoding="utf-8"
-    )
-    v02_env.write_global_config(
-        _daily_global(skills=["sheba-repo-navigation"])
-        + '\n[skills.sheba-repo-navigation]\npath = "skills/sheba-repo-navigation"\n'
-        'visibility = "public"\n'
-    )
+    v02_env.write_global_config(_daily_global(skills=["sheba-repo-navigation"]))
     cfg = load_config(v02_env.root, v02_env.env)
     adapter = get_adapter("pi")
     for args, expected_reason in [
@@ -602,12 +593,16 @@ def test_append_system_preservation_metadata_only_and_trust_branches(v02_env, mo
     plan = _plan(v02_env, [], "pi-daily")
     assert opened_paths == []
     assert isinstance(plan.native.pi_daily, PiDailyPlan)
-    assert plan.native.pi_daily.append_prefix == (str(agent_append),)
+    assert len(plan.native.pi_daily.append_prefix) == 2
+    assert plan.native.pi_daily.append_prefix[0] == str(agent_append)
+    assert plan.native.pi_daily.append_prefix[1].endswith("/sheba-engineering.md")
     assert plan.native.pi_daily.engineering_rules_planned is True
 
     # Caller --append-system-prompt suppresses auto-file restoration.
     plan_caller = _plan(v02_env, ["--append-system-prompt", "custom"], "pi-daily")
-    assert plan_caller.native.pi_daily.append_prefix == ()
+    assert str(agent_append) not in plan_caller.native.pi_daily.append_prefix
+    assert len(plan_caller.native.pi_daily.append_prefix) == 1
+    assert plan_caller.native.pi_daily.append_prefix[0].endswith("/sheba-engineering.md")
 
     # Project APPEND_SYSTEM.md with unresolved trust (interactive TTY) cancels optional Daily rules.
     monkeypatch.setattr(pi, "_stdio_is_tty", lambda: True)
@@ -623,7 +618,9 @@ def test_append_system_preservation_metadata_only_and_trust_branches(v02_env, mo
     # Explicit --approve resolves trust so project APPEND_SYSTEM.md wins over agent.
     plan_trusted = _plan(v02_env, ["--approve"], "pi-daily")
     assert opened_paths == []
-    assert plan_trusted.native.pi_daily.append_prefix == (str(project_append),)
+    assert len(plan_trusted.native.pi_daily.append_prefix) == 2
+    assert plan_trusted.native.pi_daily.append_prefix[0] == str(project_append)
+    assert plan_trusted.native.pi_daily.append_prefix[1].endswith("/sheba-engineering.md")
     assert plan_trusted.native.pi_daily.engineering_rules_planned is True
 
     # With required v1 rule enabled and unresolved project APPEND_SYSTEM.md => exit 4.
@@ -764,7 +761,9 @@ def test_lock_time_drift_replan_rejects_changed_native_append(v02_env):
     second = _plan(v02_env, [], "pi-daily")
     assert second != first
     assert second.native.pi_daily != first.native.pi_daily
-    assert second.native.pi_daily.append_prefix == (str(v02_env.pi_agent_dir / "APPEND_SYSTEM.md"),)
+    assert len(second.native.pi_daily.append_prefix) == 2
+    assert second.native.pi_daily.append_prefix[0] == str(v02_env.pi_agent_dir / "APPEND_SYSTEM.md")
+    assert second.native.pi_daily.append_prefix[1].endswith("/sheba-engineering.md")
 
 
 def test_lock_time_drift_replan_through_launch_host_raises_without_exec(v02_env, monkeypatch):
@@ -1119,7 +1118,9 @@ def test_isolated_with_no_context_files_preserves_native_append_system(v02_env):
     )
     plan = _plan(v02_env, ["-nc"], "pi-daily")
     assert isinstance(plan.native.pi_daily, PiDailyPlan)
-    assert plan.native.pi_daily.append_prefix == (str(agent_append),)
+    assert len(plan.native.pi_daily.append_prefix) == 2
+    assert plan.native.pi_daily.append_prefix[0] == str(agent_append)
+    assert plan.native.pi_daily.append_prefix[1].endswith("/sheba-engineering.md")
     assert plan.native.pi_daily.engineering_rules_planned is True
 
 
@@ -1205,16 +1206,10 @@ def test_non_assistant_isolated_omits_flags_and_skips_lock_and_additive_default_
 
 def test_explicitly_enabled_daily_skill_id_not_stripped_and_rejects_no_skills(v02_env):
     _fake_host(v02_env, "pi", "pi 1.10.0")
-    skill_dir = v02_env.sheba_global_dir / "skills" / "sheba-repo-navigation"
-    skill_dir.mkdir(parents=True)
-    (skill_dir / "SKILL.md").write_text(
-        "---\nname: s\ndescription: d\n---\nbody\n", encoding="utf-8"
-    )
     # 1. enabled_by_default = true outside profiles.pi-daily.
     v02_env.write_global_config(
         _daily_global(skills=["sheba-repo-navigation"], tools_add=[])
-        + '\n[skills.sheba-repo-navigation]\npath = "skills/sheba-repo-navigation"\n'
-        'visibility = "public"\nenabled_by_default = true\n'
+        + "\n[skills.sheba-repo-navigation]\nenabled_by_default = true\n"
     )
     with pytest.raises(ConflictOrDeniedError) as exc:
         _plan(v02_env, ["--no-skills"], "pi-daily")
@@ -1223,8 +1218,7 @@ def test_explicitly_enabled_daily_skill_id_not_stripped_and_rejects_no_skills(v0
     # 2. sheba.toml skills_enable = ["sheba-repo-navigation"].
     v02_env.write_global_config(
         _daily_global(skills=["sheba-repo-navigation"], tools_add=[])
-        + '\n[skills.sheba-repo-navigation]\npath = "skills/sheba-repo-navigation"\n'
-        'visibility = "public"\nenabled_by_default = false\n'
+        + "\n[skills.sheba-repo-navigation]\nenabled_by_default = false\n"
     )
     (v02_env.root / "sheba.toml").write_text(
         'schema_version = 1\nskills_enable = ["sheba-repo-navigation"]\n', encoding="utf-8"

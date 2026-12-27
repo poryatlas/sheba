@@ -619,7 +619,12 @@ class HostAdapter(Protocol):
     ) -> tuple[NativeAuthFieldSpec, ...]: ...
 
     def observe_readonly(
-        self, cwd: str, env: dict[str, str], loaded_config: LoadedConfig | None
+        self,
+        cwd: str,
+        env: dict[str, str],
+        loaded_config: LoadedConfig | None,
+        *,
+        resolution: EffectiveResolution | None = None,
     ) -> NativeObservation: ...
 
     def effective_native_readiness_readonly(

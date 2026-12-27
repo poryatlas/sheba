@@ -6396,6 +6396,7 @@ class CodexAdapter(HostAdapter):
         *,
         authorized_instance: HostInstance | None = None,
         scrubbed_vars: frozenset[str] = frozenset(),
+        resolution: EffectiveResolution | None = None,
     ) -> NativeObservation:
         instances = loaded_config.instances.values() if loaded_config is not None else ()
         denied_roots = denied_private_instance_roots(

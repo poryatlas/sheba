@@ -9,6 +9,16 @@ arg_precedence = "caller-wins"
 host = "pi"
 shim_name = "pi-daily"
 arg_precedence = "caller-wins"
+skills = ["sheba-repo-navigation", "sheba-safe-scripting", "sheba-adversarial-review"]
+
+[profiles.pi-daily.pi]
+resource_loading = "additive"
+tools_add = ["+grep", "+find", "+ls", "+codemode"]
+engineering_rules = true
+prompt_templates = ["sheba-do", "sheba-review"]
+footer = true
+# footer_nerd_font = false
+# guardrails = false
 
 [profiles.codex-clean]
 host = "codex"

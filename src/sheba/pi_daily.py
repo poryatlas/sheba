@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Literal
 
 from sheba.safeio import JS_TRIM_CHARS
 from sheba.types import (
+    HEX64_RE,
+    ConflictOrDeniedError,
     EffectiveResolution,
     HostId,
     InvalidInputError,
@@ -48,6 +53,259 @@ PI_DAILY_SKILL_IDS_SET: frozenset[str] = frozenset(PI_DAILY_SKILL_IDS)
 
 PI_DAILY_ENGINEERING_RULES_RELPATH = "rules/sheba-engineering.md"
 PI_DAILY_FOOTER_RELPATH = "extensions/sheba-pi-footer.ts"
+PI_DAILY_MANIFEST_RELPATH = "manifest.json"
+PI_FOOTER_NERD_FONT_ENV = "SHEBA_PI_FOOTER_NERD_FONT"
+
+
+@dataclass(frozen=True)
+class PiDailyFilePin:
+    """Compiled byte length, SHA-256 digest, and exec bits for one Pi Daily asset."""
+
+    path: str
+    bytes: int
+    sha256: str
+    exec_bits: int = 0
+
+
+PI_DAILY_MANIFEST_BYTES = 2501
+PI_DAILY_MANIFEST_SHA256 = "5be9ae86f8322ef06ee57b972734eca2a4f136a2f01f7457739cbd3ba9a91896"
+
+PI_DAILY_FILES: Mapping[str, PiDailyFilePin] = MappingProxyType(
+    {
+        "extensions/sheba-pi-footer.ts": PiDailyFilePin(
+            "extensions/sheba-pi-footer.ts",
+            18382,
+            "dfdcfee3f6fe7ffd495a085e540de268902f0298feaf5621475c60df8b8cc9bc",
+            0,
+        ),
+        "prompts/sheba-do.md": PiDailyFilePin(
+            "prompts/sheba-do.md",
+            180,
+            "0a4db79d0a506abc49aaadf6f257c0b99886c1e94b9ed231d02c209aea1e2e5e",
+            0,
+        ),
+        "prompts/sheba-review.md": PiDailyFilePin(
+            "prompts/sheba-review.md",
+            244,
+            "f44b63753d7c418d8b52ae8cb3c7c6c8f88274b29d40b47cd9c9669869f40160",
+            0,
+        ),
+        "rules/sheba-engineering.md": PiDailyFilePin(
+            "rules/sheba-engineering.md",
+            223,
+            "2b3eceb5b213b4648915f0c59ff942c487104b29bcfc4aee7174d12f86c6cdd3",
+            0,
+        ),
+        "skills/sheba-adversarial-review/LICENSE": PiDailyFilePin(
+            "skills/sheba-adversarial-review/LICENSE",
+            1066,
+            "17bcf232ac89789a20fafa4bc8970dfa407e5ace1a315c42f8512f6abb93da53",
+            0,
+        ),
+        "skills/sheba-adversarial-review/SKILL.md": PiDailyFilePin(
+            "skills/sheba-adversarial-review/SKILL.md",
+            374,
+            "626826b6f816718ad01a68265a66156d9d1f8089ecaa9b9e0f3970ae525de305",
+            0,
+        ),
+        "skills/sheba-repo-navigation/LICENSE": PiDailyFilePin(
+            "skills/sheba-repo-navigation/LICENSE",
+            1066,
+            "17bcf232ac89789a20fafa4bc8970dfa407e5ace1a315c42f8512f6abb93da53",
+            0,
+        ),
+        "skills/sheba-repo-navigation/SKILL.md": PiDailyFilePin(
+            "skills/sheba-repo-navigation/SKILL.md",
+            356,
+            "c731aab933cc1a7b02920228510b08bb368a111f5a75d56c77db97ccb5cfb60a",
+            0,
+        ),
+        "skills/sheba-safe-scripting/LICENSE": PiDailyFilePin(
+            "skills/sheba-safe-scripting/LICENSE",
+            1066,
+            "17bcf232ac89789a20fafa4bc8970dfa407e5ace1a315c42f8512f6abb93da53",
+            0,
+        ),
+        "skills/sheba-safe-scripting/SKILL.md": PiDailyFilePin(
+            "skills/sheba-safe-scripting/SKILL.md",
+            374,
+            "b5d20f68f41a85a3c04b8c225e40aca594d21fd6b2a9c255a45228e10c113270",
+            0,
+        ),
+    }
+)
+PI_DAILY_ALL_RELPATHS: tuple[str, ...] = (PI_DAILY_MANIFEST_RELPATH, *sorted(PI_DAILY_FILES))
+PI_DAILY_FOOTER_PIN: PiDailyFilePin = PI_DAILY_FILES[PI_DAILY_FOOTER_RELPATH]
+_MANIFEST_TOP_KEYS = frozenset(
+    {"schema_version", "id", "revision", "pi_version", "files", "components"}
+)
+_MANIFEST_FILE_KEYS = frozenset({"path", "bytes", "sha256", "exec_bits"})
+_MANIFEST_COMPONENT_KEYS = frozenset({"id", "kind", "files", "surfaces"})
+_MANIFEST_COMPONENT_KINDS = frozenset({"rule", "prompt", "skill", "extension"})
+
+
+@dataclass(frozen=True)
+class PiDailyManifestComponent:
+    """Closed manifest record for one Pi Daily distribution component."""
+
+    id: str
+    kind: str
+    files: tuple[str, ...]
+    surfaces: tuple[Surface, ...] | None
+
+
+@dataclass(frozen=True)
+class PiDailyManifest:
+    """Parsed and verified Pi Daily distribution manifest."""
+
+    schema_version: int
+    id: str
+    revision: int
+    pi_version: str
+    files: tuple[PiDailyFilePin, ...]
+    components: tuple[PiDailyManifestComponent, ...]
+
+
+def _invalid_asset(message: str) -> ConflictOrDeniedError:
+    return ConflictOrDeniedError(message, code="pi_daily_asset_invalid")
+
+
+def _validate_manifest_relpath(raw: object) -> str:
+    if not isinstance(raw, str) or not raw or raw.startswith("/") or "\\" in raw or "\0" in raw:
+        raise _invalid_asset("invalid Pi Daily manifest asset path")
+    parts = raw.split("/")
+    if any(not part or part in {".", ".."} or part.startswith(".") for part in parts):
+        raise _invalid_asset("invalid Pi Daily manifest asset path segment")
+    leaf = parts[-1]
+    if leaf != "LICENSE" and not leaf.endswith((".md", ".ts")):
+        raise _invalid_asset("unsupported Pi Daily manifest asset extension")
+    return raw
+
+
+def _no_duplicate_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise _invalid_asset("duplicate key in Pi Daily manifest")
+        result[key] = value
+    return result
+
+
+def parse_pi_daily_manifest(
+    raw: bytes,
+    *,
+    expected_sha256: str | None = PI_DAILY_MANIFEST_SHA256,
+) -> PiDailyManifest:
+    """Parse a closed-schema Pi Daily manifest and map ``tui`` to ``Surface.TERMINAL_TUI``."""
+    if expected_sha256 is not None and hashlib.sha256(raw).hexdigest() != expected_sha256:
+        raise _invalid_asset("Pi Daily manifest digest mismatch")
+    try:
+        decoded = raw.decode("utf-8")
+        if not decoded.endswith("\n"):
+            raise _invalid_asset("Pi Daily manifest must end with LF")
+        doc = json.loads(decoded, object_pairs_hook=_no_duplicate_json_object)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        raise _invalid_asset("Pi Daily manifest is not valid JSON") from None
+    if not isinstance(doc, dict) or doc.keys() != _MANIFEST_TOP_KEYS:
+        raise _invalid_asset("Pi Daily manifest schema mismatch")
+    schema_version = doc["schema_version"]
+    manifest_id = doc["id"]
+    revision = doc["revision"]
+    pi_version = doc["pi_version"]
+    if (
+        type(schema_version) is not int
+        or schema_version != 1
+        or manifest_id != PI_DAILY_PROFILE_ID
+        or type(revision) is not int
+        or revision != PI_DAILY_REVISION
+        or pi_version != PI_DAILY_PI_VERSION
+    ):
+        raise _invalid_asset("Pi Daily manifest header mismatch")
+
+    raw_files = doc["files"]
+    if not isinstance(raw_files, list) or not raw_files:
+        raise _invalid_asset("Pi Daily manifest files must be a non-empty list")
+    files_list: list[PiDailyFilePin] = []
+    seen_paths: set[str] = set()
+    prev_path: str | None = None
+    for entry in raw_files:
+        if not isinstance(entry, dict) or entry.keys() != _MANIFEST_FILE_KEYS:
+            raise _invalid_asset("invalid Pi Daily manifest file entry")
+        relpath = _validate_manifest_relpath(entry["path"])
+        if relpath in seen_paths or (prev_path is not None and relpath < prev_path):
+            raise _invalid_asset("Pi Daily manifest files must be unique and sorted")
+        size = entry["bytes"]
+        digest = entry["sha256"]
+        exec_bits = entry["exec_bits"]
+        if (
+            type(size) is not int
+            or size <= 0
+            or not isinstance(digest, str)
+            or not HEX64_RE.fullmatch(digest)
+            or type(exec_bits) is not int
+            or exec_bits != 0
+        ):
+            raise _invalid_asset("invalid Pi Daily manifest file metadata")
+        seen_paths.add(relpath)
+        prev_path = relpath
+        files_list.append(PiDailyFilePin(relpath, size, digest, exec_bits))
+
+    raw_components = doc["components"]
+    if not isinstance(raw_components, list) or not raw_components:
+        raise _invalid_asset("Pi Daily manifest components must be a non-empty list")
+    components: list[PiDailyManifestComponent] = []
+    seen_ids: set[str] = set()
+    referenced_paths: set[str] = set()
+    for entry in raw_components:
+        if not isinstance(entry, dict) or entry.keys() != _MANIFEST_COMPONENT_KEYS:
+            raise _invalid_asset("invalid Pi Daily manifest component entry")
+        comp_id = entry["id"]
+        kind = entry["kind"]
+        comp_files = entry["files"]
+        raw_surfaces = entry["surfaces"]
+        if (
+            not isinstance(comp_id, str)
+            or not comp_id
+            or comp_id in seen_ids
+            or not isinstance(kind, str)
+            or kind not in _MANIFEST_COMPONENT_KINDS
+            or not isinstance(comp_files, list)
+        ):
+            raise _invalid_asset("invalid Pi Daily manifest component identity")
+        checked_files: list[str] = []
+        seen_comp_files: set[str] = set()
+        for fpath in comp_files:
+            relpath = _validate_manifest_relpath(fpath)
+            if relpath not in seen_paths or relpath in seen_comp_files:
+                raise _invalid_asset("Pi Daily manifest component file mismatch")
+            seen_comp_files.add(relpath)
+            referenced_paths.add(relpath)
+            checked_files.append(relpath)
+        if raw_surfaces is None:
+            surfaces: tuple[Surface, ...] | None = None
+        elif raw_surfaces == ["tui"]:
+            surfaces = (Surface.TERMINAL_TUI,)
+        else:
+            raise _invalid_asset("invalid Pi Daily manifest component surfaces")
+        seen_ids.add(comp_id)
+        components.append(PiDailyManifestComponent(comp_id, kind, tuple(checked_files), surfaces))
+    if referenced_paths != seen_paths:
+        raise _invalid_asset("Pi Daily manifest has unreferenced files")
+    if expected_sha256 is not None:
+        canonical = (
+            json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n"
+        ).encode("utf-8")
+        if canonical != raw:
+            raise _invalid_asset("Pi Daily manifest is not canonical JSON")
+    return PiDailyManifest(
+        schema_version=schema_version,
+        id=manifest_id,
+        revision=revision,
+        pi_version=pi_version,
+        files=tuple(files_list),
+        components=tuple(components),
+    )
+
 
 PI_DAILY_ONLY_PROFILE_KEYS: frozenset[str] = frozenset(
     {
@@ -893,6 +1151,17 @@ def compose_pi_argv(
         if not already_codemode:
             argv.extend(("-e", PI_DAILY_CODEMODE_BUILTIN))
 
+    if plan is not None and plan.extension_refs:
+        seen_ext_refs = {
+            value.strip(JS_TRIM_CHARS)
+            for option, value, _ in head
+            if option == "--extension" and value is not None
+        }
+        for ref in plan.extension_refs:
+            if ref.path not in seen_ext_refs:
+                seen_ext_refs.add(ref.path)
+                argv.extend(("-e", ref.path))
+
     # Extract resource_args pairs/flags cleanly (only --skill, --prompt-template,
     # --append-system-prompt, --no-skills, --no-prompt-templates, --no-context-files).
     res_appends: list[str] = []
@@ -960,6 +1229,20 @@ def compose_pi_argv(
         argv.extend(("--tools", ",".join(plan.tool_delta)))
 
     # Emit projected skills and templates AFTER caller explicit resources and before `--`.
+    if plan is not None and plan.static_assets:
+        seen_prompt_paths = {
+            value.strip(JS_TRIM_CHARS)
+            for option, value, _ in head
+            if option == "--prompt-template" and value is not None
+        }
+        for asset in plan.static_assets:
+            if (
+                asset.kind == "prompt"
+                and asset.path is not None
+                and asset.path not in seen_prompt_paths
+            ):
+                seen_prompt_paths.add(asset.path)
+                res_skills_and_templates.extend(("--prompt-template", asset.path))
     argv.extend(res_skills_and_templates)
 
     if tail:

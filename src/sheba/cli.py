@@ -1194,6 +1194,7 @@ def _check(args) -> dict:
     native_env_vars: tuple[tuple[str, bool], ...] = ()
     native_startup_env: tuple[tuple[str, str], ...] = ()
     native_extra_scrub: frozenset[str] = frozenset()
+    native_readiness = None
     native_blockers = observation.blockers
     if (readiness_fn := getattr(adapter, "effective_native_readiness_readonly", None)) is not None:
         native_readiness = readiness_fn(cwd, filtered_env, loaded_config, resolution, parsed)
@@ -1329,7 +1330,14 @@ def _check(args) -> dict:
             if not present:
                 component_blockers[scope] = blocker
                 blockers.append(blocker)
-    launch_report = launch_preview_report(resolution, redact_label, component_blockers)
+    launch_report = launch_preview_report(
+        resolution,
+        redact_label,
+        component_blockers,
+        pi_daily=native_readiness.pi_daily if native_readiness is not None else None,
+        is_pi_assistant=bool(host is HostId.PI and parsed.pi_assistant),
+        blockers=blockers,
+    )
 
     shim, shim_issue = inspect_shim_status_with_issue_readonly(
         env, loaded_config, host=host, profile=selected_profile
@@ -1879,6 +1887,26 @@ def _check(args) -> dict:
                 "Clear enabled and disabled AGY plugin selections to use standalone launch. "
                 + next_action
             )
+    if host is HostId.PI and "endpoint_lock_violation" in blockers:
+        next_action = (
+            "Endpoint lock conflicts with active extensions. Retry with `--profile clean` and "
+            "`--no-extensions`, or disable the conflicting extension and re-check. " + next_action
+        )
+    elif host is HostId.PI and "pi_daily_asset_invalid" in blockers:
+        next_action = (
+            "Verify or reinstall the Sheba package so Pi Daily assets match pinned digests. "
+            + next_action
+        )
+    if host is HostId.PI and "endpoint_lock_violation" in blockers:
+        next_action = (
+            "Endpoint lock conflicts with active extensions. Retry with `--profile clean` and "
+            "`--no-extensions`, or disable the conflicting extension and re-check. " + next_action
+        )
+    elif host is HostId.PI and "pi_daily_asset_invalid" in blockers:
+        next_action = (
+            "Verify or reinstall the Sheba package so Pi Daily assets match pinned digests. "
+            + next_action
+        )
     if args.surface is not None or args.instance is not None:
         replay = ["sheba" if sheba_exe_redacted else sheba_exe, args.command, "--host", host.value]
         selected_options = {
@@ -2007,6 +2035,17 @@ def _print_check(report: dict) -> None:
     )
     launch = readiness["launch"]
     print(f"Launch preview {launch['surface']} ({launch['instance_scope']})")
+    if (pi_info := launch.get("pi")) is not None:
+        tools = ",".join(pi_info["tools_add_planned"]) or "none"
+        prompts = ",".join(pi_info["prompt_templates"]) or "none"
+        footer = pi_info["footer"]
+        footer_state = "on" if footer["planned"] else "off"
+        nerd_suffix = " (nerd-font)" if footer["nerd_font"] else ""
+        rules_state = "on" if pi_info["engineering_rules"] else "off"
+        print(
+            f"Pi daily loading={pi_info['resource_loading']} tools={tools} "
+            f"rules={rules_state} prompts={prompts} footer={footer_state}{nerd_suffix}"
+        )
     if launch["approval_owner"] == "rpc-client":
         print("RPC approval belongs to the client. Sheba has not verified client approval.")
     for decision in launch["components"]:
