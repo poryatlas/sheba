@@ -28,11 +28,12 @@ from sheba.types import (
 )
 
 # ---------------------------------------------------------------------------
-# Compile-time catalog constants (assets ship in Commit 2 / Commit 3)
+# Compile-time catalog constants
 # ---------------------------------------------------------------------------
 
 PI_DAILY_PROFILE_ID = "pi-daily"
 PI_DAILY_REVISION = 1
+PI_DAILY_LAUNCHER_POLICY_REVISION = 1
 PI_DAILY_PI_VERSION = "1.10.0"
 PI_DAILY_GUARDRAILS_VERSION = "0.24.2"
 PI_DAILY_CODEMODE_BUILTIN = "builtin:codemode"
@@ -435,6 +436,21 @@ class PiDailyIntent:
 
 
 @dataclass(frozen=True)
+class PiDailyGuardrailsState:
+    """Resolved Daily Guardrails launch/diagnostic state (no pending state escapes)."""
+
+    requested: bool
+    planned: bool = False
+    version: str = PI_DAILY_GUARDRAILS_VERSION
+    materialization: Literal["not_checked", "missing", "verified", "invalid"] = "not_checked"
+    qualification: str = "unverified"
+    detail: str | None = None
+    tree_sha256: str | None = None
+    sealed_root: str | None = None
+    entry_paths: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class PiDailyPlan:
     """Complete pure launch plan for Pi additive/isolated resources and Daily deltas."""
 
@@ -455,6 +471,8 @@ class PiDailyPlan:
     native_append_unverified: bool = False
     replay_codemode_builtin: bool = False
     tighten_endpoint_lock_no_ext: bool = False
+    guardrails_state: PiDailyGuardrailsState | None = None
+    guardrails_no_extensions: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -1094,6 +1112,7 @@ def needs_launch_lock(plan: PiDailyPlan) -> bool:
         or plan.guardrails
         or plan.replay_codemode_builtin
         or plan.tighten_endpoint_lock_no_ext
+        or plan.guardrails_no_extensions
         or intent.resource_loading is PiResourceLoading.ISOLATED
         or intent.has_daily_config
     )

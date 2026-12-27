@@ -46,7 +46,12 @@ from sheba.safeio import (
     resolve_existing_dir,
     resolve_state_dir,
 )
-from sheba.surfaces import PI_GUARDRAILS, decide_component, guardrails_reference
+from sheba.surfaces import (
+    PI_GUARDRAILS,
+    decide_component,
+    decide_daily_guardrails_intent,
+    guardrails_reference,
+)
 from sheba.types import (
     ENV_VAR_RE,
     REUSED_DAEMON_ENTRY_MODES,
@@ -892,6 +897,12 @@ def resolve_effective(
                 policy,
                 provider,
                 profile is not None and profile.pi is not None and profile.pi.guardrails,
+                guardrails_source_is_pi_daily=(
+                    profile is not None
+                    and profile.name == "pi-daily"
+                    and profile.pi is not None
+                    and profile.pi.guardrails
+                ),
             )
         )
     if denial is None and reused and cli_instance_id not in (None, "public"):
@@ -1138,6 +1149,8 @@ def filter_authorized(
     policy: _VisibilityPolicy,
     provider: ProviderRoute | None,
     guardrails: bool,
+    *,
+    guardrails_source_is_pi_daily: bool = False,
 ) -> tuple[
     list[PluginDeclaration],
     list[PluginDeclaration],
@@ -1148,7 +1161,11 @@ def filter_authorized(
     """Filter authorized selections before reading assets or resolving plugin entrypoints."""
     decisions = {}
     if guardrails and context.entry_mode is not None:
-        decisions[PI_GUARDRAILS.id] = decide_component(context, None, PI_GUARDRAILS)
+        decisions[PI_GUARDRAILS.id] = (
+            decide_daily_guardrails_intent(context)
+            if guardrails_source_is_pi_daily
+            else decide_component(context, None, PI_GUARDRAILS)
+        )
     selected = {plugin.id for plugin in plugins_enabled}
     disabled = {plugin.id for plugin in plugins_disabled}
     unauthorized_keys = {

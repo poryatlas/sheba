@@ -41,6 +41,7 @@ from conftest import (
     make_fake_host_binary,
     run_cli_with_dual_audit,
     run_sheba_subprocess,
+    synthetic_passwd_home,
 )
 from sheba import _safe_path, _safe_write, cli, safeio, shim_state, shims
 from sheba.cli import main
@@ -4489,7 +4490,8 @@ def test_pi_launch_preserves_home(
         expected = b"HOME=unset\n"
 
     sheba = henv.root / "tools" / "sheba"
-    result = _run(sheba, henv, "_launch", "--host", "pi", "--", *host_args, cwd=clone_a)
+    with nullcontext(henv) if home_is_set else synthetic_passwd_home(henv) as child:
+        result = _run(sheba, child, "_launch", "--host", "pi", "--", *host_args, cwd=clone_a)
 
     _assert_exit(result, ExitCode.SUCCESS)
     assert result.stdout == expected

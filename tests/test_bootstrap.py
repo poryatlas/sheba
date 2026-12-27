@@ -34,7 +34,6 @@ def test_managed_bootstrap_lifecycle(v02_env):
         "managed",
         "--instance-name",
         "personal",
-        "--guardrails",
         "--model",
         "pi-sonnet",
         "--json",
@@ -43,7 +42,7 @@ def test_managed_bootstrap_lifecycle(v02_env):
     assert preview.returncode == 0, (preview.stdout, preview.stderr)
     report = json.loads(preview.stdout)
     assert report["status"] == "preview"
-    assert report["guardrails_status"] == "unverified"
+    assert report["guardrails_status"] == "disabled"
     root = v02_env.xdg_data / "sheba" / "instances" / "pi" / "personal"
     assert not root.exists()
     assert not v02_env.sheba_state_dir.exists()
@@ -62,6 +61,35 @@ def test_managed_bootstrap_lifecycle(v02_env):
     assert repeat.returncode == 0, (repeat.stdout, repeat.stderr)
     assert json.loads(repeat.stdout)["status"] == "unchanged"
     assert (root / "settings.json").read_text() == '{"keep": true}\n'
+
+
+def test_managed_bootstrap_rejects_unqualified_guardrails(v02_env):
+    env = fake_pi(v02_env)
+    args = [
+        "bootstrap",
+        "pi",
+        "--profile",
+        "daily",
+        "--instance",
+        "managed",
+        "--instance-name",
+        "personal",
+        "--with-guardrails",
+        "--model",
+        "pi-sonnet",
+        "--json",
+    ]
+    preview = run_sheba_subprocess([*args, "--dry-run"], env, cwd=v02_env.root)
+    assert preview.returncode == 4, (preview.stdout, preview.stderr)
+    report = json.loads(preview.stdout)
+    assert report["status"] == "blocked"
+    assert report["can_apply"] is False
+    assert report["guardrails_status"] == "unverified"
+    assert "source_missing" in report["blockers"]
+    root = v02_env.xdg_data / "sheba" / "instances" / "pi" / "personal"
+    assert not root.exists()
+    assert not (v02_env.sheba_config_dir / "host.toml").exists()
+    assert not v02_env.sheba_state_dir.exists()
 
 
 def test_native_bootstrap_and_wrong_pin(v02_env):
@@ -822,12 +850,28 @@ shim_name = "my-pi"
     assert data["profiles"]["local-profile"] == {"host": "pi", "shim_name": "my-pi"}
 
 
-def test_p2_2_bootstrap_guardrails_drops_empty_pi_table_placeholder(v02_env):
+def _allow_synthetic_guardrails_bootstrap(monkeypatch):
+    from sheba.types import CapabilityState
+
+    monkeypatch.setattr(
+        "sheba.bootstrap.verify_sealed_guardrails_tree", lambda *_a, **_kw: "verified"
+    )
+    monkeypatch.setattr(
+        "sheba.bootstrap.check_guardrails_shadow_node_modules", lambda *_a, **_kw: None
+    )
+    monkeypatch.setattr("sheba.bootstrap.verify_guardrails_host_target", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        "sheba.bootstrap.guardrails_evidence_state", lambda **_kw: CapabilityState.PASSED
+    )
+
+
+def test_p2_2_bootstrap_guardrails_drops_empty_pi_table_placeholder(v02_env, monkeypatch):
     import tomllib
 
     from sheba.bootstrap import BootstrapOptions, build_bootstrap_plan
     from sheba.types import HostId
 
+    _allow_synthetic_guardrails_bootstrap(monkeypatch)
     env = fake_pi(v02_env)
     v02_env.write_global_config(
         "schema_version = 1\n"
@@ -858,9 +902,14 @@ def test_p2_2_bootstrap_guardrails_drops_empty_pi_table_placeholder(v02_env):
     }
 
 
-def test_p2_2r_bootstrap_guardrails_global_empty_pi_is_idempotent(v02_env):
+def test_p2_2r_bootstrap_guardrails_global_empty_pi_is_idempotent(v02_env, monkeypatch):
     import tomllib
 
+    from sheba.bootstrap import BootstrapOptions, build_bootstrap_plan
+    from sheba.setup_plan import apply_setup_plan
+    from sheba.types import HostId
+
+    _allow_synthetic_guardrails_bootstrap(monkeypatch)
     env = fake_pi(v02_env)
     global_cfg = v02_env.write_global_config(
         "schema_version = 1\n"
@@ -872,24 +921,12 @@ def test_p2_2r_bootstrap_guardrails_global_empty_pi_is_idempotent(v02_env):
     )
     global_before = global_cfg.read_text(encoding="utf-8")
     daily_only_keys = {"skills", "tools_add", "engineering_rules", "prompt_templates", "footer"}
+    opts = BootstrapOptions(host=HostId.PI, profile="daily", instance="managed", guardrails=True)
 
-    run1 = run_sheba_subprocess(
-        [
-            "bootstrap",
-            "pi",
-            "--profile",
-            "daily",
-            "--instance",
-            "managed",
-            "--guardrails",
-            "--yes",
-            "--json",
-        ],
-        env,
-        cwd=v02_env.root,
+    preview1 = build_bootstrap_plan(str(v02_env.root), env, opts)
+    report1 = apply_setup_plan(
+        preview1, rebuild=lambda: build_bootstrap_plan(str(v02_env.root), env, opts), env=env
     )
-    assert run1.returncode == 0, (run1.stdout, run1.stderr)
-    report1 = json.loads(run1.stdout)
     assert report1["status"] == "applied"
     assert any(
         item
@@ -911,23 +948,10 @@ def test_p2_2r_bootstrap_guardrails_global_empty_pi_is_idempotent(v02_env):
         == tomllib.loads(global_before)["profiles"]["pi-daily"]
     )
 
-    run2 = run_sheba_subprocess(
-        [
-            "bootstrap",
-            "pi",
-            "--profile",
-            "daily",
-            "--instance",
-            "managed",
-            "--guardrails",
-            "--yes",
-            "--json",
-        ],
-        env,
-        cwd=v02_env.root,
+    preview2 = build_bootstrap_plan(str(v02_env.root), env, opts)
+    report2 = apply_setup_plan(
+        preview2, rebuild=lambda: build_bootstrap_plan(str(v02_env.root), env, opts), env=env
     )
-    assert run2.returncode == 0, (run2.stdout, run2.stderr)
-    report2 = json.loads(run2.stdout)
     assert report2["status"] == "unchanged"
     assert any(
         item
@@ -962,9 +986,14 @@ def test_p2_2r_bootstrap_guardrails_global_empty_pi_is_idempotent(v02_env):
 
 
 @pytest.mark.parametrize("pi_layout", ["table", "inline"])
-def test_p2_2r_bootstrap_guardrails_machine_empty_pi_is_idempotent(v02_env, pi_layout):
+def test_p2_2r_bootstrap_guardrails_machine_empty_pi_is_idempotent(v02_env, monkeypatch, pi_layout):
     import tomllib
 
+    from sheba.bootstrap import BootstrapOptions, build_bootstrap_plan
+    from sheba.setup_plan import apply_setup_plan
+    from sheba.types import HostId
+
+    _allow_synthetic_guardrails_bootstrap(monkeypatch)
     env = fake_pi(v02_env)
     pi_block = "[profiles.pi-daily.pi]\n" if pi_layout == "table" else "pi = {}\n"
     machine_cfg = v02_env.write_host_toml(
@@ -976,24 +1005,12 @@ def test_p2_2r_bootstrap_guardrails_machine_empty_pi_is_idempotent(v02_env, pi_l
         f"{pi_block}"
     )
     daily_only_keys = {"skills", "tools_add", "engineering_rules", "prompt_templates", "footer"}
+    opts = BootstrapOptions(host=HostId.PI, profile="daily", instance="native", guardrails=True)
 
-    run1 = run_sheba_subprocess(
-        [
-            "bootstrap",
-            "pi",
-            "--profile",
-            "daily",
-            "--instance",
-            "native",
-            "--guardrails",
-            "--yes",
-            "--json",
-        ],
-        env,
-        cwd=v02_env.root,
+    preview1 = build_bootstrap_plan(str(v02_env.root), env, opts)
+    report1 = apply_setup_plan(
+        preview1, rebuild=lambda: build_bootstrap_plan(str(v02_env.root), env, opts), env=env
     )
-    assert run1.returncode == 0, (run1.stdout, run1.stderr)
-    report1 = json.loads(run1.stdout)
     assert report1["status"] == "applied"
     assert any(
         item
@@ -1010,23 +1027,10 @@ def test_p2_2r_bootstrap_guardrails_machine_empty_pi_is_idempotent(v02_env, pi_l
     assert daily_only_keys.isdisjoint(daily1)
     assert daily_only_keys.isdisjoint(daily1["pi"])
 
-    run2 = run_sheba_subprocess(
-        [
-            "bootstrap",
-            "pi",
-            "--profile",
-            "daily",
-            "--instance",
-            "native",
-            "--guardrails",
-            "--yes",
-            "--json",
-        ],
-        env,
-        cwd=v02_env.root,
+    preview2 = build_bootstrap_plan(str(v02_env.root), env, opts)
+    report2 = apply_setup_plan(
+        preview2, rebuild=lambda: build_bootstrap_plan(str(v02_env.root), env, opts), env=env
     )
-    assert run2.returncode == 0, (run2.stdout, run2.stderr)
-    report2 = json.loads(run2.stdout)
     assert report2["status"] == "unchanged"
     assert any(
         item

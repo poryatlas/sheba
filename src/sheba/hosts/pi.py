@@ -17,7 +17,7 @@ from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from fnmatch import fnmatchcase
-from functools import cache, lru_cache
+from functools import cache, lru_cache, partial
 from pathlib import Path
 from typing import Literal
 from urllib.parse import quote, unquote, urlsplit
@@ -57,10 +57,12 @@ from sheba.pi_daily import (
     NO_EXTENSIONS_OPTIONS,
     NO_PROMPT_TEMPLATES_OPTIONS,
     NO_SKILLS_OPTIONS,
+    PI_DAILY_CODEMODE_BUILTIN,
     PI_DAILY_ENGINEERING_RULES_RELPATH,
     PI_DAILY_FOOTER_RELPATH,
     PI_FOOTER_NERD_FONT_ENV,
     PiDailyExtensionRef,
+    PiDailyGuardrailsState,
     PiDailyPlan,
     PiDailyStaticAsset,
     compose_pi_argv,
@@ -78,6 +80,22 @@ from sheba.pi_daily_store import (
     planned_asset_path,
     read_verified_distribution_asset,
     verify_sealed_asset_readonly,
+)
+from sheba.pi_guardrails import (
+    GUARDRAILS_FORCED_JITI_FS_CACHE_ENV,
+    PI_GUARDRAILS_TREE_SHA256,
+    DailyGuardrailsEvidenceRecord,
+    GuardrailsError,
+    build_guardrails_state,
+    check_guardrails_policy_overrides,
+    check_guardrails_shadow_node_modules,
+    guardrails_entry_paths,
+    guardrails_evidence_state,
+    guardrails_scrub_env_keys,
+    guardrails_sealed_root,
+    verify_guardrails_host_target,
+    verify_guardrails_policy_observations,
+    verify_sealed_guardrails_tree,
 )
 from sheba.policy import (
     _clone_authorization,
@@ -123,6 +141,7 @@ from sheba.shim_state import (
     resolve_trusted_host_binary,
 )
 from sheba.surfaces import (
+    GUARDRAILS_ALL_ENTRYPOINTS,
     GUARDRAILS_ENTRYPOINTS,
     GUARDRAILS_PACKAGE,
     PI_DAILY_FOOTER,
@@ -1874,6 +1893,14 @@ def _observe_binary(
     if missing_shebang_interpreter(executable, probe_env, cwd=cwd) is not None:
         return "unverified", version, ("missing_host_interpreter",), generated_at
     return ("available" if version == _PINNED_VERSION else "unverified"), version, (), generated_at
+
+
+def _matches_pi_package_pin(binary: str, denied_roots: tuple[str, ...]) -> bool:
+    try:
+        return read_pi_package_version(binary, denied_roots=denied_roots) == _PINNED_VERSION
+    except (ShebaError, OSError) as exc:
+        reraise_if_io_error(exc)
+        return False
 
 
 def _has_trust_requiring_project_resources(cwd: str, home: str) -> bool:
@@ -5607,6 +5634,7 @@ def _settings_extension_sources(
 
 _DISCOVERY_SCAN_MAX_DEPTH = 8
 _DISCOVERY_SCAN_MAX_ENTRIES = 4096
+_SKILL_DISCOVERY_IGNORE_FILES = (".gitignore", ".ignore", ".fdignore")
 _PROTECTED_RUNTIME_FILENAMES = frozenset(
     {"host.toml", "trust.json", "models-store.json", "auth.json", "oauth.json"}
 )
@@ -5785,6 +5813,28 @@ def verify_pi_daily_pre_handoff(
             except (ConflictOrDeniedError, OSError, PathError, ValueError) as exc:
                 reraise_if_io_error(exc)
                 return False
+    if pi_plan.guardrails:
+        resolved_state = Path(os.path.abspath(state_dir)) if state_dir is not None else None
+        if resolved_state is None:
+            return False
+        try:
+            expected_entries = guardrails_entry_paths(resolved_state)
+            if tuple(pi_plan.guardrails) != expected_entries:
+                return False
+            if verify_sealed_guardrails_tree(resolved_state) != "verified":
+                return False
+            check_guardrails_shadow_node_modules(resolved_state)
+        except (GuardrailsError, ConflictOrDeniedError, OSError, PathError, ValueError) as exc:
+            reraise_if_io_error(exc)
+            return False
+        policy_obs = next(
+            (value for key, value in pi_plan.observations if key == "guardrails_policy_obs"),
+            None,
+        )
+        if not isinstance(policy_obs, tuple):
+            return False
+        if not verify_guardrails_policy_observations(policy_obs):
+            return False
     return True
 
 
@@ -5975,6 +6025,29 @@ def _check_path_matches_restricted(
     return False
 
 
+def _verified_terminal_skill_entry(path: Path, dir_fd: int, depth: int) -> bool:
+    """Check a potential automatic skill boundary without opening its files."""
+    try:
+        entry = os.lstat("SKILL.md", dir_fd=dir_fd)
+    except OSError as exc:
+        reraise_if_io_error(exc)
+        return False
+    if not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1:
+        return False
+    if Path(realpath_preserving_io(path)) != path:
+        return False
+    for directory in (path, *path.parents[:depth]):
+        for name in _SKILL_DISCOVERY_IGNORE_FILES:
+            try:
+                os.lstat(directory / name)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                reraise_if_io_error(exc)
+            return False
+    return True
+
+
 def _traverse_discovery_root(
     root: Path,
     restricted_paths: Sequence[Path],
@@ -5983,13 +6056,14 @@ def _traverse_discovery_root(
     has_restricted_dir: bool = False,
     check_restricted: bool = True,
     safety_check: Callable[[Path], None] | None = None,
+    prune_protected_entries: bool = False,
+    is_pinned_version: Callable[[], bool] | None = None,
 ) -> None:
     """Bounded metadata-only traversal catching unsafe/restricted child symlinks and hardlinks."""
-    visited_dirs: set[tuple[int, int]] = set()
-    entries_seen = 0
+    visited_dirs: dict[tuple[int, int], bool] = {}
+    seen_entries: set[tuple[int, int, str]] = set()
 
-    def walk(current: Path, depth: int) -> None:
-        nonlocal entries_seen
+    def walk(current: Path, depth: int, *, automatic_skill: bool = False) -> None:
         if depth > _DISCOVERY_SCAN_MAX_DEPTH:
             raise ConflictOrDeniedError(
                 "Pi native discovery directory exceeds metadata scan limit",
@@ -6008,22 +6082,36 @@ def _traverse_discovery_root(
         try:
             dir_info = os.fstat(fd)
             dir_id = (dir_info.st_dev, dir_info.st_ino)
-            if dir_id in visited_dirs:
+            if dir_id in visited_dirs and (automatic_skill or visited_dirs[dir_id]):
                 return
-            visited_dirs.add(dir_id)
+            # Automatic discovery may prune descendants. Only a full visit can cover an alias.
+            visited_dirs[dir_id] = not automatic_skill
             if check_restricted and dir_id in restricted_identities:
                 raise ConflictOrDeniedError(
                     "Pi native discovery can reload a restricted resource",
                     code="surface_suppression_unverified",
                 )
+            terminal_skill = (
+                automatic_skill
+                and is_pinned_version is not None
+                and _verified_terminal_skill_entry(current, fd, depth)
+                and is_pinned_version()
+            )
             with os.scandir(fd) as it:
                 for entry in it:
-                    entries_seen += 1
-                    if entries_seen > _DISCOVERY_SCAN_MAX_ENTRIES:
+                    seen_entries.add((*dir_id, entry.name))
+                    if len(seen_entries) > _DISCOVERY_SCAN_MAX_ENTRIES:
                         raise ConflictOrDeniedError(
                             "Pi native discovery directory exceeds metadata scan limit",
                             code="surface_suppression_unverified",
                         )
+                    if (
+                        prune_protected_entries
+                        and is_protected_segment(entry.name)
+                        and not entry.is_symlink()
+                    ):
+                        # Match the caller projection scan's treatment of protected children.
+                        continue
                     child_path = current / entry.name
                     if safety_check is not None:
                         safety_check(child_path)
@@ -6048,7 +6136,9 @@ def _traverse_discovery_root(
                             code="surface_suppression_unverified",
                         ) from None
                     if stat.S_ISDIR(linfo.st_mode):
-                        walk(child_path, depth + 1)
+                        # Pi stops descending after an unignored SKILL.md in automatic discovery.
+                        if not terminal_skill:
+                            walk(child_path, depth + 1, automatic_skill=automatic_skill)
                     elif stat.S_ISLNK(linfo.st_mode):
                         try:
                             tinfo = os.stat(child_path)
@@ -6065,7 +6155,7 @@ def _traverse_discovery_root(
         finally:
             os.close(fd)
 
-    walk(root, 0)
+    walk(root, 0, automatic_skill=is_pinned_version is not None)
 
 
 def _glob_parts_can_overlap(pattern_parts: tuple[str, ...], target_parts: tuple[str, ...]) -> bool:
@@ -6249,6 +6339,7 @@ def _check_surface_resource_paths(
     public_only: bool = False,
     extra_extension_groups: Sequence[_ArgGroup] = (),
     blocked_refs: Collection[str] | None = None,
+    is_pinned_version: Callable[[], bool] | None = None,
 ) -> None:
     cwd = parsed.effective_cwd
     groups = parsed.parsed_groups
@@ -6675,7 +6766,7 @@ def _check_surface_resource_paths(
             check_package_manifest(path, seen_packages, ignore_disable_flags=True)
 
     if not check_settings_only:
-        caller_paths: list[tuple[Path, bool, bool]] = []
+        caller_paths: list[tuple[Path, str]] = []
         for option, value, _ in real_groups:
             if not value:
                 continue
@@ -6705,8 +6796,7 @@ def _check_surface_resource_paths(
                         Path(local_ref)
                         if ref_kind == "file_url"
                         else _caller_path(local_ref, cwd, home),
-                        False,
-                        True,
+                        option,
                     )
                 )
             elif option in _RESOURCE_PATH_OPTIONS:
@@ -6725,19 +6815,18 @@ def _check_surface_resource_paths(
                         Path(local_ref)
                         if ref_kind == "file_url"
                         else _caller_path(local_ref, cwd, home),
-                        False,
-                        False,
+                        option,
                     )
                 )
             elif option in _PROMPT_INPUT_OPTIONS:
-                caller_paths.append((Path(cwd, value), True, False))
+                caller_paths.append((Path(cwd, value), option))
 
         non_prompt_caller = [
-            (path, is_ext) for path, is_prompt, is_ext in caller_paths if not is_prompt
+            (path, option) for path, option in caller_paths if option not in _PROMPT_INPUT_OPTIONS
         ]
         existing_prompt_caller: list[Path] = []
-        for path, is_prompt, _ in caller_paths:
-            if not is_prompt:
+        for path, option in caller_paths:
+            if option not in _PROMPT_INPUT_OPTIONS:
                 continue
             try:
                 os.lstat(path)
@@ -6817,8 +6906,8 @@ def _check_surface_resource_paths(
                     "Pi session workspace cannot be verified against restricted resources",
                     code="surface_suppression_unverified",
                 )
-            for path, is_prompt, is_ext in caller_paths:
-                if is_ext and _is_blocked_plugin_path(
+            for path, option in caller_paths:
+                if option == "--extension" and _is_blocked_plugin_path(
                     path,
                     blocked_ext_names=blocked_ext_names,
                     blocked_paths=blocked_paths,
@@ -6830,7 +6919,7 @@ def _check_surface_resource_paths(
                     path,
                     restricted_paths,
                     restricted_identities,
-                    allow_missing_literal=is_prompt,
+                    allow_missing_literal=option in _PROMPT_INPUT_OPTIONS,
                     has_restricted_dir=has_restricted_dir,
                 ):
                     raise ConflictOrDeniedError(
@@ -6838,8 +6927,8 @@ def _check_surface_resource_paths(
                         code="surface_suppression_unverified",
                     )
 
-        for path, is_ext in non_prompt_caller:
-            if is_ext:
+        for path, option in non_prompt_caller:
+            if option == "--extension":
                 if _is_blocked_plugin_path(
                     path,
                     blocked_ext_names=blocked_ext_names,
@@ -6870,10 +6959,14 @@ def _check_surface_resource_paths(
                     has_restricted_dir=has_restricted_dir,
                     check_restricted=bool(all_restricted),
                     safety_check=safety_check,
+                    prune_protected_entries=option == "--skill",
                 )
 
         # Always perform bounded metadata-only child traversal on skill/prompt discovery roots
         # even when all_restricted is empty.
+        automatic_skill_pin = (
+            is_pinned_version if not (all_restricted or skill_disabled or is_isolated) else None
+        )
         for path in skill_roots:
             check_res = bool(all_restricted) and not skill_disabled
             if check_res and _check_path_matches_restricted(
@@ -6893,6 +6986,7 @@ def _check_surface_resource_paths(
                 has_restricted_dir=has_restricted_dir,
                 check_restricted=check_res,
                 safety_check=safety_check,
+                is_pinned_version=automatic_skill_pin,
             )
 
         for path in prompt_roots:
@@ -7618,7 +7712,7 @@ def _hard_limited_extension_discovery(
         roots = [path]
         if path.name == "extensions":
             roots.append(path.parent)
-        for entrypoint in GUARDRAILS_ENTRYPOINTS:
+        for entrypoint in GUARDRAILS_ALL_ENTRYPOINTS:
             parts = Path(entrypoint).parent.parts
             directory = path.parent if path.name in _EXTENSION_INDEXES else path
             if directory.parts[-len(parts) :] == parts:
@@ -7655,7 +7749,7 @@ def _hard_limited_extension_discovery(
                 if manifest is None or manifest.get("name") != GUARDRAILS_PACKAGE:
                     raise ValueError("missing Guardrails package identity")
                 members = set()
-                for entrypoint in GUARDRAILS_ENTRYPOINTS:
+                for entrypoint in GUARDRAILS_ALL_ENTRYPOINTS:
                     directory_parts = Path(entrypoint).parent.parts
                     indexed = {
                         member[0]
@@ -7663,7 +7757,7 @@ def _hard_limited_extension_discovery(
                         if (member := _package_entry(root, (*directory_parts, name))) is not None
                         and stat.S_ISREG(member[1].st_mode)
                     }
-                    if not indexed:
+                    if not indexed and entrypoint in GUARDRAILS_ENTRYPOINTS:
                         raise ValueError("missing Guardrails package entrypoint")
                     members.update(indexed)
             except (PathError, OSError, ValueError, RecursionError) as exc:
@@ -8396,6 +8490,14 @@ class _PiAssistantPlan:
     settings_with_dirs: tuple[tuple[str, str, Mapping[str, object]], ...]
     internal_no_extensions: bool
     replay_codemode: bool
+    guardrails_codemode_enabled: bool | None = None
+    guardrails_error: GuardrailsError | None = None
+    guardrails_candidates: list[dict[str, object]] | None = None
+
+    @property
+    def endpoint_candidates(self) -> list[dict[str, object]]:
+        # Endpoint policy also checks routes a pending Guardrails launch could select.
+        return self.guardrails_candidates or self.candidates
 
 
 def _resolve_native_append_prefix(
@@ -8496,6 +8598,224 @@ def _resolve_native_append_prefix(
     return (), False, observations
 
 
+def _is_codemode_extension_group(group: _ArgGroup) -> bool:
+    option, value, _ = group
+    return (
+        option == "--extension"
+        and value is not None
+        and _js_trim(value) == PI_DAILY_CODEMODE_BUILTIN
+    )
+
+
+def _evaluate_daily_guardrails(
+    *,
+    pi_intent,
+    parsed: ParsedHostArgs,
+    resolution: EffectiveResolution,
+    loaded_config: LoadedConfig | None,
+    groups: tuple[_ArgGroup, ...],
+    trust: Literal["trusted", "untrusted", "unresolved"],
+    agent_settings: dict[str, object],
+    candidates: list[dict[str, object]],
+    layer_branches: tuple[tuple[dict[str, object], ...], ...],
+    agent_dir: str,
+    cwd: str,
+    env: dict[str, str],
+    real_binary: str | None,
+    denied_roots: tuple[str, ...],
+    public_only: bool,
+    footer_planned: bool,
+    codemode_enabled: bool,
+    assistant_blocked_ext_names: Collection[str],
+    assistant_blocked_paths: Collection[Path],
+    evidence_table: Sequence[DailyGuardrailsEvidenceRecord] | None = None,
+) -> tuple[
+    PiDailyGuardrailsState | None,
+    SurfaceDecision | None,
+    GuardrailsError | None,
+    tuple[tuple[str, object], ...],
+]:
+    """Evaluate Daily-profile Guardrails intent without opening any policy or secret file."""
+    if not pi_intent.guardrails_requested:
+        return None, None, None, ()
+    context = resolution.surface_context
+    if not pi_intent.is_assistant or (
+        context is not None and context.surface not in PI_GUARDRAILS.allowed_surfaces
+    ):
+        return (
+            build_guardrails_state(
+                requested=True,
+                planned=False,
+                materialization="not_checked",
+                qualification=CapabilityState.UNVERIFIED,
+                detail=None,
+            ),
+            SurfaceDecision("pi.guardrails", "excluded", "terminal_ui_only"),
+            None,
+            (),
+        )
+    if context is None or context.surface is not Surface.TERMINAL_TUI:
+        err = GuardrailsError(
+            "Pi Guardrails launch surface cannot be verified",
+            detail="extension_conflict",
+        )
+        return (
+            build_guardrails_state(
+                requested=True,
+                planned=False,
+                materialization="not_checked",
+                qualification=CapabilityState.UNVERIFIED,
+                detail="extension_conflict",
+            ),
+            SurfaceDecision("pi.guardrails", "blocked", "pi_guardrails_unverified"),
+            err,
+            (),
+        )
+
+    materialization: Literal["not_checked", "missing", "verified", "invalid"] = "not_checked"
+    qualification = CapabilityState.UNVERIFIED
+
+    def _fail(detail: str, message: str, hint: str | None = None):
+        err = GuardrailsError(message, detail=detail, hint=hint)
+        return (
+            build_guardrails_state(
+                requested=True,
+                planned=False,
+                materialization=materialization,
+                qualification=qualification,
+                detail=detail,
+            ),
+            SurfaceDecision("pi.guardrails", "blocked", "pi_guardrails_unverified"),
+            err,
+            (),
+        )
+
+    if public_only or parsed.has_unverifiable_session_workspace or parsed.can_restore_session_model:
+        return _fail(
+            "workspace_unknown",
+            "Pi Guardrails requires a verifiable workspace without unknown session resume",
+        )
+    if not (context.stdin_tty and context.stdout_tty):
+        return _fail(
+            "extension_conflict",
+            "Pi Guardrails requires a real dual TTY",
+        )
+    try:
+        policy_obs = check_guardrails_policy_overrides(cwd, agent_dir)
+    except GuardrailsError as exc:
+        return _fail(exc.detail, exc.message, exc.hint)
+
+    caller_groups = tuple(
+        group for group in parsed.parsed_groups if not _is_codemode_extension_group(group)
+    )
+    if (
+        pi_intent.caller_no_extensions
+        or any(
+            group[0] == "--extension" and not _is_codemode_extension_group(group)
+            for group in groups
+        )
+        or any(plugin.host is HostId.PI for plugin in resolution.plugins_enabled)
+        or _has_active_extensions(
+            cwd,
+            agent_dir,
+            caller_groups,
+            trust,
+            (agent_settings, *candidates),
+            unknown_workspace=parsed.can_restore_session_model,
+            blocked_ext_names=assistant_blocked_ext_names,
+            blocked_paths=assistant_blocked_paths,
+        )
+        or is_tool_search_activated(groups, layer_branches, caller_no_extensions=False)
+    ):
+        return _fail(
+            "extension_conflict",
+            "Pi Guardrails cannot run alongside conflicting extensions, --no-extensions, "
+            "or delegates",
+        )
+
+    state_dir_abs = resolve_state_dir(env).absolute()
+    try:
+        guard_store_destination(
+            state_dir_abs,
+            config=loaded_config,
+            env=env,
+            denied_roots=denied_roots,
+        )
+        mat = verify_sealed_guardrails_tree(state_dir_abs)
+    except GuardrailsError:
+        materialization = "invalid"
+        return _fail(
+            "tree_invalid",
+            "Pi Guardrails sealed cache is invalid or tampered",
+            "Remove the corrupted sealed Guardrails object and re-run "
+            "`sheba bootstrap pi --with-guardrails --guardrails-source <DIR>`.",
+        )
+    except ConflictOrDeniedError:
+        materialization = "invalid"
+        return _fail(
+            "tree_invalid",
+            "Pi Guardrails sealed store overlaps a forbidden directory",
+        )
+    if mat == "missing":
+        materialization = "missing"
+        return _fail(
+            "source_missing",
+            "Pi Guardrails 0.24.2 is not imported into the sealed cache",
+            "Run `sheba bootstrap pi --with-guardrails --guardrails-source <DIR>` "
+            "to import offline Guardrails.",
+        )
+    materialization = "verified"
+    try:
+        check_guardrails_shadow_node_modules(state_dir_abs)
+    except GuardrailsError as exc:
+        materialization = "invalid"
+        return _fail(exc.detail, exc.message, exc.hint)
+
+    if real_binary is None:
+        return _fail(
+            "host_mismatch",
+            "Pi Guardrails requires the pinned standalone Pi 1.10.0 binary",
+        )
+    try:
+        verify_guardrails_host_target(real_binary, denied_roots=denied_roots)
+    except GuardrailsError as exc:
+        return _fail(exc.detail, exc.message, exc.hint)
+
+    ev_state = guardrails_evidence_state(
+        footer_enabled=footer_planned,
+        codemode_enabled=codemode_enabled,
+        surface=Surface.TERMINAL_TUI,
+        evidence_table=evidence_table,
+    )
+    qualification = ev_state
+    if ev_state is not CapabilityState.PASSED:
+        return _fail(
+            "evidence_missing",
+            "No passing L2 evidence matches this Pi Guardrails launch combination",
+        )
+
+    sealed_root = str(guardrails_sealed_root(state_dir_abs))
+    entry_paths = guardrails_entry_paths(state_dir_abs)
+    return (
+        build_guardrails_state(
+            requested=True,
+            planned=True,
+            materialization="verified",
+            qualification=CapabilityState.PASSED,
+            detail=None,
+            tree_sha256=PI_GUARDRAILS_TREE_SHA256,
+            sealed_root=sealed_root,
+            entry_paths=entry_paths,
+        ),
+        SurfaceDecision("pi.guardrails", "enabled", "surface_allowed"),
+        None,
+        (
+            ("guardrails_policy_obs", policy_obs),
+            ("guardrails_tree_sha256", PI_GUARDRAILS_TREE_SHA256),
+        ),
+    )
+
+
 def _plan_pi_assistant(
     parsed: ParsedHostArgs,
     resolution: EffectiveResolution,
@@ -8509,6 +8829,9 @@ def _plan_pi_assistant(
     public_only: bool,
     collect_identities: bool = False,
     is_preset: bool = False,
+    real_binary: str | None = None,
+    evidence_table: Sequence[DailyGuardrailsEvidenceRecord] | None = None,
+    is_pinned_version: Callable[[], bool] | None = None,
 ) -> _PiAssistantPlan:
     """Shared planning path for Pi readiness and launch projection."""
     cwd = parsed.effective_cwd
@@ -8531,6 +8854,8 @@ def _plan_pi_assistant(
             env=env,
         )
     )
+    if is_pinned_version is None and real_binary is not None and not is_preset:
+        is_pinned_version = cache(partial(_matches_pi_package_pin, real_binary, denied_roots))
     # Pre-discovery defense line: check roots and restricted assets before reading settings.
     _check_surface_resource_paths(
         parsed,
@@ -8542,6 +8867,7 @@ def _plan_pi_assistant(
         denied_roots=denied_roots,
         public_only=public_only,
         blocked_refs=assistant_blocked_refs,
+        is_pinned_version=is_pinned_version,
     )
     if effective_resource_loading(resolution) is PiResourceLoading.ISOLATED:
         _check_isolated_caller_extension_packages(
@@ -8676,7 +9002,102 @@ def _plan_pi_assistant(
         layer_branches,
         internal_no_extensions=internal_no_extensions,
     )
-    if replay_codemode:
+    guardrails_state: PiDailyGuardrailsState | None = None
+    guardrails_decision: SurfaceDecision | None = None
+    guardrails_error: GuardrailsError | None = None
+    guardrails_obs: tuple[tuple[str, object], ...] = ()
+    guardrails_no_extensions = False
+    guardrails_entries: tuple[str, ...] = ()
+    guardrails_codemode_enabled: bool | None = None
+    guardrails_candidates: list[dict[str, object]] | None = None
+    if not is_preset and pi_intent.guardrails_requested:
+        gr_trust = trust
+        gr_agent, gr_candidates, gr_layers = agent_settings, candidates, layer_branches
+        gr_delta, gr_reasons = tool_delta, tool_reasons
+        if pi_intent.ui_eligible:
+            # Guardrails runs before project trust, even without the footer or codemode.
+            gr_trust = _effective_project_trust(
+                cwd,
+                agent_dir,
+                groups,
+                home=home,
+                has_injected_extensions=True,
+                for_readiness=for_readiness,
+                blocked_ext_names=assistant_blocked_ext_names,
+                blocked_paths=assistant_blocked_paths,
+            )
+            if gr_trust != trust:
+                gr_agent, gr_candidates, gr_layers = _native_settings_layers(
+                    cwd, agent_dir, gr_trust
+                )
+                gr_delta, gr_reasons, _ = merge_tool_deltas(
+                    pi_intent,
+                    parsed.parsed_groups,
+                    gr_layers,
+                    internal_no_extensions=True,
+                )
+            guardrails_codemode_enabled = (
+                any(_is_codemode_extension_group(group) for group in parsed.parsed_groups)
+                or "+codemode" in gr_delta
+                or is_codemode_activated(
+                    parsed.parsed_groups,
+                    gr_layers,
+                    caller_no_extensions=pi_intent.caller_no_extensions,
+                )
+            )
+        guardrails_state, guardrails_decision, guardrails_error, guardrails_obs = (
+            _evaluate_daily_guardrails(
+                pi_intent=pi_intent,
+                parsed=parsed,
+                resolution=resolution,
+                loaded_config=loaded_config,
+                groups=groups,
+                trust=gr_trust,
+                agent_settings=gr_agent,
+                candidates=gr_candidates,
+                layer_branches=gr_layers,
+                agent_dir=agent_dir,
+                cwd=cwd,
+                env=env,
+                real_binary=real_binary,
+                denied_roots=denied_roots,
+                public_only=public_only,
+                footer_planned=footer_planned,
+                codemode_enabled=bool(guardrails_codemode_enabled),
+                assistant_blocked_ext_names=assistant_blocked_ext_names,
+                assistant_blocked_paths=assistant_blocked_paths,
+                evidence_table=evidence_table,
+            )
+        )
+        if guardrails_state is not None and guardrails_state.planned:
+            if gr_trust != trust:
+                trust, agent_settings, candidates, layer_branches = (
+                    gr_trust,
+                    gr_agent,
+                    gr_candidates,
+                    gr_layers,
+                )
+                startup_settings = (agent_settings, *candidates)
+            tool_delta, tool_reasons = gr_delta, gr_reasons
+            guardrails_no_extensions = True
+            internal_no_extensions = True
+            guardrails_entries = guardrails_state.entry_paths
+            guardrails_refs = tuple(
+                PiDailyExtensionRef(
+                    component="pi.guardrails",
+                    kind="guardrails",
+                    path=entry_path,
+                    required=True,
+                )
+                for entry_path in guardrails_entries
+            )
+            managed_extensions = (*guardrails_refs, *managed_extensions)
+            replay_codemode = bool(guardrails_codemode_enabled)
+            # Compose the builtin once, before the Guardrails entries and footer.
+            groups = tuple(group for group in groups if not _is_codemode_extension_group(group))
+        elif gr_trust != trust:
+            guardrails_candidates = gr_candidates
+    if replay_codemode and not guardrails_no_extensions:
         replay_trust = _effective_project_trust(
             cwd,
             agent_dir,
@@ -8718,7 +9139,6 @@ def _plan_pi_assistant(
                 has_managed_pre_trust=True,
                 env=env,
             )
-
     engineering_rules_planned = (
         pi_intent.engineering_rules_requested
         and pi_intent.is_assistant
@@ -8740,6 +9160,9 @@ def _plan_pi_assistant(
     )
 
     decisions = list(pi_intent.decisions)
+    if guardrails_decision is not None:
+        decisions = [d for d in decisions if d.scope != "pi.guardrails"]
+        decisions.append(guardrails_decision)
     append_prefix: tuple[str, ...] = ()
     append_unverified = False
     append_obs: tuple[tuple[str, object], ...] = ()
@@ -8811,6 +9234,7 @@ def _plan_pi_assistant(
             blocked_paths=assistant_blocked_paths,
         )
         or bool(managed_extensions)
+        or (not is_preset and pi_intent.guardrails_requested and pi_intent.ui_eligible)
         or ("+codemode" in tool_delta)
         or replay_codemode
         or is_codemode_activated(
@@ -8833,6 +9257,7 @@ def _plan_pi_assistant(
         or bool(append_prefix)
         or bool(static_assets)
         or bool(managed_extensions)
+        or guardrails_state is not None
         or replay_codemode
         or append_unverified
         or bool(append_obs)
@@ -8850,6 +9275,7 @@ def _plan_pi_assistant(
             ("footer_planned", footer_planned),
             ("footer_nerd_font", footer_nerd_font),
             *append_obs,
+            *guardrails_obs,
         )
         draft = PiDailyPlan(
             intent=pi_intent,
@@ -8858,7 +9284,7 @@ def _plan_pi_assistant(
             append_prefix=append_prefix,
             static_assets=tuple(static_assets),
             extension_refs=managed_extensions,
-            guardrails=(),
+            guardrails=guardrails_entries,
             decisions=tuple(decisions),
             observations=observations,
             engineering_rules_planned=engineering_rules_planned,
@@ -8868,6 +9294,8 @@ def _plan_pi_assistant(
             native_append_unverified=append_unverified,
             replay_codemode_builtin=replay_codemode,
             tighten_endpoint_lock_no_ext=False,
+            guardrails_state=guardrails_state,
+            guardrails_no_extensions=guardrails_no_extensions,
         )
         pi_plan = replace(draft, needs_lock=needs_launch_lock(draft))
 
@@ -8884,6 +9312,9 @@ def _plan_pi_assistant(
         settings_with_dirs=tuple(settings_with_dirs),
         internal_no_extensions=internal_no_extensions,
         replay_codemode=replay_codemode,
+        guardrails_codemode_enabled=guardrails_codemode_enabled,
+        guardrails_error=guardrails_error,
+        guardrails_candidates=guardrails_candidates,
     )
 
 
@@ -9743,6 +10174,22 @@ class PiAdapter(HostAdapter):
                 self.validate_resource_args(
                     parsed, resolution, loaded_config=loaded_config, env=env
                 )
+            observed_binary_path: str | None = None
+            if (
+                resolution.profile is not None
+                and resolution.profile.name == "pi-daily"
+                and resolution.profile.pi is not None
+                and resolution.profile.pi.guardrails
+                and resolution.surface_context is not None
+                and resolution.surface_context.surface is Surface.TERMINAL_TUI
+            ):
+                try:
+                    observed_binary_path = resolve_trusted_host_binary(
+                        HostId.PI, "pi", cwd, env, machine, authorized_instance=instance
+                    )
+                except (ShebaError, OSError) as exc:
+                    reraise_if_io_error(exc)
+                    observed_binary_path = None
             assistant_plan = _plan_pi_assistant(
                 parsed,
                 resolution,
@@ -9759,12 +10206,16 @@ class PiAdapter(HostAdapter):
                         or parsed.can_restore_session_model
                     )
                 ),
+                real_binary=observed_binary_path,
+                is_pinned_version=lambda: version == _PINNED_VERSION,
             )
             groups = assistant_plan.groups
             agent_settings = assistant_plan.agent_settings
             candidates = assistant_plan.candidates
             has_active_extensions = assistant_plan.has_active_extensions
             readiness_pi_plan = assistant_plan.pi_plan
+            if assistant_plan.guardrails_error is not None:
+                blockers["pi_guardrails_unverified"] = None
             if catalogs is not None:
                 catalogs = _include_legacy_pi_api_keys(catalogs, agent_settings)
                 static_registry_verified = (
@@ -9786,7 +10237,7 @@ class PiAdapter(HostAdapter):
                 possible_external_auth = _possible_external_pi_auth(startup_env, cwd, home)
                 defaults, selections = _native_model_selections(
                     loaded_config,
-                    candidates,
+                    assistant_plan.endpoint_candidates,
                     catalogs,
                     startup_env,
                     groups=groups,
@@ -9942,6 +10393,35 @@ class PiAdapter(HostAdapter):
                     native_env_names[name] = native_env_names.get(name, False) or required
         if model_id is not None or resolution.provider not in inherited_providers:
             check_route(resolution, inherited_model=model_id is None)
+        if (
+            "endpoint_lock_violation" in blockers
+            and readiness_pi_plan is not None
+            and readiness_pi_plan.guardrails_state is not None
+            and readiness_pi_plan.guardrails_state.requested
+            and resolution.surface_context is not None
+            and resolution.surface_context.surface is Surface.TERMINAL_TUI
+        ):
+            blockers.pop("pi_guardrails_unverified", None)
+            updated_gs = replace(
+                readiness_pi_plan.guardrails_state,
+                planned=False,
+                detail="endpoint_lock_violation",
+            )
+            updated_decisions = tuple(
+                SurfaceDecision("pi.guardrails", "blocked", "endpoint_lock_violation")
+                if d.scope == "pi.guardrails"
+                else d
+                for d in readiness_pi_plan.decisions
+            )
+            readiness_pi_plan = replace(
+                readiness_pi_plan,
+                guardrails=(),
+                extension_refs=tuple(
+                    r for r in readiness_pi_plan.extension_refs if r.kind != "guardrails"
+                ),
+                guardrails_state=updated_gs,
+                decisions=updated_decisions,
+            )
         extra_scrub_vars: frozenset[str] = frozenset()
         if readiness_pi_plan is not None and readiness_pi_plan.footer_planned:
             startup_updates[PI_FOOTER_NERD_FONT_ENV] = (
@@ -9950,6 +10430,15 @@ class PiAdapter(HostAdapter):
         else:
             startup_updates.pop(PI_FOOTER_NERD_FONT_ENV, None)
             extra_scrub_vars = frozenset({PI_FOOTER_NERD_FONT_ENV})
+        if (
+            readiness_pi_plan is not None
+            and readiness_pi_plan.guardrails_state is not None
+            and readiness_pi_plan.guardrails_state.planned
+            and "endpoint_lock_violation" not in blockers
+        ):
+            loader_scrub = guardrails_scrub_env_keys(env) - {GUARDRAILS_FORCED_JITI_FS_CACHE_ENV}
+            extra_scrub_vars |= loader_scrub
+            startup_updates[GUARDRAILS_FORCED_JITI_FS_CACHE_ENV] = "0"
         if (
             readiness_pi_plan is not None
             and readiness_pi_plan.static_assets
@@ -10291,6 +10780,13 @@ class PiAdapter(HostAdapter):
         route = resolution.provider
         model = resolution.model
         model_id = _selected_model_id(resolution)
+        pinned_version = cache(
+            partial(
+                _matches_pi_package_pin,
+                real_binary,
+                _machine_denied_instance_roots(machine, authorized_instance=instance),
+            )
+        )
         assistant_plan = _plan_pi_assistant(
             parsed_args,
             resolution,
@@ -10303,11 +10799,12 @@ class PiAdapter(HostAdapter):
             public_only=public_only,
             collect_identities=True,
             is_preset=is_preset,
+            real_binary=real_binary,
+            is_pinned_version=None if is_preset else pinned_version,
         )
         groups = assistant_plan.groups
         trust = assistant_plan.trust
         agent_settings = assistant_plan.agent_settings
-        candidates = assistant_plan.candidates
         startup_settings = assistant_plan.startup_settings
         extension_identities = assistant_plan.extension_identities
         settings_session_paths = tuple(
@@ -10339,20 +10836,9 @@ class PiAdapter(HostAdapter):
             if route is not None and route.allowed_origins:
                 raise _pi_endpoint_lock_violation() from None
             raise
-        static_registry_verified = False
-        if loaded_config is not None and not has_active_extensions:
-            try:
-                static_registry_verified = (
-                    read_pi_package_version(
-                        real_binary,
-                        denied_roots=_machine_denied_instance_roots(
-                            machine, authorized_instance=instance
-                        ),
-                    )
-                    == _PINNED_VERSION
-                )
-            except (ShebaError, OSError) as exc:
-                reraise_if_io_error(exc)
+        static_registry_verified = (
+            loaded_config is not None and not has_active_extensions and pinned_version()
+        )
         builtin_auth_verified = (
             static_registry_verified
             and model_id is None
@@ -10361,7 +10847,7 @@ class PiAdapter(HostAdapter):
         possible_external_auth = _possible_external_pi_auth(startup_env, cwd, home)
         defaults, selections = _native_model_selections(
             loaded_config,
-            candidates,
+            assistant_plan.endpoint_candidates,
             catalogs,
             startup_env,
             groups=groups,
@@ -10440,6 +10926,10 @@ class PiAdapter(HostAdapter):
         if static_registry_verified:
             _check_pi_native_provider(route, model_id, catalogs[0])
 
+        # Endpoint lock (exit 2) runs above and takes priority over Guardrails (exit 4).
+        if assistant_plan.guardrails_error is not None:
+            raise assistant_plan.guardrails_error
+
         extra_scrub_vars = default_extra_scrub
         if not is_preset:
             if assistant_plan.pi_plan is not None and assistant_plan.pi_plan.footer_planned:
@@ -10450,6 +10940,16 @@ class PiAdapter(HostAdapter):
             else:
                 env_updates.pop(PI_FOOTER_NERD_FONT_ENV, None)
                 extra_scrub_vars = frozenset({PI_FOOTER_NERD_FONT_ENV})
+            if (
+                assistant_plan.pi_plan is not None
+                and assistant_plan.pi_plan.guardrails_state is not None
+                and assistant_plan.pi_plan.guardrails_state.planned
+            ):
+                loader_scrub = guardrails_scrub_env_keys(env) - {
+                    GUARDRAILS_FORCED_JITI_FS_CACHE_ENV
+                }
+                extra_scrub_vars |= loader_scrub
+                env_updates[GUARDRAILS_FORCED_JITI_FS_CACHE_ENV] = "0"
         if assistant_plan.pi_plan is not None and assistant_plan.pi_plan.static_assets:
             for asset in assistant_plan.pi_plan.static_assets:
                 read_verified_distribution_asset(asset.relpath)
@@ -10488,7 +10988,10 @@ class PiAdapter(HostAdapter):
             replay_codemode=assistant_plan.replay_codemode,
             tighten_no_ext=(
                 assistant_plan.pi_plan is not None
-                and assistant_plan.pi_plan.tighten_endpoint_lock_no_ext
+                and (
+                    assistant_plan.pi_plan.tighten_endpoint_lock_no_ext
+                    or assistant_plan.pi_plan.guardrails_no_extensions
+                )
             ),
             is_preset=is_preset,
             normalize_group=normalize_thinking_group,

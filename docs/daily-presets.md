@@ -509,3 +509,77 @@ uv run --frozen --offline pytest -q tests/test_config_visibility.py tests/test_s
 ```
 
 A missing dependency blocks its own evidence. Actual host, entry and platform combinations need their own isolated L2 runs. L3 claims require actual terminal and orchestrator evidence. The existing [milestone verification](../ROADMAP.md) and separate native-write admission continue to apply.
+
+## 8. Pi Daily offline Guardrails
+
+The standard `pi-daily` starter leaves Guardrails off. Its optional manual approval prompts are available for interactive terminals on the pinned Linux x86_64 Pi 1.10.0 standalone distribution. Guardrails 0.24.2 supports session grants. It does not provide continuous enforcement, shell isolation or model-based approval.
+
+### Prepare and use
+
+Restore the complete locked Guardrails dependency tree, including `node_modules/`, under `${XDG_DATA_HOME:-$HOME/.local/share}/sheba-inputs/pi-lite-r1-source`. To use another copy, add `--guardrails-source DIR` with the canonical absolute path to that directory to both bootstrap commands. Sheba accepts a restored tree only. It does not download packages, run an installer or retain the source path.
+
+If you have the release archives instead, use the [offline preparation script](../scripts/prepare_pi_offline.py) from a source checkout. Place `pi-linux-x64.tar.gz`, `pi-guardrails-0.24.2.tgz`, `pi-utils-settings-0.24.3.tgz`, `pi-utils-ui-0.6.1.tgz` and `sh-0.4.1.tgz` in a private archive directory. Set `ARCHIVES` to that directory and `PI_DIST` to the extracted directory containing the Pi executable and its companion files. Keep those directories and the new output tree separate and outside Git worktrees.
+
+```sh
+uv run --frozen --offline python scripts/prepare_pi_offline.py \
+  --archives "$ARCHIVES" --host-dir "$PI_DIST" \
+  --output "${XDG_DATA_HOME:-$HOME/.local/share}/sheba-inputs/pi-lite-r1-source"
+```
+
+Preparation verifies the files. Bootstrap then checks the actual target and applies the opt-in after confirmation.
+
+```sh
+sheba bootstrap pi --profile daily --with-guardrails --dry-run --json
+sheba bootstrap pi --profile daily --with-guardrails
+sheba check --host pi --profile daily --surface terminal-tui --json
+sheba run pi --profile daily
+```
+
+- `--guardrails` is an alias for `--with-guardrails`. An explicit source requires opt-in. With no explicit source a valid sealed copy can be reused without the original files.
+- Plain bootstrap skips both source and cache checks. An existing opt-in survives. Its materialization is reported as `not_checked` and its qualification as `unverified` until separately checked.
+- Inspect `readiness.launch.pi.guardrails` for the requested and planned state, version, materialization, qualification and blocker detail. A successful preview does not prove that a live session prompted.
+- RPC, print and JSON launches exclude the Daily extension and skip its cache checks. RPC approval stays with the client. Caller, plugin and discovery paths receive no Daily qualification. RPC can filter discovered Guardrails entries while retaining ordinary extensions.
+
+### What the launcher checks
+
+Only `profiles.pi-daily.pi.guardrails = true` on `terminal-tui` uses this qualification. The launcher requires a known workspace and terminal input and output. It checks the exact Pi distribution and sealed tree, rejects caller `--no-extensions`, and checks for policy overrides at the agent and workspace ancestor paths using metadata only. A conflicting extension, delegate or `guardrails.json` blocks launch with exit 4. Endpoint-lock conflicts take priority with exit 2.
+
+The launcher disables automatic extension loading and supplies only the selected `builtin:codemode`, then `guardrails`, `permission-gate` and the optional footer, in that order. It scrubs loader overrides, sets `JITI_FS_CACHE=0`, checks for shadow dependencies and revalidates the plan before handoff. Each footer and codemode combination requires its own L2 evidence.
+
+Pi Daily seals its copy under `$XDG_STATE_HOME/sheba/pi-daily/v1/guardrails/<tree_sha256>/`. Parent directories use mode `0700`. The sealed tree uses `0500` directories and `0400` single-link files owned by the user. A failed setup can withdraw a newly published, unchanged copy. It preserves pre-existing or modified objects and reports incomplete cleanup. Pi Lite r1 keeps its own catalog, launcher, object store and evidence.
+
+| Qualification input | Pinned value |
+| --- | --- |
+| Pi executable SHA-256 | `751cbf0ae60a3783a90c9490798cfdd79fa2e49fda1125ea8a87658af6a1b4f2` |
+| Distribution tree SHA-256 | `166feba72473c362821dabd11b56db4e8a7d1deaad372feba6991d9c621bfabd` |
+| Embedded runtime and loader | Bun 1.4.4 and Jiti 2.7.0 |
+| Guardrails tree SHA-256 | `1f7c494a52cbf30d2138cc4d628af5249ee2fdbecc3f3fff5e92c726c6215b68` |
+| `defaults.ts` SHA-256 | `8a89cb1f3de418a90f1ea46d4d1b77f7b9d4f8ce080e35d5787e819a45bc290c` |
+
+### Isolated terminal observations
+
+A native PTY and a loopback coding fixture exercised all four footer and codemode combinations. The command named `sudo` was a harmless local counter. No privilege change was involved.
+
+- Direct command refusal, one-time approval and refusal produced **0 / 1 / 0** effects. Direct reads of the synthetic `.env` were blocked.
+- In both codemode-enabled combinations, nested `tools.bash` produced the same counts. Nested `tools.read` rejected the synthetic `.env` and read the ordinary file. The tested dynamic imports of `node:fs` and `node:child_process` failed.
+- With both components enabled, a session grant allowed an unprompted repeat. Reloading the extensions and starting a fresh process each restored the prompt. Both refusals had zero starts and zero effects. A policy override blocked launch before Pi started.
+- The native control that loaded only the Guardrails entry without `permission-gate` produced one start and one effect. RPC, print and JSON checks also covered absent and corrupt caches.
+
+### Four-way startup benchmark (`pi-daily`, 2026-12-27)
+
+Measured in a non-root Linux loopback namespace using the pinned Pi `1.10.0` binary, restored Guardrails `0.24.2` tree, `PI_OFFLINE=1`, `JITI_FS_CACHE=0`, `fd` and `rg` available on `PATH`, the same model/workspace/ordinary read fixture, and a loopback coding sink. Initial offline import (`sheba bootstrap pi --with-guardrails --guardrails-source ...`) took `1.443 s` for preview and `2.863 s` for apply. Cold starts ran once per condition before four excluded traced warm-ups and 12 complete rotated warm rounds (nearest-rank p95 over `n=12` samples). Each start issued exactly 2 loopback `POST /v1/chat/completions` coding requests (`112` total across `56` starts, `0` non-chat / reviewer / MCP requests).
+
+| Invocation | Cold input (s) | Cold read (s) | Warm `n` | Input median (s) | Input p95 (s) | Read median (s) | Read p95 (s) | Child procs (warm-up) | Extra vs. native |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Native Pi | 1.077 | 1.334 | 12 | 0.619 | 0.864 | 0.840 | 1.114 | 2 | 0 |
+| `clean` (`sheba run pi --profile pi-clean`) | 1.820 | 2.037 | 12 | 1.686 | 2.383 | 1.916 | 2.620 | 4 | +2 |
+| `daily` (`guardrails = false`) | 2.013 | 2.331 | 12 | 2.324 | 3.196 | 2.580 | 3.474 | 4 | +2 |
+| `daily + Guardrails` (`guardrails = true`) | 5.055 | 5.288 | 12 | 4.617 | 6.018 | 4.867 | 6.353 | 4 | +2 |
+
+The four traced warm-ups each recorded one `fd` and one `rg` invocation. Managed launches also recorded `sheba` and `python3`. The [earlier Pi Lite r1 measurements](#four-way-warm-starts) used a different launcher and configuration.
+
+### Disable or switch profiles
+
+Run `sheba run pi --profile clean` for a launch without Daily additions. To keep the other Daily features, set `guardrails = false` under `[profiles.pi-daily.pi]` in the Machine configuration and check the terminal plan again. Restart Pi to pick up the change. Disabling the option leaves the sealed copy in place.
+
+Real T3 Code L3 is `NOT RUN` / `unverified`. This run used the restored dependency tree. The separate Pi Lite r1 five-archive regression and Codex 0.179.0 tests were `BLOCKED` / `unverified` for lack of those inputs.

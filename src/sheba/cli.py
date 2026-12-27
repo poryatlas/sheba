@@ -181,7 +181,16 @@ def _parse_args(argv: list[str]):
     bootstrap.add_argument("--instance-name", metavar="ID")
     bootstrap.add_argument("--model", metavar="ID")
     bootstrap.add_argument("--cwd", metavar="DIR")
-    bootstrap.add_argument("--guardrails", action="store_true")
+    bootstrap.add_argument(
+        "--with-guardrails",
+        "--guardrails",
+        dest="guardrails",
+        nargs=0,
+        const=True,
+        default=False,
+        action=_SingletonOption,
+    )
+    bootstrap.add_argument("--guardrails-source", metavar="DIR", action=_SingletonOption)
     bootstrap.add_argument("--dry-run", action="store_true")
     bootstrap.add_argument("--json", action="store_true")
     for command in (native_import, bootstrap):
@@ -293,6 +302,12 @@ def _parse_args(argv: list[str]):
             raise _invalid_arguments()
         if args.guardrails and (args.host not in (None, HostId.PI) or args.profile == "clean"):
             raise _invalid_arguments()
+        if args.guardrails_source is not None:
+            if not args.guardrails or args.host not in (None, HostId.PI) or args.profile == "clean":
+                raise _invalid_arguments()
+            from sheba.pi_guardrails import validate_guardrails_source_arg
+
+            validate_guardrails_source_arg(args.guardrails_source)
     if args.command == "preset" or getattr(args, "preset", None) is not None:
         _validate_preset_args(args)
     return args
@@ -1047,6 +1062,8 @@ def _check(args) -> dict:
         resolve_check_inspection,
         surface_suppressed_resources,
     )
+    from sheba.pi_daily import PI_FOOTER_NERD_FONT_ENV
+    from sheba.pi_guardrails import GUARDRAILS_FORCED_JITI_FS_CACHE_ENV
     from sheba.policy import unauthorized_host_plugins, visible_resources
     from sheba.provenance import (
         redact_launcher_label,
@@ -1270,6 +1287,15 @@ def _check(args) -> dict:
         blockers.append("missing_provider_url")
 
     scrubbed = resolution.env_vars_to_scrub | native_extra_scrub | resolution.filtered_only_env
+    injected_env_vars = {
+        key
+        for key, _ in native_startup_env
+        if host is HostId.PI
+        and key in (PI_FOOTER_NERD_FONT_ENV, GUARDRAILS_FORCED_JITI_FS_CACHE_ENV)
+    }
+    if GUARDRAILS_FORCED_JITI_FS_CACHE_ENV in injected_env_vars & scrubbed:
+        component_blockers["pi.guardrails"] = "env_scrub_violation"
+        blockers.append("env_scrub_violation")
     effective_env = dict(env)
     for key, value in native_startup_env:
         effective_env[key] = value
@@ -1278,7 +1304,7 @@ def _check(args) -> dict:
     effective_env["SHEBA_SHIM_DEPTH"] = "1"
 
     def _env_present(name: str) -> bool:
-        if not name or name in scrubbed:
+        if not name or name in scrubbed or name in injected_env_vars:
             return False
         return is_host_env_value_usable(host, effective_env.get(name))
 
@@ -1320,7 +1346,9 @@ def _check(args) -> dict:
             required, name = mcp_credential_requirement(mcp, loaded_config)
             if not required:
                 continue
-            present = bool(name and name in env and effective_env.get(name))
+            present = bool(
+                name and name in env and name not in injected_env_vars and effective_env.get(name)
+            )
             blocker = "missing_env_var"
             if name:
                 display_name = redact_env_var_name(name)
@@ -1897,16 +1925,44 @@ def _check(args) -> dict:
             "Verify or reinstall the Sheba package so Pi Daily assets match pinned digests. "
             + next_action
         )
-    if host is HostId.PI and "endpoint_lock_violation" in blockers:
-        next_action = (
-            "Endpoint lock conflicts with active extensions. Retry with `--profile clean` and "
-            "`--no-extensions`, or disable the conflicting extension and re-check. " + next_action
-        )
-    elif host is HostId.PI and "pi_daily_asset_invalid" in blockers:
-        next_action = (
-            "Verify or reinstall the Sheba package so Pi Daily assets match pinned digests. "
-            + next_action
-        )
+    elif host is HostId.PI and "pi_guardrails_unverified" in blockers:
+        gr_info = (launch_report.get("pi") or {}).get("guardrails") or {}
+        detail = gr_info.get("detail")
+        if detail == "source_missing":
+            next_action = (
+                "Import offline Guardrails with `sheba bootstrap pi --with-guardrails "
+                "--guardrails-source <DIR>` or set guardrails = false. " + next_action
+            )
+        elif detail == "policy_override":
+            next_action = (
+                "Remove guardrails.json override files from agent or project .pi/extensions, "
+                "or set guardrails = false. " + next_action
+            )
+        elif detail == "extension_conflict":
+            next_action = (
+                "Remove conflicting extensions, --no-extensions, or delegates, or set "
+                "guardrails = false. " + next_action
+            )
+        elif detail == "host_mismatch":
+            next_action = (
+                "Use the pinned standalone Pi 1.10.0 binary or set guardrails = false. "
+                + next_action
+            )
+        elif detail == "tree_invalid":
+            next_action = (
+                "Remove the invalid sealed Guardrails cache object and re-run "
+                "`sheba bootstrap pi --with-guardrails --guardrails-source <DIR>`. " + next_action
+            )
+        elif detail == "workspace_unknown":
+            next_action = (
+                "Launch from a verifiable workspace without unknown session resume, or set "
+                "guardrails = false. " + next_action
+            )
+        else:
+            next_action = (
+                "Verify Guardrails qualification inputs for Pi Daily terminal-tui or set "
+                "guardrails = false. " + next_action
+            )
     if args.surface is not None or args.instance is not None:
         replay = ["sheba" if sheba_exe_redacted else sheba_exe, args.command, "--host", host.value]
         selected_options = {
@@ -2042,9 +2098,14 @@ def _print_check(report: dict) -> None:
         footer_state = "on" if footer["planned"] else "off"
         nerd_suffix = " (nerd-font)" if footer["nerd_font"] else ""
         rules_state = "on" if pi_info["engineering_rules"] else "off"
+        gr = pi_info["guardrails"]
+        gr_state = "on" if gr["planned"] else "off"
+        gr_extra = f"/{gr['materialization']}" if gr["requested"] else ""
+        gr_detail = f":{gr['detail']}" if gr["detail"] else ""
         print(
             f"Pi daily loading={pi_info['resource_loading']} tools={tools} "
-            f"rules={rules_state} prompts={prompts} footer={footer_state}{nerd_suffix}"
+            f"rules={rules_state} prompts={prompts} footer={footer_state}{nerd_suffix} "
+            f"guardrails={gr_state}{gr_extra}{gr_detail}"
         )
     if launch["approval_owner"] == "rpc-client":
         print("RPC approval belongs to the client. Sheba has not verified client approval.")
@@ -2254,6 +2315,7 @@ def _setup_command(args) -> int:
             instance_name=args.instance_name,
             model=args.model,
             guardrails=args.guardrails,
+            guardrails_source=args.guardrails_source,
             dry_run=args.dry_run,
         )
         if interactive:
@@ -2276,6 +2338,7 @@ def _setup_command(args) -> int:
 
     plan = rebuild()
     code = plan.exit_code
+    applied_report: dict[str, object] | None = None
     status = "blocked" if plan.blockers else "preview" if plan.changes else "unchanged"
     if not plan.blockers and not args.dry_run:
         if args.accept_plan is not None and args.accept_plan != plan.digest:
@@ -2294,13 +2357,14 @@ def _setup_command(args) -> int:
             status, code = "blocked", ExitCode.CONFLICT_OR_DENIED
         elif plan.changes:
             try:
-                status = apply_setup_plan(plan, rebuild=rebuild, env=env)["status"]
+                applied_report = apply_setup_plan(plan, rebuild=rebuild, env=env)
+                status = str(applied_report["status"])
             except ShebaError as exc:
                 if exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
                     raise
                 plan.blockers.append(exc.code)
                 status, code = "blocked", exc.exit_code
-    report = plan.report(status)
+    report = applied_report if applied_report is not None else plan.report(status)
     if args.command == "import":
         report = {
             **plan.details,

@@ -150,13 +150,19 @@ def launch_preview_report(
     )
     if pi_plan is not None:
         for item in pi_plan.decisions:
-            merged_decisions.setdefault(
-                item.scope,
-                (
+            if item.scope == "pi.guardrails":
+                merged_decisions[item.scope] = (
                     "blocked" if item.scope in component_blockers else item.action,
                     component_blockers.get(item.scope, item.reason),
-                ),
-            )
+                )
+            else:
+                merged_decisions.setdefault(
+                    item.scope,
+                    (
+                        "blocked" if item.scope in component_blockers else item.action,
+                        component_blockers.get(item.scope, item.reason),
+                    ),
+                )
         if (
             pi_plan.intent.engineering_rules_requested
             and "pi.engineering_rules" not in merged_decisions
@@ -180,6 +186,15 @@ def launch_preview_report(
                 merged_decisions["pi.footer"] = ("blocked", "pi_daily_asset_invalid")
             elif pi_plan.footer_planned:
                 merged_decisions["pi.footer"] = ("enabled", "surface_allowed")
+
+    guardrails_action = merged_decisions.get("pi.guardrails", (None,))[0]
+    if guardrails_action in ("pending", "enabled"):
+        if endpoint_blocked:
+            merged_decisions["pi.guardrails"] = ("blocked", "endpoint_lock_violation")
+        elif guardrails_action == "pending":
+            merged_decisions["pi.guardrails"] = ("blocked", "pi_guardrails_unverified")
+        elif asset_blocked:
+            merged_decisions["pi.guardrails"] = ("blocked", "pi_daily_asset_invalid")
 
     report: dict[str, object] = {
         "surface": context.surface,
@@ -211,6 +226,43 @@ def launch_preview_report(
             footer_planned = pi_plan.footer_planned and not endpoint_blocked and not asset_blocked
             rules_planned = pi_plan.engineering_rules_planned and not asset_blocked
             prompts_planned = [] if asset_blocked else list(pi_plan.prompt_templates_planned)
+            guardrails_info = pi_plan.guardrails_state
+            if guardrails_info is not None:
+                gr_blocker = component_blockers.get("pi.guardrails")
+                gr_planned = (
+                    guardrails_info.planned
+                    and not endpoint_blocked
+                    and not asset_blocked
+                    and gr_blocker is None
+                )
+                gr_detail = guardrails_info.detail
+                if (
+                    endpoint_blocked
+                    and context.surface is Surface.TERMINAL_TUI
+                    and guardrails_info.requested
+                ):
+                    gr_detail = "endpoint_lock_violation"
+                elif gr_blocker is not None:
+                    gr_detail = gr_blocker
+                elif asset_blocked and guardrails_info.planned:
+                    gr_detail = "pi_daily_asset_invalid"
+                guardrails_report = {
+                    "requested": guardrails_info.requested,
+                    "planned": gr_planned,
+                    "version": guardrails_info.version,
+                    "materialization": guardrails_info.materialization,
+                    "qualification": guardrails_info.qualification,
+                    "detail": gr_detail,
+                }
+            else:
+                guardrails_report = {
+                    "requested": pi_plan.intent.guardrails_requested,
+                    "planned": False,
+                    "version": PI_DAILY_GUARDRAILS_VERSION,
+                    "materialization": "not_checked",
+                    "qualification": CapabilityState.UNVERIFIED.value,
+                    "detail": None,
+                }
             report["pi"] = {
                 "resource_loading": pi_plan.intent.resource_loading.value,
                 "tools_add_requested": list(pi_plan.intent.tools_add_requested),
@@ -225,14 +277,7 @@ def launch_preview_report(
                     "planned": footer_planned,
                     "nerd_font": bool(footer_planned and pi_plan.footer_nerd_font),
                 },
-                "guardrails": {
-                    "requested": pi_plan.intent.guardrails_requested,
-                    "planned": False,
-                    "version": PI_DAILY_GUARDRAILS_VERSION,
-                    "materialization": "not_checked",
-                    "qualification": CapabilityState.UNVERIFIED.value,
-                    "detail": None,
-                },
+                "guardrails": guardrails_report,
             }
         else:
             report["pi"] = {

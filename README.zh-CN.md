@@ -49,7 +49,11 @@ sheba bootstrap pi --profile daily --dry-run --json
 sheba bootstrap pi --profile daily
 ```
 
-自动化可用 `--accept-plan DIGEST` 确认预览中的计划，或用 `--yes` 确认当前计划。用 `--instance native` 复用原生目录，用 `--instance managed --instance-name ID` 创建隔离实例。全新配置默认使用 `daily`，已有选择时沿用。用 `--model` 显式选择模型。Pi daily 的 `--guardrails` 记录启用意图，状态仍为 `unverified`。
+自动化可用 `--accept-plan DIGEST` 确认预览中的计划，或用 `--yes` 确认当前计划。用 `--instance native` 复用原生目录，用 `--instance managed --instance-name ID` 创建隔离实例。全新配置默认使用 `daily`，已有选择时沿用。用 `--model` 显式选择模型。
+
+日常使用可直接运行 `sheba run pi --profile daily`。默认配方增加 `grep`、`find`、`ls` 和 `codemode`，提供仓库导航、脚本编写、反例审查三个 Sheba 技能，以及 `/sheba-do`、`/sheba-review` 两条提示词命令、工程规范和自适应终端状态栏。
+
+**人工审批默认关闭**，可在固定的 Linux x86_64 Pi 1.10.0 独立发行版交互终端上选用。运行 `sheba bootstrap pi --profile daily --with-guardrails` 可从本机导入 Guardrails 0.24.2。若已还原的依赖目录在其他位置，可加 `--guardrails-source DIR` 指定绝对路径。整个过程无需下载。Pi RPC 和无头启动会跳过此扩展。详见[离线准备、适用范围和回退方法](docs/daily-presets.md#8-pi-daily-offline-guardrails)。
 
 默认发布 `sheba-pi`、`sheba-codex` 和 `sheba-agy`。DSH 需显式使用 `sheba export-bin --include-unverified` 导出。Codex app-server 和 AGY ACP 使用各自独立的 public 目录。托管 AGY 独立启动仍未验证，启动保护返回退出码 4。
 

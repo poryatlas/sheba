@@ -15675,7 +15675,7 @@ _T031_PUBLIC_COMMANDS = {
 _T031_BASH_PROBE = r"""
 source "$1" || exit
 shift
-COMP_WORDS=(sheba "$@" "")
+COMP_WORDS=(sheba "$@")
 COMP_CWORD=$((${#COMP_WORDS[@]} - 1))
 COMP_LINE="${COMP_WORDS[*]}"
 COMP_POINT=${#COMP_LINE}
@@ -15688,9 +15688,13 @@ compadd() {
     [[ "$1" == -- ]] && shift
     printf '%s\n' "$@"
 }
+_files() {
+    [[ "$#" == 1 && "$1" == -/ ]] || return 1
+    printf '%s\n' 'directory-completion'
+}
 source "$1" || exit
 shift
-words=(sheba "$@" "")
+words=(sheba "$@")
 CURRENT=${#words}
 _sheba_complete
 """
@@ -15783,21 +15787,27 @@ def _t031_fish_declarations(script: str) -> dict[tuple[str, ...], set[str]]:
 
 
 def _t031_query_completion(
-    binary: str, shell: str, script: Path, words: tuple[str, ...], v03_env: HermeticEnv
+    binary: str,
+    shell: str,
+    script: Path,
+    words: tuple[str, ...],
+    v03_env: HermeticEnv,
+    *,
+    current: str = "",
 ) -> set[str]:
     if shell == "fish":
         command = [binary, "--no-config", "-c", 'source "$argv[1]"; complete -C "$argv[2]"', script]
-        prefix = " ".join(("sheba", *words, ""))
+        prefix = " ".join(("sheba", *words, current))
         queries = [(prefix,)]
-        if not words or not words[-1].startswith("-"):
+        if not current and (not words or not words[-1].startswith("-")):
             # Fish suggests options after a leading dash.
             queries.append((prefix + "-",))
     elif shell == "zsh":
         command = [binary, "-f", "-c", _T031_ZSH_PROBE, "sheba", script]
-        queries = [words]
+        queries = [(*words, current)]
     else:
         command = [binary, "--noprofile", "--norc", "-c", _T031_BASH_PROBE, "sheba", script]
-        queries = [words]
+        queries = [(*words, current)]
     tokens = set()
     for query in queries:
         result = subprocess.run(
@@ -15874,7 +15884,9 @@ def _t031_completion_cases() -> dict[tuple[str, ...], set[str]]:
             "--instance",
             "--instance-name",
             "--model",
+            "--with-guardrails",
             "--guardrails",
+            "--guardrails-source",
             "--cwd",
             "--dry-run",
             "--yes",
@@ -15884,6 +15896,7 @@ def _t031_completion_cases() -> dict[tuple[str, ...], set[str]]:
         },
         ("bootstrap", "--profile"): {"clean", "daily"},
         ("bootstrap", "--instance"): {"native", "managed"},
+        ("bootstrap", "--"): set(),
         ("import",): {
             "--host",
             "--dry-run",
@@ -15934,17 +15947,21 @@ def test_t031_static_completion_command_scopes(
     if shell == "fish":
         declarations = _t031_fish_declarations(script)
         assert {words: declarations.get(words, set()) for words in cases} == cases
+        assert declarations[("bootstrap", "--guardrails-source")] == {
+            "(__fish_complete_directories)"
+        }
         return
 
     if shell == "zsh":
         assert script.startswith("#compdef sheba\n")
-        dispatch = r"(?ms)^  if \(\( index == 1 \)\); then\n.*?(?=^  (?:COMPREPLY=|if \[\[ -n))"
+        dispatch = r"(?ms)^  if \(\( index == 1 \)\); then\n.*?^  fi\n"
         (zsh_dispatch,) = re.findall(dispatch, script)
         assert re.findall(dispatch, t031_audited_completion("bash")) == [zsh_dispatch]
     assert '== "--" ]]' in script[: script.index("  if (( index == 1 )); then")]
     declarations = dict(re.findall(r"(?m)^ +([\w-]+)\) candidates='([^']*)' ;;$", script))
     for words in (("mux", "status"), ("mux", "open"), ("mux", "run"), ("review",)):
         assert set(declarations[words[-1]].split()) == cases[words]
+    assert set(declarations["bootstrap"].split()) == cases[("bootstrap",)] - {"pi", "codex", "agy"}
     candidate_sets = [set(value.split()) for value in re.findall(r"candidates='([^']*)'", script)]
     (run_hosts,) = re.findall(r'candidates="\$candidates ([^"]+)"', script)
     (run_options,) = re.findall(r"(?m)^      run\) candidates='([^']*)' ;;$", script)
@@ -15976,6 +15993,22 @@ def test_t031_completion_command_scopes(
                 f"unexpected {sorted(actual - expected)}"
             )
     assert not differences, "\n".join(differences)
+
+    if shell in ("bash", "zsh"):
+        completion_root = v03_env.root / "guardrails-inputs"
+        restored = completion_root / "restored"
+        restored.mkdir(parents=True)
+        (completion_root / "archive.tgz").touch()
+        actual = _t031_query_completion(
+            binary,
+            shell,
+            script_path,
+            ("bootstrap", "pi", "--with-guardrails", "--guardrails-source"),
+            v03_env,
+            current=f"{completion_root}/",
+        )
+        assert actual == ({str(restored)} if shell == "bash" else {"directory-completion"})
+
     mux_evidence.record(
         capability,
         types.ExecutionStatus.PASS,

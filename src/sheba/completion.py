@@ -36,7 +36,7 @@ _sheba_complete() {
       check) candidates='--host --profile --model --preset --entry --evidence --surface --instance -C --cwd --json --help -h' ;;
       doctor) candidates='--host --profile --model --preset --entry --evidence --surface --instance -C --cwd --json --help -h' ;;
       init) candidates='--cwd --json --help -h' ;;
-      bootstrap) candidates='--profile --instance --instance-name --model --guardrails --cwd --dry-run --yes --accept-plan --json --help -h' ;;
+      bootstrap) candidates='--profile --instance --instance-name --model --with-guardrails --guardrails --guardrails-source --cwd --dry-run --yes --accept-plan --json --help -h' ;;
       grant) candidates='--revoke --scope -C --cwd --json --help -h' ;;
       export-bin) candidates='--bin-dir --dry-run --prune --force --include-unverified --json --help -h' ;;
       claim) candidates='--host --target -C --cwd --json --accept-current --help -h' ;;
@@ -81,7 +81,7 @@ _sheba_complete() {
         ;;
     esac
     if [[ "$command" == bootstrap ]] && (( index == 2 )); then
-      candidates='--profile --instance --instance-name --model --guardrails --cwd --dry-run --yes --accept-plan --json --help -h pi codex agy'
+      candidates='--profile --instance --instance-name --model --with-guardrails --guardrails --guardrails-source --cwd --dry-run --yes --accept-plan --json --help -h pi codex agy'
     fi
     if [[ "$command" == run || "$command" == check || "$command" == doctor ]]; then
       local expect='' seen_host='' token
@@ -95,7 +95,7 @@ _sheba_complete() {
           continue
         fi
         case "$token" in
-          --accept-plan|--annotations|--approval|--backend|--base|--bin-dir|--cwd|--entry|--evidence|--focus|--head|--host|--instance|--instance-name|--model|--path|--preset|--profile|--review-model|--revision|--scope|--size|--source|--split|--surface|--target|--title|-C) expect="$token" ;;
+          --accept-plan|--annotations|--approval|--backend|--base|--bin-dir|--cwd|--entry|--evidence|--focus|--guardrails-source|--head|--host|--instance|--instance-name|--model|--path|--preset|--profile|--review-model|--revision|--scope|--size|--source|--split|--surface|--target|--title|-C) expect="$token" ;;
           --*=*) ;;
           pi|codex|agy) seen_host="$token" ;;
         esac
@@ -134,7 +134,7 @@ _sheba_complete() {
             candidates='project_models project_settings user_config user_mcp_config user_plugins'
           fi
           ;;
-        --bin-dir|--cwd|-C|--profile|--model|--preset|--revision|--instance|--instance-name|--source|--review-model|--accept-plan|--entry|--size|--title|--base|--head|--path|--focus|--annotations) candidates='' ;;
+        --bin-dir|--cwd|-C|--profile|--model|--guardrails-source|--preset|--revision|--instance|--instance-name|--source|--review-model|--accept-plan|--entry|--size|--title|--base|--head|--path|--focus|--annotations) candidates='' ;;
       esac
     fi
     if [[ "$command" == run || "$command" == check || "$command" == doctor ]]; then
@@ -150,6 +150,10 @@ _sheba_complete() {
           --profile) candidates='clean daily' ;;
       esac
     fi
+  fi
+  if [[ "$command" == bootstrap && "$previous" == --guardrails-source ]]; then
+    _files -/
+    return 0
   fi
   if [[ -n "$candidates" ]]; then
     if [[ -n "$prefix" ]]; then
@@ -186,7 +190,7 @@ fi
       check) candidates='--host --profile --model --preset --entry --evidence --surface --instance -C --cwd --json --help -h' ;;
       doctor) candidates='--host --profile --model --preset --entry --evidence --surface --instance -C --cwd --json --help -h' ;;
       init) candidates='--cwd --json --help -h' ;;
-      bootstrap) candidates='--profile --instance --instance-name --model --guardrails --cwd --dry-run --yes --accept-plan --json --help -h' ;;
+      bootstrap) candidates='--profile --instance --instance-name --model --with-guardrails --guardrails --guardrails-source --cwd --dry-run --yes --accept-plan --json --help -h' ;;
       grant) candidates='--revoke --scope -C --cwd --json --help -h' ;;
       export-bin) candidates='--bin-dir --dry-run --prune --force --include-unverified --json --help -h' ;;
       claim) candidates='--host --target -C --cwd --json --accept-current --help -h' ;;
@@ -231,7 +235,7 @@ fi
         ;;
     esac
     if [[ "$command" == bootstrap ]] && (( index == 2 )); then
-      candidates='--profile --instance --instance-name --model --guardrails --cwd --dry-run --yes --accept-plan --json --help -h pi codex agy'
+      candidates='--profile --instance --instance-name --model --with-guardrails --guardrails --guardrails-source --cwd --dry-run --yes --accept-plan --json --help -h pi codex agy'
     fi
     if [[ "$command" == run || "$command" == check || "$command" == doctor ]]; then
       local expect='' seen_host='' token
@@ -245,7 +249,7 @@ fi
           continue
         fi
         case "$token" in
-          --accept-plan|--annotations|--approval|--backend|--base|--bin-dir|--cwd|--entry|--evidence|--focus|--head|--host|--instance|--instance-name|--model|--path|--preset|--profile|--review-model|--revision|--scope|--size|--source|--split|--surface|--target|--title|-C) expect="$token" ;;
+          --accept-plan|--annotations|--approval|--backend|--base|--bin-dir|--cwd|--entry|--evidence|--focus|--guardrails-source|--head|--host|--instance|--instance-name|--model|--path|--preset|--profile|--review-model|--revision|--scope|--size|--source|--split|--surface|--target|--title|-C) expect="$token" ;;
           --*=*) ;;
           pi|codex|agy) seen_host="$token" ;;
         esac
@@ -284,7 +288,7 @@ fi
             candidates='project_models project_settings user_config user_mcp_config user_plugins'
           fi
           ;;
-        --bin-dir|--cwd|-C|--profile|--model|--preset|--revision|--instance|--instance-name|--source|--review-model|--accept-plan|--entry|--size|--title|--base|--head|--path|--focus|--annotations) candidates='' ;;
+        --bin-dir|--cwd|-C|--profile|--model|--guardrails-source|--preset|--revision|--instance|--instance-name|--source|--review-model|--accept-plan|--entry|--size|--title|--base|--head|--path|--focus|--annotations) candidates='' ;;
       esac
     fi
     if [[ "$command" == run || "$command" == check || "$command" == doctor ]]; then
@@ -302,6 +306,12 @@ fi
     fi
   fi
   COMPREPLY=()
+  if [[ "$command" == bootstrap && "$previous" == --guardrails-source ]]; then
+    while IFS= read -r match; do
+      COMPREPLY+=("$prefix$match")
+    done < <(compgen -d -- "$current")
+    return 0
+  fi
   if [[ -n "$candidates" ]]; then
     while IFS= read -r match; do
       COMPREPLY+=("$prefix$match")
@@ -395,7 +405,9 @@ complete -c sheba -n '__sheba_context bootstrap' -l profile -r -f -a 'clean dail
 complete -c sheba -n '__sheba_context bootstrap' -l instance -r -f -a 'native managed'
 complete -c sheba -n '__sheba_context bootstrap' -l instance-name -r -f
 complete -c sheba -n '__sheba_context bootstrap' -l model -r -f
+complete -c sheba -n '__sheba_context bootstrap' -l with-guardrails
 complete -c sheba -n '__sheba_context bootstrap' -l guardrails
+complete -c sheba -n '__sheba_context bootstrap' -l guardrails-source -r -f -a '(__fish_complete_directories)'
 complete -c sheba -n '__sheba_context bootstrap' -l cwd -r -f
 complete -c sheba -n '__sheba_context bootstrap' -l dry-run
 complete -c sheba -n '__sheba_context bootstrap' -l yes

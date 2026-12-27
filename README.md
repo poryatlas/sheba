@@ -57,7 +57,11 @@ sheba bootstrap pi --profile daily --dry-run --json
 sheba bootstrap pi --profile daily
 ```
 
-For automation, pass `--accept-plan DIGEST` from the preview, or use `--yes` to approve the current plan. Use `--instance native` to reuse a native root and `--instance managed --instance-name ID` for an isolated instance. A fresh bootstrap selects `daily` by default and preserves an existing selection. `--model` opts into a specific model. `--guardrails` records intent for Pi daily and reports it as unverified.
+For automation, pass `--accept-plan DIGEST` from the preview, or use `--yes` to approve the current plan. Use `--instance native` to reuse a native root and `--instance managed --instance-name ID` for an isolated instance. A fresh bootstrap selects `daily` by default and preserves an existing selection. Use `--model` to select a model.
+
+Start Pi with `sheba run pi --profile daily`. The starter adds `grep`, `find`, `ls` and `codemode`, three Sheba skills for navigation, scripting and review, the `/sheba-do` and `/sheba-review` prompts, engineering guidance and an adaptive terminal footer.
+
+**Optional manual approval** is available for the pinned Linux x86_64 Pi 1.10.0 standalone terminal. Run `sheba bootstrap pi --profile daily --with-guardrails` to import Guardrails 0.24.2 from local files. Use `--guardrails-source DIR` for an alternate absolute path to the restored dependency tree. Nothing is downloaded. Pi RPC and headless launches skip this extension. See [offline setup, scope and rollback](docs/daily-presets.md#8-pi-daily-offline-guardrails).
 
 The default launchers are `sheba-pi`, `sheba-codex`, and `sheba-agy`. Use `sheba export-bin --include-unverified` to explicitly export DSH. Codex app-server and AGY ACP use separate public roots. Managed AGY standalone remains unverified and its launch protection returns exit 4. Complete Pi login from the chosen interactive launcher and use the native Codex login flow with the corresponding `CODEX_HOME`.
 

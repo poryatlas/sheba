@@ -1697,6 +1697,7 @@ def _plan_launch(
             or not final_env.keys().isdisjoint(resolution.grant_dependent_env_vars)
         )
     from sheba.pi_daily import PI_FOOTER_NERD_FONT_ENV
+    from sheba.pi_guardrails import GUARDRAILS_FORCED_JITI_FS_CACHE_ENV
 
     injected_env_vars = frozenset(
         key
@@ -1704,7 +1705,11 @@ def _plan_launch(
             *native.env_updates,
             *(resources.env_updates if resources is not None else ()),
         )
-        if key not in env or (adapter.host_id is HostId.PI and key == PI_FOOTER_NERD_FONT_ENV)
+        if key not in env
+        or (
+            adapter.host_id is HostId.PI
+            and key in (PI_FOOTER_NERD_FONT_ENV, GUARDRAILS_FORCED_JITI_FS_CACHE_ENV)
+        )
     )
     return _LaunchPlan(
         parsed,
@@ -1765,6 +1770,7 @@ def _verify_launch_environment(plan: _LaunchPlan) -> None:
         )
     if host is HostId.PI:
         from sheba.pi_daily import PI_FOOTER_NERD_FONT_ENV, PiDailyPlan
+        from sheba.pi_guardrails import GUARDRAILS_FORCED_JITI_FS_CACHE_ENV
 
         pi_daily = plan.native.pi_daily
         if PI_FOOTER_NERD_FONT_ENV in plan.native.env_updates and (
@@ -1776,6 +1782,17 @@ def _verify_launch_environment(plan: _LaunchPlan) -> None:
         ):
             raise ConflictOrDeniedError(
                 "Pi footer environment binding mismatch", code="env_scrub_violation"
+            )
+        if (
+            isinstance(pi_daily, PiDailyPlan)
+            and pi_daily.guardrails
+            and (
+                GUARDRAILS_FORCED_JITI_FS_CACHE_ENV in plan.scrubbed
+                or plan.final_env.get(GUARDRAILS_FORCED_JITI_FS_CACHE_ENV) != "0"
+            )
+        ):
+            raise ConflictOrDeniedError(
+                "Pi Guardrails loader environment binding mismatch", code="env_scrub_violation"
             )
 
 

@@ -8,6 +8,7 @@ import subprocess
 import tomllib
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from shlex import join
 
@@ -17,6 +18,24 @@ from sheba.hosts import get_adapter
 from sheba.hosts.agy import _validate_acp_plugin_projection, _validate_standalone_plugins
 from sheba.hosts.import_config import _HOME_DEFAULTS, _ROOT_FIELDS, _expand_home
 from sheba.pi_daily import PI_DAILY_PROFILE_ID, PI_DAILY_SKILL_IDS_SET
+from sheba.pi_daily_store import guard_store_destination
+from sheba.pi_guardrails import (
+    PI_GUARDRAILS_IMPORT_KEY,
+    PI_GUARDRAILS_MANIFEST_ID,
+    PI_GUARDRAILS_TREE_SHA256,
+    GuardrailsError,
+    check_guardrails_policy_overrides,
+    check_guardrails_shadow_node_modules,
+    default_guardrails_source_dir,
+    guardrails_evidence_state,
+    guardrails_sealed_root,
+    publish_guardrails_tree_locked,
+    read_and_verify_guardrails_source,
+    rollback_guardrails_preparation,
+    validate_guardrails_source_arg,
+    verify_guardrails_host_target,
+    verify_sealed_guardrails_tree,
+)
 from sheba.policy import resolve_effective
 from sheba.provenance import redact_identifier, redact_launcher_label, redact_path
 from sheba.setup_plan import (
@@ -42,11 +61,14 @@ from sheba.types import (
     ID_RE,
     CapabilityState,
     ConflictOrDeniedError,
+    ExitCode,
     HostId,
     HostUnavailableError,
     InvalidInputError,
     LoadedConfig,
     MissingBindingError,
+    Surface,
+    SurfaceContext,
     Visibility,
 )
 
@@ -66,6 +88,7 @@ class BootstrapOptions:
     instance_name: str | None = None
     model: str | None = None
     guardrails: bool = False
+    guardrails_source: str | None = None
     dry_run: bool = False
 
 
@@ -362,8 +385,21 @@ def choose_bootstrap_options(
     guardrails = options.guardrails or (
         host is HostId.PI
         and _bootstrap_profile(loaded, host, profile) in ("daily", "pi-daily")
-        and ask("Record Guardrails intent? [y/N] ").lower() in {"y", "yes"}
+        and ask(
+            "Enable offline Guardrails 0.24.2 for Pi Daily terminal-tui launches? "
+            "(Adds startup overhead; excluded on RPC/headless) [y/N] "
+        ).lower()
+        in {"y", "yes"}
     )
+    if options.guardrails_source is not None and (
+        not guardrails
+        or host is not HostId.PI
+        or _bootstrap_profile(loaded, host, profile) not in ("daily", "pi-daily")
+    ):
+        raise InvalidInputError(
+            "--guardrails-source requires --with-guardrails on the Pi daily profile",
+            code="invalid_arguments",
+        )
     return replace(
         options, host=host, instance=instance, profile=profile, model=model, guardrails=guardrails
     )
@@ -380,6 +416,14 @@ def build_bootstrap_plan(cwd: str, env: dict[str, str], options: BootstrapOption
         raise InvalidInputError(
             "guardrails requires the Pi daily profile", code="invalid_arguments"
         )
+    explicit_guardrails_source: Path | None = None
+    if options.guardrails_source is not None:
+        if not options.guardrails or host is not HostId.PI or selected not in ("daily", "pi-daily"):
+            raise InvalidInputError(
+                "--guardrails-source requires --with-guardrails on the Pi daily profile",
+                code="invalid_arguments",
+            )
+        explicit_guardrails_source = validate_guardrails_source_arg(options.guardrails_source)
 
     if any(
         redact_identifier(value) != value
@@ -753,13 +797,299 @@ def build_bootstrap_plan(cwd: str, env: dict[str, str], options: BootstrapOption
         host is not HostId.AGY
         or (standalone_blocker is None and acp_blocker is None and selection.model_id is None)
     )
+    guardrails_materialization = "not_checked"
+    guardrails_qualification = CapabilityState.UNVERIFIED.value
+    guardrails_status = "disabled"
+    guardrails_next_action: str | None = None
+    guardrails_blocked_code: str | None = None
+    guardrails_blocked_exit = ExitCode.CONFLICT_OR_DENIED
+    if host is HostId.PI and selected_profile.name == PI_DAILY_PROFILE_ID:
+        if options.guardrails:
+            from sheba.hosts.pi import (
+                _check_pi_endpoint_lock,
+                _native_model_catalogs,
+                _native_model_selections,
+                _native_route_bindings,
+                _observe_binary,
+                _plan_pi_assistant,
+                _possible_external_pi_auth,
+            )
+            from sheba.pi_daily import PI_DAILY_LAUNCHER_POLICY_REVISION
+
+            denied_for_guardrails = _denied_machine_instance_roots(
+                merged.machine_config, authorized_instance=None
+            )
+            cache_state: str = "missing"
+            cache_target = guardrails_sealed_root(state_dir)
+            cache_corrupt = False
+            try:
+                guard_store_destination(
+                    state_dir,
+                    config=merged,
+                    env=env,
+                    denied_roots=denied_for_guardrails,
+                    shim_dir=bin_dir,
+                )
+                cache_state = verify_sealed_guardrails_tree(state_dir)
+            except (GuardrailsError, ConflictOrDeniedError):
+                cache_state = "invalid"
+                cache_corrupt = True
+            source_to_import: Path | None = None
+            source_identity: tuple[int, ...] | None = None
+            if cache_corrupt:
+                guardrails_materialization = "invalid"
+                guardrails_blocked_code = "tree_invalid"
+                guardrails_next_action = (
+                    "Remove the corrupted sealed Guardrails object and re-run "
+                    "`sheba bootstrap pi --with-guardrails --guardrails-source <DIR>`."
+                )
+            elif explicit_guardrails_source is not None or cache_state == "missing":
+                candidate_source = explicit_guardrails_source or default_guardrails_source_dir(env)
+                if candidate_source is None or (
+                    explicit_guardrails_source is None and not candidate_source.exists()
+                ):
+                    guardrails_materialization = "missing"
+                    guardrails_blocked_code = "source_missing"
+                    guardrails_next_action = (
+                        "Re-run with `sheba bootstrap pi --with-guardrails "
+                        "--guardrails-source <DIR>`."
+                    )
+                else:
+                    try:
+                        read_and_verify_guardrails_source(
+                            candidate_source,
+                            excluded=(state_dir,),
+                            denied_roots=denied_for_guardrails,
+                        )
+                        source_identity = _path_stamp(candidate_source)
+                    except GuardrailsError as exc:
+                        guardrails_materialization = (
+                            "verified" if cache_state == "verified" else "invalid"
+                        )
+                        guardrails_blocked_code = exc.detail
+                        guardrails_next_action = exc.hint or (
+                            "Supply a verified restored Guardrails 0.24.2 source directory."
+                        )
+                    else:
+                        if cache_state == "missing":
+                            source_to_import = candidate_source
+            if guardrails_blocked_code is None:
+                guardrails_materialization = cache_state
+                try:
+                    check_guardrails_shadow_node_modules(state_dir)
+                except GuardrailsError as exc:
+                    if cache_state == "verified":
+                        guardrails_materialization = "invalid"
+                    guardrails_blocked_code = exc.detail
+                    guardrails_next_action = exc.hint
+            if guardrails_blocked_code is None:
+                try:
+                    verify_guardrails_host_target(binary, denied_roots=denied_for_guardrails)
+                except GuardrailsError as exc:
+                    guardrails_blocked_code = exc.detail
+                    guardrails_next_action = (
+                        "Install the pinned standalone Pi 1.10.0 distribution before enabling "
+                        "Guardrails."
+                    )
+            if guardrails_blocked_code is None:
+                try:
+                    check_guardrails_policy_overrides(cwd, root)
+                except GuardrailsError as exc:
+                    guardrails_blocked_code = exc.detail
+                    guardrails_next_action = (
+                        "Remove guardrails.json override files or omit --with-guardrails."
+                    )
+            tui_context = SurfaceContext(
+                HostId.PI, Surface.TERMINAL_TUI, "standalone", False, True, True
+            )
+            tui_parsed = adapter.parse_args([], cwd)
+            try:
+                tui_resolution = resolve_effective(
+                    merged,
+                    effective_cwd=cwd,
+                    env=env,
+                    host=HostId.PI,
+                    cli_profile=selected,
+                    surface_context=tui_context,
+                    enforce_required_env_vars=False,
+                    raise_on_denied=True,
+                )
+                # Guardrails enables extensions, which invalidate an endpoint lock.
+                _check_pi_endpoint_lock(tui_resolution, (), env, has_active_extensions=True)
+                home_dir = env.get("HOME") or os.path.expanduser("~")
+                tui_plan = _plan_pi_assistant(
+                    tui_parsed,
+                    tui_resolution,
+                    merged,
+                    str(root),
+                    home_dir,
+                    env,
+                    denied_roots=denied_for_guardrails,
+                    for_readiness=True,
+                    public_only=False,
+                    real_binary=binary,
+                )
+                _, _, _, gen_at = _observe_binary(cwd, env, merged.machine_config)
+                catalogs = _native_model_catalogs(cwd, str(root), generated_at=gen_at)
+                defaults, selections = _native_model_selections(
+                    merged,
+                    tui_plan.endpoint_candidates,
+                    catalogs,
+                    env,
+                    groups=tui_plan.groups,
+                    inherit_defaults=tui_resolution.model is None,
+                    possible_external_auth=_possible_external_pi_auth(env, cwd, home_dir),
+                    static_registry_verified=False,
+                    builtin_auth_verified=False,
+                    has_active_extensions=True,
+                )
+                tui_bindings = list(
+                    _native_route_bindings(merged, tui_resolution, defaults, selections)
+                )
+                for eff, model_ids in tui_bindings:
+                    _check_pi_endpoint_lock(
+                        eff,
+                        catalogs,
+                        env,
+                        inherited_model=model_ids is None,
+                        scoped_models=model_ids or (),
+                        has_active_extensions=True,
+                    )
+                if guardrails_blocked_code is None:
+                    # Re-evaluate extension conflict & codemode selection on the merged plan.
+                    merged_gs = tui_plan.pi_plan.guardrails_state if tui_plan.pi_plan else None
+                    if (
+                        tui_plan.guardrails_error is not None
+                        and tui_plan.guardrails_error.detail
+                        not in ("source_missing", "evidence_missing")
+                    ):
+                        guardrails_blocked_code = tui_plan.guardrails_error.detail
+                        guardrails_next_action = (
+                            tui_plan.guardrails_error.hint
+                            or "Resolve the Pi Guardrails conflict and re-run bootstrap."
+                        )
+                    else:
+                        merged_codemode = tui_plan.guardrails_codemode_enabled
+                        merged_footer = bool(
+                            tui_plan.pi_plan is not None and tui_plan.pi_plan.footer_planned
+                        )
+                        ev_state = (
+                            CapabilityState.UNVERIFIED
+                            if merged_codemode is None
+                            else guardrails_evidence_state(
+                                footer_enabled=merged_footer,
+                                codemode_enabled=merged_codemode,
+                                surface=Surface.TERMINAL_TUI,
+                            )
+                        )
+                        if ev_state is not CapabilityState.PASSED:
+                            guardrails_blocked_code = "evidence_missing"
+                            guardrails_qualification = ev_state.value
+                            guardrails_next_action = (
+                                "No passing L2 evidence matches this Pi Guardrails launch "
+                                "combination."
+                            )
+                        else:
+                            guardrails_qualification = CapabilityState.PASSED.value
+                            if merged_gs is not None and merged_gs.materialization == "missing":
+                                guardrails_materialization = "missing"
+                            elif cache_state == "verified":
+                                guardrails_materialization = "verified"
+            except InvalidInputError as exc:
+                if exc.code == "endpoint_lock_violation":
+                    guardrails_blocked_code = "endpoint_lock_violation"
+                    guardrails_blocked_exit = ExitCode.INVALID_INPUT_OR_SECURITY
+                    guardrails_next_action = (
+                        "Endpoint lock conflicts with Guardrails. Use `--profile clean` "
+                        "with `--no-extensions` or omit --with-guardrails."
+                    )
+                elif guardrails_blocked_code is None:
+                    guardrails_blocked_code = "extension_conflict"
+                    guardrails_next_action = "Resolve the Pi configuration conflict first."
+            except (ConflictOrDeniedError, MissingBindingError, HostUnavailableError) as exc:
+                if guardrails_blocked_code is None:
+                    guardrails_blocked_code = (
+                        exc.detail if isinstance(exc, GuardrailsError) else "extension_conflict"
+                    )
+                    guardrails_next_action = "Resolve the Pi Guardrails conflict and retry."
+
+            plan.fingerprint["guardrails"] = {
+                "manifest_id": PI_GUARDRAILS_MANIFEST_ID,
+                "tree_digest": PI_GUARDRAILS_TREE_SHA256,
+                "policy_revision": PI_DAILY_LAUNCHER_POLICY_REVISION,
+                "source_identity": source_identity,
+                "target_exists": cache_state != "missing",
+                "target_identity": None if cache_corrupt else _path_stamp(cache_target),
+            }
+            if guardrails_blocked_code is not None:
+                plan.blockers.append(guardrails_blocked_code)
+                plan.exit_code = guardrails_blocked_exit
+                plan.writes.clear()
+                plan.directories.clear()
+                plan.changes.clear()
+                plan.publish = None
+                plan.prepare_locked = None
+                guardrails_status = "unverified"
+            elif source_to_import is not None:
+                guardrails_materialization = "missing"
+                guardrails_status = "unverified"
+                plan.changes.append(
+                    {"target": "pi_daily", "action": "import", "key": PI_GUARDRAILS_IMPORT_KEY}
+                )
+                import_source = source_to_import
+
+                def _record_guardrails_preparation(
+                    target: Path, parent_identity: tuple[int, int], stage_identity: tuple[int, int]
+                ) -> None:
+                    plan.record_preparation(
+                        partial(
+                            rollback_guardrails_preparation, target, parent_identity, stage_identity
+                        )
+                    )
+
+                def _import_guardrails_locked() -> None:
+                    publish_guardrails_tree_locked(
+                        state_dir,
+                        source=import_source,
+                        config=merged,
+                        env=env,
+                        denied_roots=denied_for_guardrails,
+                        shim_dir=bin_dir,
+                        on_staged=_record_guardrails_preparation,
+                    )
+                    if verify_sealed_guardrails_tree(state_dir) != "verified":
+                        raise GuardrailsError(
+                            "Guardrails sealed cache verification failed after import",
+                            detail="tree_invalid",
+                        )
+                    plan.details["guardrails_status"] = "qualified"
+                    pi_daily_details = plan.details.get("pi_daily")
+                    if isinstance(pi_daily_details, dict):
+                        pi_daily_details["guardrails_materialization"] = "verified"
+                        pi_daily_details["guardrails_qualification"] = CapabilityState.PASSED.value
+
+                plan.prepare_locked = _import_guardrails_locked
+            else:
+                guardrails_materialization = "verified"
+                guardrails_status = "qualified"
+        elif guardrails:
+            guardrails_status = "unverified"
+            guardrails_next_action = (
+                "Run `sheba check --host pi --profile daily --surface terminal-tui` "
+                "to verify Guardrails for this launch."
+            )
+        else:
+            guardrails_status = "disabled"
+    else:
+        guardrails_status = "unverified" if guardrails else "disabled"
+
     plan.details.update(
         pin=version,
         profile=redact_identifier(selected),
         instance=instance,
         instance_root=redact_path(str(root)),
         instance_visibility="public" if instance == "managed" else None,
-        guardrails_status="unverified" if guardrails else "disabled",
+        guardrails_status=guardrails_status,
         entry_readiness={
             "standalone": "unverified" if standalone_blocker or missing_binding else "configured",
             "standalone_blocker": standalone_blocker
@@ -803,10 +1133,12 @@ def build_bootstrap_plan(cwd: str, env: dict[str, str], options: BootstrapOption
             "footer": bool(pi_cfg and pi_cfg.footer),
             "footer_nerd_font": bool(pi_cfg and pi_cfg.footer_nerd_font),
             "guardrails_requested": bool(pi_cfg and pi_cfg.guardrails),
-            "guardrails_materialization": "not_checked",
-            "guardrails_qualification": CapabilityState.UNVERIFIED.value,
+            "guardrails_materialization": guardrails_materialization,
+            "guardrails_qualification": guardrails_qualification,
         }
-    if missing_binding:
+    if guardrails_next_action is not None:
+        plan.next_action = guardrails_next_action
+    elif missing_binding:
         plan.next_action = "Bind the provider's env_var in Machine config before launching."
     elif missing_credential:
         plan.next_action = f"Set {missing_credential} before launching."

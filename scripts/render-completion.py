@@ -74,7 +74,9 @@ _PUBLIC_OPTIONS = {
         "--instance",
         "--instance-name",
         "--model",
+        "--with-guardrails",
         "--guardrails",
+        "--guardrails-source",
         "--cwd",
         "--dry-run",
         "--yes",
@@ -134,6 +136,7 @@ _FREE_FORM_OPTIONS = (
     "-C",
     "--profile",
     "--model",
+    "--guardrails-source",
     "--preset",
     "--revision",
     "--instance",
@@ -288,6 +291,12 @@ def _bash_or_zsh(shell: str) -> str:
             + guard
             + body
             + """  COMPREPLY=()
+  if [[ "$command" == bootstrap && "$previous" == --guardrails-source ]]; then
+    while IFS= read -r match; do
+      COMPREPLY+=("$prefix$match")
+    done < <(compgen -d -- "$current")
+    return 0
+  fi
   if [[ -n "$candidates" ]]; then
     while IFS= read -r match; do
       COMPREPLY+=("$prefix$match")
@@ -319,7 +328,11 @@ _sheba_complete() {
 """
         + guard
         + body
-        + """  if [[ -n "$candidates" ]]; then
+        + """  if [[ "$command" == bootstrap && "$previous" == --guardrails-source ]]; then
+    _files -/
+    return 0
+  fi
+  if [[ -n "$candidates" ]]; then
     if [[ -n "$prefix" ]]; then
       compset -P '*='
     fi
@@ -392,6 +405,8 @@ end""",
             option = f"-l {flag[2:]}" if flag.startswith("--") else f"-s {flag[1:]}"
             if flag in _TAKES_VALUE:
                 option += " -r -f"
+            if command == "bootstrap" and flag == "--guardrails-source":
+                option += " -a '(__fish_complete_directories)'"
             values = _ENUMS.get(flag)
             if command == "bootstrap" and flag in _BOOTSTRAP_ENUMS:
                 values = _BOOTSTRAP_ENUMS[flag]
