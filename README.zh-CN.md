@@ -1,27 +1,30 @@
-<img src="assets/banner.png" width="100%" alt="Sheba 夜景，三道青光汇向小卡比兽所在的传送台">
-
-<h1 align="center"><img src="assets/icon.svg" width="72" height="72" align="middle" alt="小卡比兽抱着终端，举起朱红齿轮">&nbsp;Sheba</h1>
+<h1 align="center" id="sheba"><img src="assets/banner.webp" width="100%" alt="Sheba — 夜色中，三道青光汇向小卡比兽所在的传送台"></h1>
 
 <p align="center">
-  <strong>面向本地 Coding Agent（Pi、Codex、dsh、agy）的统一配置、资源与工作台控制面。</strong>
+  开发者可以用 Sheba 按项目设置 Pi 和 Codex 使用的模型与技能。
 </p>
 
 <p align="center">
+  <strong><a href="#从-wheel-安装">安装</a></strong> ·
   <a href="README.md">English</a> · 简体中文
 </p>
 
-<p align="center">
-  <a href="#从-wheel-安装">安装 Sheba</a> · <a href="#初次设置">设置与恢复</a><br>
-  运行 <code>sheba check --json</code> 查看就绪情况，无需登录，不写入文件。
-</p>
+## 从 wheel 安装
 
-<p align="center">
-  <a href="docs/DESIGN.md">顶层设计（English）</a> ·
-  <a href="ROADMAP.md">路线图（English）</a> ·
-  <a href="CONTRIBUTING.md">贡献指南（English）</a> ·
-  <a href="SECURITY.md">安全策略（English）</a> ·
-  <a href="LICENSE">MIT 协议</a>
-</p>
+准备 Python 3.12+ 和 `uv`，选择尚无 `.venv` 的目录，确保 `dist/` 下只有一个可信的 Sheba wheel。可在新检出的仓库中运行 `uv build --wheel` 构建。
+
+```sh
+uv venv
+uv pip install --offline \
+  --no-build --link-mode copy \
+  dist/sheba-*.whl
+. .venv/bin/activate
+sheba check --json
+```
+
+这项检查只读，无需登录。请查看 `readiness` 和 `blockers`。如果缺少宿主（`missing_host_binary`），请参阅[宿主设置与恢复](#初次设置)。
+
+`--link-mode copy` 使内置技能文件通过单硬链接检查。运行 `deactivate` 退出虚拟环境。只要导出的启动器还指向该环境，就应保留它。[离线安装与验证](specs/002-v02-resources-hosts/quickstart.md#2-offline-l0--l1-core-suites--wheel-packaging-check)。
 
 ---
 
@@ -162,19 +165,6 @@ sheba sync --prune-retired-tombstones --json
 
 `import --dry-run` 输出脱敏 TOML 建议。`model set --scope project` 保存模型声明并报告下次启动的生效模型。`sync --target` 选择原生目标，`--profile` 指定清理已被替代投影的 profile。运行跨宿主和 profile 压缩退役记录的 `sync --prune-retired-tombstones` 前，请先重启旧宿主进程。
 
-### 从 wheel 安装
-
-准备 Python 3.12+ 和 `uv`，选择尚无 `.venv` 的目录，确保 `dist/` 下只有一个可信的 Sheba wheel。在全新检出的仓库中，可用 `uv build --wheel` 生成该文件。`--link-mode copy` 使内置技能文件通过单硬链接检查。[离线安装与验证](specs/002-v02-resources-hosts/quickstart.md#2-offline-l0--l1-core-suites--wheel-packaging-check)。
-
-```sh
-uv venv
-uv pip install --offline --no-build --link-mode copy dist/sheba-*.whl
-. .venv/bin/activate
-sheba check --json
-```
-
-检查 `readiness` 和 `blockers`。未安装宿主时可能看到 `missing_host_binary`。运行 `deactivate` 退出虚拟环境。只要导出的启动器还指向该环境，就应保留它。
-
 ### 宿主能力状态
 
 - Pi `1.10.0` 的 standalone 和 RPC 技能、规则均为 `PASS` / `passed`。托管 stdio 和 streamable HTTP MCP 投影均为 `unverified`。启用面向 Pi 的 MCP 会使启动退出 `4`。
@@ -242,9 +232,11 @@ sheba preset remove pi-lite
 - **`v0.4`**：基于 `sheba --json` 消费同一能力与错误模型的 `sheba.nvim`（`0.10+`）交互式管理前端。
 - **`Future`（可能支持，暂未确定）**：候选方向包括 `sheba check --ci`、固定 commit SHA 的 `sheba skill add <repo>@<sha>`、`zellij` / `herdr-core`、worktree-mux 绑定、命名代理、`prompt`/`hook`/`subagent`、实验性 OSC 7501、外部凭据管理器集成（例如 `op run` 式注入）与 OS 加固（均尚未排期承诺）。
 
-完整英文权威文档请查阅 [docs/DESIGN.md](docs/DESIGN.md)、[ROADMAP.md](ROADMAP.md) 与 [CONTRIBUTING.md](CONTRIBUTING.md)。
+完整英文权威文档请查阅[顶层设计](docs/DESIGN.md)和[路线图](ROADMAP.md)。
 
 ## 本地贡献护栏
+
+[贡献指南](CONTRIBUTING.md) · [安全策略](SECURITY.md) · [MIT 许可证](LICENSE)
 
 提交代码前请启用仓库自带的 Git 钩子：
 
@@ -256,4 +248,6 @@ git config --local core.hooksPath .githooks
 
 Sheba 的代码采用 [MIT 许可证](LICENSE)。
 
-Sheba 原样采用 Pory Atlas 的[标准图标](https://github.com/poryatlas/poryatlas/blob/faef3e520bc75c57fa13937e981eac817a015389/assets/sheba.svg)（512 × 512 SVG）和[夜间传送站横幅](https://github.com/poryatlas/poryatlas/blob/fd65c8c0832ef86fd9b7f7397616969817ee696d/assets/banners/sheba.png)（2172 × 724 PNG）。图标以 72 px 显示时，深浅主题下都能看清终端提示符和齿轮。两幅图均为描绘《宝可梦》中小卡比兽的[非官方同人作品](https://github.com/poryatlas/poryatlas/blob/fd65c8c0832ef86fd9b7f7397616969817ee696d/docs/ARTWORK.zh-CN.md#sheba)。代码许可不涵盖该角色。
+<img align="left" src="assets/icon.svg" width="48" height="48" alt="小卡比兽抱着终端，举起朱红齿轮">
+
+这里沿用 Pory Atlas 的 [Sheba 标准图标](https://github.com/poryatlas/poryatlas/blob/faef3e520bc75c57fa13937e981eac817a015389/assets/sheba.svg)。横幅由[原始 PNG](https://github.com/poryatlas/poryatlas/blob/fd65c8c0832ef86fd9b7f7397616969817ee696d/assets/banners/sheba.png) 压缩为 WebP，保留了 2172 × 724 的完整画面。两幅图均为描绘《宝可梦》中小卡比兽的[非官方同人作品](https://github.com/poryatlas/poryatlas/blob/fd65c8c0832ef86fd9b7f7397616969817ee696d/docs/ARTWORK.zh-CN.md#sheba)。代码许可不涵盖该角色。

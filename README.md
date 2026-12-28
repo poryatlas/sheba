@@ -1,27 +1,30 @@
-<img src="assets/banner.png" width="100%" alt="Sheba at night — three beams of light converge on Munchlax's teleport pad">
-
-<h1 align="center"><img src="assets/icon.svg" width="72" height="72" align="middle" alt="Munchlax holding a terminal and raising a red gear">&nbsp;Sheba</h1>
+<h1 align="center" id="sheba"><img src="assets/banner.webp" width="100%" alt="Sheba — three beams of light converge on Munchlax's teleport pad at night"></h1>
 
 <p align="center">
-  <strong>Unified configuration, resource, and workbench control plane for local Coding Agents (Pi, Codex, dsh, agy).</strong>
+  Sheba helps developers choose which models and skills Pi and Codex use in each project.
 </p>
 
 <p align="center">
+  <strong><a href="#install-from-a-wheel">Install</a></strong> ·
   English · <a href="README.zh-CN.md">简体中文</a>
 </p>
 
-<p align="center">
-  <a href="#install-from-a-wheel">Install Sheba</a> · <a href="#day-0-setup">Setup and recovery</a><br>
-  Run <code>sheba check --json</code> for a read-only readiness report. No sign-in required.
-</p>
+## Install from a wheel
 
-<p align="center">
-  <a href="docs/DESIGN.md">Design</a> ·
-  <a href="ROADMAP.md">Roadmap</a> ·
-  <a href="CONTRIBUTING.md">Contributing</a> ·
-  <a href="SECURITY.md">Security</a> ·
-  <a href="LICENSE">MIT License</a>
-</p>
+Use Python 3.12+ and `uv` in a directory without an existing `.venv`. Make sure `dist/` contains exactly one trusted Sheba wheel. You can build it from a fresh checkout with `uv build --wheel`.
+
+```sh
+uv venv
+uv pip install --offline \
+  --no-build --link-mode copy \
+  dist/sheba-*.whl
+. .venv/bin/activate
+sheba check --json
+```
+
+The check is read-only and needs no sign-in. Inspect `readiness` and `blockers`. If a host is missing (`missing_host_binary`), follow [host setup and recovery](#day-0-setup).
+
+`--link-mode copy` keeps the bundled skills single-linked. Run `deactivate` to leave the environment. Keep it while any exported launcher points to it. [Offline installation and validation](specs/002-v02-resources-hosts/quickstart.md#2-offline-l0--l1-core-suites--wheel-packaging-check).
 
 ---
 
@@ -170,19 +173,6 @@ In v0.3 the installed `sheba completion` command prints pre-generated UTF-8 scri
 
 `import --dry-run` proposes sanitized TOML. `model set --scope project` saves a declared model and reports the effective model for the next launch. `sync --target` selects a native target, and `--profile` selects the profile for superseded projection cleanup. Restart old host processes before `sync --prune-retired-tombstones`, which compacts retirement records across hosts and profiles.
 
-### Install from a wheel
-
-Use Python 3.12+ and `uv` in a directory with no existing `.venv` and one trusted Sheba wheel in `dist/`. From a fresh checkout, `uv build --wheel` can prepare it. `--link-mode copy` keeps the bundled skills single-linked. [Offline installation and validation](specs/002-v02-resources-hosts/quickstart.md#2-offline-l0--l1-core-suites--wheel-packaging-check).
-
-```sh
-uv venv
-uv pip install --offline --no-build --link-mode copy dist/sheba-*.whl
-. .venv/bin/activate
-sheba check --json
-```
-
-Inspect `readiness` and `blockers`. A missing host can appear as `missing_host_binary`. Run `deactivate` to leave the environment. Keep it while any exported launcher points to it.
-
 ### Host Capability Status
 
 | Host | Pinned version | Resource evidence |
@@ -258,6 +248,8 @@ See [docs/DESIGN.md](docs/DESIGN.md) for the authoritative architecture and cont
 
 ## Local Contributor Setup
 
+[Contributing](CONTRIBUTING.md) · [Security policy](SECURITY.md) · [MIT License](LICENSE)
+
 Enable the repository's POSIX Git guardrails before committing:
 
 ```sh
@@ -268,4 +260,6 @@ git config --local core.hooksPath .githooks
 
 Sheba's code is released under the [MIT License](LICENSE).
 
-Sheba uses the [standard icon](https://github.com/poryatlas/poryatlas/blob/faef3e520bc75c57fa13937e981eac817a015389/assets/sheba.svg) (512 × 512 SVG) and [nighttime banner](https://github.com/poryatlas/poryatlas/blob/fd65c8c0832ef86fd9b7f7397616969817ee696d/assets/banners/sheba.png) (2172 × 724 PNG) from Pory Atlas unchanged. The terminal prompt and gear remain distinct at 72 px in both themes. Both designs feature Munchlax in [unofficial Pokémon fan art](https://github.com/poryatlas/poryatlas/blob/fd65c8c0832ef86fd9b7f7397616969817ee696d/docs/ARTWORK.md#sheba). The code license does not cover the character.
+<img align="left" src="assets/icon.svg" width="48" height="48" alt="Munchlax holding a terminal and raising a red gear">
+
+The [standard Sheba icon](https://github.com/poryatlas/poryatlas/blob/faef3e520bc75c57fa13937e981eac817a015389/assets/sheba.svg) from Pory Atlas is unchanged. The banner is a compressed WebP version of the [original PNG](https://github.com/poryatlas/poryatlas/blob/fd65c8c0832ef86fd9b7f7397616969817ee696d/assets/banners/sheba.png), preserving the full 2172 × 724 scene. Both designs feature Munchlax in [unofficial Pokémon fan art](https://github.com/poryatlas/poryatlas/blob/fd65c8c0832ef86fd9b7f7397616969817ee696d/docs/ARTWORK.md#sheba). The code license does not cover the character.
