@@ -112,7 +112,7 @@ To let **T3 Code** (and terminal scripts) consume Sheba-managed configurations w
 
 ### 3.3 Day-0 Setup
 
-`bootstrap` preflights the merged Global and Machine configuration and the launcher manifest against the pinned Pi, Codex, or AGY binary. The standard kit supplies six profile launchers. A fresh bootstrap selects `daily` by default and preserves an explicit or existing profile selection. Native mode reuses the host root. Managed mode exclusively initializes a private directory and applies public visibility to newly created instances. Codex app-server and AGY ACP have separate public roots. Managed AGY standalone stays unverified with an exit-4 launch guard.
+`bootstrap` preflights the merged Global and Machine configuration and the launcher manifest against the pinned Pi, Codex, or AGY binary. The standard kit supplies six profile launchers. A fresh bootstrap selects `daily` by default and preserves an explicit or existing profile selection. Native mode reuses the host root. Managed mode can reuse a registered public instance at its configured root and rejects private instances. For an unregistered name, it requires a safe, absent path and creates a private directory with public instance visibility. Codex app-server and AGY ACP have separate public roots. Managed AGY standalone stays unverified with an exit-4 launch guard.
 
 `import --apply` consumes structured, verified native bindings. It reuses matching trusted public routes and writes newly classified gateways to Machine with `granted-projects` visibility and normalized allowed origins. Defaults, plugins, MCP commands, trust, and grants stay outside the automatic write set.
 
