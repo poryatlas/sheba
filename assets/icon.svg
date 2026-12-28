@@ -1,10 +1,54 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Sheba Logo">
-  <rect width="64" height="64" rx="14" fill="#0f172a"/>
-  <circle cx="32" cy="32" r="21" fill="none" stroke="#38bdf8" stroke-width="3.5"/>
-  <circle cx="32" cy="32" r="11" fill="none" stroke="#22d3ee" stroke-width="2.5" stroke-dasharray="14 6"/>
-  <circle cx="32" cy="32" r="4.5" fill="#f8fafc"/>
-  <line x1="32" y1="7" x2="32" y2="14" stroke="#38bdf8" stroke-width="2.5" stroke-linecap="round"/>
-  <line x1="32" y1="50" x2="32" y2="57" stroke="#38bdf8" stroke-width="2.5" stroke-linecap="round"/>
-  <line x1="7" y1="32" x2="14" y2="32" stroke="#38bdf8" stroke-width="2.5" stroke-linecap="round"/>
-  <line x1="50" y1="32" x2="57" y2="32" stroke="#38bdf8" stroke-width="2.5" stroke-linecap="round"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 256 256" fill="#102f4b" stroke-linejoin="round" stroke-linecap="round" role="img">
+<title>Sheba · Munchlax</title>
+<defs><clipPath id="sheba-field"><circle cx="128" cy="128" r="118"/></clipPath></defs>
+<circle cx="128" cy="128" r="126" fill="#fff1d5"/>
+<circle cx="128" cy="128" r="121" fill="none" stroke="#102f4b" stroke-width="6"/>
+<g clip-path="url(#sheba-field)">
+<g transform="translate(33 103) scale(1.2)">
+<path d="M0-11C1-3 2-1 10 0 2 1 1 3 0 11-1 3-2 1-10 0-2-1-1-3 0-11" fill="#427893"/>
+</g>
+<path d="M35 242C49 205 52 172 90 154L163 143Q200 151 222 180L225 204 197 253H29Z" fill="#214c69" stroke="#102f4b" stroke-width="7"/>
+<path d="M63 183C78 158 104 159 130 159L151 182Q98 183 86 224L69 219Z" fill="#102f4b"/>
+<path d="M112 178Q120 146 149 153C184 158 189 225 147 219Q116 218 112 178Z" fill="#fff1d5" stroke="#102f4b" stroke-width="6"/>
+<path d="M47 204Q55 222 141 227Q179 230 190 189L202 211 194 242 128 260 49 250Z" fill="#102f4b"/>
+<path d="M95 217 128 213Q137 219 148 220L125 227 100 215Z" fill="#214c69"/>
+<g transform="translate(128 91) scale(.945 .905) translate(-128 -91)">
+<path d="M48 124Q48 95 74 77Q78 43 96 25C102 19 123 48 129 55Q139 31 151 24Q158 19 174 49Q182 63 185 76Q209 93 210 122C210 146 179 169 134 170C78 171 48 148 48 124Z" fill="#214c69" stroke="#102f4b" stroke-width="7"/>
+<path d="M77 79Q79 49 98 24Q114 35 129 57L152 23Q148 49 169 58L180 62 186 77Q214 100 210 125Q159 155 66 143L54 130Q73 136 89 130C125 120 144 94 125 72Q98 59 77 79Z" fill="#102f4b"/>
+<path d="M80 71Q83 46 98 28Q112 42 117 61L100 57Z" fill="#427893"/>
+<path d="M134 55Q141 35 153 26Q173 52 175 66Q147 66 134 55Z" fill="#214c69"/>
+<path d="M49 125Q112 144 209 120C212 148 171 173 125 170C87 169 51 151 49 125Z" fill="#fff1d5" stroke="#102f4b" stroke-width="5.5"/>
+<path d="M101 133Q143 133 186 125C181 165 123 187 101 133Z" fill="#902c28" stroke="#102f4b" stroke-width="5.2"/>
+<path d="M111 146Q137 134 171 149Q142 173 118 154Z" fill="#c34430"/>
+<path d="M113 153 120 137 125 159ZM147 161 148 141 158 155Z" fill="#fff1d5" stroke="#102f4b" stroke-width="3"/>
+<g transform="rotate(-8 121 106)">
+<ellipse cx="119" cy="104" rx="14.5" ry="20" fill="#fff1d5" stroke="#102f4b" stroke-width="3.9"/>
+<ellipse cx="122.5" cy="109" rx="4.6" ry="5.5" fill="#102f4b"/>
+</g>
+<g transform="rotate(-7 172 101)">
+<ellipse cx="170" cy="100" rx="13.5" ry="19" fill="#fff1d5" stroke="#102f4b" stroke-width="3.9"/>
+<ellipse cx="171.6" cy="105" rx="4.4" ry="5.5" fill="#102f4b"/>
+</g>
+</g>
+<path d="M99 175Q74 143 40 161C18 176 39 209 57 214L65 227Q78 226 100 214L106 200 101 203 100 192 93 195Q74 177 59 181Z" fill="#214c69" stroke="#102f4b" stroke-width="6"/>
+<g transform="translate(99 195) rotate(-11) scale(.96 .935)">
+<path d="M-30-21H30V21H-30Z" fill="#102f4b" stroke="#102f4b" stroke-width="12"/>
+<path d="M-30-21H30V21H-30Z" fill="#102f4b" stroke="#fff1d5" stroke-width="5"/>
+
+
+<path d="M-7-8 3 1-7 10M10 10H20" fill="none" stroke="#fff1d5" stroke-width="7.2"/>
+</g>
+<path d="M45 178Q55 171 68 187L75 184 74 193 81 191 76 201 84 201 78 209 83 214C70 224 45 217 36 189" fill="#214c69" stroke="#102f4b" stroke-width="6"/>
+<path d="M38 182Q49 198 60 199L57 202 65 203 61 206 79 204 74 210 80 214Q48 219 38 182Z" fill="#102f4b"/>
+<g transform="translate(191 151) scale(0.9333333333333333) rotate(11)">
+<path d="M20.33 -8.42 21.52 -4.57 29.63 -4.69 29.63 4.69 21.52 4.57 20.33 8.42 18.45 11.98 24.27 17.63 17.63 24.27 11.98 18.45 8.42 20.33 4.57 21.52 4.69 29.63 -4.69 29.63 -4.57 21.52 -8.42 20.33 -11.98 18.45 -17.63 24.27 -24.27 17.63 -18.45 11.98 -20.33 8.42 -21.52 4.57 -29.63 4.69 -29.63 -4.69 -21.52 -4.57 -20.33 -8.42 -18.45 -11.98 -24.27 -17.63 -17.63 -24.27 -11.98 -18.45 -8.42 -20.33 -4.57 -21.52 -4.69 -29.63 4.69 -29.63 4.57 -21.52 8.42 -20.33 11.98 -18.45 17.63 -24.27 24.27 -17.63 18.45 -11.98Z" fill="#c34430" stroke="#fff1d5" stroke-width="10"/>
+<path d="M20.33 -8.42 21.52 -4.57 29.63 -4.69 29.63 4.69 21.52 4.57 20.33 8.42 18.45 11.98 24.27 17.63 17.63 24.27 11.98 18.45 8.42 20.33 4.57 21.52 4.69 29.63 -4.69 29.63 -4.57 21.52 -8.42 20.33 -11.98 18.45 -17.63 24.27 -24.27 17.63 -18.45 11.98 -20.33 8.42 -21.52 4.57 -29.63 4.69 -29.63 -4.69 -21.52 -4.57 -20.33 -8.42 -18.45 -11.98 -24.27 -17.63 -17.63 -24.27 -11.98 -18.45 -8.42 -20.33 -4.57 -21.52 -4.69 -29.63 4.69 -29.63 4.57 -21.52 8.42 -20.33 11.98 -18.45 17.63 -24.27 24.27 -17.63 18.45 -11.98Z" fill="#c34430" stroke="#102f4b" stroke-width="2.8"/>
+
+<circle cx="0" cy="0" r="11.5" fill="#fff1d5"/>
+</g>
+<path d="M207 146Q227 146 222 171C221 191 204 205 178 201L171 193 176 190 166 184 176 180 166 173 182 174 177 166 198 165Z" fill="#214c69" stroke="#102f4b" stroke-width="6"/>
+<path d="M212 155Q226 179 203 194L187 201 180 194 186 192 178 187Q202 189 212 155Z" fill="#102f4b"/>
+</g>
+
+
 </svg>

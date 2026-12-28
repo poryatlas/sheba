@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/icon.svg" width="72" height="72" alt="Sheba Logo">
+  <img src="assets/icon.svg" width="72" height="72" alt="Sheba — Munchlax holding a terminal and raising a red gear">
 </p>
 
 <h1 align="center">Sheba</h1>
@@ -230,4 +230,6 @@ git config --local core.hooksPath .githooks
 
 ## License
 
-Released under the [MIT License](LICENSE).
+Sheba's code is released under the [MIT License](LICENSE).
+
+The icon uses the [standard Sheba SVG from Pory Atlas](https://github.com/poryatlas/poryatlas/blob/faef3e520bc75c57fa13937e981eac817a015389/assets/sheba.svg) unchanged (512 × 512). The terminal prompt and gear remain distinct at 72 px in both themes. This [unofficial Pokémon fan art](https://github.com/poryatlas/poryatlas/blob/faef3e520bc75c57fa13937e981eac817a015389/docs/ARTWORK.md#sheba) depicts Munchlax. The code license does not cover the character.

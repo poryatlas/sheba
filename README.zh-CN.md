@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/icon.svg" width="72" height="72" alt="Sheba Logo">
+  <img src="assets/icon.svg" width="72" height="72" alt="Sheba — 小卡比兽抱着终端，举起朱红齿轮">
 </p>
 
 <h1 align="center">Sheba</h1>
@@ -218,4 +218,6 @@ git config --local core.hooksPath .githooks
 
 ## 开源协议
 
-基于 [MIT License](LICENSE) 开源发布。
+Sheba 的代码采用 [MIT 许可证](LICENSE)。
+
+图标原样采用 [Pory Atlas 的 Sheba 标准稿](https://github.com/poryatlas/poryatlas/blob/faef3e520bc75c57fa13937e981eac817a015389/assets/sheba.svg)（512 × 512 SVG）。以 72 px 显示时，深浅主题下都能看清终端提示符和齿轮。这幅[非官方同人作品](https://github.com/poryatlas/poryatlas/blob/faef3e520bc75c57fa13937e981eac817a015389/docs/ARTWORK.md#sheba)描绘的是《宝可梦》中的小卡比兽。代码许可不涵盖该角色。

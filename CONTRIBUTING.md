@@ -65,4 +65,4 @@ Follow **[Conventional Commits 1.0](https://www.conventionalcommits.org/)**:
 
 ## 5. Licensing
 
-All contributions to Sheba are licensed under the **[MIT License](LICENSE)**.
+All contributions to Sheba are licensed under the **[MIT License](LICENSE)**. This license does not cover the [Pokémon character in the project icon](README.md#license).
