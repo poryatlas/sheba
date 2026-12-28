@@ -1,8 +1,6 @@
-<p align="center">
-  <img src="assets/icon.svg" width="72" height="72" alt="Sheba — Munchlax holding a terminal and raising a red gear">
-</p>
+<img src="assets/banner.png" width="100%" alt="Sheba at night — three beams of light converge on Munchlax's teleport pad">
 
-<h1 align="center">Sheba</h1>
+<h1 align="center"><img src="assets/icon.svg" width="72" height="72" align="middle" alt="Munchlax holding a terminal and raising a red gear">&nbsp;Sheba</h1>
 
 <p align="center">
   <strong>Unified configuration, resource, and workbench control plane for local Coding Agents (Pi, Codex, dsh, agy).</strong>
@@ -270,4 +268,4 @@ git config --local core.hooksPath .githooks
 
 Sheba's code is released under the [MIT License](LICENSE).
 
-The icon uses the [standard Sheba SVG from Pory Atlas](https://github.com/poryatlas/poryatlas/blob/faef3e520bc75c57fa13937e981eac817a015389/assets/sheba.svg) unchanged (512 × 512). The terminal prompt and gear remain distinct at 72 px in both themes. This [unofficial Pokémon fan art](https://github.com/poryatlas/poryatlas/blob/faef3e520bc75c57fa13937e981eac817a015389/docs/ARTWORK.md#sheba) depicts Munchlax. The code license does not cover the character.
+Sheba uses the [standard icon](https://github.com/poryatlas/poryatlas/blob/faef3e520bc75c57fa13937e981eac817a015389/assets/sheba.svg) (512 × 512 SVG) and [nighttime banner](https://github.com/poryatlas/poryatlas/blob/fd65c8c0832ef86fd9b7f7397616969817ee696d/assets/banners/sheba.png) (2172 × 724 PNG) from Pory Atlas unchanged. The terminal prompt and gear remain distinct at 72 px in both themes. Both designs feature Munchlax in [unofficial Pokémon fan art](https://github.com/poryatlas/poryatlas/blob/fd65c8c0832ef86fd9b7f7397616969817ee696d/docs/ARTWORK.md#sheba). The code license does not cover the character.

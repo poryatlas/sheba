@@ -1,8 +1,6 @@
-<p align="center">
-  <img src="assets/icon.svg" width="72" height="72" alt="Sheba — 小卡比兽抱着终端，举起朱红齿轮">
-</p>
+<img src="assets/banner.png" width="100%" alt="Sheba 夜景，三道青光汇向小卡比兽所在的传送台">
 
-<h1 align="center">Sheba</h1>
+<h1 align="center"><img src="assets/icon.svg" width="72" height="72" align="middle" alt="小卡比兽抱着终端，举起朱红齿轮">&nbsp;Sheba</h1>
 
 <p align="center">
   <strong>面向本地 Coding Agent（Pi、Codex、dsh、agy）的统一配置、资源与工作台控制面。</strong>
@@ -258,4 +256,4 @@ git config --local core.hooksPath .githooks
 
 Sheba 的代码采用 [MIT 许可证](LICENSE)。
 
-图标原样采用 [Pory Atlas 的 Sheba 标准稿](https://github.com/poryatlas/poryatlas/blob/faef3e520bc75c57fa13937e981eac817a015389/assets/sheba.svg)（512 × 512 SVG）。以 72 px 显示时，深浅主题下都能看清终端提示符和齿轮。这幅[非官方同人作品](https://github.com/poryatlas/poryatlas/blob/faef3e520bc75c57fa13937e981eac817a015389/docs/ARTWORK.md#sheba)描绘的是《宝可梦》中的小卡比兽。代码许可不涵盖该角色。
+Sheba 原样采用 Pory Atlas 的[标准图标](https://github.com/poryatlas/poryatlas/blob/faef3e520bc75c57fa13937e981eac817a015389/assets/sheba.svg)（512 × 512 SVG）和[夜间传送站横幅](https://github.com/poryatlas/poryatlas/blob/fd65c8c0832ef86fd9b7f7397616969817ee696d/assets/banners/sheba.png)（2172 × 724 PNG）。图标以 72 px 显示时，深浅主题下都能看清终端提示符和齿轮。两幅图均为描绘《宝可梦》中小卡比兽的[非官方同人作品](https://github.com/poryatlas/poryatlas/blob/fd65c8c0832ef86fd9b7f7397616969817ee696d/docs/ARTWORK.zh-CN.md#sheba)。代码许可不涵盖该角色。
