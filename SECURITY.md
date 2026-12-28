@@ -1,10 +1,18 @@
 # Security Policy
 
+[README](README.md) · [Contributing](CONTRIBUTING.md)
+
+## Reporting Scope
+
+Report issues affecting the current `main` branch. For an older build, include its version or commit and, if known, whether the issue still occurs on `main`.
+
 ## Reporting a Vulnerability
 
 Please **do not** report security vulnerabilities, credential leaks, endpoint-binding bypasses, or unsafe file/symlink write issues through public GitHub issues or pull requests.
 
-Instead, report security issues privately using **GitHub Private Vulnerability Reporting** (`Security` tab -> `Report a vulnerability` on the repository page). Please include:
+Sign in to GitHub and open the repository's [Security tab](https://github.com/poryatlas/sheba/security). If **Report a vulnerability** is available, use it to submit a private report. Otherwise, ask a maintainer only how to contact them privately. Share no details until the maintainer confirms a private channel.
+
+Include the following in the private report.
 
 - Affected component, commit hash, or version (CLI, host adapter, exported shim launcher, mux/review bridge, or `sheba.nvim`);
 - Clear reproduction steps and threat boundary (e.g., untrusted repository `sheba.toml` privilege escalation, visibility/grant bypass, endpoint-secret lock bypass, symlink/hardlink escape, shell/argv injection in shims or `MuxAdapter`/`ReviewBridge`, secret exposure in `--json` or logs, or unauthorized native write);
