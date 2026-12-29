@@ -15687,8 +15687,8 @@ printf '%s\n' "${COMPREPLY[@]}"
 _T031_ZSH_PROBE = r"""
 compdef() { return 0; }
 compset() {
-    [[ "$#" == 2 && "$1" == -P && "$2" == '*=' ]] || return 1
-    PREFIX="${PREFIX#*=}"
+    [[ "$#" == 2 && "$1" == -P && "$PREFIX" == ${~2}* ]] || return 1
+    PREFIX="${PREFIX#${~2}}"
 }
 compadd() {
     [[ "$1" == -- ]] && shift
@@ -15700,8 +15700,8 @@ compadd() {
     done
 }
 _files() {
-    [[ "$#" == 1 && "$1" == -/ ]] || return 1
-    printf '%s\n' 'directory-completion'
+    [[ "$#" == 1 && "$1" == -/ && -o extendedglob ]] || return 1
+    printf 'directory-completion:%s\n' "$PREFIX"
 }
 source "$1" || exit
 shift
@@ -15896,9 +15896,6 @@ def _t031_completion_cases() -> dict[tuple[str, ...], set[str]]:
             "--instance",
             "--instance-name",
             "--model",
-            "--with-guardrails",
-            "--guardrails",
-            "--guardrails-source",
             "--cwd",
             "--dry-run",
             "--yes",
@@ -15951,6 +15948,7 @@ def _t031_completion_cases() -> dict[tuple[str, ...], set[str]]:
 
 
 _T031_PI_THEMES = {"lytmode", "mocha", "tide", "system"}
+_T031_PI_GUARDRAILS = {"--with-guardrails", "--guardrails", "--guardrails-source"}
 
 
 @pytest.mark.parametrize("shell", _T031_SHELLS)
@@ -15962,7 +15960,8 @@ def test_t031_static_completion_command_scopes(
     if shell == "fish":
         declarations = _t031_fish_declarations(script)
         assert {words: declarations.get(words, set()) for words in cases} == cases
-        assert declarations[("bootstrap", "--guardrails-source")] == {
+        assert declarations[("bootstrap-guardrails",)] == _T031_PI_GUARDRAILS
+        assert declarations[("bootstrap-guardrails", "--guardrails-source")] == {
             "(__fish_complete_directories)"
         }
         assert declarations[("bootstrap-theme",)] == {"--theme"}
@@ -15980,6 +15979,9 @@ def test_t031_static_completion_command_scopes(
         assert set(declarations[words[-1]].split()) == cases[words]
     assert set(declarations["bootstrap"].split()) == cases[("bootstrap",)] - {"pi", "codex", "agy"}
     candidate_sets = [set(value.split()) for value in re.findall(r"candidates='([^']*)'", script)]
+    assert _T031_PI_GUARDRAILS in [
+        set(value.split()) for value in re.findall(r"candidates\+='([^']*)'", script)
+    ]
     (run_hosts,) = re.findall(r'candidates="\$candidates ([^"]+)"', script)
     (run_options,) = re.findall(r"(?m)^      run\) candidates='([^']*)' ;;$", script)
     assert set(run_options.split()) | set(run_hosts.split()) == cases[("run",)]
@@ -16015,7 +16017,8 @@ def test_t031_completion_command_scopes(
     bootstrap_flags = _t031_completion_cases()[("bootstrap",)] - {"pi", "codex", "agy"}
     for host in ("pi", "codex", "agy"):
         actual = _t031_query_completion(binary, shell, script_path, ("bootstrap", host), v03_env)
-        assert actual == bootstrap_flags | ({"--theme"} if host == "pi" else set())
+        extra = _T031_PI_GUARDRAILS | {"--theme"} if host == "pi" else set()
+        assert actual == bootstrap_flags | extra
 
     assert (
         _t031_query_completion(binary, shell, script_path, ("bootstrap", "pi", "--theme"), v03_env)
@@ -16061,6 +16064,12 @@ def test_t031_completion_command_scopes(
                 binary, shell, script_path, words, v03_env, current="--th"
             )
             assert ("--theme" in actual) == (value == "managed")
+        for value in ("daily", "clean"):
+            words = ("bootstrap", "--profile", "=", value, "pi")
+            actual = _t031_query_completion(binary, shell, script_path, words, v03_env, current="-")
+            assert actual & _T031_PI_GUARDRAILS == (
+                _T031_PI_GUARDRAILS if value == "daily" else set()
+            )
     assert (
         _t031_query_completion(
             binary, shell, script_path, ("run", "pi", "--"), v03_env, current="--theme"
@@ -16068,20 +16077,57 @@ def test_t031_completion_command_scopes(
         == set()
     )
 
-    if shell in ("bash", "zsh"):
-        completion_root = v03_env.root / "guardrails-inputs"
-        restored = completion_root / "restored"
-        restored.mkdir(parents=True)
-        (completion_root / "archive.tgz").touch()
-        actual = _t031_query_completion(
-            binary,
-            shell,
-            script_path,
-            ("bootstrap", "pi", "--with-guardrails", "--guardrails-source"),
-            v03_env,
-            current=f"{completion_root}/",
+    guardrails_allowed = (
+        ("pi", "--instance", "native"),
+        ("--instance=native", "pi"),
+        ("--profile", "daily", "pi", "--instance=managed"),
+        ("pi", "--profile=daily"),
+        ("--model", "codex", "pi"),
+    )
+    guardrails_blocked = (
+        (),
+        ("codex",),
+        ("--profile=daily", "agy"),
+        ("pi", "--profile", "clean"),
+        ("--profile", "clean", "pi"),
+        ("pi", "--profile=clean"),
+        ("--profile=clean", "pi"),
+        ("--model", "pi"),
+        ("pi", "--"),
+    )
+    for args in (*guardrails_allowed, *guardrails_blocked):
+        flags = _t031_query_completion(
+            binary, shell, script_path, ("bootstrap", *args), v03_env, current="-"
         )
-        assert actual == ({str(restored)} if shell == "bash" else {"directory-completion"})
+        expected = _T031_PI_GUARDRAILS if args in guardrails_allowed else set()
+        assert flags & _T031_PI_GUARDRAILS == expected, (args, flags)
+
+    directory_name = "guardrails=inputs" if shell == "zsh" else "guardrails-inputs"
+    completion_root = v03_env.root / directory_name
+    restored = completion_root / "restored"
+    restored.mkdir(parents=True)
+    (completion_root / "resource.tgz").touch()
+    path_prefix = f"{completion_root}/res"
+    guardrails_source = "--guardrails-source"
+    for args in (("pi", "--instance=native"), ("codex",), ("--profile=clean", "pi")):
+        for attached in (False, True):
+            value_prefix = f"{guardrails_source}=" if attached else ""
+            words = ("bootstrap", *args, "--with-guardrails")
+            actual = _t031_query_completion(
+                binary,
+                shell,
+                script_path,
+                words if attached else (*words, guardrails_source),
+                v03_env,
+                current=f"{value_prefix}{path_prefix}",
+            )
+            if args != ("pi", "--instance=native"):
+                assert actual == set(), (args, attached, actual)
+            elif shell == "zsh":
+                assert actual == {f"directory-completion:{path_prefix}"}
+            else:
+                suffix = "/" if shell == "fish" else ""
+                assert actual == {f"{value_prefix}{restored}{suffix}"}
 
     mux_evidence.record(
         capability,

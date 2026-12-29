@@ -36,7 +36,7 @@ _sheba_complete() {
       check) candidates='--host --profile --model --preset --entry --evidence --surface --instance -C --cwd --json --help -h' ;;
       doctor) candidates='--host --profile --model --preset --entry --evidence --surface --instance -C --cwd --json --help -h' ;;
       init) candidates='--cwd --json --help -h' ;;
-      bootstrap) candidates='--profile --instance --instance-name --model --with-guardrails --guardrails --guardrails-source --cwd --dry-run --yes --accept-plan --json --help -h' ;;
+      bootstrap) candidates='--profile --instance --instance-name --model --cwd --dry-run --yes --accept-plan --json --help -h' ;;
       grant) candidates='--revoke --scope -C --cwd --json --help -h' ;;
       export-bin) candidates='--bin-dir --dry-run --prune --force --include-unverified --json --help -h' ;;
       claim) candidates='--host --target -C --cwd --json --accept-current --help -h' ;;
@@ -83,6 +83,7 @@ _sheba_complete() {
     if [[ "$command" == bootstrap ]]; then
       local bootstrap_host='' bootstrap_profile='' bootstrap_instance=''
       local bootstrap_option='' token option value
+      local bootstrap_guardrails=0
       for (( i = 2; i < index; i++ )); do
         token="${arguments[i + offset]}"
         if [[ -n "$bootstrap_option" ]]; then
@@ -95,7 +96,7 @@ _sheba_complete() {
         else
           case "$token" in
             --*=*) option="${token%%=*}"; value="${token#*=}" ;;
-            --profile|--instance|--instance-name|--model|--guardrails-source|--cwd|--accept-plan|--theme) bootstrap_option="$token"; continue ;;
+            --profile|--instance|--instance-name|--model|--cwd|--accept-plan|--guardrails-source|--theme) bootstrap_option="$token"; continue ;;
             pi|codex|agy) bootstrap_host="$token"; continue ;;
             *) continue ;;
           esac
@@ -107,16 +108,19 @@ _sheba_complete() {
       done
       previous="$bootstrap_option"
       if (( index == 2 )); then
-        candidates='--profile --instance --instance-name --model --with-guardrails --guardrails --guardrails-source --cwd --dry-run --yes --accept-plan --json --help -h pi codex agy'
-      elif [[ "$bootstrap_host" == pi && "$bootstrap_profile" != clean &&
-              "$bootstrap_instance" != native ]]; then
-        candidates+=' --theme'
+        candidates='--profile --instance --instance-name --model --cwd --dry-run --yes --accept-plan --json --help -h pi codex agy'
+      elif [[ "$bootstrap_host" == pi && "$bootstrap_profile" != clean ]]; then
+        bootstrap_guardrails=1
+        candidates+=' --with-guardrails --guardrails --guardrails-source'
+        if [[ "$bootstrap_instance" != native ]]; then
+          candidates+=' --theme'
+        fi
       fi
       if [[ "$current" == = && -n "$previous" ]]; then
         current=''
       elif [[ "$current" == --*=* && -z "$previous" ]]; then
         case "${current%%=*}" in
-          --profile|--instance|--instance-name|--model|--guardrails-source|--cwd|--accept-plan|--theme)
+          --profile|--instance|--instance-name|--model|--cwd|--accept-plan|--guardrails-source|--theme)
             previous="${current%%=*}"
             prefix="$previous="
             current="${current#*=}"
@@ -201,7 +205,14 @@ _sheba_complete() {
     fi
   fi
   if [[ "$command" == bootstrap && "$previous" == --guardrails-source ]]; then
-    _files -/
+    if [[ "$bootstrap_guardrails" == 1 ]]; then
+      if [[ -n "$prefix" ]]; then
+        compset -P "$prefix"
+      fi
+      # _path_files uses extended glob qualifiers after emulate resets the options.
+      setopt extendedglob
+      _files -/
+    fi
     return 0
   fi
   if [[ -n "$candidates" ]]; then
@@ -239,7 +250,7 @@ fi
       check) candidates='--host --profile --model --preset --entry --evidence --surface --instance -C --cwd --json --help -h' ;;
       doctor) candidates='--host --profile --model --preset --entry --evidence --surface --instance -C --cwd --json --help -h' ;;
       init) candidates='--cwd --json --help -h' ;;
-      bootstrap) candidates='--profile --instance --instance-name --model --with-guardrails --guardrails --guardrails-source --cwd --dry-run --yes --accept-plan --json --help -h' ;;
+      bootstrap) candidates='--profile --instance --instance-name --model --cwd --dry-run --yes --accept-plan --json --help -h' ;;
       grant) candidates='--revoke --scope -C --cwd --json --help -h' ;;
       export-bin) candidates='--bin-dir --dry-run --prune --force --include-unverified --json --help -h' ;;
       claim) candidates='--host --target -C --cwd --json --accept-current --help -h' ;;
@@ -286,6 +297,7 @@ fi
     if [[ "$command" == bootstrap ]]; then
       local bootstrap_host='' bootstrap_profile='' bootstrap_instance=''
       local bootstrap_option='' token option value
+      local bootstrap_guardrails=0
       for (( i = 2; i < index; i++ )); do
         token="${arguments[i + offset]}"
         if [[ -n "$bootstrap_option" ]]; then
@@ -298,7 +310,7 @@ fi
         else
           case "$token" in
             --*=*) option="${token%%=*}"; value="${token#*=}" ;;
-            --profile|--instance|--instance-name|--model|--guardrails-source|--cwd|--accept-plan|--theme) bootstrap_option="$token"; continue ;;
+            --profile|--instance|--instance-name|--model|--cwd|--accept-plan|--guardrails-source|--theme) bootstrap_option="$token"; continue ;;
             pi|codex|agy) bootstrap_host="$token"; continue ;;
             *) continue ;;
           esac
@@ -310,16 +322,19 @@ fi
       done
       previous="$bootstrap_option"
       if (( index == 2 )); then
-        candidates='--profile --instance --instance-name --model --with-guardrails --guardrails --guardrails-source --cwd --dry-run --yes --accept-plan --json --help -h pi codex agy'
-      elif [[ "$bootstrap_host" == pi && "$bootstrap_profile" != clean &&
-              "$bootstrap_instance" != native ]]; then
-        candidates+=' --theme'
+        candidates='--profile --instance --instance-name --model --cwd --dry-run --yes --accept-plan --json --help -h pi codex agy'
+      elif [[ "$bootstrap_host" == pi && "$bootstrap_profile" != clean ]]; then
+        bootstrap_guardrails=1
+        candidates+=' --with-guardrails --guardrails --guardrails-source'
+        if [[ "$bootstrap_instance" != native ]]; then
+          candidates+=' --theme'
+        fi
       fi
       if [[ "$current" == = && -n "$previous" ]]; then
         current=''
       elif [[ "$current" == --*=* && -z "$previous" ]]; then
         case "${current%%=*}" in
-          --profile|--instance|--instance-name|--model|--guardrails-source|--cwd|--accept-plan|--theme)
+          --profile|--instance|--instance-name|--model|--cwd|--accept-plan|--guardrails-source|--theme)
             previous="${current%%=*}"
             prefix="$previous="
             current="${current#*=}"
@@ -405,9 +420,11 @@ fi
   fi
   COMPREPLY=()
   if [[ "$command" == bootstrap && "$previous" == --guardrails-source ]]; then
-    while IFS= read -r match; do
-      COMPREPLY+=("$prefix$match")
-    done < <(compgen -d -- "$current")
+    if [[ "$bootstrap_guardrails" == 1 ]]; then
+      while IFS= read -r match; do
+        COMPREPLY+=("$prefix$match")
+      done < <(compgen -d -- "$current")
+    fi
     return 0
   fi
   if [[ -n "$candidates" ]]; then
@@ -447,7 +464,7 @@ complete -F _sheba_complete sheba
         test $expect_value -eq 0
     else if test "$argv[1]" = bootstrap-host
         test (count $tokens) -eq 2; and test "$tokens[2]" = bootstrap
-    else if test "$argv[1]" = bootstrap-theme
+    else if contains -- "$argv[1]" bootstrap-theme bootstrap-guardrails
         test "$tokens[2]" = bootstrap; or return 1
         set -l host
         set -l profile
@@ -464,7 +481,7 @@ complete -F _sheba_complete sheba
                 set -l pair (string split -m 1 -- = "$token")
                 set option "$pair[1]"
                 set value "$pair[2]"
-            else if contains -- "$token" --profile --instance --instance-name --model --guardrails-source --cwd --accept-plan --theme
+            else if contains -- "$token" --profile --instance --instance-name --model --cwd --accept-plan --guardrails-source --theme
                 set expect "$token"
             else if contains -- "$token" pi codex agy
                 set host "$token"
@@ -476,7 +493,8 @@ complete -F _sheba_complete sheba
                     set instance "$value"
             end
         end
-        test "$host" = pi; and test "$profile" != clean; and test "$instance" != native
+        test "$host" = pi; and test "$profile" != clean; or return 1
+        test "$argv[1]" = bootstrap-guardrails; or test "$instance" != native
     else if contains -- "$argv[1]" model mux preset
         test (count $tokens) -eq 2; and test "$tokens[2]" = "$argv[1]"
     else
@@ -534,9 +552,6 @@ complete -c sheba -n '__sheba_context bootstrap' -l profile -r -f -a 'clean dail
 complete -c sheba -n '__sheba_context bootstrap' -l instance -r -f -a 'native managed'
 complete -c sheba -n '__sheba_context bootstrap' -l instance-name -r -f
 complete -c sheba -n '__sheba_context bootstrap' -l model -r -f
-complete -c sheba -n '__sheba_context bootstrap' -l with-guardrails
-complete -c sheba -n '__sheba_context bootstrap' -l guardrails
-complete -c sheba -n '__sheba_context bootstrap' -l guardrails-source -r -f -a '(__fish_complete_directories)'
 complete -c sheba -n '__sheba_context bootstrap' -l cwd -r -f
 complete -c sheba -n '__sheba_context bootstrap' -l dry-run
 complete -c sheba -n '__sheba_context bootstrap' -l yes
@@ -684,6 +699,9 @@ complete -c sheba -n '__sheba_context preset recover' -l accept-plan -r -f
 complete -c sheba -n '__sheba_context preset recover' -l json
 complete -c sheba -n '__sheba_context preset recover' -l help
 complete -c sheba -n '__sheba_context preset recover' -s h
+complete -c sheba -n '__sheba_context bootstrap-guardrails' -l with-guardrails
+complete -c sheba -n '__sheba_context bootstrap-guardrails' -l guardrails
+complete -c sheba -n '__sheba_context bootstrap-guardrails' -l guardrails-source -r -f -a '(__fish_complete_directories)'
 """,
 }
 # END GENERATED COMPLETIONS
