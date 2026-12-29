@@ -14,7 +14,7 @@ from conftest import HermeticEnv
 from sheba import bootstrap, cli, pi_daily_store, pi_guardrails, shims
 from sheba.config import load_config
 from sheba.hosts import get_adapter, pi
-from sheba.pi_daily import PI_DAILY_FOOTER_RELPATH
+from sheba.pi_daily import PI_DAILY_FOOTER_RELPATH, PI_FOOTER_NERD_FONT_ENV
 from sheba.policy import resolve_effective
 from sheba.types import (
     CapabilityState,
@@ -54,6 +54,82 @@ def _launch_plan(v02_env: HermeticEnv, env: dict[str, str], args: list[str]):
     )
 
 
+@pytest.mark.parametrize(
+    ("args", "settings"),
+    [
+        (["--mode", "rpc", "--continue", "--no-skills"], {}),
+        (["--no-skills"], {"packages": ["npm:synthetic"]}),
+    ],
+    ids=["rpc-continue", "npm-package"],
+)
+def test_disabling_public_daily_skill_preserves_unrelated_launch_options(
+    v02_env: HermeticEnv, args: list[str], settings: dict
+) -> None:
+    _, env = _fake_pi(v02_env)
+    v02_env.write_global_config(_daily_global(skills=["sheba-repo-navigation"]))
+    (v02_env.pi_agent_dir / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
+
+    plan = _launch_plan(v02_env, env, args)
+    assert "--no-skills" in plan.argv
+    assert "--skill" not in plan.argv
+
+    skill = v02_env.root / "private-skill"
+    skill.mkdir()
+    v02_env.write_host_toml(
+        f"[skills.private]\npath = {json.dumps(str(skill))}\n"
+        'hosts = ["pi"]\nvisibility = "granted-projects"\n'
+    )
+    with pytest.raises(ConflictOrDeniedError) as exc:
+        _launch_plan(v02_env, env, args)
+    assert exc.value.code == "surface_suppression_unverified"
+
+    v02_env.write_host_toml(
+        f"[skills.masked]\npath = {json.dumps(str(skill))}\n"
+        'hosts = ["pi"]\nvisibility = "public"\nsurfaces = ["headless-json"]\n'
+    )
+    with pytest.raises(ConflictOrDeniedError) as exc:
+        _launch_plan(v02_env, env, args)
+    assert exc.value.code == "surface_suppression_unverified"
+
+
+def test_isolated_disables_automatic_restricted_resources_but_checks_system_prompts(
+    v02_env: HermeticEnv,
+) -> None:
+    _, env = _fake_pi(v02_env)
+    v02_env.write_global_config(_daily_global(loading="isolated", tools_add=[]))
+    restricted = v02_env.root / "private.md"
+    restricted.write_text("Synthetic private text.\n", encoding="utf-8")
+    v02_env.write_host_toml(
+        f"[rules.private]\npath = {json.dumps(str(restricted))}\n"
+        'hosts = ["pi"]\nvisibility = "granted-projects"\n'
+    )
+    agent = v02_env.pi_agent_dir
+    for key in ("skills", "prompts"):
+        directory = agent / key
+        directory.mkdir(exist_ok=True)
+        (directory / "alias.md").hardlink_to(restricted)
+    (v02_env.root / "AGENTS.md").symlink_to(restricted)
+    (agent / "settings.json").write_text(
+        json.dumps({"skills": [str(restricted)], "prompts": [str(restricted)]}),
+        encoding="utf-8",
+    )
+
+    plan = _launch_plan(v02_env, env, [])
+    assert {"--no-skills", "--no-prompt-templates", "--no-context-files"} <= set(plan.argv)
+    for option in ("--skill", "--prompt-template", "--system-prompt", "--append-system-prompt"):
+        with pytest.raises(ConflictOrDeniedError) as exc:
+            _launch_plan(v02_env, env, [option, str(restricted)])
+        assert exc.value.code == "resource_discovery_override"
+
+    for name in ("SYSTEM.md", "APPEND_SYSTEM.md"):
+        path = agent / name
+        path.hardlink_to(restricted)
+        with pytest.raises(ConflictOrDeniedError) as exc:
+            _launch_plan(v02_env, env, [])
+        assert exc.value.code == "surface_suppression_unverified"
+        path.unlink()
+
+
 def test_caller_skill_prunes_protected_entries_and_rejects_credential_alias(
     v02_env: HermeticEnv, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -91,6 +167,7 @@ def test_automatic_skill_discovery_stops_at_verified_skill_entry(
     content = "---\nname: example\ndescription: Synthetic skill.\n---\n"
     entry.write_text(content, encoding="utf-8")
     _launch_plan(v02_env, env, [])
+    _launch_plan(v02_env, env, ["--no-skills"])
 
     with pytest.raises(ConflictOrDeniedError, match="scan limit"):
         _launch_plan(v02_env, env, ["--skill", str(skill)])
@@ -103,8 +180,9 @@ def test_automatic_skill_discovery_stops_at_verified_skill_entry(
 
     with monkeypatch.context() as probe:
         probe.setattr(pi, "read_pi_package_version", lambda *_, **__: "1.9.0")
-        with pytest.raises(ConflictOrDeniedError, match="metadata scan limit"):
-            _launch_plan(v02_env, env, [])
+        for args in ([], ["--no-skills"]):
+            with pytest.raises(ConflictOrDeniedError, match="metadata scan limit"):
+                _launch_plan(v02_env, env, args)
 
     entry.unlink()
     with pytest.raises(ConflictOrDeniedError, match="metadata scan limit"):
@@ -120,12 +198,50 @@ def test_automatic_skill_discovery_stops_at_verified_skill_entry(
 
     credential = v02_env.pi_agent_dir / "auth.json"
     credential.write_text("{}", encoding="utf-8")
+    hardlink = skill / "readme.md"
+    hardlink.hardlink_to(credential)
+    for args in ([], ["--no-skills"]):
+        with pytest.raises(ConflictOrDeniedError) as exc:
+            _launch_plan(v02_env, env, args)
+        assert exc.value.code == "protected_discovery_path"
+    hardlink.unlink()
+
     (skill / "nested-0").rename(v02_env.root / "outside-automatic-discovery")
     entry.unlink()
     entry.symlink_to(credential)
-    with pytest.raises(ConflictOrDeniedError) as exc:
-        _launch_plan(v02_env, env, [])
-    assert exc.value.code == "protected_discovery_path"
+    for args in ([], ["--no-skills"]):
+        with pytest.raises(ConflictOrDeniedError) as exc:
+            _launch_plan(v02_env, env, args)
+        assert exc.value.code == "protected_discovery_path"
+
+
+def test_pi_lite_disabled_skills_keep_verified_automatic_skill_boundary(
+    v02_env: HermeticEnv,
+) -> None:
+    _, env = _fake_pi(v02_env)
+    instance = v02_env.root / "dedicated-pi"
+    instance.mkdir()
+    v02_env.write_host_toml(f"""
+[hosts.pi.instances.dedicated]
+root_dir = {json.dumps(str(instance))}
+visibility = "public"
+""")
+    skill = v02_env.home / ".agents" / "skills" / "example"
+    skill.joinpath(*(f"nested-{level}" for level in range(9))).mkdir(parents=True)
+    (skill / "SKILL.md").write_text(
+        "---\nname: example\ndescription: Synthetic skill.\n---\n", encoding="utf-8"
+    )
+    plan = shims._plan_launch(
+        get_adapter(HostId.PI),
+        "pi-lite",
+        ["--no-approve", "--no-extensions", "--no-skills", "--no-mcp"],
+        env,
+        str(v02_env.root),
+        shim_dir=None,
+        effective_uid_fn=os.geteuid,
+        preset_instance="dedicated",
+    )
+    assert "--no-skills" in plan.argv
 
 
 def _order_discovery_entries(
@@ -145,6 +261,7 @@ def _order_discovery_entries(
     monkeypatch.setattr(os, "scandir", ordered_scandir)
 
 
+@pytest.mark.parametrize("args", [[], ["--no-skills"]], ids=["enabled", "disabled"])
 @pytest.mark.parametrize("alias_first", [False, True], ids=["directory-first", "alias-first"])
 @pytest.mark.parametrize("alias_to_parent", [False, True], ids=["skill", "parent"])
 def test_automatic_skill_pruning_does_not_replace_full_alias_scan(
@@ -152,6 +269,7 @@ def test_automatic_skill_pruning_does_not_replace_full_alias_scan(
     monkeypatch: pytest.MonkeyPatch,
     alias_first: bool,
     alias_to_parent: bool,
+    args: list[str],
 ) -> None:
     _, env = _fake_pi(v02_env)
     v02_env.write_global_config(_daily_global())
@@ -165,7 +283,7 @@ def test_automatic_skill_pruning_does_not_replace_full_alias_scan(
     (discovery / "alias").symlink_to(target, target_is_directory=True)
     _order_discovery_entries(discovery, monkeypatch, alias_first=alias_first)
     with pytest.raises(ConflictOrDeniedError, match="metadata scan limit") as exc:
-        _launch_plan(v02_env, env, [])
+        _launch_plan(v02_env, env, args)
     assert exc.value.code == "surface_suppression_unverified"
 
 
@@ -637,6 +755,80 @@ def test_guardrails_rejects_forced_values_in_selected_native_credentials(
     shims._verify_launch_environment(plan)
 
 
+@pytest.mark.parametrize("guardrails", [False, True], ids=["footer", "with-guardrails"])
+@pytest.mark.parametrize("field", ["apiKey", "headers", "modelHeaders"])
+def test_footer_env_conflicts_with_selected_native_credentials(
+    v02_env: HermeticEnv,
+    guardrails_env: dict[str, str],
+    capsys: pytest.CaptureFixture[str],
+    guardrails: bool,
+    field: str,
+) -> None:
+    v02_env.write_global_config(_daily_global(guardrails=guardrails, footer=True))
+    v02_env.write_host_toml("""
+[providers.test]
+protocol = "openai-compatible"
+auth_kind = "api-key"
+env_var = "TEST_API_KEY"
+base_url = "https://example.invalid/v1"
+visibility = "public"
+
+[models.m]
+provider = "test"
+remote_id = "m"
+visibility = "public"
+
+[models.other]
+provider = "test"
+remote_id = "other"
+visibility = "public"
+""")
+    guardrails_env["TEST_API_KEY"] = "synthetic-provider-key"
+    guardrails_env[PI_FOOTER_NERD_FONT_ENV] = "synthetic-native-binding"
+    model = {"id": "m"}
+    route = {
+        "baseUrl": "https://example.invalid/v1",
+        "api": "openai-completions",
+        "apiKey": "$TEST_API_KEY",
+        "models": [model, {"id": "other"}],
+    }
+    ref = f"${{{PI_FOOTER_NERD_FONT_ENV}}}"
+    if field == "apiKey":
+        route["apiKey"] = ref
+    elif field == "headers":
+        route["headers"] = {"X-Api-Key": ref}
+    else:
+        model["headers"] = {"X-Api-Key": ref}
+    (v02_env.pi_agent_dir / "models.json").write_text(
+        json.dumps({"providers": {"test": route}}), encoding="utf-8"
+    )
+    args = ["--model", "m"]
+    if field == "apiKey":
+        (v02_env.pi_agent_dir / "settings.json").write_text(
+            '{"defaultProvider":"test","defaultModel":"m"}', encoding="utf-8"
+        )
+        args = []
+
+    blocker = f"missing_env_var:{PI_FOOTER_NERD_FONT_ENV}"
+    report = _check(v02_env, capsys, *args)
+    assert {"name": PI_FOOTER_NERD_FONT_ENV, "present": False} in report["readiness"]["env_vars"]
+    assert blocker in report["blockers"]
+    with pytest.raises(MissingBindingError) as exc:
+        shims._verify_launch_environment(_launch_plan(v02_env, guardrails_env, args))
+    assert exc.value.code == "missing_env_var"
+
+    if field == "modelHeaders":
+        assert blocker not in _check(v02_env, capsys, "--model", "other")["blockers"]
+        plan = _launch_plan(v02_env, guardrails_env, ["--model", "other"])
+        assert plan.final_env[PI_FOOTER_NERD_FONT_ENV] == "0"
+        shims._verify_launch_environment(plan)
+
+    v02_env.write_global_config(_daily_global(guardrails=guardrails))
+    plan = _launch_plan(v02_env, guardrails_env, args)
+    assert PI_FOOTER_NERD_FONT_ENV not in plan.final_env
+    shims._verify_launch_environment(plan)
+
+
 def test_check_reports_native_readiness_failure_with_guardrails(
     v02_env: HermeticEnv,
     guardrails_env: dict[str, str],
@@ -649,6 +841,31 @@ def test_check_reports_native_readiness_failure_with_guardrails(
     monkeypatch.setattr(pi, "_possible_external_pi_auth", invalid_external_auth)
     report = _check(v02_env, capsys)
     assert "native_config_unverified" in report["blockers"]
+
+
+@pytest.mark.parametrize("shadow", [False, True], ids=["sealed-tree", "parent-node-modules"])
+def test_guardrails_invalid_cache_hint_preserves_repair_command(
+    v02_env: HermeticEnv,
+    guardrails_env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    shadow: bool,
+) -> None:
+    def reject_cache(*args):
+        raise pi_guardrails.GuardrailsError("Synthetic cache failure", detail="tree_invalid")
+
+    monkeypatch.setattr(
+        pi,
+        "check_guardrails_shadow_node_modules" if shadow else "verify_sealed_guardrails_tree",
+        reject_cache,
+    )
+    with pytest.raises(pi_guardrails.GuardrailsError) as exc:
+        _launch_plan(v02_env, guardrails_env, [])
+    assert exc.value.detail == "tree_invalid"
+    hint = exc.value.hint
+    assert hint is not None
+    assert "store location, parent node_modules directories, and sealed contents" in hint
+    assert "sheba bootstrap pi --profile daily --with-guardrails --guardrails-source <DIR>" in hint
+    assert "remove" not in hint.lower()
 
 
 def test_check_blocks_guardrails_when_the_daily_asset_batch_is_invalid(

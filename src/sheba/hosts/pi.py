@@ -3672,19 +3672,32 @@ def _native_readiness_selections(
             return
 
 
-def _guardrails_native_env_conflicts(
+def _pi_daily_injected_env(plan: PiDailyPlan | None) -> dict[str, str]:
+    updates: dict[str, str] = {}
+    if plan is not None:
+        if plan.footer_planned:
+            updates[PI_FOOTER_NERD_FONT_ENV] = "1" if plan.footer_nerd_font else "0"
+        if plan.guardrails_state is not None and plan.guardrails_state.planned:
+            updates.update(GUARDRAILS_FORCED_LOADER_ENV)
+    return updates
+
+
+def _native_injected_env_conflicts(
     catalog: _NativeModelCatalog,
     plan: _PiAssistantPlan,
     startup_env: Mapping[str, str],
+    injected_env: Mapping[str, str],
     *,
     provider: ProviderRoute | None,
     model_id: str | None,
     possible_external_auth: frozenset[str],
 ) -> frozenset[str]:
-    """Find forced loader variables referenced by native credentials the launch can use."""
+    """Find forced Daily variables referenced by credentials the launch can use."""
+    if not injected_env:
+        return frozenset()
+    keys = frozenset(injected_env)
 
-    def references_loader_env(route: dict[str, object]) -> bool:
-        keys = GUARDRAILS_FORCED_LOADER_ENV_KEYS
+    def references_injected_env(route: dict[str, object]) -> bool:
         if not keys.isdisjoint(_pi_route_env_names(route, None, include_headers=True)):
             return True
         # Check model definitions and overrides for candidates. The final check
@@ -3702,19 +3715,17 @@ def _guardrails_native_env_conflicts(
     referenced_routes = {
         provider_id: route
         for provider_id, route in catalog.routes.items()
-        if references_loader_env(route)
+        if references_injected_env(route)
     }
     if not referenced_routes:
         return frozenset()
 
-    loader_scrub = guardrails_scrub_env_keys(startup_env)
+    guardrails_planned = not keys.isdisjoint(GUARDRAILS_FORCED_LOADER_ENV_KEYS)
+    loader_scrub = guardrails_scrub_env_keys(startup_env) if guardrails_planned else ()
     handoff_env = {name: value for name, value in startup_env.items() if name not in loader_scrub}
-    handoff_env.update(GUARDRAILS_FORCED_LOADER_ENV)
-    # A composite credential can become resolvable only after both the footer
-    # and loader settings are applied. Use the same values as the actual TUI.
-    if plan.pi_plan is not None and plan.pi_plan.footer_planned:
-        handoff_env[PI_FOOTER_NERD_FONT_ENV] = "1" if plan.pi_plan.footer_nerd_font else "0"
-    # Qualified Guardrails launches only retain pinned extensions without model registrations.
+    handoff_env.update(injected_env)
+    # The Daily footer does not register models. Qualified Guardrails also
+    # prevents native extensions that could change model selection.
     selected = {
         (provider_id, selected_model)
         for provider_id, selected_model, _ in _native_readiness_selections(
@@ -3724,7 +3735,7 @@ def _guardrails_native_env_conflicts(
             plan.groups,
             possible_external_auth=possible_external_auth,
             builtin_auth_verified=not catalog.auth_store_may_override,
-            has_active_extensions=False,
+            has_active_extensions=plan.has_native_extensions and not guardrails_planned,
             inherit_defaults=model_id is None,
         )
     }
@@ -3746,7 +3757,7 @@ def _guardrails_native_env_conflicts(
             selected.update((provider_id, model.id) for model in winners)
             selected.add((provider_id, None))
 
-    return GUARDRAILS_FORCED_LOADER_ENV_KEYS.intersection(
+    return keys.intersection(
         name
         for provider_id, selected_model in selected
         if (route := referenced_routes.get(provider_id)) is not None
@@ -6007,12 +6018,18 @@ def _restricted_resource_assets(
     list[tuple[ResourceKind, tuple[Path, Path]]],
 ]:
     """Return ``(all_restricted, excluded_only)`` asset lists without opening file content."""
-    excluded = {
-        decision.scope for decision in resolution.surface_decisions if decision.action == "excluded"
+    exclusions = {
+        (decision.scope, decision.reason == "caller_disabled")
+        for decision in resolution.surface_decisions
+        if decision.action == "excluded"
     }
     excluded_assets: list[tuple[ResourceKind, tuple[Path, Path]]] = []
     for item in (*resolution.skills_disabled, *resolution.rules_disabled):
-        if f"{item.kind}:{item.id}" not in excluded:
+        scope = f"{item.kind}:{item.id}"
+        # A caller preference alone does not make a public asset restricted.
+        if (scope, False) not in exclusions and (
+            item.visibility is Visibility.PUBLIC or (scope, True) not in exclusions
+        ):
             continue
         assets = _resource_asset_paths(item)
         if assets is not None:
@@ -6436,6 +6453,7 @@ def _check_surface_resource_paths(
     extra_extension_groups: Sequence[_ArgGroup] = (),
     blocked_refs: Collection[str] | None = None,
     is_pinned_version: Callable[[], bool] | None = None,
+    isolate_discovery: bool = False,
 ) -> None:
     cwd = parsed.effective_cwd
     groups = parsed.parsed_groups
@@ -6473,7 +6491,6 @@ def _check_surface_resource_paths(
         Path(os.path.abspath(agent_dir)) / "extensions",
         Path(os.path.abspath(cwd)) / _PROJECT_DIR / "extensions",
     )
-    is_isolated = effective_resource_loading(resolution) is PiResourceLoading.ISOLATED
 
     def safety_check(candidate: Path) -> None:
         _check_discovery_root_safety(
@@ -6485,9 +6502,15 @@ def _check_surface_resource_paths(
             protected_identities=protected_identities,
         )
 
-    skill_disabled = any(option in NO_SKILLS_OPTIONS for option, _, _ in real_groups)
-    prompts_disabled = any(option in NO_PROMPT_TEMPLATES_OPTIONS for option, _, _ in real_groups)
-    context_disabled = any(option in NO_CONTEXT_FILES_OPTIONS for option, _, _ in real_groups)
+    skill_disabled = isolate_discovery or any(
+        option in NO_SKILLS_OPTIONS for option, _, _ in real_groups
+    )
+    prompts_disabled = isolate_discovery or any(
+        option in NO_PROMPT_TEMPLATES_OPTIONS for option, _, _ in real_groups
+    )
+    context_disabled = isolate_discovery or any(
+        option in NO_CONTEXT_FILES_OPTIONS for option, _, _ in real_groups
+    )
     ext_disabled = any(option in NO_EXTENSIONS_OPTIONS for option, _, _ in real_groups)
     themes_disabled = any(option == "--no-themes" for option, _, _ in real_groups)
     cwd_path = Path(cwd)
@@ -6504,15 +6527,11 @@ def _check_surface_resource_paths(
         ):
             return False
         if all_restricted:
-            pkg_skills_disabled = (
-                skill_disabled
-                or is_isolated
-                or (isinstance(entry, dict) and entry.get("skills") == [])
+            pkg_skills_disabled = skill_disabled or (
+                isinstance(entry, dict) and entry.get("skills") == []
             )
-            pkg_prompts_disabled = (
-                prompts_disabled
-                or is_isolated
-                or (isinstance(entry, dict) and entry.get("prompts") == [])
+            pkg_prompts_disabled = prompts_disabled or (
+                isinstance(entry, dict) and entry.get("prompts") == []
             )
             pkg_themes_disabled = themes_disabled or (
                 isinstance(entry, dict) and entry.get("themes") == []
@@ -7058,11 +7077,9 @@ def _check_surface_resource_paths(
                     prune_protected_entries=option == "--skill",
                 )
 
-        # Always perform bounded metadata-only child traversal on skill/prompt discovery roots
-        # even when all_restricted is empty.
-        automatic_skill_pin = (
-            is_pinned_version if not (all_restricted or skill_disabled or is_isolated) else None
-        )
+        # A discovery disable does not expand the automatic skill scan. Keep
+        # the full walk when restricted assets exist or the boundary cannot be verified.
+        automatic_skill_pin = is_pinned_version if not all_restricted else None
         for path in skill_roots:
             check_res = bool(all_restricted) and not skill_disabled
             if check_res and _check_path_matches_restricted(
@@ -8589,6 +8606,7 @@ class _PiAssistantPlan:
     settings_with_dirs: tuple[tuple[str, str, Mapping[str, object]], ...]
     internal_no_extensions: bool
     replay_codemode: bool
+    has_native_extensions: bool = False
     guardrails_codemode_enabled: bool | None = None
     guardrails_error: GuardrailsError | None = None
     guardrails_candidates: list[dict[str, object]] | None = None
@@ -8833,6 +8851,12 @@ def _evaluate_daily_guardrails(
         )
 
     state_dir_abs = resolve_state_dir(env).absolute()
+    cache_hint = (
+        "Check the Guardrails store location, parent node_modules directories, "
+        "and sealed contents. "
+        "Then re-run `sheba bootstrap pi --profile daily --with-guardrails "
+        "--guardrails-source <DIR>` with the original Guardrails 0.24.2 source directory."
+    )
     try:
         guard_store_destination(
             state_dir_abs,
@@ -8845,16 +8869,15 @@ def _evaluate_daily_guardrails(
         materialization = "invalid"
         return _fail(
             "tree_invalid",
-            "Pi Guardrails sealed cache is invalid or tampered",
-            "Remove the corrupted sealed Guardrails object and re-run "
-            "`sheba bootstrap pi --profile daily --with-guardrails --guardrails-source <DIR>` "
-            "with the restored original Guardrails 0.24.2 source directory.",
+            "Pi Guardrails sealed cache could not be verified",
+            cache_hint,
         )
     except ConflictOrDeniedError:
         materialization = "invalid"
         return _fail(
             "tree_invalid",
             "Pi Guardrails sealed store overlaps a forbidden directory",
+            cache_hint,
         )
     if mat == "missing":
         materialization = "missing"
@@ -8869,7 +8892,7 @@ def _evaluate_daily_guardrails(
         check_guardrails_shadow_node_modules(state_dir_abs)
     except GuardrailsError as exc:
         materialization = "invalid"
-        return _fail(exc.detail, exc.message, exc.hint)
+        return _fail(exc.detail, exc.message, cache_hint)
 
     if real_binary is None:
         return _fail(
@@ -8956,6 +8979,15 @@ def _plan_pi_assistant(
     )
     if is_pinned_version is None and real_binary is not None and not is_preset:
         is_pinned_version = cache(partial(_matches_pi_package_pin, real_binary, denied_roots))
+    configured_isolated = effective_resource_loading(resolution) is PiResourceLoading.ISOLATED
+    if is_preset:
+        if not pi_intent.caller_no_skills:
+            is_pinned_version = None
+    elif not pi_intent.is_assistant and (configured_isolated or pi_intent.caller_no_skills):
+        is_pinned_version = None
+    isolate_discovery = (
+        pi_intent.is_assistant and pi_intent.resource_loading is PiResourceLoading.ISOLATED
+    )
     # Pre-discovery defense line: check roots and restricted assets before reading settings.
     _check_surface_resource_paths(
         parsed,
@@ -8968,8 +9000,9 @@ def _plan_pi_assistant(
         public_only=public_only,
         blocked_refs=assistant_blocked_refs,
         is_pinned_version=is_pinned_version,
+        isolate_discovery=isolate_discovery,
     )
-    if effective_resource_loading(resolution) is PiResourceLoading.ISOLATED:
+    if configured_isolated:
         _check_isolated_caller_extension_packages(
             parsed.parsed_groups,
             resolution,
@@ -9094,6 +9127,7 @@ def _plan_pi_assistant(
         public_only=public_only,
         extra_extension_groups=groups,
         blocked_refs=assistant_blocked_refs,
+        isolate_discovery=isolate_discovery,
     )
 
     tool_delta, tool_reasons, replay_codemode = merge_tool_deltas(
@@ -9322,17 +9356,18 @@ def _plan_pi_assistant(
             )
         )
 
+    has_native_extensions = _has_active_extensions(
+        cwd,
+        agent_dir,
+        groups,
+        trust,
+        (agent_settings, *candidates),
+        unknown_workspace=parsed.can_restore_session_model,
+        blocked_ext_names=assistant_blocked_ext_names,
+        blocked_paths=assistant_blocked_paths,
+    )
     has_active_extensions = (
-        _has_active_extensions(
-            cwd,
-            agent_dir,
-            groups,
-            trust,
-            (agent_settings, *candidates),
-            unknown_workspace=parsed.can_restore_session_model,
-            blocked_ext_names=assistant_blocked_ext_names,
-            blocked_paths=assistant_blocked_paths,
-        )
+        has_native_extensions
         or bool(managed_extensions)
         or (not is_preset and pi_intent.guardrails_requested and pi_intent.ui_eligible)
         or ("+codemode" in tool_delta)
@@ -9412,6 +9447,7 @@ def _plan_pi_assistant(
         settings_with_dirs=tuple(settings_with_dirs),
         internal_no_extensions=internal_no_extensions,
         replay_codemode=replay_codemode,
+        has_native_extensions=has_native_extensions,
         guardrails_codemode_enabled=guardrails_codemode_enabled,
         guardrails_error=guardrails_error,
         guardrails_candidates=guardrails_candidates,
@@ -10262,7 +10298,7 @@ class PiAdapter(HostAdapter):
         if parsed is None:
             parsed = self.parse_args([], cwd)
         readiness_pi_plan: PiDailyPlan | None = None
-        guardrails_native_conflicts: frozenset[str] = frozenset()
+        native_injected_conflicts: frozenset[str] = frozenset()
         try:
             active_resources = (
                 *resolution.skills_enabled,
@@ -10427,15 +10463,15 @@ class PiAdapter(HostAdapter):
                                 candidates, catalogs[0], startup_env, groups
                             ):
                                 add_selection(model.provider, model.id, False, required)
-                if readiness_pi_plan is not None and readiness_pi_plan.guardrails:
-                    guardrails_native_conflicts = _guardrails_native_env_conflicts(
-                        catalogs[0],
-                        assistant_plan,
-                        startup_env,
-                        provider=resolution.provider,
-                        model_id=model_id,
-                        possible_external_auth=possible_external_auth,
-                    )
+                native_injected_conflicts = _native_injected_env_conflicts(
+                    catalogs[0],
+                    assistant_plan,
+                    startup_env,
+                    _pi_daily_injected_env(readiness_pi_plan),
+                    provider=resolution.provider,
+                    model_id=model_id,
+                    possible_external_auth=possible_external_auth,
+                )
         except (ShebaError, ValueError, RecursionError, OSError) as exc:
             reraise_if_io_error(exc)
             if isinstance(exc, ShebaError) and exc.code in (
@@ -10533,27 +10569,22 @@ class PiAdapter(HostAdapter):
                 decisions=updated_decisions,
             )
         extra_scrub_vars: frozenset[str] = frozenset()
-        if readiness_pi_plan is not None and readiness_pi_plan.footer_planned:
-            startup_updates[PI_FOOTER_NERD_FONT_ENV] = (
-                "1" if readiness_pi_plan.footer_nerd_font else "0"
-            )
-        else:
+        injected_env = _pi_daily_injected_env(readiness_pi_plan)
+        if PI_FOOTER_NERD_FONT_ENV not in injected_env:
             startup_updates.pop(PI_FOOTER_NERD_FONT_ENV, None)
             extra_scrub_vars = frozenset({PI_FOOTER_NERD_FONT_ENV})
-        if (
-            readiness_pi_plan is not None
-            and readiness_pi_plan.guardrails_state is not None
-            and readiness_pi_plan.guardrails_state.planned
-            and "endpoint_lock_violation" not in blockers
-        ):
-            extra_scrub_vars |= guardrails_scrub_env_keys(env)
-            startup_updates.update(GUARDRAILS_FORCED_LOADER_ENV)
-            # The generic extension-aware scan can include saved defaults
-            # displaced by a guaranteed scope. For the pinned TUI, use the
-            # same selected native routes as launch for these reserved keys.
+        if "endpoint_lock_violation" in blockers:
             for key in GUARDRAILS_FORCED_LOADER_ENV_KEYS:
-                native_env_names.pop(key, None)
-            native_env_names.update(dict.fromkeys(sorted(guardrails_native_conflicts), True))
+                injected_env.pop(key, None)
+        if not GUARDRAILS_FORCED_LOADER_ENV_KEYS.isdisjoint(injected_env):
+            extra_scrub_vars |= guardrails_scrub_env_keys(env)
+        startup_updates.update(injected_env)
+        # Use the same selected native routes as launch for injected keys.
+        for key in injected_env:
+            native_env_names.pop(key, None)
+        native_env_names.update(
+            dict.fromkeys(sorted(native_injected_conflicts.intersection(injected_env)), True)
+        )
         if (
             readiness_pi_plan is not None
             and readiness_pi_plan.static_assets
@@ -10916,7 +10947,7 @@ class PiAdapter(HostAdapter):
             collect_identities=True,
             is_preset=is_preset,
             real_binary=real_binary,
-            is_pinned_version=None if is_preset else pinned_version,
+            is_pinned_version=pinned_version,
         )
         groups = assistant_plan.groups
         trust = assistant_plan.trust
@@ -11047,11 +11078,9 @@ class PiAdapter(HostAdapter):
             raise assistant_plan.guardrails_error
 
         extra_scrub_vars = default_extra_scrub
+        injected_env = {} if is_preset else _pi_daily_injected_env(assistant_plan.pi_plan)
         if not is_preset:
-            if assistant_plan.pi_plan is not None and assistant_plan.pi_plan.footer_planned:
-                env_updates[PI_FOOTER_NERD_FONT_ENV] = (
-                    "1" if assistant_plan.pi_plan.footer_nerd_font else "0"
-                )
+            if PI_FOOTER_NERD_FONT_ENV in injected_env:
                 extra_scrub_vars = frozenset()
             else:
                 env_updates.pop(PI_FOOTER_NERD_FONT_ENV, None)
@@ -11115,26 +11144,22 @@ class PiAdapter(HostAdapter):
             has_active_extensions=has_active_extensions,
             grant_usage=grant_usage,
         )
-        if (
-            not is_preset
-            and assistant_plan.pi_plan is not None
-            and assistant_plan.pi_plan.guardrails_state is not None
-            and assistant_plan.pi_plan.guardrails_state.planned
+        if _native_injected_env_conflicts(
+            catalogs[0],
+            assistant_plan,
+            startup_env,
+            injected_env,
+            provider=route,
+            model_id=model_id,
+            possible_external_auth=possible_external_auth,
         ):
-            if _guardrails_native_env_conflicts(
-                catalogs[0],
-                assistant_plan,
-                startup_env,
-                provider=route,
-                model_id=model_id,
-                possible_external_auth=possible_external_auth,
-            ):
-                raise MissingBindingError(
-                    "required native Pi credential overlaps the Guardrails loader environment",
-                    code="missing_env_var",
-                )
+            raise MissingBindingError(
+                "required native Pi credential overlaps an injected Pi Daily environment variable",
+                code="missing_env_var",
+            )
+        if not GUARDRAILS_FORCED_LOADER_ENV_KEYS.isdisjoint(injected_env):
             extra_scrub_vars |= guardrails_scrub_env_keys(env)
-            env_updates.update(GUARDRAILS_FORCED_LOADER_ENV)
+        env_updates.update(injected_env)
         return LaunchProjection(
             argv=argv,
             env_updates=env_updates,
