@@ -1975,6 +1975,7 @@ def launch_host(
         from sheba.resources.projections import (
             guard_projection_destination,
             observe_retained_renderer,
+            projection_index_parse_reuse,
             projection_state_lock,
             publish_projection_locked,
             reconcile_projections_locked,
@@ -1986,13 +1987,14 @@ def launch_host(
             # Reconcile existing projection state even when credentials prevent publication.
             state_lock = projection_state_lock
 
-    with state_lock(state_dir) as lock:
+    with state_lock(state_dir) as lock, ExitStack() as projection_scope:
         if lock is None:
             _verify_launch_environment(plan)
             raise StateIOError("projection state lock is required")
         if inferred_host and _infer_launch_host(initial_cwd, env, profile) is not host:
             raise _launch_inputs_changed()
         if generation is not None:
+            index_parse_reuse = projection_scope.enter_context(projection_index_parse_reuse())
 
             def load_grants():
                 machine, _ = load_machine_config_for_mutation(env)
@@ -2005,6 +2007,7 @@ def launch_host(
                     gen, plan.parsed.effective_cwd, env
                 ),
                 effective_uid_fn=uid,
+                index_parse_reuse=index_parse_reuse,
             )
 
         verified = plan_launch(previous_generation=generation, previous_resolution=plan.resolution)
@@ -2049,6 +2052,7 @@ def launch_host(
             effective_uid_fn=uid,
             config=verified.config,
             env=env,
+            index_parse_reuse=index_parse_reuse,
         )
         try:
             return _handoff_launch(adapter, verified, env)

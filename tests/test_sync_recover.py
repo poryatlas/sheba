@@ -6760,7 +6760,6 @@ def test_projection_protected_segments_precede_stage1_and_set_equality(
 @pytest.mark.parametrize(
     "fault",
     [
-        "missing-version",
         "bad-version",
         "bad-renderer",
         "bool-renderer",
@@ -6773,7 +6772,6 @@ def test_projection_protected_segments_precede_stage1_and_set_equality(
         "duplicate-generation",
         "bad-selection",
         "bad-namespace",
-        "unknown-field",
         "staging-tombstone",
         "overlapping-tombstone",
         "duplicate-tombstone",
@@ -6789,8 +6787,6 @@ def test_projection_decode_integrity_guards(fault: str) -> None:
     mcp, skill = gen["items"]
     path = "w-1111111111111111/codex/prof-default/gen_"
     match fault:
-        case "missing-version":
-            del gen["host_version"]
         case "bad-version":
             gen["host_version"] = "\n"
         case "bad-renderer":
@@ -6815,8 +6811,6 @@ def test_projection_decode_integrity_guards(fault: str) -> None:
             gen["selection_digest"] = "0" * 64
         case "bad-namespace":
             gen["namespace_dir"] = "g-1111111111111111"
-        case "unknown-field":
-            gen["extra"] = None
         case "staging-tombstone":
             raw["retired_writable_generations"] = [path + "0" * 16 + ".staging"]
         case "overlapping-tombstone":
@@ -6835,6 +6829,47 @@ def test_projection_decode_integrity_guards(fault: str) -> None:
     with pytest.raises(projections.ProjectionIndexError) as exc:
         projections.decode_projection_index(json.dumps(raw).encode())
     assert exc.value.exit_code is ExitCode.IO_OR_CORRUPT_STATE
+
+
+@pytest.mark.parametrize(
+    ("record", "key"),
+    [
+        ("generation", "host_version"),
+        ("item", "item_key"),
+        ("output", "relative_path"),
+        ("intent", "affected_outputs"),
+    ],
+)
+@pytest.mark.parametrize("fault", ["missing", "extra", "replaced"])
+def test_projection_closed_nested_records(record: str, key: str, fault: str) -> None:
+    (gen,) = projections.decode_projection_index(_golden_projection_bytes()).generations
+    gen = _projection_pending(replace(gen, host_writable_native=False), (gen.items[0].item_key,))
+    index = ProjectionIndex(generations=(gen,))
+    raw = asdict(index)
+    canonical = (
+        json.dumps(raw, ensure_ascii=False, separators=(",", ":"), sort_keys=True) + "\n"
+    ).encode()
+    entry = raw["generations"][0]
+    nested = {
+        "generation": entry,
+        "item": entry["items"][0],
+        "output": entry["outputs"][0],
+        "intent": entry["pending_narrow"],
+    }[record]
+    value = nested[key]
+    if fault != "extra":
+        del nested[key]
+    if fault != "missing":
+        nested["extra"] = value
+    malformed = json.dumps(raw).encode()
+
+    for _ in range(2):
+        with pytest.raises(projections.ProjectionIndexError) as exc:
+            projections.decode_projection_index(malformed)
+        assert exc.value.exit_code is ExitCode.IO_OR_CORRUPT_STATE
+        assert exc.value.reason == "invalid_projection_schema"
+        assert projections.decode_projection_index(canonical) == index
+    assert projections.serialize_projection_index(index) == canonical
 
 
 @pytest.mark.parametrize(
@@ -6959,7 +6994,10 @@ def test_projection_stage1_absent_index_classification(
         if case == "P3-symlink":
             root.symlink_to(tmp_path / "missing")
         else:
-            root.mkdir(mode=0o755 if case == "P3-mode" else 0o700)
+            root.mkdir(mode=0o700)
+            if case == "P3-mode":
+                # A restrictive umask would turn mkdir(0755) into a valid private root.
+                root.chmod(0o755)
     if case in ("P2", "P3-generation"):
         for path in (root / "public", root / "public/codex", profile):
             path.mkdir(mode=0o700)
@@ -7068,6 +7106,129 @@ def test_projection_publication_admission_precedes_preparing(
     assert exc.value.code == expected
     assert not (state_dir / "v1").exists()
     assert not (state_dir / "projected").exists()
+
+
+def test_projection_publication_reuses_verified_records_and_writes_canonical_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_dir = tmp_path / "sheba"
+    inputs = (_projection_rule(1),)
+    path = 'native/café-\udcff"],"retired_writable_generations":.toml'
+    plan = _projection_plan(inputs, path)
+    old = tuple(
+        _projection_publish(state_dir, _projection_generation(tmp_path, key, inputs), plan)
+        for key in (1, 2)
+    )
+    tombstone = projections.canonical_rel_gen_dir(replace(old[0], generation="gen_" + "0" * 16))
+    before = ProjectionIndex(generations=old, retired_writable_generations=(tombstone,))
+    canonical = projections.serialize_projection_index(before)
+    noncanonical = json.dumps(json.loads(canonical), indent=2).encode()
+    with safeio.acquire_state_lock(state_dir):
+        safeio.atomic_write_bytes(state_dir, "v1/projections.json", noncanonical)
+
+    decoded = []
+    writes = []
+    decode = projections._decode_generation
+    write = projections._write_projection_index_locked
+
+    def count_decode(raw: object) -> ProjectionGeneration:
+        gen = decode(raw)
+        decoded.append((gen.generation, gen.state))
+        return gen
+
+    def capture_write(root: Path, raw: bytes) -> None:
+        writes.append(raw)
+        write(root, raw)
+
+    new = _projection_generation(tmp_path, 3, inputs)
+    with monkeypatch.context() as patcher:
+        patcher.setattr(projections, "_decode_generation", count_decode)
+        patcher.setattr(projections, "_write_projection_index_locked", capture_write)
+        live = _projection_publish(state_dir, new, plan)
+
+    preparing = replace(live, state=ProjectionGenerationState.PREPARING)
+    assert decoded == [(gen.generation, gen.state) for gen in (*old, preparing, live)]
+    assert writes == [
+        projections.serialize_projection_index(replace(before, generations=(*old, appended)))
+        for appended in (preparing, live)
+    ]
+    assert b"caf\xc3\xa9-\\udcff" in writes[1]
+    assert _projection_verify(state_dir).index == replace(before, generations=(*old, live))
+
+
+@pytest.mark.parametrize(
+    ("fault", "reason"),
+    [
+        ("index", "invalid_projection_schema"),
+        ("tree", "missing_projection_output"),
+        ("new-record", "invalid_projection_schema"),
+        ("duplicate-id", "duplicate_generation"),
+        ("tombstoned-path", "invalid_retired_writable_generations"),
+    ],
+)
+def test_projection_append_rejects_corruption_and_collisions(
+    tmp_path: Path, fault: str, reason: str
+) -> None:
+    state_dir = tmp_path / "sheba"
+    index_path = state_dir / "v1/projections.json"
+    inputs = (_projection_rule(1),)
+    plan = _projection_plan(inputs)
+    old = _projection_publish(state_dir, _projection_generation(tmp_path, 1, inputs), plan)
+    new = _projection_generation(tmp_path, 2, inputs)
+    with safeio.acquire_state_lock(state_dir):
+        if fault == "index":
+            raw = json.loads(index_path.read_bytes())
+            raw["generations"][0]["renderer_format_version"] = True
+            safeio.atomic_write_bytes(state_dir, "v1/projections.json", json.dumps(raw).encode())
+        elif fault == "tree":
+            native = _projection_root(state_dir, old) / "native"
+            native.chmod(0o700)
+            (native / "config.toml").unlink()
+            native.chmod(0o500)
+        elif fault == "new-record":
+            new = replace(new, renderer_format_version=True)
+        elif fault == "duplicate-id":
+            new = replace(
+                _projection_generation(tmp_path, 2, inputs, profile="another"),
+                generation=old.generation,
+            )
+        else:
+            projections.save_projection_index_locked(
+                state_dir,
+                ProjectionIndex(
+                    generations=(old,),
+                    retired_writable_generations=(projections.canonical_rel_gen_dir(new),),
+                ),
+            )
+
+    before = index_path.read_bytes()
+    with pytest.raises(projections.ProjectionIndexError) as exc:
+        _projection_publish(state_dir, new, plan)
+    assert exc.value.reason == reason
+    assert index_path.read_bytes() == before
+    assert not _projection_root(state_dir, new).exists()
+
+
+@pytest.mark.parametrize(
+    ("offset", "reason"), [(-1, "projection_index_size"), (0, "projection_retirement_budget")]
+)
+def test_projection_append_enforces_raw_and_retirement_limits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, offset: int, reason: str
+) -> None:
+    state_dir = tmp_path / "sheba"
+    inputs = (_projection_rule(1),)
+    plan = _projection_plan(inputs)
+    old = _projection_publish(state_dir, _projection_generation(tmp_path, 1, inputs), plan)
+    new = replace(old, generation="gen_0000000000000002", state=ProjectionGenerationState.PREPARING)
+    preparing = projections.serialize_projection_index(ProjectionIndex(generations=(old, new)))
+    monkeypatch.setattr(safeio, "MAX_DATA_FILE_BYTES", len(preparing) + offset)
+    with pytest.raises(projections.ProjectionIndexError) as full_decode:
+        projections.decode_projection_index(preparing)
+    with pytest.raises(projections.ProjectionIndexError) as append:
+        _projection_publish(state_dir, new, plan)
+    assert full_decode.value.reason == append.value.reason == reason
+    assert _projection_verify(state_dir).index.generations == (old,)
+    assert not _projection_root(state_dir, new).exists()
 
 
 def test_projection_destination_guard_precedes_lock_creation(tmp_path: Path) -> None:
@@ -7692,7 +7853,7 @@ class _ProjectionCrash(BaseException):
     """Inject termination between durable publication and filesystem boundaries."""
 
 
-@pytest.mark.parametrize("boundary", ["preparing", "staging", "renamed"])
+@pytest.mark.parametrize("boundary", ["preparing", "staging", "renamed", "live-invalid"])
 def test_projection_publication_crash_replay_discards_preparing(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -7700,14 +7861,28 @@ def test_projection_publication_crash_replay_discards_preparing(
 ) -> None:
     state_dir = tmp_path / "sheba"
     inputs = (_projection_rule(1),)
-    gen = _projection_generation(tmp_path, 1, inputs, writable=True)
+    old = _projection_publish(
+        state_dir, _projection_generation(tmp_path, 1, inputs), _projection_plan(inputs)
+    )
+    gen = _projection_generation(tmp_path, 2, inputs, writable=True)
     plan = _projection_plan(inputs)
-    original_save, original_rename = projections.save_projection_index_locked, os.rename
+    original_write = projections._write_projection_index_locked
+    original_encode = projections._encode_projection_json
+    original_rename = os.rename
 
-    def save(root: Path, next_index: ProjectionIndex) -> None:
-        original_save(root, next_index)
+    def write(root: Path, raw: bytes) -> None:
+        original_write(root, raw)
         if boundary == "preparing":
             raise _ProjectionCrash()
+
+    def encode(value: object) -> bytes:
+        if (
+            isinstance(value, ProjectionGeneration)
+            and value.generation == gen.generation
+            and value.state is ProjectionGenerationState.LIVE
+        ):
+            value = replace(value, renderer_format_version=True)
+        return original_encode(value)
 
     def rename(src: str, dst: str, **kwargs: int) -> None:
         if boundary != "staging":
@@ -7715,19 +7890,27 @@ def test_projection_publication_crash_replay_discards_preparing(
         raise _ProjectionCrash()
 
     with monkeypatch.context() as patcher:
-        patcher.setattr(projections, "save_projection_index_locked", save)
-        patcher.setattr(os, "rename", rename)
-        with pytest.raises(_ProjectionCrash):
-            _projection_publish(state_dir, gen, plan)
+        if boundary == "live-invalid":
+            patcher.setattr(projections, "_encode_projection_json", encode)
+            with pytest.raises(projections.ProjectionIndexError) as exc:
+                _projection_publish(state_dir, gen, plan)
+            assert exc.value.reason == "invalid_projection_schema"
+        else:
+            patcher.setattr(projections, "_write_projection_index_locked", write)
+            patcher.setattr(os, "rename", rename)
+            with pytest.raises(_ProjectionCrash):
+                _projection_publish(state_dir, gen, plan)
     durable = projections.load_projection_index_readonly(state_dir)
-    assert durable.generations[0].state is ProjectionGenerationState.PREPARING
+    assert durable.generations[0] == old
+    assert durable.generations[1].state is ProjectionGenerationState.PREPARING
     path = _projection_root(state_dir, gen)
     assert path.with_suffix(".staging").exists() is (boundary == "staging")
-    assert path.exists() is (boundary == "renamed")
+    assert path.exists() is (boundary in ("renamed", "live-invalid"))
     result = _projection_reconcile(state_dir)
-    assert result.index == ProjectionIndex()
+    assert result.index == ProjectionIndex(generations=(old,))
     assert result.removed_generations == 1
     assert not path.exists() and not path.with_suffix(".staging").exists()
+    assert _projection_verify(state_dir).index == result.index
     assert _projection_reconcile(state_dir).removed_generations == 0
 
 

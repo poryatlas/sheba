@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     )
 
 _PROJECT_CONFIG = "sheba.toml"
+_PROJECTION_CAPACITY_CODE = "projection_index_capacity_reached"
 _NATIVE_COMMANDS = {
     "claim": "record native settings baselines",
     "release": "release orphaned native settings baselines",
@@ -2990,6 +2991,14 @@ def _print_run_error(exc: ShebaError) -> int:
         guidance = "Specify pi, codex or agy explicitly."
     elif exc.code == "invalid_arguments":
         guidance = "See sheba run --help."
+    elif exc.code == _PROJECTION_CAPACITY_CODE:
+        guidance = (
+            "Close sessions using older resources. "
+            "Review the native settings writes that sync may perform. If needed, run "
+            "`sheba sync --host HOST [--profile PROFILE]` in the affected workspace "
+            "to reconcile obsolete projections. If capacity is still exhausted, "
+            "see `sheba sync --help` for retired tombstone cleanup requirements."
+        )
     else:
         guidance = "Use sheba check or sheba doctor for diagnostics."
     try:
@@ -3138,7 +3147,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             _emit_stdout(_emit_report)
     except ShebaError as exc:
-        if is_run:
+        if is_run or (arguments[:1] == ["_launch"] and exc.code == _PROJECTION_CAPACITY_CODE):
             return _print_run_error(exc)
         return _print_error(exc, errors_as_json)
     except OSError:
