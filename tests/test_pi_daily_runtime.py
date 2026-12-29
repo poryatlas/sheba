@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import builtins
 import hashlib
+import io
 import json
 import os
 from contextlib import contextmanager
@@ -11,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from conftest import HermeticEnv
-from sheba import bootstrap, cli, pi_daily_store, pi_guardrails, shims
+from sheba import bootstrap, cli, inspection, pi_daily_store, pi_guardrails, shims
 from sheba.config import load_config
 from sheba.hosts import get_adapter, pi
 from sheba.pi_daily import PI_DAILY_FOOTER_RELPATH, PI_FOOTER_NERD_FONT_ENV
@@ -827,6 +829,108 @@ visibility = "public"
     plan = _launch_plan(v02_env, guardrails_env, args)
     assert PI_FOOTER_NERD_FONT_ENV not in plan.final_env
     shims._verify_launch_environment(plan)
+
+
+@pytest.mark.parametrize(
+    "restore_args",
+    [("--continue",), ("--resume",), ("--session", "synthetic-session.jsonl")],
+    ids=["continue", "resume", "session"],
+)
+@pytest.mark.parametrize("field", ["modelHeaders", "modelOverrides", "providerHeaders"])
+def test_footer_env_conflicts_with_restorable_native_credentials(
+    v02_env: HermeticEnv,
+    guardrails_env: dict[str, str],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    restore_args: tuple[str, ...],
+    field: str,
+) -> None:
+    v02_env.write_global_config(_daily_global(footer=True))
+    origin = "https://example.invalid/v1"
+    provider_config = f"""
+protocol = "openai-compatible"
+auth_kind = "api-key"
+env_var = "TEST_API_KEY"
+base_url = "{origin}"
+visibility = "public"
+"""
+    resumed_provider = "second" if field == "providerHeaders" else "test"
+    v02_env.write_host_toml(f"""
+[providers.test]
+{provider_config}
+[providers.second]
+{provider_config}
+[models.first]
+provider = "test"
+remote_id = "first"
+visibility = "public"
+[models.resumed]
+provider = "{resumed_provider}"
+remote_id = "resumed"
+visibility = "public"
+""")
+    guardrails_env["TEST_API_KEY"] = "synthetic-provider-key"
+    guardrails_env[PI_FOOTER_NERD_FONT_ENV] = "synthetic-native-binding"
+    native_provider = {"baseUrl": origin, "api": "openai-completions", "apiKey": "$TEST_API_KEY"}
+    providers = {
+        "test": native_provider | {"models": [{"id": "first"}]},
+        "second": native_provider | {"models": []},
+    }
+    resumed = {"id": "resumed"}
+    route = providers[resumed_provider]
+    route["models"].append(resumed)
+    headers = {"X-Api-Key": f"${PI_FOOTER_NERD_FONT_ENV}"}
+    if field == "providerHeaders":
+        route["headers"] = headers
+    elif field == "modelOverrides":
+        route["modelOverrides"] = {"resumed": {"headers": headers}}
+    else:
+        resumed["headers"] = headers
+    (v02_env.pi_agent_dir / "models.json").write_text(
+        json.dumps({"providers": providers}), encoding="utf-8"
+    )
+    (v02_env.pi_agent_dir / "settings.json").write_text(
+        '{"defaultProvider":"test","defaultModel":"first"}', encoding="utf-8"
+    )
+    session = v02_env.pi_agent_dir / "sessions" / "synthetic-session.jsonl"
+    session.parent.mkdir(exist_ok=True)
+    session.write_text('{"type":"model_change","modelId":"resumed"}\n', encoding="utf-8")
+
+    def no_session_open(original):
+        def checked_open(path, *args, **kwargs):
+            if not isinstance(path, int):
+                assert Path(os.fsdecode(path)).name != session.name
+            return original(path, *args, **kwargs)
+
+        return checked_open
+
+    for module in (builtins, io, os):
+        monkeypatch.setattr(module, "open", no_session_open(module.open))
+    # The public check command previews a surface; inject the parsed restore args for this case.
+    monkeypatch.setitem(inspection._PREVIEW_ARGS, (HostId.PI, Surface.TERMINAL_TUI), restore_args)
+
+    with pytest.raises(MissingBindingError) as exc:
+        _launch_plan(v02_env, guardrails_env, list(restore_args))
+    assert exc.value.code == "missing_env_var"
+    blocker = f"missing_env_var:{PI_FOOTER_NERD_FONT_ENV}"
+    report = _check(v02_env, capsys)
+    assert blocker in report["blockers"]
+    assert {"name": PI_FOOTER_NERD_FONT_ENV, "present": False} in report["readiness"]["env_vars"]
+
+    args = [*restore_args, "--model", "first"]
+    plan = _launch_plan(v02_env, guardrails_env, args)
+    assert plan.final_env[PI_FOOTER_NERD_FONT_ENV] == "0"
+    shims._verify_launch_environment(plan)
+    assert blocker not in _check(v02_env, capsys, "--model", "first")["blockers"]
+
+    with pytest.raises(MissingBindingError) as exc:
+        _launch_plan(v02_env, guardrails_env, [*restore_args, "--model", "resumed"])
+    assert exc.value.code == "missing_env_var"
+    assert blocker in _check(v02_env, capsys, "--model", "resumed")["blockers"]
+
+    monkeypatch.setitem(inspection._PREVIEW_ARGS, (HostId.PI, Surface.TERMINAL_TUI), ())
+    shims._verify_launch_environment(_launch_plan(v02_env, guardrails_env, []))
+    assert blocker not in _check(v02_env, capsys)["blockers"]
 
 
 def test_check_reports_native_readiness_failure_with_guardrails(

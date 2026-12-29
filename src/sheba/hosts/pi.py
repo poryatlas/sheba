@@ -3691,6 +3691,7 @@ def _native_injected_env_conflicts(
     provider: ProviderRoute | None,
     model_id: str | None,
     possible_external_auth: frozenset[str],
+    can_restore_session_model: bool,
 ) -> frozenset[str]:
     """Find forced Daily variables referenced by credentials the launch can use."""
     if not injected_env:
@@ -3739,6 +3740,17 @@ def _native_injected_env_conflicts(
             inherit_defaults=model_id is None,
         )
     }
+    if can_restore_session_model and model_id is None:
+        # A resumed session can select any exact model in the agent catalog.
+        # Check the registry without opening the session to identify its model.
+        for provider_id, route in referenced_routes.items():
+            selected.update(
+                (provider_id, model.id) for model in catalog.models.get(provider_id, ())
+            )
+            if provider_id in catalog.unknown_model_providers:
+                selected.add((provider_id, None))
+                if isinstance(overrides := route.get("modelOverrides"), dict):
+                    selected.update((provider_id, model_id) for model_id in overrides)
     if provider is not None:
         verified_english = _is_verified_english_locale(handoff_env)
         for provider_id in _matching_pi_provider_ids(provider.id, referenced_routes):
@@ -10471,6 +10483,7 @@ class PiAdapter(HostAdapter):
                     provider=resolution.provider,
                     model_id=model_id,
                     possible_external_auth=possible_external_auth,
+                    can_restore_session_model=parsed.can_restore_session_model,
                 )
         except (ShebaError, ValueError, RecursionError, OSError) as exc:
             reraise_if_io_error(exc)
@@ -11152,6 +11165,7 @@ class PiAdapter(HostAdapter):
             provider=route,
             model_id=model_id,
             possible_external_auth=possible_external_auth,
+            can_restore_session_model=parsed_args.can_restore_session_model,
         ):
             raise MissingBindingError(
                 "required native Pi credential overlaps an injected Pi Daily environment variable",
