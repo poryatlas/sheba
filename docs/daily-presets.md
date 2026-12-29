@@ -543,6 +543,7 @@ sheba run pi --profile daily
 
 - `--guardrails` is an alias for `--with-guardrails`. An explicit source requires opt-in. With no explicit source, bootstrap can reuse a verified policy 4 sealed copy without the original files.
 - Plain bootstrap skips both source and cache checks. An existing opt-in survives. Its materialization is reported as `not_checked` and its qualification as `unverified` until separately checked.
+- A Guardrails blocker cancels the entire bootstrap plan. The preview lists only existing unchanged launchers, identifies the standalone blocker and withholds the T3 candidate. For `tree_invalid`, check the store location, parent `node_modules`, permissions and sealed contents before attempting recovery.
 - Inspect `readiness.launch.pi.guardrails` for the requested and planned state, version, materialization, qualification and blocker detail. A successful preview does not prove that a live session prompted.
 - RPC, print and JSON launches exclude the Daily extension and skip its cache checks. RPC approval stays with the client. Caller, plugin and discovery paths receive no Daily qualification. RPC can filter discovered Guardrails entries while retaining ordinary extensions.
 

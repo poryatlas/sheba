@@ -109,11 +109,13 @@ sheba bootstrap pi --profile daily --instance managed --theme lytmode
 
 已有托管实例和定制 Daily profile 会跳过主题设置。原生模式、其他宿主和 `clean` 均拒绝此 bootstrap 选项。参见[随包分发的主题、单次试用及已有托管实例的手动选用方法](assets/pi-themes/README.md)。
 
-**人工审批默认关闭**。由 Sheba 管理的 Pi Daily 可在固定的 Linux x86_64 Pi 1.10.0 独立发行版交互终端上选用 Guardrails 0.24.2。Pi RPC 和无头启动会跳过此扩展。
+**人工审批默认关闭**。由 Sheba 管理的 Pi Daily 可在固定的 Linux x86_64 Pi 1.10.0 独立发行版交互终端上选用 Guardrails 0.24.2。Guardrails 支持会话授权，不能保证每次操作都弹窗，也不提供 Shell 命令隔离。Pi RPC 和无头启动会跳过此扩展。
 
 Daily 策略 4 缩短了 Guardrails 的设置、示例和 Add policy 面板。示例的 Review 内容较长时，可用方向键或 `j`/`k` 滚动。新增策略时，在 Review 页按 **Enter** 创建草稿并打开编辑器。**Ctrl+S** 会保存设置中所有待处理的更改。要临时试用，请选择 Memory，退出当前 Pi 进程后策略即失效。固定版本的 Linux 原生终端已通过页脚和 codemode 四种开关组合的验证。
 
 首次设置或一次性升级到策略 4 时，先离线还原原版 Guardrails 0.24.2 的完整依赖树，并沿用已有的 Pi 实例选择。先运行 `sheba bootstrap pi --profile daily --with-guardrails --dry-run --json`，查看计划中可能对既有导出启动器的更新，再去掉 `--dry-run --json` 并确认执行。如果依赖树还原在其他位置，用 `--guardrails-source DIR` 指定绝对路径。启用了 Guardrails 的交互终端启动需要策略 4 的封存副本。升级会保留旧封存副本和 Pi Lite。详见[离线准备、适用范围和回退方法](docs/daily-presets.md#8-pi-daily-offline-guardrails)。
+
+如果设置受阻，先查看预览中的 `blockers`。已有 Daily 配置时，可运行 `sheba check --host pi --profile daily --surface terminal-tui --json`。目录冲突或上层的 `node_modules` 也可能导致 `tree_invalid`，请先检查这些路径，再决定是否需要处理缓存。
 
 ## 启动与诊断
 

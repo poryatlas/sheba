@@ -400,7 +400,8 @@ def test_managed_bootstrap_keeps_default_settings_outside_standard_daily(v02_env
     assert not (root / "themes").exists()
 
 
-def test_managed_bootstrap_rejects_unqualified_guardrails(v02_env):
+@pytest.mark.parametrize("model_args", [[], ["--model", "pi-sonnet"]])
+def test_managed_bootstrap_rejects_unqualified_guardrails(v02_env, model_args):
     env = fake_pi(v02_env)
     args = [
         "bootstrap",
@@ -414,8 +415,7 @@ def test_managed_bootstrap_rejects_unqualified_guardrails(v02_env):
         "--with-guardrails",
         "--theme",
         "mocha",
-        "--model",
-        "pi-sonnet",
+        *model_args,
         "--json",
     ]
     preview = run_sheba_subprocess([*args, "--dry-run"], env, cwd=v02_env.root)
@@ -425,12 +425,33 @@ def test_managed_bootstrap_rejects_unqualified_guardrails(v02_env):
     assert report["can_apply"] is False
     assert report["guardrails_status"] == "unverified"
     assert "source_missing" in report["blockers"]
+    assert report["entry_readiness"]["standalone"] == "unverified"
+    assert report["entry_readiness"]["standalone_blocker"] == "source_missing"
+    assert report["entries"] == []
+    assert report["t3_candidate"] is None
     assert "initial_settings" not in report and "initial_theme" not in report
     assert not report["changes"]
     root = v02_env.xdg_data / "sheba" / "instances" / "pi" / "personal"
     assert not root.exists()
     assert not (v02_env.sheba_config_dir / "host.toml").exists()
     assert not v02_env.sheba_state_dir.exists()
+
+
+def test_blocked_guardrails_preview_only_lists_existing_unchanged_launchers(v02_env):
+    env = fake_pi(v02_env)
+    args = ["bootstrap", "pi", "--profile", "daily", "--instance", "managed", "--json"]
+    applied = run_sheba_subprocess([*args, "--yes"], env, cwd=v02_env.root)
+    assert applied.returncode == 0, applied.stderr
+    missing = v02_env.sheba_bin_dir / "pi-daily"
+    missing.unlink()
+    result = run_sheba_subprocess([*args, "--with-guardrails", "--dry-run"], env, cwd=v02_env.root)
+    assert result.returncode == 4, (result.stdout, result.stderr)
+    report = json.loads(result.stdout)
+    assert "source_missing" in report["blockers"]
+    assert report["entries"]
+    assert all(entry["action"] == "unchanged" for entry in report["entries"])
+    assert report["t3_candidate"] is None
+    assert not missing.exists()
 
 
 def test_native_bootstrap_and_wrong_pin(v02_env):

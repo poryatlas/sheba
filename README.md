@@ -117,11 +117,13 @@ Choose `lytmode`, `mocha`, `tide` or `system`. Omitting `--theme` in non-interac
 
 Bootstrap skips theme setup for existing managed instances and custom Daily profiles. Native mode, other hosts and `clean` reject the bootstrap option. See the [bundled themes, one-session trial and manual selection for existing managed instances](assets/pi-themes/README.md).
 
-**Manual approval is off by default.** Sheba-managed Pi Daily can opt into Guardrails 0.24.2 on the pinned Linux x86_64 Pi 1.10.0 standalone terminal. Pi RPC and headless launches skip this extension.
+**Manual approval is off by default.** Sheba-managed Pi Daily can opt into Guardrails 0.24.2 on the pinned Linux x86_64 Pi 1.10.0 standalone terminal. Guardrails supports session grants. It does not guarantee a prompt for every action or isolate shell commands. Pi RPC and headless launches skip this extension.
 
 Daily policy 4 uses shorter Guardrails panels for Settings, Examples and Add policy. Use the arrow keys or `j`/`k` to scroll a long Examples Review. In Add policy, press **Enter** on Review to add a draft and open its editor. **Ctrl+S** saves all pending Settings changes. Use Memory to try a policy for this process. All four footer and codemode combinations passed native terminal checks on the pinned Linux build.
 
 For first-time setup or a one-time upgrade to policy 4, restore the complete original Guardrails 0.24.2 dependency tree offline. Keep your existing Pi instance selection. Preview `sheba bootstrap pi --profile daily --with-guardrails --dry-run --json` and review any updates to existing exported launchers before confirming the same command without `--dry-run --json`. Use `--guardrails-source DIR` if you restored the tree at a different absolute path. An opted-in terminal launch requires the policy 4 sealed copy. The upgrade preserves earlier sealed copies and Pi Lite. See [offline setup, scope and rollback](docs/daily-presets.md#8-pi-daily-offline-guardrails).
+
+If setup is blocked, review the preview’s `blockers`. For an existing Daily profile, run `sheba check --host pi --profile daily --surface terminal-tui --json`. A `tree_invalid` result can indicate a conflicting directory or a parent `node_modules`. Check those paths before changing the cache.
 
 ## Launch and Inspect
 

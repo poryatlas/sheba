@@ -980,7 +980,6 @@ def build_bootstrap_plan(cwd: str, env: dict[str, str], options: BootstrapOption
             )
             cache_state: str = "missing"
             cache_target = guardrails_sealed_root(state_dir)
-            cache_corrupt = False
             try:
                 guard_store_destination(
                     state_dir,
@@ -990,21 +989,21 @@ def build_bootstrap_plan(cwd: str, env: dict[str, str], options: BootstrapOption
                     shim_dir=bin_dir,
                 )
                 cache_state = verify_sealed_guardrails_tree(state_dir)
-            except (GuardrailsError, ConflictOrDeniedError):
+            except ConflictOrDeniedError as exc:
                 cache_state = "invalid"
-                cache_corrupt = True
-            source_to_import: Path | None = None
-            source_identity: tuple[int, ...] | None = None
-            if cache_corrupt:
                 guardrails_materialization = "invalid"
                 guardrails_blocked_code = "tree_invalid"
                 guardrails_next_action = (
-                    "Remove the corrupted sealed Guardrails object and re-run "
-                    "`sheba bootstrap pi --profile daily --with-guardrails "
-                    "--guardrails-source <DIR>` "
-                    "with the restored original Guardrails 0.24.2 source directory."
+                    "Check the Daily store location for overlap with a protected directory."
+                    if exc.code == "pi_daily_store_overlap"
+                    else "Check the Guardrails store path, permissions and sealed files before "
+                    "retrying with the restored original Guardrails 0.24.2 source directory."
                 )
-            elif explicit_guardrails_source is not None or cache_state == "missing":
+            source_to_import: Path | None = None
+            source_identity: tuple[int, ...] | None = None
+            if guardrails_blocked_code is None and (
+                explicit_guardrails_source is not None or cache_state == "missing"
+            ):
                 candidate_source = explicit_guardrails_source or default_guardrails_source_dir(env)
                 if candidate_source is None or (
                     explicit_guardrails_source is None and not candidate_source.exists()
@@ -1182,7 +1181,7 @@ def build_bootstrap_plan(cwd: str, env: dict[str, str], options: BootstrapOption
                 "policy_revision": PI_DAILY_LAUNCHER_POLICY_REVISION,
                 "source_identity": source_identity,
                 "target_exists": cache_state != "missing",
-                "target_identity": None if cache_corrupt else _path_stamp(cache_target),
+                "target_identity": None if cache_state == "invalid" else _path_stamp(cache_target),
             }
             if guardrails_blocked_code is not None:
                 plan.blockers.append(guardrails_blocked_code)
@@ -1195,6 +1194,8 @@ def build_bootstrap_plan(cwd: str, env: dict[str, str], options: BootstrapOption
                     plan.fingerprint.pop(detail, None)
                 plan.publish = None
                 plan.prepare_locked = None
+                standalone_blocker = guardrails_blocked_code
+                daemon_candidate = False
                 guardrails_status = "unverified"
             elif source_to_import is not None:
                 guardrails_materialization = "missing"
@@ -1276,6 +1277,7 @@ def build_bootstrap_plan(cwd: str, env: dict[str, str], options: BootstrapOption
             }
             for entry in shims.entries
             if entry["host"] == host
+            and (guardrails_blocked_code is None or entry["action"] == "unchanged")
         ],
         credential_required=missing_credential,
         check_command=check_command,

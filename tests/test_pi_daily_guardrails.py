@@ -1130,6 +1130,36 @@ def _seal_mini_guardrails(
     return manifest, sealed
 
 
+@pytest.mark.parametrize("conflict", ["store", "shadow"])
+def test_blocked_bootstrap_preserves_a_verified_cache(
+    v02_env: HermeticEnv, monkeypatch: pytest.MonkeyPatch, conflict: str
+) -> None:
+    _, env = _fake_pi(v02_env)
+    manifest, sealed = _seal_mini_guardrails(v02_env, monkeypatch)
+    before = sealed.stat().st_ino
+    if conflict == "store":
+
+        def deny_store(*args, **kwargs):
+            raise ConflictOrDeniedError("synthetic overlap", code="pi_daily_store_overlap")
+
+        monkeypatch.setattr(bootstrap, "guard_store_destination", deny_store)
+    else:
+        (v02_env.xdg_state / "node_modules").mkdir(mode=0o700)
+    plan = bootstrap.build_bootstrap_plan(
+        str(v02_env.root), env, bootstrap.BootstrapOptions(host=HostId.PI, guardrails=True)
+    )
+    assert plan.blockers == ["tree_invalid"]
+    assert plan.next_action is not None
+    assert "corrupt" not in plan.next_action.lower()
+    assert "remove the" not in plan.next_action.lower()
+    assert ("store" if conflict == "store" else "node_modules") in plan.next_action
+    assert sealed.stat().st_ino == before
+    assert (
+        pi_guardrails.verify_sealed_guardrails_tree(v02_env.sheba_state_dir, manifest=manifest)
+        == "verified"
+    )
+
+
 @pytest.mark.skipif(os.execve not in os.supports_fd, reason="requires descriptor execution")
 @pytest.mark.parametrize(
     ("args", "requested", "mismatch", "host_checks", "version_reads", "hashes"),
