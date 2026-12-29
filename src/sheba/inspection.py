@@ -112,7 +112,7 @@ def launch_preview_report(
     is_pi_assistant: bool = False,
     blockers: Collection[str] = (),
 ) -> dict[str, object]:
-    from sheba.pi_daily import PI_DAILY_GUARDRAILS_VERSION, PiDailyPlan
+    from sheba.pi_daily import PI_DAILY_GUARDRAILS_VERSION, PiDailyPlan, resolve_pi_intent
     from sheba.provenance import redact_scoped_label
     from sheba.types import CapabilityState
 
@@ -280,16 +280,21 @@ def launch_preview_report(
                 "guardrails": guardrails_report,
             }
         else:
+            intent = resolve_pi_intent(resolution, is_assistant=is_pi_assistant)
             report["pi"] = {
-                "resource_loading": "additive",
-                "tools_add_requested": [],
+                "resource_loading": intent.resource_loading.value,
+                "tools_add_requested": list(intent.tools_add_requested),
                 "tools_add_planned": [],
                 "tools_skipped": [],
                 "engineering_rules": False,
                 "prompt_templates": [],
-                "footer": {"requested": False, "planned": False, "nerd_font": False},
+                "footer": {
+                    "requested": intent.footer_requested,
+                    "planned": False,
+                    "nerd_font": False,
+                },
                 "guardrails": {
-                    "requested": False,
+                    "requested": intent.guardrails_requested,
                     "planned": False,
                     "version": PI_DAILY_GUARDRAILS_VERSION,
                     "materialization": "not_checked",

@@ -1517,8 +1517,7 @@ def _plan_launch(
     final_env = launch_env | native.env_updates
     generation = resources = None
     required_mcp_env: set[str | None] = set()
-    from sheba.pi_daily import PiDailyPlan
-    from sheba.types import PiResourceLoading
+    from sheba.pi_daily import PiDailyPlan, verify_pi_daily_enhancement_capability
 
     pi_daily_plan = (
         native.pi_daily
@@ -1528,18 +1527,7 @@ def _plan_launch(
         else None
     )
     pi_daily_enhanced = bool(
-        preset_instance is None
-        and parsed.pi_assistant
-        and pi_daily_plan is not None
-        and (
-            pi_daily_plan.tool_delta
-            or pi_daily_plan.intent.resource_loading is PiResourceLoading.ISOLATED
-            or pi_daily_plan.append_prefix
-            or pi_daily_plan.static_assets
-            or pi_daily_plan.extension_refs
-            or pi_daily_plan.guardrails
-            or pi_daily_plan.replay_codemode_builtin
-        )
+        parsed.pi_assistant and pi_daily_plan is not None and pi_daily_plan.has_enhancements
     )
     project_resources = active if (adapter.host_id is not HostId.PI or parsed.pi_assistant) else ()
     if project_resources or pi_daily_enhanced:
@@ -1623,17 +1611,7 @@ def _plan_launch(
                     denied_roots=denied_roots,
                 )
         if pi_daily_enhanced and not project_resources:
-            state = cap.resource_state(observed_version, entry_mode, ResourceKind.SKILL)
-            if state is CapabilityState.UNMET:
-                raise HostUnavailableError(
-                    f"{adapter.host_id} does not support Pi Daily enhancements in {entry_mode}",
-                    code="resource_capability_unmet",
-                )
-            if state is not CapabilityState.PASSED:
-                raise ConflictOrDeniedError(
-                    f"{adapter.host_id} Pi Daily enhancements are {state} in {entry_mode}",
-                    code="resource_projection_unverified",
-                )
+            verify_pi_daily_enhancement_capability(cap, observed_version, entry_mode)
         for item in project_resources:
             if isinstance(item, McpResource):
                 state = cap.mcp_transport_state(observed_version, entry_mode, item.transport)

@@ -13,14 +13,18 @@ from typing import Literal
 from sheba.safeio import JS_TRIM_CHARS
 from sheba.types import (
     HEX64_RE,
+    CapabilityState,
     ConflictOrDeniedError,
     EffectiveResolution,
+    HostAdapterCapability,
     HostId,
+    HostUnavailableError,
     InvalidInputError,
     LoadedConfig,
     PiResourceLoading,
     ProfileConfig,
     ProvenanceField,
+    ResourceKind,
     SkillResource,
     Surface,
     SurfaceContext,
@@ -473,6 +477,36 @@ class PiDailyPlan:
     tighten_endpoint_lock_no_ext: bool = False
     guardrails_state: PiDailyGuardrailsState | None = None
     guardrails_no_extensions: bool = False
+
+    @property
+    def has_enhancements(self) -> bool:
+        """Return whether the plan adds Daily features or isolates native resources."""
+        return bool(
+            self.tool_delta
+            or self.intent.resource_loading is PiResourceLoading.ISOLATED
+            or self.append_prefix
+            or self.static_assets
+            or self.extension_refs
+            or self.guardrails
+            or self.replay_codemode_builtin
+        )
+
+
+def verify_pi_daily_enhancement_capability(
+    capability: HostAdapterCapability, observed_version: str | None, entry_mode: str
+) -> None:
+    """Apply Pi's versioned resource admission to enhancements without v1 resources."""
+    state = capability.resource_state(observed_version, entry_mode, ResourceKind.SKILL)
+    if state is CapabilityState.UNMET:
+        raise HostUnavailableError(
+            f"{capability.host} does not support Pi Daily enhancements in {entry_mode}",
+            code="resource_capability_unmet",
+        )
+    if state is not CapabilityState.PASSED:
+        raise ConflictOrDeniedError(
+            f"{capability.host} Pi Daily enhancements are {state} in {entry_mode}",
+            code="resource_projection_unverified",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1105,15 +1139,9 @@ def needs_launch_lock(plan: PiDailyPlan) -> bool:
     if not intent.is_assistant:
         return False
     return bool(
-        plan.tool_delta
-        or plan.append_prefix
-        or plan.static_assets
-        or plan.extension_refs
-        or plan.guardrails
-        or plan.replay_codemode_builtin
+        plan.has_enhancements
         or plan.tighten_endpoint_lock_no_ext
         or plan.guardrails_no_extensions
-        or intent.resource_loading is PiResourceLoading.ISOLATED
         or intent.has_daily_config
     )
 

@@ -26,6 +26,10 @@ if TYPE_CHECKING:
 
 _PROJECT_CONFIG = "sheba.toml"
 _PROJECTION_CAPACITY_CODE = "projection_index_capacity_reached"
+_PI_GUARDRAILS_SOURCE_GUIDANCE = (
+    "Prepare the current Daily cache from the restored original Guardrails 0.24.2 source "
+    "with `sheba bootstrap pi --profile daily --with-guardrails --guardrails-source <DIR>`."
+)
 _NATIVE_COMMANDS = {
     "claim": "record native settings baselines",
     "release": "release orphaned native settings baselines",
@@ -1075,7 +1079,11 @@ def _check(args) -> dict:
         resolve_check_inspection,
         surface_suppressed_resources,
     )
-    from sheba.pi_daily import PI_FOOTER_NERD_FONT_ENV
+    from sheba.pi_daily import (
+        PI_FOOTER_NERD_FONT_ENV,
+        PiDailyPlan,
+        verify_pi_daily_enhancement_capability,
+    )
     from sheba.pi_guardrails import (
         GUARDRAILS_FORCED_LOADER_ENV_KEYS,
         guardrails_loader_env_matches,
@@ -1112,7 +1120,9 @@ def _check(args) -> dict:
         HOST_ENTRY_MODES,
         ID_RE,
         CapabilityState,
+        ConflictOrDeniedError,
         HostId,
+        HostUnavailableError,
         InvalidInputError,
         McpTransport,
         ResourceKind,
@@ -1314,9 +1324,22 @@ def _check(args) -> dict:
         effective_env.pop(key, None)
     effective_env["SHEBA_SHIM_DEPTH"] = "1"
     pi_daily = native_readiness.pi_daily if native_readiness is not None else None
+    is_pi_assistant = bool(host is HostId.PI and parsed.pi_assistant)
+    if (
+        is_pi_assistant
+        and isinstance(pi_daily, PiDailyPlan)
+        and pi_daily.has_enhancements
+        and not (resolution.skills_enabled or resolution.mcps_enabled or resolution.rules_enabled)
+    ):
+        context = resolution.surface_context
+        assert context is not None and context.entry_mode is not None
+        try:
+            verify_pi_daily_enhancement_capability(capability, version, context.entry_mode)
+        except (ConflictOrDeniedError, HostUnavailableError) as exc:
+            blockers.append(exc.code)
     if (
         host is HostId.PI
-        and pi_daily is not None
+        and isinstance(pi_daily, PiDailyPlan)
         and pi_daily.guardrails
         and not guardrails_loader_env_matches(effective_env)
     ):
@@ -1382,8 +1405,8 @@ def _check(args) -> dict:
         resolution,
         redact_label,
         component_blockers,
-        pi_daily=native_readiness.pi_daily if native_readiness is not None else None,
-        is_pi_assistant=bool(host is HostId.PI and parsed.pi_assistant),
+        pi_daily=pi_daily,
+        is_pi_assistant=is_pi_assistant,
         blockers=blockers,
     )
 
@@ -1937,8 +1960,9 @@ def _check(args) -> dict:
             )
     if host is HostId.PI and "endpoint_lock_violation" in blockers:
         next_action = (
-            "Endpoint lock conflicts with active extensions. Retry with `--profile clean` and "
-            "`--no-extensions`, or disable the conflicting extension and re-check. " + next_action
+            "Check that the model's actual endpoint origin is in `allowed_origins`. "
+            "If extensions are active, retry with `--profile clean` and `--no-extensions`, "
+            "or disable the conflicting extension and re-check. " + next_action
         )
     elif host is HostId.PI and "pi_daily_asset_invalid" in blockers:
         next_action = (
@@ -1950,9 +1974,8 @@ def _check(args) -> dict:
         detail = gr_info.get("detail")
         if detail == "source_missing":
             next_action = (
-                "Prepare the current Daily cache from the original restored Guardrails "
-                "0.24.2 source with `sheba bootstrap pi --profile daily --with-guardrails "
-                "--guardrails-source <DIR>`. Earlier sealed copies stay in place. " + next_action
+                f"{_PI_GUARDRAILS_SOURCE_GUIDANCE} Earlier sealed copies stay in place. "
+                f"{next_action}"
             )
         elif detail == "policy_override":
             next_action = (
@@ -1971,9 +1994,9 @@ def _check(args) -> dict:
             )
         elif detail == "tree_invalid":
             next_action = (
-                "Remove the invalid sealed Guardrails cache object and re-run "
-                "`sheba bootstrap pi --profile daily --with-guardrails "
-                "--guardrails-source <DIR>`. " + next_action
+                "Check the Guardrails storage location, parent `node_modules`, and sealed "
+                "cache integrity. This blocker can indicate a path conflict, a dependency "
+                "conflict, or a problem with the sealed cache. " + next_action
             )
         elif detail == "workspace_unknown":
             next_action = (
@@ -3013,6 +3036,15 @@ def _print_run_error(exc: ShebaError) -> int:
         guidance = "Specify pi, codex or agy explicitly."
     elif exc.code == "invalid_arguments":
         guidance = "See sheba run --help."
+    elif (
+        exc.code == "pi_guardrails_unverified" and getattr(exc, "detail", None) == "source_missing"
+    ):
+        label += " (source_missing)"
+        guidance = (
+            f"{_PI_GUARDRAILS_SOURCE_GUIDANCE} "
+            "Use `sheba check --host pi --profile daily --surface terminal-tui` or "
+            "`sheba doctor --host pi --profile daily --surface terminal-tui` for diagnostics."
+        )
     elif exc.code == _PROJECTION_CAPACITY_CODE:
         guidance = (
             "Close sessions using older resources. "
