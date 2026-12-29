@@ -1,24 +1,32 @@
-<p align="center">
-  <img src="assets/icon.svg" width="72" height="72" alt="Sheba Logo">
-</p>
-
-<h1 align="center">Sheba</h1>
+<h1 align="center" id="sheba"><img src="assets/banner.webp" width="100%" alt="Sheba — 夜色中，三道青光汇向小卡比兽所在的传送台"></h1>
 
 <p align="center">
-  <strong>面向本地 Coding Agent（Pi、Codex、dsh、agy）的统一配置、资源与工作台控制面。</strong>
+  开发者可以用 Sheba 按项目设置 Pi 和 Codex 使用的模型与技能。
 </p>
 
 <p align="center">
+  <strong><a href="#从-wheel-安装">安装</a></strong> ·
   <a href="README.md">English</a> · 简体中文
 </p>
 
-<p align="center">
-  <a href="docs/DESIGN.md">顶层设计（English）</a> ·
-  <a href="ROADMAP.md">路线图（English）</a> ·
-  <a href="CONTRIBUTING.md">贡献指南（English）</a> ·
-  <a href="SECURITY.md">安全策略（English）</a> ·
-  <a href="LICENSE">MIT 协议</a>
-</p>
+## 从 wheel 安装
+
+准备 Python 3.12+ 和 `uv`，选择尚无 `.venv` 的目录，确保 `dist/` 下只有一个可信的 Sheba wheel。可在新检出的仓库中运行 `uv build --wheel` 构建。
+
+```sh
+uv venv
+uv pip install --offline \
+  --no-build --link-mode copy --compile-bytecode \
+  dist/sheba-*.whl
+. .venv/bin/activate
+sheba check --json
+```
+
+这项检查只读，无需登录。请查看 `readiness` 和 `blockers`。如果缺少宿主（`missing_host_binary`），请参阅[宿主设置与恢复](#初次设置)。
+
+可选的 `--compile-bytecode` 会预编译虚拟环境中的 Python 文件，有助于缩短启动时间，但会增加安装耗时和磁盘占用。无论是否预编译，已安装的 `sheba` 启动器都不会在启动时写入字节码。
+
+`--link-mode copy` 使内置技能文件通过单硬链接检查。运行 `deactivate` 退出虚拟环境。只要导出的启动器还指向该环境，就应保留它。[离线安装与验证](specs/002-v02-resources-hosts/quickstart.md#2-offline-l0--l1-core-suites--wheel-packaging-check)。
 
 ---
 
@@ -42,14 +50,47 @@ Sheba 提供一套离线优先、不修改上游宿主二进制、不向 Git 泄
 
 ## 初次设置
 
-在准备启动宿主的工作树运行 `sheba bootstrap pi`，也可以选择 `codex` 或 `agy`。Bootstrap 验证固定版本、添加标准 `clean` 和 `daily` profile，并在确认后发布启动器。它默认复用现有原生目录，或初始化一个空的托管实例。新建托管实例对项目可见。
+确保能从 `PATH` 找到 Pi `1.10.0`，或在 `host.toml` 中配置其可执行文件路径。使用 Codex `0.179.0` 或 AGY `1.6.2` 时，把命令中的 `pi` 换成 `codex` 或 `agy`。在准备启动宿主的工作树中运行以下命令，记下初始检查结果以便对照。
 
 ```sh
+sheba check --host pi --json
 sheba bootstrap pi --profile daily --dry-run --json
-sheba bootstrap pi --profile daily
 ```
 
-自动化可用 `--accept-plan DIGEST` 确认预览中的计划，或用 `--yes` 确认当前计划。用 `--instance native` 复用原生目录，用 `--instance managed --instance-name ID` 创建隔离实例。全新配置默认使用 `daily`，已有选择时沿用。用 `--model` 显式选择模型。
+预览不写入文件。请核对 `changes`、`instance`、`entries` 和 `blockers`。Bootstrap 会添加标准 `clean` 和 `daily` profile，并为多个宿主发布启动器。工作树中的 `sheba.toml` 保持不变。
+
+**确认前**先暂停其他写入操作。把以下文件一起备份到私密位置，保留原权限，并记下哪些路径原先不存在。下列路径为默认值，请以实际的 XDG 目录和自定义配置为准。
+
+- `~/.config/sheba/global/config.toml` 和 `~/.config/sheba/host.toml`（本机配置，权限 `0600`）。
+- `~/.local/share/sheba/bin/` 下受影响的启动器及其清单 `~/.local/state/sheba/v1/shims.json`。
+
+**实例数据。** Sheba 默认优先沿用所选 profile 已绑定的实例，其次复用已有原生目录，两者都没有时查找名为 `default` 的托管实例。应用前请记下哪些目录已经存在。
+
+- `--instance native` 复用宿主原生目录，初始化时不改写其中的内容。`--instance managed --instance-name ID` 按名称选择托管实例。两种方式都不能覆盖与之冲突的 profile 绑定。
+- 对所有托管实例名（包括 `default`），初始化时可复用已登记的公共实例及其配置指定的目录，遇到私有实例则拒绝操作。仅当名称未登记且目标路径安全、不存在时，才在 `~/.local/share/sheba/instances/<host>/<ID>/` 下创建实例。新实例使用最小配置，对所有项目可见。
+- 即使选择原生模式，初始化也可能为 Codex app-server 或 AGY ACP 创建独立的公共目录（`instances/` 下的 `codex-public` 或 `agy-public`）。
+
+**应用并检查。** 在交互式终端中核对最终计划再确认。预期状态为 `applied` 或 `unchanged`。请核对选中的 profile、`shim.status` 和 `blockers`。启动器处于最新状态不能证明运行时实际选择。
+
+```sh
+sheba bootstrap pi --profile daily
+sheba check --host pi --json
+```
+
+自动化时，保留相同的设置选项，将 `--dry-run` 换成 `--accept-plan DIGEST`，其中 `DIGEST` 取自预览的 `plan_digest`。也可用 `--yes` 确认当前计划。省略 `--profile` 时，全新配置默认使用 `daily`，已有选择时沿用。用 `--model` 显式选择模型。
+
+**登录。** 默认启动器为 `sheba-pi`、`sheba-codex` 和 `sheba-agy`。如需登录 Pi，请从选定的交互式启动器进入。登录 Codex 时，将 `CODEX_HOME` 指向目标目录，再走 Codex 原生登录流程。app-server 的公共目录可能需要单独登录。托管 AGY 独立启动仍未验证，启动保护返回退出码 4。DSH 需显式使用 `sheba export-bin --include-unverified` 导出。
+
+**手动恢复。** Bootstrap 没有撤销命令。
+
+1. 停止相关宿主和写入操作，对照备份处理后来发生的修改。
+2. 按原权限一并还原配置、启动器和清单，仅移走其中本次新增的文件。保留原生数据和状态锁文件（`~/.local/state/sheba/state.lock`）。
+3. 原有目录一律保留在原处。仅在确认托管或公共目录由本次操作新建且不再使用时，才将整个目录移到私密位置，保留其中的登录和会话数据。
+4. 重新运行 `sheba check --host pi --json`，将 profile、启动器状态和阻塞项与初始结果对照。
+
+运行 `sheba import --dry-run --host pi --json` 查看原生配置候选。用 `sheba import --apply --host pi` 预览并确认可安全写入的绑定。未知网关按授权项目可见性写入 Machine，默认选择和项目授权由用户管理。
+
+### Pi Daily 终端设置
 
 日常使用可直接运行 `sheba run pi --profile daily`。默认配方增加 `grep`、`find`、`ls` 和 `codemode`，提供仓库导航、脚本编写、反例审查三个 Sheba 技能，以及 `/sheba-do`、`/sheba-review` 两条提示词命令、工程规范和自适应终端状态栏。
 
@@ -73,10 +114,6 @@ sheba bootstrap pi --profile daily --instance managed --theme lytmode
 Daily 策略 4 缩短了 Guardrails 的设置、示例和 Add policy 面板。示例的 Review 内容较长时，可用方向键或 `j`/`k` 滚动。新增策略时，在 Review 页按 **Enter** 创建草稿并打开编辑器。**Ctrl+S** 会保存设置中所有待处理的更改。要临时试用，请选择 Memory，退出当前 Pi 进程后策略即失效。固定版本的 Linux 原生终端已通过页脚和 codemode 四种开关组合的验证。
 
 首次设置或一次性升级到策略 4 时，先离线还原原版 Guardrails 0.24.2 的完整依赖树，并沿用已有的 Pi 实例选择。先运行 `sheba bootstrap pi --profile daily --with-guardrails --dry-run --json`，查看计划中可能对既有导出启动器的更新，再去掉 `--dry-run --json` 并确认执行。如果依赖树还原在其他位置，用 `--guardrails-source DIR` 指定绝对路径。启用了 Guardrails 的交互终端启动需要策略 4 的封存副本。升级会保留旧封存副本和 Pi Lite。详见[离线准备、适用范围和回退方法](docs/daily-presets.md#8-pi-daily-offline-guardrails)。
-
-默认发布 `sheba-pi`、`sheba-codex` 和 `sheba-agy`。DSH 需显式使用 `sheba export-bin --include-unverified` 导出。Codex app-server 和 AGY ACP 使用各自独立的 public 目录。托管 AGY 独立启动仍未验证，启动保护返回退出码 4。
-
-运行 `sheba import --dry-run --host pi --json` 查看原生配置候选。用 `sheba import --apply --host pi` 预览并确认可安全写入的绑定。未知网关按授权项目可见性写入 Machine，默认选择和项目授权由用户管理。
 
 ## 启动与诊断
 
@@ -155,16 +192,6 @@ sheba sync --prune-retired-tombstones --json
 
 `import --dry-run` 输出脱敏 TOML 建议。`model set --scope project` 保存模型声明并报告下次启动的生效模型。`sync --target` 选择原生目标，`--profile` 指定清理已被替代投影的 profile。运行跨宿主和 profile 压缩退役记录的 `sync --prune-retired-tombstones` 前，请先重启旧宿主进程。
 
-在 Sheba 专用的新虚拟环境中，安装 wheel 时加上 `--compile-bytecode` 可加快经 Python 执行的命令启动。`uv` 会预编译环境中的 Python 文件，增加安装时间和磁盘占用。指定 `--link-mode copy` 可使内置技能文件通过单硬链接检查。
-
-```sh
-uv venv
-. .venv/bin/activate
-uv pip install --offline --no-build --link-mode copy --compile-bytecode dist/sheba-*.whl
-```
-
-已有环境可省略 `--compile-bytecode`，也可在新环境中省略该选项以作冷缓存对照。两种安装方式下，已安装的 `sheba` 启动器都不会在启动时写入字节码。[离线安装与验证](specs/002-v02-resources-hosts/quickstart.md#2-offline-l0--l1-core-suites--wheel-packaging-check)。
-
 ### 宿主能力状态
 
 - Pi `1.10.0` 的 standalone 和 RPC 技能、规则均为 `PASS` / `passed`。托管 stdio 和 streamable HTTP MCP 投影均为 `unverified`。启用面向 Pi 的 MCP 会使启动退出 `4`。
@@ -232,9 +259,11 @@ sheba preset remove pi-lite
 - **`v0.4`**：基于 `sheba --json` 消费同一能力与错误模型的 `sheba.nvim`（`0.10+`）交互式管理前端。
 - **`Future`（可能支持，暂未确定）**：候选方向包括 `sheba check --ci`、固定 commit SHA 的 `sheba skill add <repo>@<sha>`、`zellij` / `herdr-core`、worktree-mux 绑定、命名代理、`prompt`/`hook`/`subagent`、实验性 OSC 7501、外部凭据管理器集成（例如 `op run` 式注入）与 OS 加固（均尚未排期承诺）。
 
-完整英文权威文档请查阅 [docs/DESIGN.md](docs/DESIGN.md)、[ROADMAP.md](ROADMAP.md) 与 [CONTRIBUTING.md](CONTRIBUTING.md)。
+完整英文权威文档请查阅[顶层设计](docs/DESIGN.md)和[路线图](ROADMAP.md)。
 
 ## 本地贡献护栏
+
+[贡献指南](CONTRIBUTING.md) · [安全策略](SECURITY.md) · [MIT 许可证](LICENSE)
 
 提交代码前请启用仓库自带的 Git 钩子：
 
@@ -244,4 +273,8 @@ git config --local core.hooksPath .githooks
 
 ## 开源协议
 
-基于 [MIT License](LICENSE) 开源发布。
+Sheba 的代码采用 [MIT 许可证](LICENSE)。
+
+<img align="left" src="assets/icon.svg" width="48" height="48" alt="小卡比兽抱着终端，举起朱红齿轮">
+
+这里沿用 Pory Atlas 的 [Sheba 标准图标](https://github.com/poryatlas/poryatlas/blob/faef3e520bc75c57fa13937e981eac817a015389/assets/sheba.svg)。横幅由[原始 PNG](https://github.com/poryatlas/poryatlas/blob/fd65c8c0832ef86fd9b7f7397616969817ee696d/assets/banners/sheba.png) 压缩为 WebP，保留了 2172 × 724 的完整画面。两幅图均为描绘《宝可梦》中小卡比兽的[非官方同人作品](https://github.com/poryatlas/poryatlas/blob/fd65c8c0832ef86fd9b7f7397616969817ee696d/docs/ARTWORK.zh-CN.md#sheba)。代码许可不涵盖该角色。

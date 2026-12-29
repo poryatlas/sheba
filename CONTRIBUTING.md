@@ -56,13 +56,14 @@ Follow **[Conventional Commits 1.0](https://www.conventionalcommits.org/)**:
 ## 4. Development, Testing & Documentation Standards
 
 - **Scope & Design Alignment**: Changes should align with [docs/DESIGN.md](docs/DESIGN.md) and [ROADMAP.md](ROADMAP.md). Avoid silent scope creep (no patching host binaries, no standalone fullscreen TUI, no bypassing secret/endpoint boundaries).
-- **Python Baseline** (starting with `v0.1` `pyproject.toml` + `uv.lock`): Target **Python 3.12+**, stdlib-first under `src/sheba/`. Run `uv run --frozen --offline ruff format --check .`, `uv run --frozen --offline ruff check .`, and `uv run --frozen --offline pytest` (enforced conditionally in [`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
+- **Python 3.12+**. From the repository root, run `uv sync --frozen --dev` to prepare the environment. Run `uv run --frozen --offline ruff format --check .`, `uv run --frozen --offline ruff check .`, and `uv run --frozen --offline pytest` as in [CI](.github/workflows/ci.yml). Keep `src/sheba/` stdlib-first.
+- **Pull requests**. Use the [PR template](.github/PULL_REQUEST_TEMPLATE.md) to separate local results from [isolated host tests and live session evidence](docs/DESIGN.md#status-vocabularies--evidence-ladder-l0l3). List missing prerequisites and checks you skipped.
 - **Honest Verification Evidence**: Keep test execution statuses (`PASS` / `FAIL` / `BLOCKED` / `NOT RUN`) separate from capability states (`passed` / `failed` / `unmet` / `unverified`), and never let disk state vouch for runtime selection or terminal tests vouch for orchestrator threads.
-- **Language Policy**: English is the single authoritative language for `README.md`, `ROADMAP.md`, `docs/DESIGN.md`, `CONTRIBUTING.md`, `SECURITY.md`, and `AGENTS.md`. `README.zh-CN.md` is an optional landing page kept aligned when user-facing status or preview examples change.
+- **Language policy.** English is authoritative. For user-facing changes, update [README.md](README.md) first, then update the [Simplified Chinese README](README.zh-CN.md) in the same pull request. Keep prerequisites, commands, examples, versions, status, and limitations consistent across both. Internal documents may remain in English only.
 - **Security Disclosures**: Follow [SECURITY.md](SECURITY.md) — never post real `host.toml`, `auth.json`, tokens, or private URLs in issues or PRs.
 
 ---
 
 ## 5. Licensing
 
-All contributions to Sheba are licensed under the **[MIT License](LICENSE)**.
+All contributions to Sheba are licensed under the **[MIT License](LICENSE)**. This license does not cover the [Pokémon character in the icon and banner](README.md#license).

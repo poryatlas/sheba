@@ -1,24 +1,32 @@
-<p align="center">
-  <img src="assets/icon.svg" width="72" height="72" alt="Sheba Logo">
-</p>
-
-<h1 align="center">Sheba</h1>
+<h1 align="center" id="sheba"><img src="assets/banner.webp" width="100%" alt="Sheba — three beams of light converge on Munchlax's teleport pad at night"></h1>
 
 <p align="center">
-  <strong>Unified configuration, resource, and workbench control plane for local Coding Agents (Pi, Codex, dsh, agy).</strong>
+  Sheba helps developers choose which models and skills Pi and Codex use in each project.
 </p>
 
 <p align="center">
+  <strong><a href="#install-from-a-wheel">Install</a></strong> ·
   English · <a href="README.zh-CN.md">简体中文</a>
 </p>
 
-<p align="center">
-  <a href="docs/DESIGN.md">Design</a> ·
-  <a href="ROADMAP.md">Roadmap</a> ·
-  <a href="CONTRIBUTING.md">Contributing</a> ·
-  <a href="SECURITY.md">Security</a> ·
-  <a href="LICENSE">MIT License</a>
-</p>
+## Install from a wheel
+
+Use Python 3.12+ and `uv` in a directory without an existing `.venv`. Make sure `dist/` contains exactly one trusted Sheba wheel. You can build it from a fresh checkout with `uv build --wheel`.
+
+```sh
+uv venv
+uv pip install --offline \
+  --no-build --link-mode copy --compile-bytecode \
+  dist/sheba-*.whl
+. .venv/bin/activate
+sheba check --json
+```
+
+The check is read-only and needs no sign-in. Inspect `readiness` and `blockers`. If a host is missing (`missing_host_binary`), follow [host setup and recovery](#day-0-setup).
+
+The optional `--compile-bytecode` precompiles Python files in the environment. It can shorten startup at the cost of extra installation time and disk space. The installed `sheba` launcher avoids bytecode writes at startup either way.
+
+`--link-mode copy` keeps the bundled skills single-linked. Run `deactivate` to leave the environment. Keep it while any exported launcher points to it. [Offline installation and validation](specs/002-v02-resources-hosts/quickstart.md#2-offline-l0--l1-core-suites--wheel-packaging-check).
 
 ---
 
@@ -50,14 +58,47 @@ Sheba provides one clean, offline-first control plane without patching upstream 
 
 ## Day-0 Setup
 
-Run `sheba bootstrap pi` from the worktree where you plan to launch. Use `codex` or `agy` for those hosts. Bootstrap checks the pinned binary, adds the standard `clean` and `daily` profiles, and prepares launcher paths after confirmation. It reuses an existing native root or initializes an empty managed instance. A newly created managed instance is public to projects.
+Make Pi `1.10.0` available on `PATH` or configure its binary in `host.toml`. For Codex `0.179.0` or AGY `1.6.2`, substitute `codex` or `agy` for `pi`. Run these commands from the intended worktree and record the initial check for comparison.
 
 ```sh
+sheba check --host pi --json
 sheba bootstrap pi --profile daily --dry-run --json
-sheba bootstrap pi --profile daily
 ```
 
-For automation, pass `--accept-plan DIGEST` from the preview, or use `--yes` to approve the current plan. Use `--instance native` to reuse a native root and `--instance managed --instance-name ID` for an isolated instance. A fresh bootstrap selects `daily` by default and preserves an existing selection. Use `--model` to select a model.
+The preview writes nothing. Review `changes`, `instance`, `entries` and `blockers`. Bootstrap adds the standard `clean` and `daily` profiles and publishes launchers across hosts. It leaves the worktree's `sheba.toml` alone.
+
+**Before confirming**, pause other writers. Back up these files together in private storage, preserving permissions, and note any missing paths. Adjust these defaults for your XDG settings and configured overrides.
+
+- `~/.config/sheba/global/config.toml` and `~/.config/sheba/host.toml` (Machine, `0600`).
+- Affected launchers in `~/.local/share/sheba/bin/` and their manifest `~/.local/state/sheba/v1/shims.json`.
+
+**Instance data.** By default, Sheba uses the profile's bound instance or an existing native directory, in that order. If neither exists, it looks for a managed instance named `default`. Record which roots already exist before applying.
+
+- `--instance native` reuses the host directory without editing it. `--instance managed --instance-name ID` selects a managed instance by name. Neither option can override a conflicting profile binding.
+- For any managed name, including `default`, bootstrap can reuse a registered public instance at its configured root. It rejects private instances. Sheba creates a new instance at `~/.local/share/sheba/instances/<host>/<ID>/` only if the name is unregistered and the path is safe and does not yet exist. New instances have minimal settings and are visible to all projects.
+- Even in native mode, bootstrap can create a separate public root for Codex app-server or AGY ACP (`codex-public` or `agy-public` under `instances/`).
+
+**Apply and check.** Review the final interactive plan before accepting it. Expect `applied` or `unchanged`. Check the selected profile, `shim.status` and `blockers`. A current launcher does not prove runtime selection.
+
+```sh
+sheba bootstrap pi --profile daily
+sheba check --host pi --json
+```
+
+For automation, replace `--dry-run` with `--accept-plan DIGEST` using the preview's `plan_digest` and keep the other options. Alternatively, use `--yes` to approve the current plan. Without `--profile`, a fresh setup defaults to `daily` and an existing selection is preserved. `--model` opts into a specific model.
+
+**Sign-in.** The default launchers are `sheba-pi`, `sheba-codex`, and `sheba-agy`. If needed, sign in to Pi through the chosen interactive launcher. Use Codex's native login with `CODEX_HOME` set to the intended root. The public app-server root may need a separate login. Managed AGY standalone remains unverified and its launch guard returns exit 4. Export DSH explicitly with `sheba export-bin --include-unverified`.
+
+**Manual recovery.** Bootstrap has no undo command.
+
+1. Stop affected hosts and writers. Compare with the backups and reconcile any later edits first.
+2. Restore the configs, launchers and manifest together with their original permissions. Move aside only those files that this run added. Leave native data and the state lock (`~/.local/state/sheba/state.lock`) intact.
+3. Leave all pre-existing roots in place. Only move a managed or public root if you can confirm this run created it and nothing still uses it. Move it intact to private storage to preserve logins and sessions.
+4. Rerun `sheba check --host pi --json` and compare the profile, launcher status and blockers with the initial check.
+
+To inspect native bindings, run `sheba import --dry-run --host pi --json`. Use `sheba import --apply --host pi` to preview and confirm the verified subset. Unknown gateways are written to Machine configuration with grant-scoped visibility. Import leaves default selections and project grants under your control.
+
+### Pi Daily terminal setup
 
 Start Pi with `sheba run pi --profile daily`. The starter adds `grep`, `find`, `ls` and `codemode`, three Sheba skills for navigation, scripting and review, the `/sheba-do` and `/sheba-review` prompts, engineering guidance and an adaptive terminal footer.
 
@@ -81,10 +122,6 @@ Bootstrap skips theme setup for existing managed instances and custom Daily prof
 Daily policy 4 uses shorter Guardrails panels for Settings, Examples and Add policy. Use the arrow keys or `j`/`k` to scroll a long Examples Review. In Add policy, press **Enter** on Review to add a draft and open its editor. **Ctrl+S** saves all pending Settings changes. Use Memory to try a policy for this process. All four footer and codemode combinations passed native terminal checks on the pinned Linux build.
 
 For first-time setup or a one-time upgrade to policy 4, restore the complete original Guardrails 0.24.2 dependency tree offline. Keep your existing Pi instance selection. Preview `sheba bootstrap pi --profile daily --with-guardrails --dry-run --json` and review any updates to existing exported launchers before confirming the same command without `--dry-run --json`. Use `--guardrails-source DIR` if you restored the tree at a different absolute path. An opted-in terminal launch requires the policy 4 sealed copy. The upgrade preserves earlier sealed copies and Pi Lite. See [offline setup, scope and rollback](docs/daily-presets.md#8-pi-daily-offline-guardrails).
-
-The default launchers are `sheba-pi`, `sheba-codex`, and `sheba-agy`. Use `sheba export-bin --include-unverified` to explicitly export DSH. Codex app-server and AGY ACP use separate public roots. Managed AGY standalone remains unverified and its launch protection returns exit 4. Complete Pi login from the chosen interactive launcher and use the native Codex login flow with the corresponding `CODEX_HOME`.
-
-To inspect native bindings, run `sheba import --dry-run --host pi --json`. Use `sheba import --apply --host pi` to preview and confirm the verified subset. Unknown gateways are written to Machine configuration with grant-scoped visibility. Import leaves default selections and project grants under your control.
 
 ## Launch and Inspect
 
@@ -163,16 +200,6 @@ In v0.3 the installed `sheba completion` command prints pre-generated UTF-8 scri
 
 `import --dry-run` proposes sanitized TOML. `model set --scope project` saves a declared model and reports the effective model for the next launch. `sync --target` selects a native target, and `--profile` selects the profile for superseded projection cleanup. Restart old host processes before `sync --prune-retired-tombstones`, which compacts retirement records across hosts and profiles.
 
-For a fresh virtual environment dedicated to Sheba, install the wheel with `--compile-bytecode` so Python-backed commands can start faster. `uv` precompiles Python files in the environment, which adds installation time and disk use. Use `--link-mode copy` so bundled skills pass the single-link file check.
-
-```sh
-uv venv
-. .venv/bin/activate
-uv pip install --offline --no-build --link-mode copy --compile-bytecode dist/sheba-*.whl
-```
-
-You can omit `--compile-bytecode` in an existing environment or in a fresh environment for a cold-cache comparison. The installed `sheba` launcher keeps startup free of bytecode writes in either case. [Offline installation and validation](specs/002-v02-resources-hosts/quickstart.md#2-offline-l0--l1-core-suites--wheel-packaging-check).
-
 ### Host Capability Status
 
 | Host | Pinned version | Resource evidence |
@@ -248,6 +275,8 @@ See [docs/DESIGN.md](docs/DESIGN.md) for the authoritative architecture and cont
 
 ## Local Contributor Setup
 
+[Contributing](CONTRIBUTING.md) · [Security policy](SECURITY.md) · [MIT License](LICENSE)
+
 Enable the repository's POSIX Git guardrails before committing:
 
 ```sh
@@ -256,4 +285,8 @@ git config --local core.hooksPath .githooks
 
 ## License
 
-Released under the [MIT License](LICENSE).
+Sheba's code is released under the [MIT License](LICENSE).
+
+<img align="left" src="assets/icon.svg" width="48" height="48" alt="Munchlax holding a terminal and raising a red gear">
+
+The [standard Sheba icon](https://github.com/poryatlas/poryatlas/blob/faef3e520bc75c57fa13937e981eac817a015389/assets/sheba.svg) from Pory Atlas is unchanged. The banner is a compressed WebP version of the [original PNG](https://github.com/poryatlas/poryatlas/blob/fd65c8c0832ef86fd9b7f7397616969817ee696d/assets/banners/sheba.png), preserving the full 2172 × 724 scene. Both designs feature Munchlax in [unofficial Pokémon fan art](https://github.com/poryatlas/poryatlas/blob/fd65c8c0832ef86fd9b7f7397616969817ee696d/docs/ARTWORK.md#sheba). The code license does not cover the character.
