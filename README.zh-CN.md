@@ -53,7 +53,26 @@ sheba bootstrap pi --profile daily
 
 日常使用可直接运行 `sheba run pi --profile daily`。默认配方增加 `grep`、`find`、`ls` 和 `codemode`，提供仓库导航、脚本编写、反例审查三个 Sheba 技能，以及 `/sheba-do`、`/sheba-review` 两条提示词命令、工程规范和自适应终端状态栏。
 
-**人工审批默认关闭**，可在固定的 Linux x86_64 Pi 1.10.0 独立发行版交互终端上选用。运行 `sheba bootstrap pi --profile daily --with-guardrails` 可从本机导入 Guardrails 0.24.2。若已还原的依赖目录在其他位置，可加 `--guardrails-source DIR` 指定绝对路径。整个过程无需下载。Pi RPC 和无头启动会跳过此扩展。详见[离线准备、适用范围和回退方法](docs/daily-presets.md#8-pi-daily-offline-guardrails)。
+状态栏显示当前目录名和模型，空间足够时还会显示 Git 分支。用标准 Pi Daily 配方新建托管实例时，首屏保留 Pi 版本和快捷键提示，收起启动资源清单。运行 `sheba run pi --profile daily -- --verbose` 可临时查看完整清单。
+
+Bootstrap 保留原生实例和已有实例的设置。已有实例可在 `settings.json` 中设置 `"quietStartup": "header"` 来精简首屏。这个偏好适用于共用该实例的所有入口，包括 `clean`。
+
+交互式使用标准 Pi Daily 配方新建托管实例时，可选深色终端主题。推荐 `lytmode`。直接按 **Enter** 选择 `system`，沿用 Pi 默认主题。也可以显式指定主题。
+
+```sh
+sheba bootstrap pi --profile daily --instance managed --theme lytmode --dry-run --json
+sheba bootstrap pi --profile daily --instance managed --theme lytmode
+```
+
+可选 `lytmode`、`mocha`、`tide` 或 `system`。非交互设置省略 `--theme`，或选择 `system` 时，沿用 Pi 默认主题，不写入主题偏好。Pi 自行识别终端外观，深色时使用所选主题，浅色时使用 Pi System。偏好按实例生效，`clean` 共用该实例时也会使用同一偏好。
+
+已有托管实例和定制 Daily profile 会跳过主题设置。原生模式、其他宿主和 `clean` 均拒绝此 bootstrap 选项。参见[随包分发的主题、单次试用及已有托管实例的手动选用方法](assets/pi-themes/README.md)。
+
+**人工审批默认关闭**。由 Sheba 管理的 Pi Daily 可在固定的 Linux x86_64 Pi 1.10.0 独立发行版交互终端上选用 Guardrails 0.24.2。Pi RPC 和无头启动会跳过此扩展。
+
+Daily 策略 4 缩短了 Guardrails 的设置、示例和 Add policy 面板。示例的 Review 内容较长时，可用方向键或 `j`/`k` 滚动。新增策略时，在 Review 页按 **Enter** 创建草稿并打开编辑器。**Ctrl+S** 会保存设置中所有待处理的更改。要临时试用，请选择 Memory，退出当前 Pi 进程后策略即失效。固定版本的 Linux 原生终端已通过页脚和 codemode 四种开关组合的验证。
+
+首次设置或一次性升级到策略 4 时，先离线还原原版 Guardrails 0.24.2 的完整依赖树，并沿用已有的 Pi 实例选择。先运行 `sheba bootstrap pi --profile daily --with-guardrails --dry-run --json`，查看计划中可能对既有导出启动器的更新，再去掉 `--dry-run --json` 并确认执行。如果依赖树还原在其他位置，用 `--guardrails-source DIR` 指定绝对路径。启用了 Guardrails 的交互终端启动需要策略 4 的封存副本。升级会保留旧封存副本和 Pi Lite。详见[离线准备、适用范围和回退方法](docs/daily-presets.md#8-pi-daily-offline-guardrails)。
 
 默认发布 `sheba-pi`、`sheba-codex` 和 `sheba-agy`。DSH 需显式使用 `sheba export-bin --include-unverified` 导出。Codex app-server 和 AGY ACP 使用各自独立的 public 目录。托管 AGY 独立启动仍未验证，启动保护返回退出码 4。
 
@@ -136,12 +155,15 @@ sheba sync --prune-retired-tombstones --json
 
 `import --dry-run` 输出脱敏 TOML 建议。`model set --scope project` 保存模型声明并报告下次启动的生效模型。`sync --target` 选择原生目标，`--profile` 指定清理已被替代投影的 profile。运行跨宿主和 profile 压缩退役记录的 `sync --prune-retired-tombstones` 前，请先重启旧宿主进程。
 
-使用 `uv` 安装 wheel 时指定 `--link-mode copy`，使内置技能文件通过单硬链接检查。[离线安装与验证](specs/002-v02-resources-hosts/quickstart.md#2-offline-l0--l1-core-suites--wheel-packaging-check)。
+在 Sheba 专用的新虚拟环境中，安装 wheel 时加上 `--compile-bytecode` 可加快经 Python 执行的命令启动。`uv` 会预编译环境中的 Python 文件，增加安装时间和磁盘占用。指定 `--link-mode copy` 可使内置技能文件通过单硬链接检查。
 
 ```sh
 uv venv
-uv pip install --offline --no-build --link-mode copy dist/sheba-*.whl
+. .venv/bin/activate
+uv pip install --offline --no-build --link-mode copy --compile-bytecode dist/sheba-*.whl
 ```
+
+已有环境可省略 `--compile-bytecode`，也可在新环境中省略该选项以作冷缓存对照。两种安装方式下，已安装的 `sheba` 启动器都不会在启动时写入字节码。[离线安装与验证](specs/002-v02-resources-hosts/quickstart.md#2-offline-l0--l1-core-suites--wheel-packaging-check)。
 
 ### 宿主能力状态
 

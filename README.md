@@ -61,7 +61,26 @@ For automation, pass `--accept-plan DIGEST` from the preview, or use `--yes` to 
 
 Start Pi with `sheba run pi --profile daily`. The starter adds `grep`, `find`, `ls` and `codemode`, three Sheba skills for navigation, scripting and review, the `/sheba-do` and `/sheba-review` prompts, engineering guidance and an adaptive terminal footer.
 
-**Optional manual approval** is available for the pinned Linux x86_64 Pi 1.10.0 standalone terminal. Run `sheba bootstrap pi --profile daily --with-guardrails` to import Guardrails 0.24.2 from local files. Use `--guardrails-source DIR` for an alternate absolute path to the restored dependency tree. Nothing is downloaded. Pi RPC and headless launches skip this extension. See [offline setup, scope and rollback](docs/daily-presets.md#8-pi-daily-offline-guardrails).
+The footer shows the directory and model, with the Git branch when space allows. New managed instances created with the standard Pi Daily profile show the Pi version and key hints and hide the startup resource list. Run `sheba run pi --profile daily -- --verbose` to see the list once.
+
+Bootstrap preserves native and existing settings. To use the shorter screen on an existing instance, set `"quietStartup": "header"` in its `settings.json`. The preference applies to every launch sharing that instance, including `clean`.
+
+When interactive setup creates a managed instance with the standard Pi Daily profile, choose a dark terminal theme. We recommend `lytmode`. Press **Enter** for `system` to keep Pi’s default. You can also pass a choice explicitly.
+
+```sh
+sheba bootstrap pi --profile daily --instance managed --theme lytmode --dry-run --json
+sheba bootstrap pi --profile daily --instance managed --theme lytmode
+```
+
+Choose `lytmode`, `mocha`, `tide` or `system`. Omitting `--theme` in non-interactive setup or choosing `system` keeps Pi’s default without writing a theme preference. Pi detects the terminal appearance and uses the chosen palette in dark mode and Pi System in light mode. The preference applies to the instance, including `clean` when it shares that instance.
+
+Bootstrap skips theme setup for existing managed instances and custom Daily profiles. Native mode, other hosts and `clean` reject the bootstrap option. See the [bundled themes, one-session trial and manual selection for existing managed instances](assets/pi-themes/README.md).
+
+**Manual approval is off by default.** Sheba-managed Pi Daily can opt into Guardrails 0.24.2 on the pinned Linux x86_64 Pi 1.10.0 standalone terminal. Pi RPC and headless launches skip this extension.
+
+Daily policy 4 uses shorter Guardrails panels for Settings, Examples and Add policy. Use the arrow keys or `j`/`k` to scroll a long Examples Review. In Add policy, press **Enter** on Review to add a draft and open its editor. **Ctrl+S** saves all pending Settings changes. Use Memory to try a policy for this process. All four footer and codemode combinations passed native terminal checks on the pinned Linux build.
+
+For first-time setup or a one-time upgrade to policy 4, restore the complete original Guardrails 0.24.2 dependency tree offline. Keep your existing Pi instance selection. Preview `sheba bootstrap pi --profile daily --with-guardrails --dry-run --json` and review any updates to existing exported launchers before confirming the same command without `--dry-run --json`. Use `--guardrails-source DIR` if you restored the tree at a different absolute path. An opted-in terminal launch requires the policy 4 sealed copy. The upgrade preserves earlier sealed copies and Pi Lite. See [offline setup, scope and rollback](docs/daily-presets.md#8-pi-daily-offline-guardrails).
 
 The default launchers are `sheba-pi`, `sheba-codex`, and `sheba-agy`. Use `sheba export-bin --include-unverified` to explicitly export DSH. Codex app-server and AGY ACP use separate public roots. Managed AGY standalone remains unverified and its launch protection returns exit 4. Complete Pi login from the chosen interactive launcher and use the native Codex login flow with the corresponding `CODEX_HOME`.
 
@@ -144,12 +163,15 @@ In v0.3 the installed `sheba completion` command prints pre-generated UTF-8 scri
 
 `import --dry-run` proposes sanitized TOML. `model set --scope project` saves a declared model and reports the effective model for the next launch. `sync --target` selects a native target, and `--profile` selects the profile for superseded projection cleanup. Restart old host processes before `sync --prune-retired-tombstones`, which compacts retirement records across hosts and profiles.
 
-Use `--link-mode copy` when installing a wheel with `uv` so the bundled skills pass the single-link file check. [Offline installation and validation](specs/002-v02-resources-hosts/quickstart.md#2-offline-l0--l1-core-suites--wheel-packaging-check).
+For a fresh virtual environment dedicated to Sheba, install the wheel with `--compile-bytecode` so Python-backed commands can start faster. `uv` precompiles Python files in the environment, which adds installation time and disk use. Use `--link-mode copy` so bundled skills pass the single-link file check.
 
 ```sh
 uv venv
-uv pip install --offline --no-build --link-mode copy dist/sheba-*.whl
+. .venv/bin/activate
+uv pip install --offline --no-build --link-mode copy --compile-bytecode dist/sheba-*.whl
 ```
+
+You can omit `--compile-bytecode` in an existing environment or in a fresh environment for a cold-cache comparison. The installed `sheba` launcher keeps startup free of bytecode writes in either case. [Offline installation and validation](specs/002-v02-resources-hosts/quickstart.md#2-offline-l0--l1-core-suites--wheel-packaging-check).
 
 ### Host Capability Status
 
