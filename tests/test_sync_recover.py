@@ -9857,7 +9857,9 @@ def test_projected_cli_enforces_capacity_before_recording_preparing(v02_env, fak
     before, listing = index.read_bytes(), set(profile.iterdir())
     refused = _fixture_codex_cli(env.env, env.root, host.version, *args)
     _assert_exit(refused, 4)
-    assert "capacity reached" in refused.stderr
+    assert refused.stdout == ""
+    assert refused.stderr.startswith("sheba: projection_index_capacity_reached.")
+    assert "sheba sync --help" in refused.stderr
     assert index.read_bytes() == before
     assert set(profile.iterdir()) == listing
     _assert_exit(_fixture_codex_cli(env.env, env.root, host.version, *args, read_only=True), 0)
