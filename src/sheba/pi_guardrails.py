@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import errno
+import json
 import os
+import re
 import stat
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import ExitStack, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cache
 from pathlib import Path, PurePosixPath
 from secrets import token_hex
+from types import MappingProxyType
 from typing import Literal
 
 from sheba import safeio
@@ -31,14 +34,17 @@ from sheba.pi_daily_store import (
 from sheba.presets.inventory import (
     PI_STANDALONE_DIGEST,
     ComponentManifest,
+    ComponentObject,
     InventoryMember,
     _child_map,
     _is_native,
+    _member_record,
     _validate_guardrails,
     load_catalog,
     standalone_identity,
     verify_object,
 )
+from sheba.presets.store import fingerprint
 from sheba.types import (
     CapabilityState,
     ConflictOrDeniedError,
@@ -55,7 +61,10 @@ PI_GUARDRAILS_MANIFEST_ID = "pi-lite-r1-linux-x86_64-1.10.0-guardrails-0.24.2"
 PI_GUARDRAILS_DIST_TREE_SHA256 = "166feba72473c362821dabd11b56db4e8a7d1deaad372feba6991d9c621bfabd"
 PI_GUARDRAILS_DIST_ENTRY_COUNT = 234
 PI_GUARDRAILS_DIST_FILE_COUNT = 209
-PI_GUARDRAILS_TREE_SHA256 = "1f7c494a52cbf30d2138cc4d628af5249ee2fdbecc3f3fff5e92c726c6215b68"
+PI_GUARDRAILS_SOURCE_TREE_SHA256 = (
+    "1f7c494a52cbf30d2138cc4d628af5249ee2fdbecc3f3fff5e92c726c6215b68"
+)
+PI_GUARDRAILS_TREE_SHA256 = "0cf87eb04e69eb8f7d9bd55a17d9eb8c8219b08f4d70272c400dbb1c12f7e46c"
 PI_GUARDRAILS_ENTRY_COUNT = 334
 PI_GUARDRAILS_FILE_COUNT = 283
 PI_GUARDRAILS_TOTAL_BYTES = 1_147_370
@@ -134,7 +143,18 @@ GUARDRAILS_SCRUB_ENV_KEYS: frozenset[str] = frozenset(
     }
 )
 GUARDRAILS_SCRUB_ENV_PREFIXES: tuple[str, ...] = ("BUN_", "JITI_")
-GUARDRAILS_FORCED_JITI_FS_CACHE_ENV = "JITI_FS_CACHE"
+_GUARDRAILS_NATIVE_MODULES = (
+    "@aliou/pi-guardrails/src/core",
+    "@aliou/pi-guardrails/src/shared/config/migration",
+)
+GUARDRAILS_FORCED_LOADER_ENV: Mapping[str, str] = MappingProxyType(
+    {
+        "JITI_FS_CACHE": "0",
+        "JITI_NATIVE_MODULES": json.dumps(_GUARDRAILS_NATIVE_MODULES, separators=(",", ":")),
+        "BUN_RUNTIME_TRANSPILER_CACHE_PATH": "0",
+    }
+)
+GUARDRAILS_FORCED_LOADER_ENV_KEYS = frozenset(GUARDRAILS_FORCED_LOADER_ENV)
 
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | os.O_CLOEXEC
 _READ_FLAGS = (
@@ -142,6 +162,308 @@ _READ_FLAGS = (
 )
 _WRITE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | os.O_CLOEXEC
 _SHADOW_SCOPES = ("@aliou", "@earendil-works")
+
+_UI_EXPORTS_PATH = "node_modules/@aliou/pi-utils-ui/src/index.ts"
+_SETTINGS_EXPORTS_PATH = "node_modules/@aliou/pi-utils-settings/src/index.ts"
+_GUARDRAILS_COMMANDS = "node_modules/@aliou/pi-guardrails/extensions/guardrails/commands/"
+_USED_UI_EXPORTS = (b'from "./containers/panel";\n', b'from "./shared/truncate";\n')
+_UNUSED_SETTINGS_EXPORTS = re.compile(
+    rb'export \{[^{}]*\} from "\./components/'
+    rb'(?:array-editor|fuzzy-multi-selector|path-array-editor)";\n'
+)
+
+
+@dataclass(frozen=True)
+class _DerivedMember:
+    source_digest: str
+    byte_count: int
+    digest: str
+    replacements: tuple[tuple[bytes, bytes], ...] = ()
+
+
+_GUARDRAILS_DERIVED_MEMBERS = MappingProxyType(
+    {
+        _UI_EXPORTS_PATH: _DerivedMember(
+            source_digest="56f544cb98ed7680168dd5d59ca189a858a2502753b97777cde9608c4c966aa8",
+            byte_count=134,
+            digest="0af6ea150362197bd77b408694981024ab9bde1c736d77ec3b332473aee7c841",
+        ),
+        _SETTINGS_EXPORTS_PATH: _DerivedMember(
+            source_digest="c6875e0454f74cd250a8c1d3ff1213b7f7d4512e93812cebac4f21f6b0e8a54b",
+            byte_count=2263,
+            digest="e7102dad339af8a5e4cbfcc0c8b8779910025dd168961c23e144b5a2e7f4fcc2",
+        ),
+        _GUARDRAILS_COMMANDS + "settings/index.ts": _DerivedMember(
+            source_digest="cfa8b2002b7d4273e4fd53cb1718f9c4bee12cf2a32dc1f23518cf77bf8ee4b9",
+            byte_count=23315,
+            digest="28244ed5e8e061cf22a9265dd091ae0beb5ae257c90c1deb68da5934a77f5ef3",
+            replacements=(
+                (
+                    b'    title: "Guardrails Settings",\n',
+                    b'    title: "Guardrails Settings",\n    contentHeight: 16,\n',
+                ),
+            ),
+        ),
+        _GUARDRAILS_COMMANDS + "settings/add-rule-wizard.ts": _DerivedMember(
+            source_digest="21fc519b6c5d086ca3955cfde87f1538b702af1366099e42ab6828363e4adc7b",
+            byte_count=7863,
+            digest="6203815583d45f4e68e4571ed0cb0e94f09cdb8010e7cb7d77094cdbac9cce45",
+            replacements=(
+                (b"      minContentHeight: 12,\n", b"      minContentHeight: 8,\n"),
+                (
+                    '      hintSuffix: "complete steps · Ctrl+S create",\n'.encode(),
+                    b'      hintSuffix: "finish all steps first",\n',
+                ),
+                (
+                    b'      label: "Policy patterns",\n      context: "file",\n',
+                    b'      label: "Policy patterns",\n      context: "file",\n'
+                    b"      maxVisible: 5,\n",
+                ),
+                (
+                    b"class PolicyPatternsStep implements Component {\n"
+                    b"  private readonly editor: PatternEditor;\n\n"
+                    b"  constructor(\n"
+                    b"    theme: SettingsListTheme,",
+                    b"class PolicyPatternsStep implements Component {\n"
+                    b"  private readonly editor: PatternEditor;\n\n"
+                    b"  constructor(\n"
+                    b"    private readonly theme: SettingsListTheme,",
+                ),
+                (
+                    b"    return this.editor.render(width);\n",
+                    """    const lines = this.editor.render(width).filter((line) => line !== "");
+    // The wizard renders its own Tab and Esc bindings. Only adjust the editor footer.
+    const last = lines.length - 1;
+    const formHint = this.theme.hint(
+      "  Tab: switch field · Ctrl+R: toggle regex · Enter: next/submit · Esc: cancel",
+    );
+    const listHint = this.theme.hint("  a: add · e/Enter: edit · d: delete · Esc: back");
+    if (lines[last] === formHint) {
+      lines[last] = this.theme.hint("  Enter: next field/submit · Ctrl+R: toggle regex");
+    } else if (lines[last] === listHint) {
+      lines[last] = this.theme.hint("  a: add · e/Enter: edit · d: delete");
+    }
+    return lines;
+""".encode(),
+                ),
+                (
+                    b'      this.theme.hint("  Review"),\n      "",\n',
+                    b'      this.theme.hint("  Review"),\n',
+                ),
+                (
+                    b"  Input,\n  type SettingsListTheme,",
+                    b"  Input,\n  Key,\n  matchesKey,\n  type SettingsListTheme,",
+                ),
+                (
+                    b"""    private readonly theme: SettingsListTheme,
+    state: NewPolicyDraft,
+    onComplete: () => void,
+  ) {
+    this.editor = new PatternEditor""",
+                    b"""    private readonly theme: SettingsListTheme,
+    state: NewPolicyDraft,
+    onChange: (complete: boolean) => void,
+    onDone: () => void,
+  ) {
+    this.editor = new PatternEditor""",
+                ),
+                (
+                    b"""          .filter((item): item is PatternConfig => item !== null);
+      },
+      onDone: () => {
+        if (state.patterns.length > 0) {
+          onComplete();
+        }
+      },""",
+                    b"""          .filter((item): item is PatternConfig => item !== null);
+        onChange(state.patterns.length > 0);
+      },
+      onDone: () => {
+        if (state.patterns.length > 0) onDone();
+      },""",
+                ),
+                (
+                    b"    private readonly state: NewPolicyDraft,\n  ) {}",
+                    b"    private readonly state: NewPolicyDraft,\n"
+                    b"    private readonly onSubmit: () => void,\n  ) {}",
+                ),
+                (
+                    "  Ctrl+S: create + open editor · Esc: cancel".encode(),
+                    b"  Enter: add to settings draft and open editor",
+                ),
+                (
+                    b"  handleInput(_data: string): void {}",
+                    b"""  handleInput(data: string): void {
+    if (matchesKey(data, Key.enter)) this.onSubmit();
+  }""",
+                ),
+                (
+                    b"    this.wizard = new Wizard({",
+                    b"""    const submit = () => {
+      if (!state.name.trim() || state.patterns.length === 0) return;
+      const index = onCreate(state);
+      if (index === null) return;
+      this.activeEditor = openEditor(index, (value) => {
+        this.activeEditor = null;
+        onDone(value);
+      });
+    };
+
+    this.wizard = new Wizard({""",
+                ),
+                (
+                    b"""            new PolicyPatternsStep(theme, state, () => {
+              if (state.patterns.length === 0) {
+                ctx.markIncomplete();
+                return;
+              }
+              ctx.markComplete();
+              ctx.goNext();
+            }),""",
+                    b"""            new PolicyPatternsStep(
+              theme,
+              state,
+              (complete) => {
+                if (complete) ctx.markComplete();
+                else ctx.markIncomplete();
+              },
+              ctx.goNext,
+            ),""",
+                ),
+                (
+                    b"return new PolicyReviewStep(theme, state);",
+                    b"return new PolicyReviewStep(theme, state, submit);",
+                ),
+                (
+                    b"""      onComplete: () => {
+        if (!state.name.trim() || state.patterns.length === 0) return;
+        const index = onCreate(state);
+        if (index === null) return;
+        this.activeEditor = openEditor(index, (value) => {
+          this.activeEditor = null;
+          onDone(value);
+        });
+      },""",
+                    b"      onComplete: submit,",
+                ),
+                (
+                    b"    return this.wizard.render(width);\n  }\n\n  handleInput",
+                    b"""    const lines = this.wizard.render(width);
+    // The panel has already padded this row. Keep both labels the same width.
+    const footer = lines.length - 2;
+    lines[footer] = lines[footer].replace("Ctrl+S submit", "Review: Enter");
+    return lines;
+  }
+
+  getShortcuts(): string {
+    return "Ctrl+S save settings";
+  }
+
+  handleInput""",
+                ),
+            ),
+        ),
+        _GUARDRAILS_COMMANDS + "examples/index.ts": _DerivedMember(
+            source_digest="18de695dce9c61adde5f5b04048ad3feb4064d598d158cfa929e61e8df25e010",
+            byte_count=16736,
+            digest="73c14bd6b560837d87375d221779a8c67ff8d0d90967d73d7cd563bec25b5386",
+            replacements=(
+                (
+                    b'import { join } from "node:path";\n',
+                    b'import { homedir } from "node:os";\nimport { join, sep } from "node:path";\n',
+                ),
+                (
+                    b'import { Key, matchesKey } from "@earendil-works/pi-tui";\n',
+                    b'import { Key, matchesKey, visibleWidth } from "@earendil-works/pi-tui";\n',
+                ),
+                (
+                    b"""function scopePath(scope: ExampleScope): string {
+  if (scope === "local") return ".pi/extensions/guardrails.json";
+  return join(getAgentDir(), "extensions", "guardrails.json");
+}
+""",
+                    b"""function scopePath(scope: ExampleScope, width: number): string {
+  if (scope === "local") return ".pi/extensions/guardrails.json";
+  const path = join(getAgentDir(), "extensions", "guardrails.json");
+  const home = join(homedir(), sep);
+  const display = path.startsWith(home) ? `~${sep}${path.slice(home.length)}` : path;
+  if (visibleWidth(display) <= width) return display;
+
+  const suffix = `${sep}guardrails.json`;
+  const budget = Math.max(1, width - visibleWidth(suffix));
+  return truncateToWidth(display.slice(0, -suffix.length), budget) + suffix;
+}
+""",
+                ),
+                (
+                    b'      const prefix = selected ? this.theme.cursor : "  ";\n'
+                    b"      lines.push(\n"
+                    b"        `${prefix}${this.theme.value(scopeLabel(scope), selected)} "
+                    b"${this.theme.hint(`(${scopePath(scope)})`)}`,\n"
+                    b"      );",
+                    b"""      const prefix = selected ? this.theme.cursor : "  ";
+      const label = `${prefix}${this.theme.value(scopeLabel(scope), selected)} `;
+      const path = scopePath(scope, width - visibleWidth(label) - 2);
+      lines.push(label + this.theme.hint(`(${path})`));""",
+                ),
+                (
+                    b"    const lines = [\n"
+                    b'      "  Review selected presets.",\n'
+                    b'      "",\n'
+                    b"      this.theme.hint(\n"
+                    b"        `  Scope: ${this.state.scope ? `${scopeLabel(this.state.scope)} "
+                    b'(${scopePath(this.state.scope)})` : "not selected"}`,\n'
+                    b"      ),",
+                    b"""    const scope = this.state.scope;
+    const label = scope ? `  Scope: ${scopeLabel(scope)} ` : "  Scope: not selected";
+    const scopeText = scope
+      ? `${label}(${scopePath(scope, width - visibleWidth(label) - 2)})`
+      : label;
+    const lines = [
+      "  Review selected presets.",
+      "",
+      this.theme.hint(scopeText),""",
+                ),
+                (
+                    b"const EXAMPLES_CONTENT_HEIGHT = 19;\n",
+                    b"const EXAMPLES_CONTENT_HEIGHT = 16;\n",
+                ),
+                (
+                    b"class ExamplesReviewStep implements Component {\n",
+                    b"class ExamplesReviewStep implements Component {\n"
+                    b"  private scrollOffset = 0;\n\n",
+                ),
+                (
+                    b"    return padStepLines(lines);\n  }\n\n  handleInput(): void {}\n",
+                    """    if (lines.length <= EXAMPLES_CONTENT_HEIGHT) {
+      this.scrollOffset = 0;
+      return padStepLines(lines);
+    }
+
+    const visibleRows = EXAMPLES_CONTENT_HEIGHT - 1;
+    this.scrollOffset = Math.min(this.scrollOffset, lines.length - visibleRows);
+    const end = this.scrollOffset + visibleRows;
+    return [
+      ...lines.slice(this.scrollOffset, end),
+      this.theme.hint(
+        `  ↑/↓ scroll · Showing ${this.scrollOffset + 1}-${end} of ${lines.length}`,
+      ),
+    ];
+  }
+
+  handleInput(data: string): void {
+    if (matchesKey(data, Key.up) || data === "k") {
+      this.scrollOffset = Math.max(0, this.scrollOffset - 1);
+    } else if (matchesKey(data, Key.down) || data === "j") {
+      this.scrollOffset++;
+    }
+  }
+""".encode(),
+                ),
+            ),
+        ),
+    }
+)
 
 
 type GuardrailsMaterialization = Literal["not_checked", "missing", "verified", "invalid"]
@@ -161,6 +483,7 @@ class DailyGuardrailsEvidenceKey:
     ordered_entries: tuple[str, ...]
     defaults_sha256: str
     daily_launcher_policy_revision: int
+    loader_env: tuple[tuple[str, str], ...]
     footer_digest: str | None
     codemode_enabled: bool
     surface: Surface
@@ -185,46 +508,64 @@ class GuardrailsError(ConflictOrDeniedError):
         super().__init__(message, code="pi_guardrails_unverified", hint=hint)
 
 
-def _evidence_key(
+def _observed_evidence_key(
     *, footer_digest: str | None, codemode_enabled: bool
 ) -> DailyGuardrailsEvidenceKey:
+    artifact = "751cbf0ae60a3783a90c9490798cfdd79fa2e49fda1125ea8a87658af6a1b4f2"
     return DailyGuardrailsEvidenceKey(
-        pi_artifact_sha256=PI_STANDALONE_DIGEST,
-        dist_tree_sha256=PI_GUARDRAILS_DIST_TREE_SHA256,
-        runtime=PI_GUARDRAILS_RUNTIME,
-        loader=PI_GUARDRAILS_LOADER,
-        peer_set=PI_GUARDRAILS_PEERS,
-        guardrails_tree_sha256=PI_GUARDRAILS_TREE_SHA256,
-        ordered_entries=PI_GUARDRAILS_ORDERED_ENTRIES,
-        defaults_sha256=PI_GUARDRAILS_DEFAULTS_SHA256,
-        daily_launcher_policy_revision=PI_DAILY_LAUNCHER_POLICY_REVISION,
+        pi_artifact_sha256=artifact,
+        dist_tree_sha256="166feba72473c362821dabd11b56db4e8a7d1deaad372feba6991d9c621bfabd",
+        runtime=("bun", "1.4.4", artifact),
+        loader=("jiti", "2.7.0", artifact),
+        peer_set=(
+            ("@earendil-works/pi-coding-agent", "1.10.0"),
+            ("@earendil-works/pi-tui", "1.10.0"),
+        ),
+        guardrails_tree_sha256="0cf87eb04e69eb8f7d9bd55a17d9eb8c8219b08f4d70272c400dbb1c12f7e46c",
+        ordered_entries=(
+            "node_modules/@aliou/pi-guardrails/extensions/guardrails/index.ts",
+            "node_modules/@aliou/pi-guardrails/extensions/permission-gate/index.ts",
+        ),
+        defaults_sha256="8a89cb1f3de418a90f1ea46d4d1b77f7b9d4f8ce080e35d5787e819a45bc290c",
+        daily_launcher_policy_revision=4,
+        loader_env=(
+            ("BUN_RUNTIME_TRANSPILER_CACHE_PATH", "0"),
+            ("JITI_FS_CACHE", "0"),
+            (
+                "JITI_NATIVE_MODULES",
+                '["@aliou/pi-guardrails/src/core","@aliou/pi-guardrails/src/shared/config/migration"]',
+            ),
+        ),
         footer_digest=footer_digest,
         codemode_enabled=codemode_enabled,
         surface=Surface.TERMINAL_TUI,
     )
 
 
-# Empirically verified on pinned Linux x86_64 standalone Pi 1.10.0 + Guardrails 0.24.2 (L2).
+# Keep the evidence key independent of the launch pins.
+_OBSERVED_FOOTER_SHA256 = "0bde5c50d5cc4645d0c597364453ef956f419d89d82d714cbacc2f1b4e497676"
+
+# Policy 4 combinations observed by test_v031_daily_guardrails_bootstrap_and_tui_matrix.
 DAILY_GUARDRAILS_EVIDENCE: tuple[DailyGuardrailsEvidenceRecord, ...] = (
     DailyGuardrailsEvidenceRecord(
-        key=_evidence_key(footer_digest=None, codemode_enabled=False),
+        key=_observed_evidence_key(footer_digest=None, codemode_enabled=False),
         state=CapabilityState.PASSED,
-        evidence_id="pi-daily-r1-tui-no-footer-no-cm",
+        evidence_id="pi-daily-r4-tui-no-footer-no-cm",
     ),
     DailyGuardrailsEvidenceRecord(
-        key=_evidence_key(footer_digest=None, codemode_enabled=True),
+        key=_observed_evidence_key(footer_digest=None, codemode_enabled=True),
         state=CapabilityState.PASSED,
-        evidence_id="pi-daily-r1-tui-no-footer-cm",
+        evidence_id="pi-daily-r4-tui-no-footer-cm",
     ),
     DailyGuardrailsEvidenceRecord(
-        key=_evidence_key(footer_digest=PI_DAILY_FOOTER_PIN.sha256, codemode_enabled=False),
+        key=_observed_evidence_key(footer_digest=_OBSERVED_FOOTER_SHA256, codemode_enabled=False),
         state=CapabilityState.PASSED,
-        evidence_id="pi-daily-r1-tui-footer-no-cm",
+        evidence_id="pi-daily-r4-tui-footer-0bde5c50-no-cm",
     ),
     DailyGuardrailsEvidenceRecord(
-        key=_evidence_key(footer_digest=PI_DAILY_FOOTER_PIN.sha256, codemode_enabled=True),
+        key=_observed_evidence_key(footer_digest=_OBSERVED_FOOTER_SHA256, codemode_enabled=True),
         state=CapabilityState.PASSED,
-        evidence_id="pi-daily-r1-tui-footer-cm",
+        evidence_id="pi-daily-r4-tui-footer-0bde5c50-cm",
     ),
 )
 
@@ -253,6 +594,7 @@ def guardrails_evidence_state(
         ordered_entries=tuple(entry.path for entry in loaded_manifest.entry_points),
         defaults_sha256=guardrails_defaults_digest(loaded_manifest),
         daily_launcher_policy_revision=PI_DAILY_LAUNCHER_POLICY_REVISION,
+        loader_env=tuple(sorted(GUARDRAILS_FORCED_LOADER_ENV.items())),
         footer_digest=PI_DAILY_FOOTER_PIN.sha256 if footer_enabled else None,
         codemode_enabled=codemode_enabled,
         surface=surface,
@@ -277,9 +619,13 @@ def guardrails_defaults_digest(manifest: ComponentManifest) -> str:
     )
 
 
+def _guardrails_inventory_digest(members: tuple[InventoryMember, ...]) -> str:
+    return fingerprint([_member_record(member) for member in members])
+
+
 @cache
-def load_guardrails_manifest() -> ComponentManifest:
-    """Load and pin the exact Guardrails 0.24.2 member manifest by ID from ``pi-lite``."""
+def load_guardrails_source_manifest() -> ComponentManifest:
+    """Load the pinned, unmodified Guardrails 0.24.2 source manifest from ``pi-lite``."""
     catalog = load_catalog("pi-lite")
     matches = [m for m in catalog.manifests if m.id == PI_GUARDRAILS_MANIFEST_ID]
     if len(matches) != 1:
@@ -314,7 +660,8 @@ def load_guardrails_manifest() -> ComponentManifest:
     files = [m for m in manifest.object.members if m.type == "file"]
     total_bytes = sum(m.byte_count for m in files)
     if (
-        manifest.object.tree_digest != PI_GUARDRAILS_TREE_SHA256
+        manifest.object.tree_digest != PI_GUARDRAILS_SOURCE_TREE_SHA256
+        or _guardrails_inventory_digest(manifest.object.members) != PI_GUARDRAILS_SOURCE_TREE_SHA256
         or len(manifest.object.members) != PI_GUARDRAILS_ENTRY_COUNT
         or len(files) != PI_GUARDRAILS_FILE_COUNT
         or total_bytes != PI_GUARDRAILS_TOTAL_BYTES
@@ -335,6 +682,42 @@ def load_guardrails_manifest() -> ComponentManifest:
                 detail="tree_invalid",
             )
     return manifest
+
+
+@cache
+def load_guardrails_manifest() -> ComponentManifest:
+    """Load the pinned Pi Daily policy 4 inventory for the sealed tree."""
+    source_manifest = load_guardrails_source_manifest()
+    members = []
+    for member in source_manifest.object.members:
+        pin = _GUARDRAILS_DERIVED_MEMBERS.get(member.path)
+        if pin is not None:
+            if member.type != "file" or member.digest != pin.source_digest:
+                raise GuardrailsError(
+                    "Guardrails derived member does not match the pinned source digest",
+                    detail="tree_invalid",
+                )
+            member = replace(member, byte_count=pin.byte_count, digest=pin.digest)
+        members.append(member)
+    derived_members = tuple(members)
+    if _guardrails_inventory_digest(derived_members) != PI_GUARDRAILS_TREE_SHA256:
+        raise GuardrailsError(
+            "Guardrails derived inventory does not match the pinned tree digest",
+            detail="tree_invalid",
+        )
+    return replace(
+        source_manifest, object=ComponentObject(derived_members, PI_GUARDRAILS_TREE_SHA256)
+    )
+
+
+def _require_guardrails_manifest(
+    supplied: ComponentManifest | None, pinned: ComponentManifest
+) -> ComponentManifest:
+    if supplied is not None and supplied != pinned:
+        raise GuardrailsError(
+            "Guardrails manifest does not match the pinned inventory", detail="tree_invalid"
+        )
+    return pinned
 
 
 def guardrails_store_parent(state_dir: str | Path) -> Path:
@@ -377,12 +760,19 @@ def default_guardrails_source_dir(env: Mapping[str, str]) -> Path | None:
 
 
 def guardrails_scrub_env_keys(env: Mapping[str, str]) -> frozenset[str]:
-    """Return loader override env keys present in ``env`` (plus static scrub keys)."""
+    """Return loader override keys to remove before setting the pinned environment."""
     keys = set(GUARDRAILS_SCRUB_ENV_KEYS)
     for name in env:
         if name.startswith(GUARDRAILS_SCRUB_ENV_PREFIXES):
             keys.add(name)
-    return frozenset(keys)
+    return frozenset(keys) - GUARDRAILS_FORCED_LOADER_ENV_KEYS
+
+
+def guardrails_loader_env_matches(env: Mapping[str, str]) -> bool:
+    """Validate the effective loader environment for a planned Guardrails launch."""
+    return all(
+        env.get(name) == value for name, value in GUARDRAILS_FORCED_LOADER_ENV.items()
+    ) and env.keys().isdisjoint(guardrails_scrub_env_keys(env))
 
 
 def validate_guardrails_source_arg(raw: str) -> Path:
@@ -597,6 +987,7 @@ def _walk_verified_tree(
     exact_dir_mode: int | None,
     exact_file_mode: int | None,
     contents: dict[str, bytes] | None = None,
+    capture_only: str | None = None,
     path: str = "",
 ) -> None:
     expected = children[path]
@@ -643,6 +1034,7 @@ def _walk_verified_tree(
                     exact_dir_mode=exact_dir_mode,
                     exact_file_mode=exact_file_mode,
                     contents=contents,
+                    capture_only=capture_only,
                     path=member.path,
                 )
                 if _meta(os.fstat(child_fd)) != before:
@@ -659,7 +1051,7 @@ def _walk_verified_tree(
                 require_owner=require_owner,
                 exact_mode=exact_file_mode,
             )
-            if contents is not None:
+            if contents is not None and (capture_only is None or member.path == capture_only):
                 contents[member.path] = raw
     if seen != expected.keys():
         raise GuardrailsError("Guardrails tree is missing required entries", detail="tree_invalid")
@@ -697,6 +1089,7 @@ def _verify_sealed_tree_at(
             exact_dir_mode=0o500,
             exact_file_mode=0o400,
             contents=contents,
+            capture_only=PI_GUARDRAILS_DEFAULTS_RELPATH,
         )
         if _meta(os.fstat(root_fd)) != before:
             raise GuardrailsError(
@@ -724,7 +1117,7 @@ def verify_sealed_guardrails_tree(
     single-link regular files, non-writable ancestors, exact inventory closure,
     zero extra entries, and pinned ``defaults.ts`` digest.
     """
-    loaded_manifest = load_guardrails_manifest() if manifest is None else manifest
+    loaded_manifest = _require_guardrails_manifest(manifest, load_guardrails_manifest())
     uid = os.geteuid() if expected_uid is None else expected_uid
     state = Path(os.path.abspath(Path(state_dir)))
     tree_name = loaded_manifest.object.tree_digest
@@ -779,7 +1172,7 @@ def read_and_verify_guardrails_source(
             detail="tree_invalid",
             hint="Supply a verified restored Guardrails 0.24.2 source outside private instances.",
         )
-    loaded_manifest = load_guardrails_manifest() if manifest is None else manifest
+    loaded_manifest = _require_guardrails_manifest(manifest, load_guardrails_source_manifest())
     if not _is_canonical_restored_dir(source):
         raise GuardrailsError(
             "Guardrails source must be an absolute canonical directory containing node_modules",
@@ -826,25 +1219,56 @@ def read_and_verify_guardrails_source(
         if root_fd is not None:
             os.close(root_fd)
 
-    files = {m.path: m for m in loaded_manifest.object.members if m.type == "file"}
+    _verify_guardrails_snapshot(contents, loaded_manifest)
+    return contents
+
+
+def _verify_guardrails_snapshot(contents: dict[str, bytes], manifest: ComponentManifest) -> None:
+    files = {m.path: m for m in manifest.object.members if m.type == "file"}
     if contents.keys() != files.keys():
-        raise GuardrailsError("Guardrails source snapshot is incomplete", detail="tree_invalid")
+        raise GuardrailsError("Guardrails snapshot has a different file set", detail="tree_invalid")
     for relpath, member in files.items():
         raw = contents[relpath]
         if (
-            len(raw) != member.byte_count
+            type(raw) is not bytes
+            or len(raw) != member.byte_count
             or safeio.sha256_bytes(raw) != member.digest
             or _is_native(raw)
         ):
-            raise GuardrailsError(
-                "Guardrails source snapshot digest mismatch", detail="tree_invalid"
-            )
-    if (
-        safeio.sha256_bytes(contents[PI_GUARDRAILS_DEFAULTS_RELPATH])
-        != PI_GUARDRAILS_DEFAULTS_SHA256
-    ):
+            raise GuardrailsError("Guardrails snapshot digest mismatch", detail="tree_invalid")
+    if guardrails_defaults_digest(manifest) != PI_GUARDRAILS_DEFAULTS_SHA256:
         raise GuardrailsError("Guardrails defaults.ts digest mismatch", detail="tree_invalid")
-    return contents
+
+
+def derive_guardrails_contents(contents: Mapping[str, bytes]) -> dict[str, bytes]:
+    """Verify a complete source snapshot and derive the pinned Pi Daily policy 4 bytes."""
+    derived = dict(contents)
+    _verify_guardrails_snapshot(derived, load_guardrails_source_manifest())
+
+    # Keep only Panel and truncateToWidth from the UI barrel, and omit the three
+    # unused editors from the settings barrel to reduce eager module loading.
+    ui_exports = derived[_UI_EXPORTS_PATH].splitlines(keepends=True)
+    derived[_UI_EXPORTS_PATH] = b"".join(
+        line for line in ui_exports if line.endswith(_USED_UI_EXPORTS)
+    )
+    derived[_SETTINGS_EXPORTS_PATH], removed = _UNUSED_SETTINGS_EXPORTS.subn(
+        b"", derived[_SETTINGS_EXPORTS_PATH]
+    )
+    if removed != 3:
+        raise GuardrailsError(
+            "Guardrails settings export trim does not match the pinned source",
+            detail="tree_invalid",
+        )
+    for path, pin in _GUARDRAILS_DERIVED_MEMBERS.items():
+        for original, compact in pin.replacements:
+            if derived[path].count(original) != 1:
+                raise GuardrailsError(
+                    "Guardrails compact layout does not match the pinned source",
+                    detail="tree_invalid",
+                )
+            derived[path] = derived[path].replace(original, compact, 1)
+    _verify_guardrails_snapshot(derived, load_guardrails_manifest())
+    return derived
 
 
 def _stage_sealed_tree(
@@ -934,9 +1358,9 @@ def publish_guardrails_tree_locked(
     effective_uid_fn: Callable[[], int] = os.geteuid,
     on_staged: Callable[[Path, tuple[int, int], tuple[int, int]], None] | None = None,
 ) -> Path:
-    """Atomically publish a verified read-only Guardrails tree under ``state.lock``.
+    """Atomically publish the derived Guardrails tree under ``state.lock``.
 
-    Refuses to overwrite an existing corrupt target directory.
+    Both ``source`` and ``contents`` refer to the original pinned source inventory.
     """
     uid = effective_uid_fn()
     if uid == 0:
@@ -944,38 +1368,19 @@ def publish_guardrails_tree_locked(
             "root execution is unsupported for writable projections",
             code="root_execution_unsupported_for_writable_projection",
         )
-    loaded_manifest = load_guardrails_manifest() if manifest is None else manifest
+    loaded_manifest = _require_guardrails_manifest(manifest, load_guardrails_manifest())
     guard_store_destination(
         state_dir, config=config, env=env, denied_roots=denied_roots, shim_dir=shim_dir
     )
     if contents is None:
         if source is None:
             raise GuardrailsError("Guardrails source directory is missing", detail="source_missing")
-        verified_bytes = read_and_verify_guardrails_source(
+        contents = read_and_verify_guardrails_source(
             source,
-            manifest=loaded_manifest,
             excluded=(Path(os.path.abspath(Path(state_dir))),),
             denied_roots=denied_roots,
         )
-    else:
-        files = {m.path: m for m in loaded_manifest.object.members if m.type == "file"}
-        if contents.keys() != files.keys():
-            raise GuardrailsError("Guardrails snapshot is incomplete", detail="tree_invalid")
-        for relpath, member in files.items():
-            raw = contents[relpath]
-            if (
-                type(raw) is not bytes
-                or len(raw) != member.byte_count
-                or safeio.sha256_bytes(raw) != member.digest
-                or _is_native(raw)
-            ):
-                raise GuardrailsError("Guardrails snapshot digest mismatch", detail="tree_invalid")
-        if (
-            safeio.sha256_bytes(contents[PI_GUARDRAILS_DEFAULTS_RELPATH])
-            != PI_GUARDRAILS_DEFAULTS_SHA256
-        ):
-            raise GuardrailsError("Guardrails defaults.ts digest mismatch", detail="tree_invalid")
-        verified_bytes = dict(contents)
+    derived_bytes = derive_guardrails_contents(contents)
 
     state = Path(os.path.abspath(Path(state_dir)))
     tree_name = loaded_manifest.object.tree_digest
@@ -1017,7 +1422,7 @@ def publish_guardrails_tree_locked(
                             "Guardrails staging directory permission mismatch",
                             detail="tree_invalid",
                         )
-                    _stage_sealed_tree(stage_fd, children, verified_bytes, uid, [])
+                    _stage_sealed_tree(stage_fd, children, derived_bytes, uid, [])
                     os.fchmod(stage_fd, 0o500)
                     os.close(stage_fd)
                     stage_fd = -1
@@ -1025,6 +1430,7 @@ def publish_guardrails_tree_locked(
                     if on_staged is not None:
                         parent_info = os.fstat(parent_fd)
                         on_staged(target, (parent_info.st_dev, parent_info.st_ino), stage_id)
+                    _verify_sealed_tree_at(parent_fd, stage_name, loaded_manifest, uid)
                     try:
                         if not _rename_noreplace_at(parent_fd, stage_name, tree_name):
                             raise GuardrailsError(
@@ -1251,6 +1657,14 @@ def check_guardrails_shadow_node_modules(
     target = (
         guardrails_sealed_root(state) if sealed_root is None else Path(os.path.abspath(sealed_root))
     )
+    # Jiti matches these strings anywhere in the filename. An ancestor match
+    # would send the entire sealed tree through the native loader.
+    if any(f"node_modules/{module}/" in f"{target}/" for module in _GUARDRAILS_NATIVE_MODULES):
+        raise GuardrailsError(
+            "Guardrails store path overlaps a native loader module",
+            detail="tree_invalid",
+            hint="Choose a Sheba state directory outside the native loader module paths.",
+        )
     hint = "Remove writable or shadowing node_modules from ancestors of the sealed Guardrails tree."
     for ancestor in target.parents:
         candidate = ancestor / "node_modules"

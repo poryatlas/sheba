@@ -33,7 +33,7 @@ from sheba.types import (
 
 PI_DAILY_PROFILE_ID = "pi-daily"
 PI_DAILY_REVISION = 1
-PI_DAILY_LAUNCHER_POLICY_REVISION = 1
+PI_DAILY_LAUNCHER_POLICY_REVISION = 4
 PI_DAILY_PI_VERSION = "1.10.0"
 PI_DAILY_GUARDRAILS_VERSION = "0.24.2"
 PI_DAILY_CODEMODE_BUILTIN = "builtin:codemode"
@@ -69,14 +69,14 @@ class PiDailyFilePin:
 
 
 PI_DAILY_MANIFEST_BYTES = 2501
-PI_DAILY_MANIFEST_SHA256 = "5be9ae86f8322ef06ee57b972734eca2a4f136a2f01f7457739cbd3ba9a91896"
+PI_DAILY_MANIFEST_SHA256 = "084156763a3f7dba0addc595e45f43fc3bc4d8ac5fb384d1c858d67268164f0f"
 
 PI_DAILY_FILES: Mapping[str, PiDailyFilePin] = MappingProxyType(
     {
         "extensions/sheba-pi-footer.ts": PiDailyFilePin(
             "extensions/sheba-pi-footer.ts",
-            18382,
-            "dfdcfee3f6fe7ffd495a085e540de268902f0298feaf5621475c60df8b8cc9bc",
+            18783,
+            "0bde5c50d5cc4645d0c597364453ef956f419d89d82d714cbacc2f1b4e497676",
             0,
         ),
         "prompts/sheba-do.md": PiDailyFilePin(

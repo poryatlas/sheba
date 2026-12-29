@@ -301,6 +301,76 @@ def test_missing_guardrails_cache_preserves_prospective_codemode_selection(
     assert plan.guardrails_codemode_enabled is True
 
 
+def test_previous_guardrails_cache_requires_reimport_for_terminal_launch(
+    v02_env: HermeticEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, env = _fake_pi(v02_env)
+    v02_env.write_global_config(_daily_global(guardrails=True))
+    monkeypatch.setattr(shims, "_launch_tty", lambda _: True)
+
+    legacy = pi_guardrails.guardrails_sealed_root(
+        v02_env.sheba_state_dir, pi_guardrails.PI_GUARDRAILS_SOURCE_TREE_SHA256
+    )
+    legacy.mkdir(parents=True, mode=0o700)
+    for directory in (*legacy.parents[:3], v02_env.sheba_state_dir):
+        directory.chmod(0o700)
+    previous_entry = legacy / "legacy-marker"
+    previous_entry.write_bytes(b"original cache fixture")
+    before = legacy.stat()
+
+    with pytest.raises(pi_guardrails.GuardrailsError) as exc:
+        _launch_plan(v02_env, env, [])
+    assert exc.value.detail == "source_missing"
+    assert exc.value.exit_code == ExitCode.CONFLICT_OR_DENIED
+    assert "--profile daily --with-guardrails --guardrails-source <DIR>" in exc.value.hint
+    assert "original Guardrails 0.24.2 source" in exc.value.hint
+
+    rpc = _launch_plan(v02_env, env, ["--mode", "rpc"])
+    assert not any(str(legacy) in arg for arg in rpc.argv)
+    assert not pi_guardrails.guardrails_sealed_root(v02_env.sheba_state_dir).exists()
+    assert legacy.stat() == before
+    assert previous_entry.read_bytes() == b"original cache fixture"
+
+
+def test_guardrails_rechecks_current_tree_inside_lock_through_handoff(
+    v02_env: HermeticEnv,
+    guardrails_env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lock_held = False
+    checks = []
+    acquire = shims.acquire_state_lock
+
+    @contextmanager
+    def track_lock(state_dir):
+        nonlocal lock_held
+        with acquire(state_dir) as lock:
+            lock_held = True
+            try:
+                yield lock
+            finally:
+                lock_held = False
+
+    def verify_tree(state_dir):
+        assert state_dir == v02_env.sheba_state_dir
+        checks.append(lock_held)
+        return "missing" if len(checks) == 3 else "verified"
+
+    def unexpected_exec(*args, **kwargs):
+        pytest.fail("handoff executed Pi after the sealed Guardrails tree disappeared")
+
+    monkeypatch.setattr(shims, "acquire_state_lock", track_lock)
+    monkeypatch.setattr(pi, "verify_sealed_guardrails_tree", verify_tree)
+    monkeypatch.setattr(pi, "guardrails_evidence_state", lambda **_: CapabilityState.PASSED)
+    monkeypatch.setattr(shims, "_exec_host", unexpected_exec)
+    with pytest.raises(ConflictOrDeniedError) as exc:
+        shims.launch_host(HostId.PI, "pi-daily", [], guardrails_env, v02_env.root)
+
+    assert exc.value.code == "launch_inputs_changed"
+    assert checks == [False, True, True]
+    assert not lock_held
+
+
 def test_missing_guardrails_cache_checks_project_scoped_endpoint_lock(
     v02_env: HermeticEnv,
     guardrails_env: dict[str, str],
@@ -347,6 +417,7 @@ def test_missing_guardrails_cache_checks_project_scoped_endpoint_lock(
     defaults_digest = hashlib.sha256(files[pi_guardrails.PI_GUARDRAILS_DEFAULTS_RELPATH])
     monkeypatch.setattr(pi_guardrails, "PI_GUARDRAILS_DEFAULTS_SHA256", defaults_digest.hexdigest())
     monkeypatch.setattr(pi_guardrails, "load_guardrails_manifest", lambda: manifest)
+    monkeypatch.setattr(pi_guardrails, "load_guardrails_source_manifest", lambda: manifest)
     monkeypatch.setattr(bootstrap, "verify_guardrails_host_target", lambda *_, **__: manifest)
     monkeypatch.setattr(bootstrap, "guardrails_evidence_state", lambda **_: CapabilityState.PASSED)
     monkeypatch.setattr(pi, "verify_sealed_guardrails_tree", lambda *_: "missing")
@@ -429,18 +500,22 @@ def test_guardrails_replays_explicit_codemode_once_before_guardrails_and_footer(
 
 
 @pytest.mark.parametrize("caller_has_binding", [False, True])
-def test_check_rejects_forced_jiti_cache_as_provider_credential(
+@pytest.mark.parametrize(
+    "env_var", ["JITI_FS_CACHE", "JITI_NATIVE_MODULES", "BUN_RUNTIME_TRANSPILER_CACHE_PATH"]
+)
+def test_check_rejects_forced_loader_environment_as_provider_credential(
     v02_env: HermeticEnv,
     guardrails_env: dict[str, str],
     capsys: pytest.CaptureFixture[str],
     caller_has_binding: bool,
+    env_var: str,
 ) -> None:
     v02_env.write_host_toml(
         "schema_version = 1\n"
         "[providers.test]\n"
         'protocol = "openai-compatible"\n'
         'auth_kind = "api-key"\n'
-        'env_var = "JITI_FS_CACHE"\n'
+        f'env_var = "{env_var}"\n'
         'base_url = "https://example.invalid/v1"\n'
         'visibility = "public"\n'
         "[models.m]\n"
@@ -449,16 +524,131 @@ def test_check_rejects_forced_jiti_cache_as_provider_credential(
         'visibility = "public"\n'
     )
     if caller_has_binding:
-        guardrails_env["JITI_FS_CACHE"] = "synthetic-binding"
+        guardrails_env[env_var] = "synthetic-binding"
     plan = _launch_plan(v02_env, guardrails_env, ["--model", "m"])
-    assert plan.final_env["JITI_FS_CACHE"] == "0"
+    assert plan.final_env[env_var] == pi_guardrails.GUARDRAILS_FORCED_LOADER_ENV[env_var]
     with pytest.raises(MissingBindingError, match="missing after sanitization"):
         shims._verify_launch_environment(plan)
 
     report = _check(v02_env, capsys, "--model", "m")
     assert report["readiness"]["launch"]["pi"]["guardrails"]["planned"] is True
-    assert {"name": "JITI_FS_CACHE", "present": False} in report["readiness"]["env_vars"]
-    assert "missing_env_var:JITI_FS_CACHE" in report["blockers"]
+    assert {"name": env_var, "present": False} in report["readiness"]["env_vars"]
+    assert f"missing_env_var:{env_var}" in report["blockers"]
+
+
+@pytest.mark.parametrize(
+    ("field", "env_var", "selection"),
+    [
+        ("apiKey", "JITI_NATIVE_MODULES", "explicit"),
+        ("headers", "BUN_RUNTIME_TRANSPILER_CACHE_PATH", "explicit"),
+        ("modelHeaders", "JITI_FS_CACHE", "explicit"),
+        ("apiKey", "JITI_NATIVE_MODULES", "saved"),
+        ("compositeKey", "JITI_NATIVE_MODULES", "saved"),
+        ("modelOverrides", "JITI_NATIVE_MODULES", "scoped"),
+    ],
+)
+def test_guardrails_rejects_forced_values_in_selected_native_credentials(
+    v02_env: HermeticEnv,
+    guardrails_env: dict[str, str],
+    capsys: pytest.CaptureFixture[str],
+    field: str,
+    env_var: str,
+    selection: str,
+) -> None:
+    v02_env.write_host_toml(
+        "schema_version = 1\n"
+        "[providers.test]\n"
+        'protocol = "openai-compatible"\n'
+        'auth_kind = "api-key"\n'
+        'env_var = "TEST_API_KEY"\n'
+        'base_url = "https://example.invalid/v1"\n'
+        'visibility = "public"\n'
+        "[models.m]\n"
+        'provider = "test"\n'
+        'remote_id = "m"\n'
+        'visibility = "public"\n'
+        "[models.other]\n"
+        'provider = "test"\n'
+        'remote_id = "other"\n'
+        'visibility = "public"\n'
+    )
+    guardrails_env["TEST_API_KEY"] = "synthetic-provider-key"
+    if selection != "saved":
+        guardrails_env[env_var] = "synthetic-native-binding"
+    model = {"id": "m"}
+    route = {
+        "baseUrl": "https://example.invalid/v1",
+        "api": "openai-completions",
+        "apiKey": "$TEST_API_KEY",
+        "models": [model, {"id": "other"}],
+    }
+    if field == "apiKey":
+        route["apiKey"] = f"${env_var}"
+    elif field == "compositeKey":
+        v02_env.write_global_config(_daily_global(guardrails=True, footer=True))
+        route["apiKey"] = "${SHEBA_PI_FOOTER_NERD_FONT}${JITI_NATIVE_MODULES}"
+    elif field == "headers":
+        route["headers"] = {"X-Api-Key": f"${{{env_var}}}"}
+    elif field == "modelOverrides":
+        route["modelOverrides"] = {"m": {"headers": {"X-Api-Key": f"${env_var}"}}}
+    else:
+        model["headers"] = {"X-Api-Key": f"${env_var}"}
+    (v02_env.pi_agent_dir / "models.json").write_text(
+        json.dumps({"providers": {"test": route}}), encoding="utf-8"
+    )
+    args = ["--model", "m"]
+    if selection == "saved":
+        (v02_env.pi_agent_dir / "settings.json").write_text(
+            '{"defaultProvider":"test","defaultModel":"m"}', encoding="utf-8"
+        )
+        args = []
+    elif selection == "scoped":
+        (v02_env.pi_agent_dir / "settings.json").write_text(
+            '{"enabledModels":["test/m"]}', encoding="utf-8"
+        )
+        args = ["--model", "other"]
+
+    report = _check(v02_env, capsys, *args)
+    if selection != "saved":
+        assert {"name": "TEST_API_KEY", "present": True} in report["readiness"]["env_vars"]
+    assert {"name": env_var, "present": False} in report["readiness"]["env_vars"]
+    assert f"missing_env_var:{env_var}" in report["blockers"]
+    with pytest.raises(MissingBindingError) as exc:
+        plan = _launch_plan(v02_env, guardrails_env, args)
+        shims._verify_launch_environment(plan)
+    assert exc.value.code == "missing_env_var"
+
+    if field == "modelHeaders":
+        unaffected = _launch_plan(v02_env, guardrails_env, ["--model", "other"])
+        shims._verify_launch_environment(unaffected)
+
+        # A guaranteed scoped model also displaces the saved default.
+        (v02_env.pi_agent_dir / "settings.json").write_text(
+            '{"enabledModels":["test/other"],"defaultProvider":"test","defaultModel":"m"}',
+            encoding="utf-8",
+        )
+        shims._verify_launch_environment(_launch_plan(v02_env, guardrails_env, []))
+        assert f"missing_env_var:{env_var}" not in _check(v02_env, capsys)["blockers"]
+
+    v02_env.write_global_config(_daily_global())
+    guardrails_env[env_var] = "synthetic-native-binding"
+    plan = _launch_plan(v02_env, guardrails_env, args)
+    assert plan.final_env[env_var] == "synthetic-native-binding"
+    shims._verify_launch_environment(plan)
+
+
+def test_check_reports_native_readiness_failure_with_guardrails(
+    v02_env: HermeticEnv,
+    guardrails_env: dict[str, str],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def invalid_external_auth(*args):
+        raise ValueError("unverifiable fixture")
+
+    monkeypatch.setattr(pi, "_possible_external_pi_auth", invalid_external_auth)
+    report = _check(v02_env, capsys)
+    assert "native_config_unverified" in report["blockers"]
 
 
 def test_check_blocks_guardrails_when_the_daily_asset_batch_is_invalid(

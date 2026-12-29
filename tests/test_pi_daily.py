@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import pty
+import runpy
 import select
 import shutil
 import stat
@@ -22,13 +23,14 @@ from zipfile import ZipFile
 import pytest
 
 from conftest import HermeticEnv, init_git_repo, run_sheba_subprocess
-from sheba import pi_daily, pi_daily_store, resources, starters
+from sheba import pi_daily, pi_daily_store, pi_guardrails, resources, starters
 from sheba.config import load_config
 from sheba.hosts.pi import _matches_footer, verify_pi_daily_pre_handoff
 from sheba.resources.collect import collect_skill
 from sheba.safeio import sha256_bytes
 from sheba.surfaces import PI_DAILY_FOOTER, PI_FOOTER
 from sheba.types import (
+    CapabilityState,
     ConflictOrDeniedError,
     ExitCode,
     HostId,
@@ -170,6 +172,53 @@ def test_pi_daily_distribution_assets_and_manifest_pins() -> None:
     for name, expected_digest in _R1_CATALOG_DIGESTS.items():
         data = (_CHECKOUT / "src" / "sheba" / "presets" / "catalog" / name).read_bytes()
         assert sha256_bytes(data) == expected_digest
+
+
+@pytest.mark.parametrize("changed_pin", ["footer", "policy"])
+def test_guardrails_requires_a_fresh_observation_for_changed_pin(
+    monkeypatch: pytest.MonkeyPatch, changed_pin: str
+) -> None:
+    # Rebuild the table after the distribution changes, just like a fresh process.
+    # Patching the imported pin after table construction would miss a coupled snapshot.
+    if changed_pin == "footer":
+        pin = pi_daily.PI_DAILY_FOOTER_PIN
+        monkeypatch.setattr(
+            pi_daily,
+            "PI_DAILY_FOOTER_PIN",
+            pi_daily.PiDailyFilePin(pin.path, pin.bytes, "0" * 64),
+        )
+    else:
+        monkeypatch.setattr(
+            pi_daily,
+            "PI_DAILY_LAUNCHER_POLICY_REVISION",
+            pi_daily.PI_DAILY_LAUNCHER_POLICY_REVISION + 1,
+        )
+    state = runpy.run_path(pi_guardrails.__file__)["guardrails_evidence_state"]
+    for codemode in (False, True):
+        assert (
+            pi_guardrails.guardrails_evidence_state(footer_enabled=True, codemode_enabled=codemode)
+            is CapabilityState.PASSED
+        )
+        assert state(footer_enabled=True, codemode_enabled=codemode) is CapabilityState.UNVERIFIED
+        no_footer = (
+            CapabilityState.PASSED if changed_pin == "footer" else CapabilityState.UNVERIFIED
+        )
+        assert state(footer_enabled=False, codemode_enabled=codemode) is no_footer
+
+
+def test_guardrails_requires_a_fresh_observation_for_changed_loader_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_dumps = json.dumps
+
+    def changed_native_modules(obj, **kwargs):
+        if obj == pi_guardrails._GUARDRAILS_NATIVE_MODULES:
+            obj = (*obj, "@aliou/pi-guardrails/src/shared")
+        return real_dumps(obj, **kwargs)
+
+    monkeypatch.setattr(json, "dumps", changed_native_modules)
+    state = runpy.run_path(pi_guardrails.__file__)["guardrails_evidence_state"]
+    assert state(footer_enabled=False, codemode_enabled=False) is CapabilityState.UNVERIFIED
 
 
 def test_pi_daily_manifest_parser_rejects_malformed_inputs() -> None:
@@ -1092,6 +1141,7 @@ print(json.dumps({{"result": result, "open_hits": open_hits, "read_hits": read_h
     ("label", "target_size"),
     [
         ("daily-footer", pi_daily.PI_DAILY_FOOTER_PIN.bytes),
+        ("previous-daily-footer", 18382),
         ("r1-footer", PI_FOOTER.content_size),
     ],
 )
@@ -2422,7 +2472,8 @@ def test_p0_2r_1_no_cli_e_no_approve_suppresses_and_blocks_live_pi_rpc(
 @pytest.mark.parametrize(
     ("label", "target_size"),
     [
-        ("daily-footer", 18382),
+        ("daily-footer", 18783),
+        ("previous-daily-footer", 18382),
         ("r1-footer", 6588),
     ],
 )
@@ -2433,7 +2484,7 @@ def test_p0_2r_1_no_cli_e_no_approve_zero_open_footer_sizes(
 ) -> None:
     if label == "daily-footer":
         assert target_size == pi_daily.PI_DAILY_FOOTER_PIN.bytes
-    else:
+    elif label == "r1-footer":
         assert target_size == PI_FOOTER.content_size
     binary, env = _fake_pi(v02_env)
     repo = init_git_repo(v02_env.root / f"repo-p02r1-size-{label}", env=env)

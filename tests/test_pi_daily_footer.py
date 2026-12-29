@@ -23,6 +23,7 @@ def test_pi_daily_footer_static_invariants() -> None:
     assert imports == [
         ("type ", "@earendil-works/pi-coding-agent"),
         ("", "@earendil-works/pi-tui"),
+        ("", "node:path"),
     ]
     assert 'if (ctx.mode !== "tui") return;' in src
     assert 'process.env.SHEBA_PI_FOOTER_NERD_FONT === "1"' in src
@@ -39,6 +40,7 @@ def test_pi_daily_footer_static_invariants() -> None:
         "registerCommand",
         "child_process",
         "node:fs",
+        "process.cwd(",
         "fetch(",
         "pi-footer.ts",
         "guardrails",
@@ -132,6 +134,7 @@ export default function (pi: ExtensionAPI) {{
     let branchListener: (() => void) | undefined;
     let forbidBranchScan = false;
     const ctx = {{
+      cwd: "/private-parent/nested/\\x1b[31m流光\\x9d0;hidden\\x9c笔记🚀\\u202e\\r/",
       model: {{ provider: "prov\\x1b[32m", id: "模型名-long-🚀\\nname" }},
       getContextUsage: () => ({{ tokens: 31000, contextWindow: 100000, percent: 31 }}),
       sessionManager: {{
@@ -182,14 +185,27 @@ export default function (pi: ExtensionAPI) {{
       for (const line of lines) {{
         assert(visibleWidth(line) <= w, `width ${{w}} overflow: ${{visibleWidth(line)}}`);
         assert(!/[\\x00-\\x1f\\x7f-\\x9f\\u202e]/.test(line), `control char leaked at ${{w}}`);
+        assert(!/private-parent|nested|hidden|evil|31m/.test(line), `unsafe text at ${{w}}`);
       }}
     }}
     forbidBranchScan = false;
 
+    const compact = samples["60"][0];
+    assert(compact.startsWith("流光笔记🚀"), `compact project basename missing: ${{compact}}`);
+    assert(compact.includes("ctx 31%"), `compact context needs a label: ${{compact}}`);
+    assert(!compact.includes("1k/300"), `compact row should omit secondary totals: ${{compact}}`);
+    const mid = samples["70"];
+    assert(mid[0].startsWith("流光笔记🚀 · branch feat/中文🚀 dev"), `mid identity: ${{mid[0]}}`);
+    assert(mid[1].startsWith("ctx 31% (31k/100k)"), `mid context: ${{mid[1]}}`);
+    assert(mid[1].endsWith("elapsed 00:00"), `mid elapsed: ${{mid[1]}}`);
+    assert(mid.every((line) => visibleWidth(line) === 70), "mid right groups must align");
+
     const wide = comp.render(130).join("\\n");
-    assert(wide.includes("1k/300"), `cache tokens must not be double counted: ${{wide}}`);
+    assert(wide.includes("prov/模型名-long-🚀 name"), `wide provider and model: ${{wide}}`);
+    assert(wide.includes("in/out 1k/300"), `cache tokens must not be double counted: ${{wide}}`);
     assert(wide.includes("<$0.01"), `sub-cent positive cost expected <$0.01: ${{wide}}`);
     assert(!wide.includes("$0.00"), `never render $0.00: ${{wide}}`);
+    assert(samples["130"].every((line) => visibleWidth(line) === 130), "wide groups must align");
 
     // 3. Incremental turn_end with tool result uses O(1) getEntry (no getBranch scan).
     const beforeBranches = branchCalls;
@@ -228,6 +244,7 @@ export default function (pi: ExtensionAPI) {{
     state.onTurnEnd({{ messageEntryId: "missing" }}, ctx);
     assert(branchCalls === beforeBranches + 1, "missed event must recompute");
     assert(comp.render(130).join("\\n").includes("cost —"), "zero cost must render —");
+    assert(!comp.render(90)[1].includes("cost"), "mid row should omit unknown cost");
 
     // Mixed valid + NaN cost renders —.
     branchSeq = [
@@ -262,6 +279,71 @@ export default function (pi: ExtensionAPI) {{
     branchListener?.();
     const emptyBranch = comp.render(130).join("\\n");
     assert(!emptyBranch.includes("main"), `empty branch must not fake main: ${{emptyBranch}}`);
+    assert(!emptyBranch.includes("branch "), "empty branch should omit its label");
+
+    // Priority fields fit with long names, native foregrounds and an unknown context.
+    const colors: Record<string, number> = {{ accent: 35, text: 37, muted: 90 }};
+    const sessionHandlers: Record<string, Function> = {{}};
+    let footer: ReturnType<ReturnType<typeof createFooterState>["mount"]>;
+    let sessionBranch = "feature/中文搜索";
+    registerFooter({{
+      on: (name: string, fn: Function) => {{ sessionHandlers[name] = fn; }},
+      getThinkingLevel: () => "medium",
+    }} as any);
+    const sessionCtx = {{
+      ...ctx,
+      mode: "tui",
+      cwd: "/private-parent/流光笔记",
+      model: {{ provider: "demo", id: "local-demo" }},
+      getContextUsage: () => ({{ tokens: 3700, contextWindow: 32000, percent: 12 }}),
+      ui: {{
+        setFooter: (factory: ReturnType<typeof createFooterState>["mount"]) => {{
+          footer = factory(
+            {{ requestRender() {{}} }},
+            {{ fg: (color: string, value: string) => {{
+              assert(color in colors, `unexpected theme color ${{color}}`);
+              return `\\x1b[${{colors[color]}}m${{value}}\\x1b[39m`;
+            }} }},
+            {{ getGitBranch: () => sessionBranch, onBranchChange: () => () => {{}} }},
+          );
+        }},
+      }},
+    }};
+    sessionHandlers.session_start({{}}, sessionCtx);
+    function unstyle(line: string): string {{ return line.replace(/\\x1b\\[[0-9]+m/g, ""); }}
+    const styledCompact = footer!.render(60)[0];
+    const compactText = unstyle(styledCompact);
+    assert(styledCompact.includes("\\x1b[35m流光笔记"), "project should use the accent color");
+    assert(styledCompact.includes("\\x1b[37m12%"), "context value should use foreground text");
+    assert(compactText.startsWith("流光笔记 · git feature/中文搜索"), compactText);
+    assert(compactText.endsWith("ctx 12%"), `compact context: ${{compactText}}`);
+    assert(visibleWidth(styledCompact) === 60, "ANSI styling should preserve column alignment");
+
+    const newModel = {{ provider: "next", id: "other-model" }};
+    const unknownCtx = {{ ...sessionCtx, getContextUsage: () => null }};
+    sessionHandlers.model_select({{ model: newModel }}, unknownCtx);
+    sessionHandlers.thinking_level_select({{ level: "high" }}, sessionCtx);
+    const noContextCompact = footer!.render(69).map(unstyle).join("\\n");
+    assert(!/ctx|—/.test(noContextCompact), `omit unknown compact ctx: ${{noContextCompact}}`);
+    const selectedModel = footer!.render(120).map(unstyle);
+    assert(selectedModel[0].endsWith("next/other-model · effort high"), selectedModel[0]);
+    assert(selectedModel[1].startsWith("context —"), "remove stale context after model switch");
+
+    const previousFooter = footer!;
+    sessionBranch = "feature/" + "分支🚀".repeat(32);
+    sessionHandlers.session_shutdown({{}}, sessionCtx);
+    const nextCwd = "/another-parent/" + "新项目🚀".repeat(24);
+    sessionHandlers.session_start({{}}, {{ ...sessionCtx, cwd: nextCwd }});
+    assert(previousFooter.render(120).length === 0, "retire the old footer on session replacement");
+    const replacement = footer!.render(70).map(unstyle);
+    assert(/^新项目🚀.*… · branch feature/u.test(replacement[0]), replacement[0]);
+    assert(/… {{2,}}local-demo/.test(replacement[0]), replacement[0]);
+    assert(!replacement[0].includes("another-parent"), "replacement must use only cwd basename");
+    assert(replacement.every((line) => visibleWidth(line) <= 70), "long CJK names must fit");
+    sessionHandlers.session_start({{}}, {{ ...sessionCtx, cwd: "/" }});
+    const rootIdentity = unstyle(footer!.render(70)[0]);
+    assert(rootIdentity.startsWith("branch feature/"), rootIdentity);
+    sessionHandlers.session_shutdown({{}}, sessionCtx);
 
     // 6. Nerd Font icons appear when room and drop first when tight.
     const nerdState = createFooterState(
@@ -410,6 +492,7 @@ export default function (pi: ExtensionAPI) {{
     proc = subprocess.run(
         [str(binary), "--mode", "rpc", "--no-session", "-ne", "-e", str(harness)],
         input="",
+        cwd=tmp_path,
         env=env,
         capture_output=True,
         text=True,

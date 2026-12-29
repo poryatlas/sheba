@@ -25,6 +25,9 @@ def guardrails_bootstrap(v02_env: HermeticEnv, monkeypatch: pytest.MonkeyPatch):
     entry_paths = pi_guardrails.guardrails_entry_paths
     target = sealed_root(state, digest)
     monkeypatch.setattr(pi_guardrails, "load_guardrails_manifest", lambda: manifest)
+    # This miniature inventory exercises setup compensation without the upstream UI modules.
+    monkeypatch.setattr(pi_guardrails, "load_guardrails_source_manifest", lambda: manifest)
+    monkeypatch.setattr(pi_guardrails, "derive_guardrails_contents", dict)
     monkeypatch.setattr(
         pi_guardrails,
         "PI_GUARDRAILS_DEFAULTS_SHA256",

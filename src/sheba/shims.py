@@ -65,6 +65,7 @@ from sheba.types import (
     ShimManifest,
     ShimRecord,
     StateIOError,
+    Surface,
     Visibility,
     WorktreeIdentity,
 )
@@ -1550,6 +1551,7 @@ def _plan_launch(
         )
         from sheba.shim_state import (
             _denied_machine_instance_roots,
+            denied_private_instance_roots,
             inspect_codex_package_version,
             read_host_package_version,
         )
@@ -1583,11 +1585,43 @@ def _plan_launch(
         elif inspect_version is not None:
             observed_version = inspect_version(real_binary, parsed.effective_cwd, launch_env)
         else:
-            observed_version = read_host_package_version(
-                adapter.host_id,
-                real_binary,
-                denied_roots=denied_roots,
-            )
+            observed_version = None
+            guardrails = pi_daily_plan.guardrails_state if pi_daily_plan is not None else None
+            if (
+                pi_standalone
+                and config is not None
+                and resolution.authorization_verdict == "allowed"
+                and surface_context is not None
+                and surface_context.surface is Surface.TERMINAL_TUI
+                and entry_mode == "standalone"
+                and argv[:1] == (real_binary,)
+                and pi_daily_plan is not None
+                and guardrails is not None
+                and guardrails.requested
+                and guardrails.planned
+                and guardrails.materialization == "verified"
+                and guardrails.qualification == CapabilityState.PASSED
+                and guardrails.entry_paths
+                and guardrails.entry_paths == pi_daily_plan.guardrails
+                and denied_roots
+                == denied_private_instance_roots(
+                    config.instances.values(), authorized_instance=resolution.instance
+                )
+            ):
+                from sheba.pi_guardrails import load_guardrails_manifest
+                from sheba.presets.inventory import pi_standalone_target
+
+                # Pi's projection verified real_binary with the same machine instances
+                # and authorization. Reuse it only for this round and release target.
+                target = load_guardrails_manifest().target
+                if target == pi_standalone_target():
+                    observed_version = target.host_version
+            if observed_version is None:
+                observed_version = read_host_package_version(
+                    adapter.host_id,
+                    real_binary,
+                    denied_roots=denied_roots,
+                )
         if pi_daily_enhanced and not project_resources:
             state = cap.resource_state(observed_version, entry_mode, ResourceKind.SKILL)
             if state is CapabilityState.UNMET:
@@ -1697,19 +1731,16 @@ def _plan_launch(
             or not final_env.keys().isdisjoint(resolution.grant_dependent_env_vars)
         )
     from sheba.pi_daily import PI_FOOTER_NERD_FONT_ENV
-    from sheba.pi_guardrails import GUARDRAILS_FORCED_JITI_FS_CACHE_ENV
+    from sheba.pi_guardrails import GUARDRAILS_FORCED_LOADER_ENV_KEYS
 
+    pi_injected_env_keys = GUARDRAILS_FORCED_LOADER_ENV_KEYS | {PI_FOOTER_NERD_FONT_ENV}
     injected_env_vars = frozenset(
         key
         for key in (
             *native.env_updates,
             *(resources.env_updates if resources is not None else ()),
         )
-        if key not in env
-        or (
-            adapter.host_id is HostId.PI
-            and key in (PI_FOOTER_NERD_FONT_ENV, GUARDRAILS_FORCED_JITI_FS_CACHE_ENV)
-        )
+        if key not in env or (adapter.host_id is HostId.PI and key in pi_injected_env_keys)
     )
     return _LaunchPlan(
         parsed,
@@ -1770,7 +1801,7 @@ def _verify_launch_environment(plan: _LaunchPlan) -> None:
         )
     if host is HostId.PI:
         from sheba.pi_daily import PI_FOOTER_NERD_FONT_ENV, PiDailyPlan
-        from sheba.pi_guardrails import GUARDRAILS_FORCED_JITI_FS_CACHE_ENV
+        from sheba.pi_guardrails import guardrails_loader_env_matches
 
         pi_daily = plan.native.pi_daily
         if PI_FOOTER_NERD_FONT_ENV in plan.native.env_updates and (
@@ -1786,10 +1817,7 @@ def _verify_launch_environment(plan: _LaunchPlan) -> None:
         if (
             isinstance(pi_daily, PiDailyPlan)
             and pi_daily.guardrails
-            and (
-                GUARDRAILS_FORCED_JITI_FS_CACHE_ENV in plan.scrubbed
-                or plan.final_env.get(GUARDRAILS_FORCED_JITI_FS_CACHE_ENV) != "0"
-            )
+            and not guardrails_loader_env_matches(plan.final_env)
         ):
             raise ConflictOrDeniedError(
                 "Pi Guardrails loader environment binding mismatch", code="env_scrub_violation"

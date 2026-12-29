@@ -5,7 +5,7 @@ from __future__ import annotations
 import errno
 import os
 import stat
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path, PurePosixPath
 from secrets import token_hex
@@ -239,6 +239,57 @@ def _read_distribution_file(
             os.close(fd)
 
 
+def _iter_verified_assets(
+    relpaths: Iterable[str],
+    *,
+    root: Path | None = None,
+    verify_manifest: bool = True,
+    snapshots: Mapping[str, bytes] | None = None,
+) -> Iterator[tuple[PiDailyFilePin, bytes]]:
+    dist_root = None
+    manifest_map = None
+    for relpath in relpaths:
+        pin = PI_DAILY_FILES.get(relpath)
+        if pin is None:
+            raise _invalid_asset("unknown Pi Daily distribution asset")
+        if snapshots is not None and relpath in snapshots:
+            raw = snapshots[relpath]
+            if len(raw) != pin.bytes or safeio.sha256_bytes(raw) != pin.sha256:
+                raise _invalid_asset("Pi Daily snapshot digest mismatch")
+        else:
+            if dist_root is None:
+                dist_root = pi_daily_distribution_root() if root is None else Path(root)
+            _check_non_writable_ancestors(dist_root)
+            if verify_manifest:
+                if manifest_map is None:
+                    manifest_raw = _read_distribution_file(
+                        dist_root,
+                        PI_DAILY_MANIFEST_RELPATH,
+                        expected_bytes=PI_DAILY_MANIFEST_BYTES,
+                        expected_sha256=PI_DAILY_MANIFEST_SHA256,
+                    )
+                    manifest = parse_pi_daily_manifest(
+                        manifest_raw, expected_sha256=PI_DAILY_MANIFEST_SHA256
+                    )
+                    manifest_map = {entry.path: entry for entry in manifest.files}
+                if manifest_map.get(relpath) != pin:
+                    raise _invalid_asset("Pi Daily manifest entry disagrees with pinned asset")
+            raw = _read_distribution_file(
+                dist_root,
+                relpath,
+                expected_bytes=pin.bytes,
+                expected_sha256=pin.sha256,
+            )
+        yield pin, raw
+
+
+def iter_verified_distribution_assets(
+    relpaths: Iterable[str], *, root: Path | None = None
+) -> Iterator[tuple[PiDailyFilePin, bytes]]:
+    """Yield pinned distribution assets for one phase using one verified manifest."""
+    return _iter_verified_assets(relpaths, root=root)
+
+
 def read_verified_distribution_asset(
     relpath: str,
     *,
@@ -246,34 +297,20 @@ def read_verified_distribution_asset(
     verify_manifest: bool = True,
 ) -> bytes:
     """Read and verify one pinned Pi Daily distribution asset into memory."""
-    pin = PI_DAILY_FILES.get(relpath)
-    if pin is None:
-        raise _invalid_asset("unknown Pi Daily distribution asset")
-    dist_root = pi_daily_distribution_root() if root is None else Path(root)
-    _check_non_writable_ancestors(dist_root)
-    if verify_manifest:
-        manifest_raw = _read_distribution_file(
-            dist_root,
-            PI_DAILY_MANIFEST_RELPATH,
-            expected_bytes=PI_DAILY_MANIFEST_BYTES,
-            expected_sha256=PI_DAILY_MANIFEST_SHA256,
-        )
-        manifest = parse_pi_daily_manifest(manifest_raw, expected_sha256=PI_DAILY_MANIFEST_SHA256)
-        manifest_map = {entry.path: entry for entry in manifest.files}
-        if manifest_map.get(relpath) != pin:
-            raise _invalid_asset("Pi Daily manifest entry disagrees with pinned asset")
-    return _read_distribution_file(
-        dist_root,
-        relpath,
-        expected_bytes=pin.bytes,
-        expected_sha256=pin.sha256,
-    )
+    _, raw = next(_iter_verified_assets((relpath,), root=root, verify_manifest=verify_manifest))
+    return raw
 
 
 def _destination_overlaps(first: Path, second: Path) -> bool:
-    for left in (Path(os.path.abspath(first)), Path(safeio.realpath_preserving_io(first))):
-        for right in (Path(os.path.abspath(second)), Path(safeio.realpath_preserving_io(second))):
-            if left.is_relative_to(right) or right.is_relative_to(left):
+    first_parts = dict.fromkeys(
+        (Path(os.path.abspath(first)).parts, Path(safeio.realpath_preserving_io(first)).parts)
+    )
+    second_parts = dict.fromkeys(
+        (Path(os.path.abspath(second)).parts, Path(safeio.realpath_preserving_io(second)).parts)
+    )
+    for left in first_parts:
+        for right in second_parts:
+            if safeio.path_parts_overlap(left, right):
                 return True
     return False
 
@@ -326,6 +363,7 @@ def guard_store_destination(
                 OSError,
             ) as exc:
                 safeio.reraise_if_io_error(exc)
+    # Resolve the store for each forbidden root so later checks can see path changes.
     for root in forbidden:
         if _destination_overlaps(store, root):
             raise ConflictOrDeniedError(
@@ -561,19 +599,7 @@ def publish_public_assets_locked(
     guard_store_destination(
         state_dir, config=config, env=env, denied_roots=denied_roots, shim_dir=shim_dir
     )
-    unique_relpaths = tuple(dict.fromkeys(relpaths))
-    loaded: dict[str, tuple[PiDailyFilePin, bytes]] = {}
-    for relpath in unique_relpaths:
-        pin = PI_DAILY_FILES.get(relpath)
-        if pin is None:
-            raise _invalid_asset("unknown Pi Daily distribution asset")
-        if snapshots is not None and relpath in snapshots:
-            raw = snapshots[relpath]
-            if len(raw) != pin.bytes or safeio.sha256_bytes(raw) != pin.sha256:
-                raise _invalid_asset("Pi Daily snapshot digest mismatch")
-        else:
-            raw = read_verified_distribution_asset(relpath)
-        loaded[relpath] = (pin, raw)
+    loaded = list(_iter_verified_assets(dict.fromkeys(relpaths), snapshots=snapshots))
 
     state = Path(os.path.abspath(Path(state_dir)))
     fds: list[int] = []
@@ -586,10 +612,9 @@ def publish_public_assets_locked(
                     cur_fd = _open_or_create_private_dir(cur_fd, segment, uid)
                     fds.append(cur_fd)
                 assets_fd = cur_fd
-                for relpath in unique_relpaths:
-                    pin, raw = loaded[relpath]
+                for pin, raw in loaded:
                     _publish_one_asset(assets_fd, pin, raw, uid)
-                    published[relpath] = (
+                    published[pin.path] = (
                         asset_store_root(state) / pin.sha256 / PurePosixPath(pin.path).name
                     )
         except (ConflictOrDeniedError, StateIOError):

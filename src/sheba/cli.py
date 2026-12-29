@@ -1076,7 +1076,10 @@ def _check(args) -> dict:
         surface_suppressed_resources,
     )
     from sheba.pi_daily import PI_FOOTER_NERD_FONT_ENV
-    from sheba.pi_guardrails import GUARDRAILS_FORCED_JITI_FS_CACHE_ENV
+    from sheba.pi_guardrails import (
+        GUARDRAILS_FORCED_LOADER_ENV_KEYS,
+        guardrails_loader_env_matches,
+    )
     from sheba.policy import unauthorized_host_plugins, visible_resources
     from sheba.provenance import (
         redact_launcher_label,
@@ -1300,21 +1303,25 @@ def _check(args) -> dict:
         blockers.append("missing_provider_url")
 
     scrubbed = resolution.env_vars_to_scrub | native_extra_scrub | resolution.filtered_only_env
+    pi_injected_env_keys = GUARDRAILS_FORCED_LOADER_ENV_KEYS | {PI_FOOTER_NERD_FONT_ENV}
     injected_env_vars = {
-        key
-        for key, _ in native_startup_env
-        if host is HostId.PI
-        and key in (PI_FOOTER_NERD_FONT_ENV, GUARDRAILS_FORCED_JITI_FS_CACHE_ENV)
+        key for key, _ in native_startup_env if host is HostId.PI and key in pi_injected_env_keys
     }
-    if GUARDRAILS_FORCED_JITI_FS_CACHE_ENV in injected_env_vars & scrubbed:
-        component_blockers["pi.guardrails"] = "env_scrub_violation"
-        blockers.append("env_scrub_violation")
     effective_env = dict(env)
     for key, value in native_startup_env:
         effective_env[key] = value
     for key in scrubbed:
         effective_env.pop(key, None)
     effective_env["SHEBA_SHIM_DEPTH"] = "1"
+    pi_daily = native_readiness.pi_daily if native_readiness is not None else None
+    if (
+        host is HostId.PI
+        and pi_daily is not None
+        and pi_daily.guardrails
+        and not guardrails_loader_env_matches(effective_env)
+    ):
+        component_blockers["pi.guardrails"] = "env_scrub_violation"
+        blockers.append("env_scrub_violation")
 
     def _env_present(name: str) -> bool:
         if not name or name in scrubbed or name in injected_env_vars:
@@ -1943,8 +1950,9 @@ def _check(args) -> dict:
         detail = gr_info.get("detail")
         if detail == "source_missing":
             next_action = (
-                "Import offline Guardrails with `sheba bootstrap pi --with-guardrails "
-                "--guardrails-source <DIR>` or set guardrails = false. " + next_action
+                "Prepare the current Daily cache from the original restored Guardrails "
+                "0.24.2 source with `sheba bootstrap pi --profile daily --with-guardrails "
+                "--guardrails-source <DIR>`. Earlier sealed copies stay in place. " + next_action
             )
         elif detail == "policy_override":
             next_action = (
@@ -1964,7 +1972,8 @@ def _check(args) -> dict:
         elif detail == "tree_invalid":
             next_action = (
                 "Remove the invalid sealed Guardrails cache object and re-run "
-                "`sheba bootstrap pi --with-guardrails --guardrails-source <DIR>`. " + next_action
+                "`sheba bootstrap pi --profile daily --with-guardrails "
+                "--guardrails-source <DIR>`. " + next_action
             )
         elif detail == "workspace_unknown":
             next_action = (

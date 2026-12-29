@@ -23,6 +23,7 @@ from sheba.pi_daily_store import guard_store_destination
 from sheba.pi_guardrails import (
     PI_GUARDRAILS_IMPORT_KEY,
     PI_GUARDRAILS_MANIFEST_ID,
+    PI_GUARDRAILS_SOURCE_TREE_SHA256,
     PI_GUARDRAILS_TREE_SHA256,
     GuardrailsError,
     check_guardrails_policy_overrides,
@@ -578,6 +579,15 @@ def build_bootstrap_plan(cwd: str, env: dict[str, str], options: BootstrapOption
     starter_pi_daily = starter_data["profiles"][PI_DAILY_PROFILE_ID]
     migrated_global_pi_daily: dict[str, object] | None = None
     migrated_machine_pi_daily: dict[str, object] | None = None
+    guardrails_reimport = (
+        host is HostId.PI
+        and selected == PI_DAILY_PROFILE_ID
+        and options.guardrails
+        and bound is not None
+        and bound.pi is not None
+        and bound.pi.guardrails
+    )
+    managed_guardrails_reimport = guardrails_reimport and instance == "managed"
 
     def materialize_profile(profile_id):
         if profile_id == PI_DAILY_PROFILE_ID and host is HostId.PI:
@@ -602,14 +612,26 @@ def build_bootstrap_plan(cwd: str, env: dict[str, str], options: BootstrapOption
     global_fields: dict[tuple[str, ...], object] = {("schema_version",): 1}
     for section in ("profiles", "model_templates"):
         for name, item in starter_data[section].items():
-            if section == "profiles" and name in global_profiles:
+            if section == "profiles" and (
+                name in global_profiles or (managed_guardrails_reimport and name != selected)
+            ):
                 continue
             global_fields.update(_flatten_leaf_fields((section, name), item))
     machine_fields: dict[tuple[str, ...], object] = {
         ("schema_version",): 1,
-        ("defaults", "profiles", host.value): selected,
         ("hosts", host.value, "binary"): binary,
     }
+    preserve_default = guardrails_reimport and _bootstrap_profile(loaded, host, None) != selected
+    if preserve_default:
+        plan.skipped.append(
+            {
+                "target": "machine",
+                "key": "defaults.profiles.pi",
+                "reason": "existing_default_preserved",
+            }
+        )
+    else:
+        machine_fields[("defaults", "profiles", host.value)] = selected
     pi_daily_customized = False
     if host is HostId.PI:
         if PI_DAILY_PROFILE_ID in global_profiles:
@@ -753,7 +775,12 @@ def build_bootstrap_plan(cwd: str, env: dict[str, str], options: BootstrapOption
             with safeio.open_publish_dir(root, check_mode=False):
                 pass
         plan.fingerprint["instance"] = [instance, name, str(root), _path_stamp(root)]
-        for profile_id in dict.fromkeys((f"{host}-clean", f"{host}-daily", selected)):
+        profile_ids = (
+            (selected,)
+            if managed_guardrails_reimport
+            else (f"{host}-clean", f"{host}-daily", selected)
+        )
+        for profile_id in dict.fromkeys(profile_ids):
             materialize_profile(profile_id)
             key = ("profiles", profile_id, "instance_id")
             if profile_id == selected and bound_instance not in (None, name):
@@ -973,7 +1000,9 @@ def build_bootstrap_plan(cwd: str, env: dict[str, str], options: BootstrapOption
                 guardrails_blocked_code = "tree_invalid"
                 guardrails_next_action = (
                     "Remove the corrupted sealed Guardrails object and re-run "
-                    "`sheba bootstrap pi --with-guardrails --guardrails-source <DIR>`."
+                    "`sheba bootstrap pi --profile daily --with-guardrails "
+                    "--guardrails-source <DIR>` "
+                    "with the restored original Guardrails 0.24.2 source directory."
                 )
             elif explicit_guardrails_source is not None or cache_state == "missing":
                 candidate_source = explicit_guardrails_source or default_guardrails_source_dir(env)
@@ -983,8 +1012,9 @@ def build_bootstrap_plan(cwd: str, env: dict[str, str], options: BootstrapOption
                     guardrails_materialization = "missing"
                     guardrails_blocked_code = "source_missing"
                     guardrails_next_action = (
-                        "Re-run with `sheba bootstrap pi --with-guardrails "
-                        "--guardrails-source <DIR>`."
+                        "Run `sheba bootstrap pi --profile daily --with-guardrails "
+                        "--guardrails-source <DIR>` "
+                        "with the restored original Guardrails 0.24.2 source directory."
                     )
                 else:
                     try:
@@ -1000,7 +1030,7 @@ def build_bootstrap_plan(cwd: str, env: dict[str, str], options: BootstrapOption
                         )
                         guardrails_blocked_code = exc.detail
                         guardrails_next_action = exc.hint or (
-                            "Supply a verified restored Guardrails 0.24.2 source directory."
+                            "Supply the restored original Guardrails 0.24.2 source directory."
                         )
                     else:
                         if cache_state == "missing":
@@ -1147,6 +1177,7 @@ def build_bootstrap_plan(cwd: str, env: dict[str, str], options: BootstrapOption
 
             plan.fingerprint["guardrails"] = {
                 "manifest_id": PI_GUARDRAILS_MANIFEST_ID,
+                "source_tree_digest": PI_GUARDRAILS_SOURCE_TREE_SHA256,
                 "tree_digest": PI_GUARDRAILS_TREE_SHA256,
                 "policy_revision": PI_DAILY_LAUNCHER_POLICY_REVISION,
                 "source_identity": source_identity,
@@ -1218,6 +1249,10 @@ def build_bootstrap_plan(cwd: str, env: dict[str, str], options: BootstrapOption
     else:
         guardrails_status = "unverified" if guardrails else "disabled"
 
+    check_args = ["sheba", "check", "--host", host]
+    if preserve_default:
+        check_args.extend(("--profile", "daily", "--surface", "terminal-tui"))
+    check_command = join([*check_args, "--json"])
     plan.details.update(
         pin=version,
         profile=redact_identifier(selected),
@@ -1243,7 +1278,7 @@ def build_bootstrap_plan(cwd: str, env: dict[str, str], options: BootstrapOption
             if entry["host"] == host
         ],
         credential_required=missing_credential,
-        check_command=join(["sheba", "check", "--host", host, "--json"]),
+        check_command=check_command,
         t3_candidate=next(
             (redact_path(entry["path"]) for entry in shims.entries if entry["profile"] == selected),
             None,
@@ -1278,5 +1313,5 @@ def build_bootstrap_plan(cwd: str, env: dict[str, str], options: BootstrapOption
     elif missing_credential:
         plan.next_action = f"Set {missing_credential} before launching."
     else:
-        plan.next_action = f"Run `{join(['sheba', 'check', '--host', host, '--json'])}`."
+        plan.next_action = f"Run `{check_command}`."
     return plan

@@ -1234,6 +1234,222 @@ def _allow_synthetic_guardrails_bootstrap(monkeypatch):
     )
 
 
+def test_guardrails_bootstrap_plan_binds_source_and_sealed_pins_on_cache_hit(v02_env, monkeypatch):
+    from sheba import bootstrap, pi_guardrails
+    from sheba.types import HostId
+
+    env = fake_pi(v02_env)
+    _allow_synthetic_guardrails_bootstrap(monkeypatch)
+
+    def unexpected_source_read(*args, **kwargs):
+        pytest.fail("verified cache reuse should skip the default source")
+
+    monkeypatch.setattr(bootstrap, "default_guardrails_source_dir", unexpected_source_read)
+    monkeypatch.setattr(bootstrap, "read_and_verify_guardrails_source", unexpected_source_read)
+    options = bootstrap.BootstrapOptions(
+        host=HostId.PI, profile="daily", instance="native", guardrails=True, dry_run=True
+    )
+
+    plan = bootstrap.build_bootstrap_plan(str(v02_env.root), env, options)
+
+    assert not plan.blockers
+    assert plan.prepare_locked is None
+    assert plan.details["guardrails_status"] == "qualified"
+    fingerprint = plan.fingerprint["guardrails"]
+    assert fingerprint["policy_revision"] == 4
+    assert fingerprint["source_tree_digest"] == pi_guardrails.PI_GUARDRAILS_SOURCE_TREE_SHA256
+    assert fingerprint["tree_digest"] == pi_guardrails.PI_GUARDRAILS_TREE_SHA256
+    assert fingerprint["source_tree_digest"] != fingerprint["tree_digest"]
+    assert not v02_env.sheba_state_dir.exists()
+
+
+@pytest.mark.parametrize("default_profile", ["pi-clean", "local-profile"])
+@pytest.mark.parametrize("default_layer", ["global", "machine"])
+def test_guardrails_reimport_preserves_existing_default_profile(
+    v02_env, monkeypatch, capsys, default_profile, default_layer
+):
+    import tomllib
+
+    from sheba import bootstrap, cli
+
+    env = fake_pi(v02_env)
+    default = f'[defaults.profiles]\npi = "{default_profile}"\n'
+    global_cfg = v02_env.write_global_config(
+        "schema_version = 1\n"
+        + (default if default_layer == "global" else "")
+        + '[profiles.pi-clean]\nhost = "pi"\nshim_name = "pi-clean"\n'
+        + '[profiles.local-profile]\nhost = "pi"\nshim_name = "my-pi"\n'
+        + '[profiles.pi-daily]\nhost = "pi"\nshim_name = "pi-daily"\n'
+        + "[profiles.pi-daily.pi]\nguardrails = true\n"
+    )
+    machine = v02_env.write_host_toml(
+        "schema_version = 1\n" + (default if default_layer == "machine" else "")
+    )
+    source = v02_env.root / "restored-guardrails"
+    (source / "node_modules").mkdir(parents=True)
+    _allow_synthetic_guardrails_bootstrap(monkeypatch)
+    published = []
+    monkeypatch.setattr(cli, "_environment", lambda: env.copy())
+    monkeypatch.setattr(bootstrap, "read_and_verify_guardrails_source", lambda *_, **__: {})
+    monkeypatch.setattr(
+        bootstrap, "verify_sealed_guardrails_tree", lambda _: "verified" if published else "missing"
+    )
+    monkeypatch.setattr(
+        bootstrap,
+        "publish_guardrails_tree_locked",
+        lambda _, *, source, **kw: published.append(source),
+    )
+    args = [
+        "bootstrap",
+        "pi",
+        "--profile",
+        "daily",
+        "--instance",
+        "native",
+        "--with-guardrails",
+        "--guardrails-source",
+        str(source),
+        "--cwd",
+        str(v02_env.root),
+        "--json",
+    ]
+
+    assert cli.main([*args, "--dry-run"]) == 0
+    preview = json.loads(capsys.readouterr().out)
+    assert preview["profile"] == "pi-daily"
+    assert not published
+    assert all(change["key"] != "defaults.profiles.pi" for change in preview["changes"])
+    assert {
+        "target": "machine",
+        "key": "defaults.profiles.pi",
+        "reason": "existing_default_preserved",
+    } in preview["skipped"]
+    assert cli.main([*args, "--accept-plan", preview["plan_digest"]]) == 0
+    applied = json.loads(capsys.readouterr().out)
+    assert applied["status"] == "applied"
+    assert applied["guardrails_status"] == "qualified"
+    assert published == [source]
+    assert "--profile daily --surface terminal-tui" in applied["next_action"]
+    assert "--profile daily --surface terminal-tui" in applied["check_command"]
+    saved = tomllib.loads(machine.read_text()).get("defaults", {}).get("profiles", {})
+    assert saved.get("pi") == (default_profile if default_layer == "machine" else None)
+    if default_layer == "global":
+        saved_global = tomllib.loads(global_cfg.read_text())["defaults"]["profiles"]
+        assert saved_global["pi"] == default_profile
+
+
+@pytest.mark.parametrize("guardrails_already_enabled", [False, True])
+def test_bootstrap_default_conflict_outside_guardrails_reimport(
+    v02_env, guardrails_already_enabled
+):
+    env = fake_pi(v02_env)
+    v02_env.write_global_config(
+        'schema_version = 1\n[profiles.pi-clean]\nhost = "pi"\nshim_name = "pi-clean"\n'
+        '[profiles.pi-daily]\nhost = "pi"\nshim_name = "pi-daily"\n'
+        + ("[profiles.pi-daily.pi]\nguardrails = true\n" if guardrails_already_enabled else "")
+    )
+    machine = v02_env.write_host_toml('schema_version = 1\n[defaults.profiles]\npi = "pi-clean"\n')
+    before = machine.read_bytes()
+    args = ["bootstrap", "pi", "--profile", "daily", "--instance", "native", "--yes", "--json"]
+    if not guardrails_already_enabled:
+        args.append("--with-guardrails")
+
+    result = run_sheba_subprocess(args, env, cwd=v02_env.root)
+
+    assert result.returncode == 4, (result.stdout, result.stderr)
+    assert "setup_field_conflict" in result.stderr
+    assert machine.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("default_profile", "clean_state"),
+    [
+        ("pi-clean", "native"),
+        ("pi-daily", "native"),
+        ("local-profile", "global-binding"),
+        ("pi-daily", "absent"),
+    ],
+)
+def test_managed_guardrails_reimport_only_configures_daily(
+    v02_env, monkeypatch, default_profile, clean_state
+):
+    import tomllib
+
+    from sheba import bootstrap
+    from sheba.setup_plan import apply_setup_plan
+    from sheba.types import HostId
+
+    env = fake_pi(v02_env)
+    bound_root = v02_env.root / "daily-root"
+    clean_root = v02_env.root / "clean-root"
+    bound_root.mkdir(mode=0o700)
+    clean_root.mkdir(mode=0o700)
+    settings = bound_root / "settings.json"
+    settings.write_bytes(b"{}\n")
+    global_config = (
+        'schema_version = 1\n[profiles.local-profile]\nhost = "pi"\nshim_name = "my-pi"\n'
+    )
+    if clean_state != "absent":
+        global_config += '[profiles.pi-clean]\nhost = "pi"\nshim_name = "pi-clean"\n'
+    if clean_state == "global-binding":
+        global_config += 'instance_id = "clean-work"\n'
+    global_cfg = v02_env.write_global_config(global_config)
+    machine = v02_env.write_host_toml(
+        f'schema_version = 1\n[defaults.profiles]\npi = "{default_profile}"\n'
+        f'[hosts.pi.instances.daily-work]\nroot_dir = "{bound_root}"\nvisibility = "public"\n'
+        f'[hosts.pi.instances.clean-work]\nroot_dir = "{clean_root}"\nvisibility = "public"\n'
+        '[profiles.pi-daily]\nhost = "pi"\nshim_name = "pi-daily"\ninstance_id = "daily-work"\n'
+        "[profiles.pi-daily.pi]\nguardrails = true\n"
+    )
+    source = v02_env.root / "restored-guardrails"
+    (source / "node_modules").mkdir(parents=True)
+    _allow_synthetic_guardrails_bootstrap(monkeypatch)
+    published = []
+    monkeypatch.setattr(bootstrap, "read_and_verify_guardrails_source", lambda *_, **__: {})
+    monkeypatch.setattr(
+        bootstrap, "verify_sealed_guardrails_tree", lambda _: "verified" if published else "missing"
+    )
+    monkeypatch.setattr(
+        bootstrap,
+        "publish_guardrails_tree_locked",
+        lambda _, *, source, **kw: published.append(source),
+    )
+    options = bootstrap.BootstrapOptions(
+        host=HostId.PI, profile="daily", guardrails=True, guardrails_source=str(source)
+    )
+
+    def rebuild():
+        return bootstrap.build_bootstrap_plan(str(v02_env.root), env, options)
+
+    before = tomllib.loads(machine.read_text())
+    preview = rebuild()
+    assert not preview.blockers
+    assert preview.details["instance"] == "managed"
+    assert preview.details["instance_root"] == str(bound_root)
+    assert not published
+    other_profile_changes = [
+        change
+        for change in preview.changes
+        if change["target"] in ("global", "machine")
+        and change["key"].startswith("profiles.")
+        and not change["key"].startswith("profiles.pi-daily.")
+    ]
+    assert other_profile_changes == []
+    applied = apply_setup_plan(preview, rebuild=rebuild, env=env)
+    assert applied["status"] == "applied"
+    assert published == [source]
+    assert settings.read_bytes() == b"{}\n"
+    saved_machine = tomllib.loads(machine.read_text())
+    assert saved_machine["defaults"] == before["defaults"]
+    assert saved_machine["hosts"]["pi"]["instances"] == before["hosts"]["pi"]["instances"]
+    assert set(saved_machine["profiles"]) == {"pi-daily"}
+    assert saved_machine["profiles"]["pi-daily"]["instance_id"] == "daily-work"
+    saved_global = tomllib.loads(global_cfg.read_text())["profiles"]
+    assert {key: value for key, value in saved_global.items() if key != "pi-daily"} == (
+        tomllib.loads(global_config)["profiles"]
+    )
+
+
 def test_p2_2_bootstrap_guardrails_drops_empty_pi_table_placeholder(v02_env, monkeypatch):
     import tomllib
 

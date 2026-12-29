@@ -8,18 +8,23 @@ import os
 import stat
 import subprocess
 import sys
+from dataclasses import asdict, replace
 from pathlib import Path
+from unittest.mock import Mock, call
 
 import pytest
 
 from conftest import HermeticEnv, run_cli_with_dual_audit, run_sheba_subprocess
-from sheba import bootstrap, cli, pi_daily_store, pi_guardrails, shims, surfaces
+from sheba import bootstrap, cli, pi_daily_store, pi_guardrails, shim_state, shims, surfaces
 from sheba.completion import completion_script
 from sheba.hosts import get_adapter
+from sheba.hosts import pi as pi_host
 from sheba.hosts.pi import verify_pi_daily_pre_handoff
+from sheba.presets import inventory
 from sheba.presets.inventory import (
     ComponentManifest,
     ComponentObject,
+    HostDistribution,
     InventoryMember,
 )
 from sheba.presets.store import fingerprint as inventory_fingerprint
@@ -34,6 +39,14 @@ from sheba.types import (
     Surface,
     SurfaceContext,
 )
+
+_EXPECTED_GUARDRAILS_LOADER_ENV = {
+    "BUN_RUNTIME_TRANSPILER_CACHE_PATH": "0",
+    "JITI_FS_CACHE": "0",
+    "JITI_NATIVE_MODULES": (
+        '["@aliou/pi-guardrails/src/core","@aliou/pi-guardrails/src/shared/config/migration"]'
+    ),
+}
 
 
 def _mini_manifest(base_files: dict[str, bytes]) -> ComponentManifest:
@@ -104,6 +117,19 @@ def _mini_source(root: Path) -> tuple[ComponentManifest, Path, dict[str, bytes]]
     return manifest, src, files
 
 
+def _pin_mini_guardrails(monkeypatch: pytest.MonkeyPatch, manifest: ComponentManifest) -> None:
+    monkeypatch.setattr(
+        pi_guardrails,
+        "PI_GUARDRAILS_DEFAULTS_SHA256",
+        pi_guardrails.guardrails_defaults_digest(manifest),
+    )
+    monkeypatch.setattr(pi_guardrails, "load_guardrails_source_manifest", lambda: manifest)
+    monkeypatch.setattr(pi_guardrails, "load_guardrails_manifest", lambda: manifest)
+    monkeypatch.setattr(
+        pi_guardrails, "derive_guardrails_contents", lambda contents: dict(contents)
+    )
+
+
 def _fake_pi(henv: HermeticEnv, version: str = "1.10.0") -> tuple[Path, dict[str, str]]:
     binary = henv.root / "pi-dist" / "pi"
     binary.parent.mkdir(parents=True, exist_ok=True)
@@ -137,8 +163,8 @@ def _unlock_tree(path: Path) -> None:
                 os.chmod(p, 0o600)
 
 
-def test_load_guardrails_manifest_pins_exact_id_and_inventory() -> None:
-    manifest = pi_guardrails.load_guardrails_manifest()
+def test_load_guardrails_source_manifest_pins_exact_id_and_inventory() -> None:
+    manifest = pi_guardrails.load_guardrails_source_manifest()
     assert manifest.id == "pi-lite-r1-linux-x86_64-1.10.0-guardrails-0.24.2"
     assert manifest.target.artifact_digest == (
         "751cbf0ae60a3783a90c9490798cfdd79fa2e49fda1125ea8a87658af6a1b4f2"
@@ -217,8 +243,7 @@ def test_sealed_tree_publish_verify_tamper_and_corrupt_refusal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     manifest, src, files = _mini_source(tmp_path)
-    defaults_sha = hashlib.sha256(files[pi_guardrails.PI_GUARDRAILS_DEFAULTS_RELPATH]).hexdigest()
-    monkeypatch.setattr(pi_guardrails, "PI_GUARDRAILS_DEFAULTS_SHA256", defaults_sha)
+    _pin_mini_guardrails(monkeypatch, manifest)
     state_dir = tmp_path / "state"
     state_dir.mkdir(mode=0o700)
 
@@ -238,9 +263,18 @@ def test_sealed_tree_publish_verify_tamper_and_corrupt_refusal(
                 info = os.lstat(os.path.join(root, f))
                 assert stat.S_IMODE(info.st_mode) == 0o400
                 assert info.st_nlink == 1
-        assert (
-            pi_guardrails.verify_sealed_guardrails_tree(state_dir, manifest=manifest) == "verified"
-        )
+        with monkeypatch.context() as patch:
+            walk = Mock(wraps=pi_guardrails._walk_verified_tree)
+            read = Mock(wraps=pi_guardrails._read_file_verified_at)
+            patch.setattr(pi_guardrails, "_walk_verified_tree", walk)
+            patch.setattr(pi_guardrails, "_read_file_verified_at", read)
+            assert (
+                pi_guardrails.verify_sealed_guardrails_tree(state_dir, manifest=manifest)
+                == "verified"
+            )
+            defaults = pi_guardrails.PI_GUARDRAILS_DEFAULTS_RELPATH
+            assert walk.call_args_list[0].kwargs["contents"] == {defaults: files[defaults]}
+            assert sorted(entry.args[2].path for entry in read.call_args_list) == sorted(files)
         # Idempotent re-publish succeeds.
         assert (
             pi_guardrails.publish_guardrails_tree_locked(state_dir, source=src, manifest=manifest)
@@ -342,11 +376,7 @@ def test_sealed_tree_strips_exec_bit_on_executable_member(
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(raw)
         target.chmod(0o700 if relpath == bin_rel else 0o600)
-    monkeypatch.setattr(
-        pi_guardrails,
-        "PI_GUARDRAILS_DEFAULTS_SHA256",
-        hashlib.sha256(defaults_bytes).hexdigest(),
-    )
+    _pin_mini_guardrails(monkeypatch, manifest)
     state_dir = tmp_path / "state"
     state_dir.mkdir(mode=0o700)
     sealed = pi_guardrails.publish_guardrails_tree_locked(state_dir, source=src, manifest=manifest)
@@ -412,6 +442,24 @@ def test_shadow_node_modules_and_root_uid_rejected(
             effective_uid_fn=lambda: 0,
         )
     assert root_exc.value.code == "root_execution_unsupported_for_writable_projection"
+
+
+@pytest.mark.parametrize("subpath", ["core", "shared/config/migration"])
+def test_guardrails_rejects_native_module_substrings_in_store_ancestors(
+    tmp_path: Path, subpath: str
+) -> None:
+    # No directory named exactly node_modules is present for the shadow check.
+    state = tmp_path / f"prefix_node_modules/@aliou/pi-guardrails/src/{subpath}/state"
+    state.mkdir(parents=True, mode=0o700)
+    with pytest.raises(
+        pi_guardrails.GuardrailsError, match="overlaps a native loader module"
+    ) as exc:
+        pi_guardrails.check_guardrails_shadow_node_modules(state)
+    assert exc.value.detail == "tree_invalid"
+
+    near_match = tmp_path / f"prefix_node_modules/@aliou/pi-guardrails/src/{subpath}-extra/state"
+    near_match.mkdir(parents=True, mode=0o700)
+    pi_guardrails.check_guardrails_shadow_node_modules(near_match)
 
 
 def test_policy_override_lstat_only_and_pre_handoff_drift(tmp_path: Path) -> None:
@@ -601,7 +649,7 @@ def test_locked_import_denies_private_guardrails_source_without_opening(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     private = tmp_path / "restricted"
-    manifest, source, _ = _mini_source(private)
+    _, source, _ = _mini_source(private)
     alias = tmp_path / "restricted-alias"
     alias.symlink_to(private, target_is_directory=True)
     state = tmp_path / "state"
@@ -613,9 +661,7 @@ def test_locked_import_denies_private_guardrails_source_without_opening(
 
     monkeypatch.setattr(os, "open", guarded_open)
     with pytest.raises(pi_guardrails.GuardrailsError, match="unauthorized private instance"):
-        pi_guardrails.publish_guardrails_tree_locked(
-            state, source, manifest=manifest, denied_roots=(str(alias),)
-        )
+        pi_guardrails.publish_guardrails_tree_locked(state, source, denied_roots=(str(alias),))
     assert not state.exists()
 
 
@@ -623,10 +669,8 @@ def test_first_guardrails_import_denies_shadow_during_preview_and_locked_publish
     v02_env: HermeticEnv, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _, env = _fake_pi(v02_env)
-    manifest, source, files = _mini_source(v02_env.root)
-    digest = hashlib.sha256(files[pi_guardrails.PI_GUARDRAILS_DEFAULTS_RELPATH]).hexdigest()
-    monkeypatch.setattr(pi_guardrails, "PI_GUARDRAILS_DEFAULTS_SHA256", digest)
-    monkeypatch.setattr(pi_guardrails, "load_guardrails_manifest", lambda: manifest)
+    manifest, source, _ = _mini_source(v02_env.root)
+    _pin_mini_guardrails(monkeypatch, manifest)
     monkeypatch.setattr(bootstrap, "verify_guardrails_host_target", lambda *_a, **_kw: manifest)
     monkeypatch.setattr(
         bootstrap, "guardrails_evidence_state", lambda **_kw: CapabilityState.PASSED
@@ -751,10 +795,43 @@ def test_bootstrap_interactive_guardrails_prompt_defaults_no(v02_env: HermeticEn
     assert "[y/N]" in gr_prompts[0]
 
 
+@pytest.mark.parametrize(
+    "profile", [None, "pi-daily"], ids=["plain-pi", "daily-without-guardrails"]
+)
+def test_pi_tui_keeps_caller_loader_env_without_guardrails(
+    v02_env: HermeticEnv, monkeypatch: pytest.MonkeyPatch, profile: str | None
+) -> None:
+    _, env = _fake_pi(v02_env)
+    if profile is not None:
+        v02_env.write_global_config(
+            'schema_version = 1\n[profiles.pi-daily]\nhost = "pi"\n'
+            "[profiles.pi-daily.pi]\nguardrails = false\n"
+        )
+    inherited_loader_env = dict.fromkeys(_EXPECTED_GUARDRAILS_LOADER_ENV, "caller-value")
+    inherited_loader_env.update({"BUN_OPTIONS": "caller-option", "JITI_DEBUG": "1"})
+    monkeypatch.setattr(shims, "_launch_tty", lambda _: True)
+
+    plan = shims._plan_launch(
+        get_adapter(HostId.PI),
+        profile,
+        [],
+        env | inherited_loader_env,
+        str(v02_env.root),
+        public_selectors=True,
+        shim_dir=None,
+        effective_uid_fn=os.geteuid,
+    )
+    assert inherited_loader_env.items() <= plan.final_env.items()
+    assert inherited_loader_env.keys().isdisjoint(plan.injected_env_vars)
+    shims._verify_launch_environment(plan)
+
+
 def test_rpc_and_headless_immune_to_missing_or_corrupt_guardrails_cache(
     v02_env: HermeticEnv, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _, env = _fake_pi(v02_env)
+    inherited_loader_env = dict.fromkeys(_EXPECTED_GUARDRAILS_LOADER_ENV, "caller-value")
+    env |= inherited_loader_env
     v02_env.write_global_config(
         "schema_version = 1\n"
         "[profiles.pi-daily]\n"
@@ -810,6 +887,7 @@ def test_rpc_and_headless_immune_to_missing_or_corrupt_guardrails_cache(
             effective_uid_fn=os.geteuid,
         )
         assert "--no-extensions" not in plan.argv
+        assert inherited_loader_env.items() <= plan.final_env.items()
         assert not any(Path(arg).is_relative_to(corrupt) for arg in plan.argv)
         pi_plan = plan.native.pi_daily
         assert pi_plan is not None
@@ -963,17 +1041,21 @@ def test_bootstrap_does_not_probe_existing_guardrails_intent(
     assert not v02_env.sheba_state_dir.exists()
 
 
+@pytest.mark.parametrize("env_var", _EXPECTED_GUARDRAILS_LOADER_ENV)
 def test_guardrails_loader_env_scrub_conflict_blocks_check_and_doctor(
-    v02_env: HermeticEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    v02_env: HermeticEnv,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    env_var: str,
 ) -> None:
     _, env = _fake_pi(v02_env)
-    env |= {"JITI_FS_CACHE": "synthetic-private-value"}
+    env |= {env_var: "synthetic-private-value"}
     v02_env.write_global_config(
         'schema_version = 1\n[profiles.pi-daily]\nhost = "pi"\n'
         'shim_name = "pi-daily"\n[profiles.pi-daily.pi]\nguardrails = true\n'
     )
     v02_env.write_host_toml(
-        'schema_version = 1\n[mcp_env.private]\nenv_var = "JITI_FS_CACHE"\n'
+        f'schema_version = 1\n[mcp_env.private]\nenv_var = "{env_var}"\n'
         'visibility = "granted-projects"\n'
     )
     monkeypatch.setattr("sheba.hosts.pi.verify_sealed_guardrails_tree", lambda *_: "verified")
@@ -992,8 +1074,8 @@ def test_guardrails_loader_env_scrub_conflict_blocks_check_and_doctor(
         shim_dir=None,
         effective_uid_fn=os.geteuid,
     )
-    assert plan.native.env_updates["JITI_FS_CACHE"] == "0"
-    assert "JITI_FS_CACHE" not in plan.final_env
+    assert plan.native.env_updates[env_var] == _EXPECTED_GUARDRAILS_LOADER_ENV[env_var]
+    assert env_var not in plan.final_env
     with pytest.raises(ConflictOrDeniedError) as exc:
         shims._verify_launch_environment(plan)
     assert exc.value.code == "env_scrub_violation"
@@ -1018,14 +1100,11 @@ def test_guardrails_loader_env_scrub_conflict_blocks_check_and_doctor(
         assert "env_scrub_violation" not in json.loads(capsys.readouterr().out)["blockers"]
 
 
-def test_tui_qualified_launch_env_scrub_argv_order_and_conflicts(
+def _seal_mini_guardrails(
     v02_env: HermeticEnv, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    binary, env = _fake_pi(v02_env)
-    manifest, src, files = _mini_source(v02_env.root)
-    defaults_sha = hashlib.sha256(files[pi_guardrails.PI_GUARDRAILS_DEFAULTS_RELPATH]).hexdigest()
-    monkeypatch.setattr(pi_guardrails, "PI_GUARDRAILS_DEFAULTS_SHA256", defaults_sha)
-    monkeypatch.setattr(pi_guardrails, "load_guardrails_manifest", lambda: manifest)
+) -> tuple[ComponentManifest, Path]:
+    manifest, src, _ = _mini_source(v02_env.root)
+    _pin_mini_guardrails(monkeypatch, manifest)
     monkeypatch.setattr(pi_guardrails, "PI_GUARDRAILS_TREE_SHA256", manifest.object.tree_digest)
     monkeypatch.setattr("sheba.hosts.pi.PI_GUARDRAILS_TREE_SHA256", manifest.object.tree_digest)
     monkeypatch.setattr(
@@ -1042,16 +1121,147 @@ def test_tui_qualified_launch_env_scrub_argv_order_and_conflicts(
         ),
     )
     monkeypatch.setattr(
-        "sheba.hosts.pi.verify_guardrails_host_target",
-        lambda *_a, **_kw: manifest,
-    )
-    monkeypatch.setattr(
         "sheba.hosts.pi.guardrails_evidence_state",
         lambda **_kw: CapabilityState.PASSED,
     )
     sealed = pi_guardrails.publish_guardrails_tree_locked(
         v02_env.sheba_state_dir, source=src, manifest=manifest
     )
+    return manifest, sealed
+
+
+@pytest.mark.skipif(os.execve not in os.supports_fd, reason="requires descriptor execution")
+@pytest.mark.parametrize(
+    ("args", "requested", "mismatch", "host_checks", "version_reads", "hashes"),
+    [
+        pytest.param([], True, None, 2, 0, 3, id="qualified-tui"),
+        pytest.param(["--mode", "rpc"], True, None, 0, 2, 5, id="rpc"),
+        pytest.param([], False, None, 0, 2, 5, id="disabled"),
+        pytest.param([], True, "release", 2, 2, 5, id="different-release-target"),
+        pytest.param([], True, "roots", 2, 2, 5, id="different-denied-roots"),
+    ],
+)
+def test_guardrails_standalone_launch_verification_count(
+    v02_env: HermeticEnv,
+    monkeypatch: pytest.MonkeyPatch,
+    args: list[str],
+    requested: bool,
+    mismatch: str | None,
+    host_checks: int,
+    version_reads: int,
+    hashes: int,
+) -> None:
+    binary, env = _fake_pi(v02_env)
+    inherited_loader_env = dict.fromkeys(_EXPECTED_GUARDRAILS_LOADER_ENV, "caller-value")
+    env |= inherited_loader_env
+    # A synthetic ELF header suffices because the test intercepts exec. Use real
+    # hashing and inventory checks for the executable and its package metadata.
+    elf = b"\x7fELFsynthetic Pi standalone binary"
+    binary.write_bytes(elf)
+    package = binary.with_name("package.json").read_bytes()
+    digest = hashlib.sha256(elf).hexdigest()
+    members = (
+        InventoryMember(
+            "package.json", "file", len(package), False, hashlib.sha256(package).hexdigest()
+        ),
+        InventoryMember("pi", "file", len(elf), True, digest),
+    )
+    distribution = HostDistribution(
+        archive_digest="0" * 64,
+        tree_digest=inventory_fingerprint([asdict(member) for member in members]),
+        members=members,
+    )
+    manifest, sealed = _seal_mini_guardrails(v02_env, monkeypatch)
+    try:
+        target = replace(
+            manifest.target,
+            artifact_digest=digest,
+            runtime=replace(manifest.target.runtime, digest=digest),
+            loader=replace(manifest.target.loader, digest=digest),
+            distribution=distribution,
+            platform=sys.platform,
+            architecture=os.uname().machine,
+        )
+        standalone_target = (
+            target
+            if mismatch != "release"
+            else replace(target, distribution=replace(distribution, archive_digest="1" * 64))
+        )
+        monkeypatch.setattr(inventory, "pi_standalone_target", lambda: standalone_target)
+        monkeypatch.setattr(inventory, "PI_STANDALONE_DIGEST", digest)
+        monkeypatch.setattr(
+            pi_guardrails, "load_guardrails_manifest", lambda: replace(manifest, target=target)
+        )
+        v02_env.write_global_config(
+            "schema_version = 1\n"
+            "[profiles.pi-daily]\n"
+            'host = "pi"\n'
+            "[profiles.pi-daily.pi]\n"
+            'tools_add = ["+grep"]\n'
+            f"guardrails = {str(requested).lower()}\n"
+        )
+        denied_root = v02_env.root / "restricted-codex"
+        denied_root.mkdir(mode=0o700)
+        version_roots = (str(denied_root),)
+        if mismatch == "roots":
+            version_roots += (str(v02_env.root / "other-restricted"),)
+            monkeypatch.setattr(
+                shim_state, "_denied_machine_instance_roots", lambda *a, **kw: version_roots
+            )
+        v02_env.write_host_toml(
+            "schema_version = 1\n"
+            "[hosts.codex.instances.restricted]\n"
+            f"root_dir = {json.dumps(str(denied_root))}\n"
+            'visibility = "granted-projects"\n'
+        )
+        monkeypatch.setattr(shims, "_launch_tty", lambda fd: True)
+        verify_target = Mock(wraps=pi_host.verify_guardrails_host_target)
+        verify_tree = Mock(wraps=pi_host.verify_sealed_guardrails_tree)
+        verify_distribution = Mock(wraps=inventory.verify_distribution)
+        read_version = Mock(wraps=shim_state.read_host_package_version)
+        open_artifact = Mock(wraps=shim_state.open_digest_pinned_artifact)
+        monkeypatch.setattr(pi_host, "verify_guardrails_host_target", verify_target)
+        monkeypatch.setattr(pi_host, "verify_sealed_guardrails_tree", verify_tree)
+        monkeypatch.setattr(inventory, "verify_distribution", verify_distribution)
+        monkeypatch.setattr(shim_state, "read_host_package_version", read_version)
+        monkeypatch.setattr(shim_state, "open_digest_pinned_artifact", open_artifact)
+
+        def capture_exec(argv, env, cwd, *, binary_fd):
+            assert argv[0] == str(binary)
+            assert os.path.samestat(os.fstat(binary_fd), binary.stat())
+            assert verify_distribution.call_args.args[:3] == (standalone_target, binary, binary_fd)
+            assert any(Path(arg).is_relative_to(sealed) for arg in argv) == bool(host_checks)
+            expected_loader_env = (
+                _EXPECTED_GUARDRAILS_LOADER_ENV if host_checks else inherited_loader_env
+            )
+            assert expected_loader_env.items() <= env.items()
+            raise SystemExit(0)
+
+        monkeypatch.setattr(shims, "_exec_host", capture_exec)
+        with pytest.raises(SystemExit) as stopped:
+            shims.launch_host(HostId.PI, "pi-daily", args, env, v02_env.root)
+        assert stopped.value.code == 0
+        assert open_artifact.call_args_list == [call(str(binary), digest)] * hashes
+        denied_roots = (str(denied_root),)
+        expected_target_check = call(str(binary), denied_roots=denied_roots)
+        assert verify_target.call_args_list == [expected_target_check] * host_checks
+        assert verify_tree.call_count == (host_checks + 1 if host_checks else 0)
+        assert (
+            read_version.call_args_list
+            == [call(HostId.PI, str(binary), denied_roots=version_roots)] * version_reads
+        )
+    finally:
+        _unlock_tree(v02_env.sheba_state_dir / "pi-daily")
+
+
+def test_tui_qualified_launch_env_scrub_argv_order_and_conflicts(
+    v02_env: HermeticEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binary, env = _fake_pi(v02_env)
+    manifest, sealed = _seal_mini_guardrails(v02_env, monkeypatch)
+    monkeypatch.setattr(pi_host, "verify_guardrails_host_target", lambda *_a, **_kw: manifest)
+    read_version = Mock(wraps=shim_state.read_host_package_version)
+    monkeypatch.setattr(shim_state, "read_host_package_version", read_version)
     try:
         v02_env.write_global_config(
             "schema_version = 1\n"
@@ -1064,13 +1274,18 @@ def test_tui_qualified_launch_env_scrub_argv_order_and_conflicts(
             "footer = true\n"
             "guardrails = true\n"
         )
-        dirty_env = env | {
-            "NODE_OPTIONS": "--require=/evil.js",
-            "NODE_PATH": "/evil",
-            "BUN_OPTIONS": "--preload=/evil.js",
-            "JITI_CACHE": "1",
-            "JITI_FS_CACHE": "1",
-        }
+        dirty_env = (
+            env
+            | dict.fromkeys(_EXPECTED_GUARDRAILS_LOADER_ENV, "caller-value")
+            | {
+                "NODE_OPTIONS": "--require=/evil.js",
+                "NODE_PATH": "/evil",
+                "BUN_OPTIONS": "--preload=/evil.js",
+                "JITI_CACHE": "1",
+                "JITI_UNLISTED_SETTING": "1",
+                "BUN_UNLISTED_SETTING": "1",
+            }
+        )
         monkeypatch.setattr(shims, "_launch_tty", lambda fd: True)
         plan = shims._plan_launch(
             get_adapter(HostId.PI),
@@ -1082,6 +1297,7 @@ def test_tui_qualified_launch_env_scrub_argv_order_and_conflicts(
             shim_dir=None,
             effective_uid_fn=os.geteuid,
         )
+        read_version.assert_called_once_with(HostId.PI, str(binary), denied_roots=())
         assert "--no-extensions" in plan.argv
         e_vals = [plan.argv[i + 1] for i, tok in enumerate(plan.argv) if tok == "-e"]
         assert e_vals == [
@@ -1094,13 +1310,47 @@ def test_tui_qualified_launch_env_scrub_argv_order_and_conflicts(
                 )
             ),
         ]
-        assert plan.final_env["JITI_FS_CACHE"] == "0"
-        for scrubbed in ("NODE_OPTIONS", "NODE_PATH", "BUN_OPTIONS", "JITI_CACHE"):
+        assert _EXPECTED_GUARDRAILS_LOADER_ENV.items() <= plan.final_env.items()
+        assert set(_EXPECTED_GUARDRAILS_LOADER_ENV) <= plan.injected_env_vars
+        for scrubbed in (
+            "NODE_OPTIONS",
+            "NODE_PATH",
+            "BUN_OPTIONS",
+            "JITI_CACHE",
+            "JITI_UNLISTED_SETTING",
+            "BUN_UNLISTED_SETTING",
+        ):
             assert scrubbed not in plan.final_env
+        shims._verify_launch_environment(plan)
+        for env_var in (*_EXPECTED_GUARDRAILS_LOADER_ENV, "JITI_UNEXPECTED"):
+            polluted = replace(plan, final_env=plan.final_env | {env_var: "drifted"})
+            with pytest.raises(ConflictOrDeniedError, match="loader environment binding mismatch"):
+                shims._verify_launch_environment(polluted)
         pi_daily_store.publish_public_assets_locked(
             v02_env.sheba_state_dir, ["extensions/sheba-pi-footer.ts"]
         )
         assert verify_pi_daily_pre_handoff(plan.native.pi_daily, state_dir=v02_env.sheba_state_dir)
+
+        # Missing evidence blocks planning before the resource version check.
+        read_version.reset_mock()
+        with monkeypatch.context() as unqualified:
+            unqualified.setattr(
+                pi_host, "guardrails_evidence_state", lambda **_kw: CapabilityState.UNVERIFIED
+            )
+            with pytest.raises(ConflictOrDeniedError) as unverified:
+                shims._plan_launch(
+                    get_adapter(HostId.PI),
+                    "pi-daily",
+                    [],
+                    dirty_env,
+                    str(v02_env.root),
+                    public_selectors=True,
+                    shim_dir=None,
+                    effective_uid_fn=os.geteuid,
+                )
+        assert unverified.value.code == "pi_guardrails_unverified"
+        assert unverified.value.detail == "evidence_missing"
+        read_version.assert_not_called()
 
         # Caller disabling codemode keeps codemode out of -e replay!
         no_cm = shims._plan_launch(

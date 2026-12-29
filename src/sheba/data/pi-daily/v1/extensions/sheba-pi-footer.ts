@@ -1,5 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { basename } from "node:path";
 
 interface TuiLike {
 	requestRender(): void;
@@ -59,15 +60,16 @@ interface FooterComponent {
 	dispose(): void;
 }
 
-interface FooterSegment {
-	key: string;
-	text: string;
-	icon: string;
+interface FooterField {
+	value: string;
+	label?: string;
+	icon?: string;
+	color?: "accent" | "muted";
 }
 
-const OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
-const DCS_RE = /\x1b[PX^_][\s\S]*?\x1b\\/g;
-const CSI_RE = /\x1b\[[0-?]*[ -/]*[@-~]/g;
+const OSC_RE = /(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|$)/g;
+const DCS_RE = /(?:\x1b[PX^_]|[\x90\x98\x9e\x9f])[\s\S]*?(?:\x1b\\|\x9c|$)/g;
+const CSI_RE = /(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]/g;
 const ESC_RE = /\x1b[@-Z\\-_]/g;
 const CTRL_RE = /[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g;
 const SPACE_RE = /\s+/g;
@@ -78,13 +80,9 @@ const ICON_CLOCK = "\uf017 ";
 const ICON_CTX = "\uf080 ";
 
 const MAX_INCREMENTAL_HOPS = 12;
-
-const COMPACT_DROP_ORDER = ["branch", "tokens", "cost", "elapsed", "effort", "ctx"] as const;
-const MID_ROW1_DROP_ORDER = ["branch", "effort"] as const;
-const MID_ROW2_DROP_ORDER = ["tokens", "cost", "elapsed"] as const;
-const WIDE_ROW1_DROP_ORDER = ["effort"] as const;
-const WIDE_ROW2_DROP_ORDER = ["branch"] as const;
-const WIDE_ROW3_DROP_ORDER = ["tokens", "cost"] as const;
+const MAX_PROJECT_WIDTH = 24;
+const FIELD_SEPARATOR = " · ";
+const MIN_GROUP_GAP = 2;
 
 export interface FooterStateController {
 	mount(tui: TuiLike, theme: ThemeLike, data: FooterDataLike): FooterComponent;
@@ -168,57 +166,66 @@ function clip(text: string, maxCols: number): string {
 	if (maxCols <= 0) return "";
 	if (visibleWidth(text) <= maxCols) return text;
 	if (maxCols > 1) {
-		const withEllipsis = truncateToWidth(text, maxCols, "…").replace(/\x1b\[0m$/g, "");
+		// The TUI helper emits its reset before the ellipsis even for plain text.
+		const withEllipsis = truncateToWidth(text, maxCols, "…").replace(/\x1b\[0m/g, "");
 		if (visibleWidth(withEllipsis) <= maxCols) {
 			return visibleWidth(withEllipsis) === 0 ? "" : withEllipsis;
 		}
 	}
-	const plain = truncateToWidth(text, maxCols, "").replace(/\x1b\[0m$/g, "");
+	const plain = truncateToWidth(text, maxCols, "").replace(/\x1b\[0m/g, "");
 	return visibleWidth(plain) === 0 ? "" : plain;
 }
 
-function joinSegments(segments: readonly FooterSegment[], useIcons: boolean): string {
-	return segments
-		.filter((seg) => seg.text.length > 0)
-		.map((seg) => (useIcons && seg.icon ? `${seg.icon}${seg.text}` : seg.text))
-		.join(" ");
+function joinFields(fields: readonly FooterField[], icons: boolean, theme?: ThemeLike): string {
+	return fields
+		.map(({ value, label, icon, color }) => {
+			const prefix = `${icons && icon ? icon : ""}${label ? `${label} ` : ""}`;
+			return styleText(theme, "muted", prefix) + styleText(theme, color ?? "text", value);
+		})
+		.join(styleText(theme, "muted", FIELD_SEPARATOR));
 }
 
 function fitRow(
-	segments: readonly FooterSegment[],
-	dropOrder: readonly string[],
+	leftFields: readonly FooterField[],
+	rightFields: readonly FooterField[],
 	width: number,
 	nerd: boolean,
+	theme: ThemeLike,
+	dropOrder: readonly FooterField[] = [],
 ): string {
-	if (width <= 0) return "";
-	const present = segments.filter((seg) => seg.text.length > 0);
-	if (present.length === 0) return "";
-	if (nerd) {
-		const withIcons = joinSegments(present, true);
-		if (visibleWidth(withIcons) <= width) return withIcons;
-	}
-	const plain = joinSegments(present, false);
-	if (visibleWidth(plain) <= width) return plain;
+	let left = leftFields.filter((field) => field.value);
+	let right = rightFields.filter((field) => field.value);
+	const place = (icons: boolean): string | undefined => {
+		const gap =
+			width - visibleWidth(joinFields(left, icons)) - visibleWidth(joinFields(right, icons));
+		const twoGroups = left.length > 0 && right.length > 0;
+		if (gap < (twoGroups ? MIN_GROUP_GAP : 0)) return undefined;
+		return (
+			joinFields(left, icons, theme) +
+			(twoGroups ? " ".repeat(gap) : "") +
+			joinFields(right, icons, theme)
+		);
+	};
 
-	const dropped = new Set<string>();
-	for (const key of dropOrder) {
-		dropped.add(key);
-		const remaining = present.filter((seg) => !dropped.has(seg.key));
-		if (remaining.length === 0) break;
-		const candidate = joinSegments(remaining, false);
-		if (visibleWidth(candidate) <= width) return candidate;
+	if (nerd) {
+		const withIcons = place(true);
+		if (withIcons !== undefined) return withIcons;
 	}
-	const lastRemaining = present.filter((seg) => !dropped.has(seg.key));
-	const fallback = lastRemaining.length > 0 ? joinSegments(lastRemaining, false) : present[0].text;
-	return clip(fallback, width);
+	let plain = place(false);
+	for (const field of dropOrder) {
+		if (plain !== undefined) return plain;
+		left = left.filter((candidate) => candidate !== field);
+		right = right.filter((candidate) => candidate !== field);
+		plain = place(false);
+	}
+	return plain ?? styleText(theme, "text", clip(joinFields([...left, ...right], false), width));
 }
 
-function styleLine(theme: ThemeLike, color: string, line: string): string {
-	if (!line) return "";
-	if (typeof theme?.fg === "function") {
-		return theme.fg(color, line);
+function styleText(theme: ThemeLike | undefined, color: string, text: string): string {
+	if (text && typeof theme?.fg === "function") {
+		return theme.fg(color, text);
 	}
-	return line;
+	return text;
 }
 
 function readThinkingLevel(pi: ExtensionAPI, ctx: ExtensionContext): string {
@@ -239,6 +246,9 @@ export function createFooterState(
 	startMs: number,
 	nowFn: () => number = () => performance.now(),
 ): FooterStateController {
+	const cwd = initialCtx?.cwd;
+	// Session replacement provides a new context. Keep only the final path component.
+	const projectName = typeof cwd === "string" ? cleanText(basename(cwd)) : "";
 	let modelId = cleanText((initialCtx?.model as ModelLike | null | undefined)?.id);
 	let providerId = cleanText((initialCtx?.model as ModelLike | null | undefined)?.provider);
 	let effort = readThinkingLevel(pi, initialCtx);
@@ -388,91 +398,72 @@ export function createFooterState(
 	};
 
 	const renderLines = (width: number): string[] => {
-		if (disposed || width <= 0) return [];
-		const shortModel = modelId || "no-model";
-		const fullModel =
-			providerId && modelId ? `${providerId}/${modelId}` : modelId || providerId || "no-model";
-		const safeBranch = branch;
-		const elapsed = formatElapsed(nowFn() - startMs);
-		const cost = formatCost(costValid, costTotal, assistantCount);
-		const tokens = `${formatTokens(inputTokens)}/${formatTokens(outputTokens)}`;
+		if (disposed || !Number.isSafeInteger(width) || width <= 0) return [];
+		const compact = width < 70;
+		const wide = width >= 120;
+		const project: FooterField = {
+			value: clip(projectName, Math.min(MAX_PROJECT_WIDTH, Math.floor(width / 3))),
+			color: "accent",
+		};
+		const modelName =
+			wide && providerId && modelId ? `${providerId}/${modelId}` : modelId || providerId || "no-model";
+		const model: FooterField = {
+			value: clip(modelName, project.value || branch ? Math.max(1, Math.floor(width / 2)) : width),
+			icon: ICON_MODEL,
+		};
+		const thinking: FooterField = {
+			value: effort,
+			label: wide ? "effort" : undefined,
+			color: "muted",
+		};
+		const branchLabel = compact ? "git" : "branch";
+		// Leave room for the model and effort before clipping a long branch on the identity row.
+		const identityRight = [model, thinking];
+		const modelWidth = visibleWidth(joinFields(identityRight.filter((field) => field.value), false));
+		const projectWidth = project.value ? visibleWidth(project.value) + FIELD_SEPARATOR.length : 0;
+		const branchWidth = compact
+			? 22
+			: width - projectWidth - modelWidth - MIN_GROUP_GAP - branchLabel.length - 1;
+		const git: FooterField = {
+			value: clip(branch, branchWidth),
+			label: branchLabel,
+			icon: ICON_BRANCH,
+		};
+		const elapsed: FooterField = {
+			value: formatElapsed(nowFn() - startMs),
+			label: "elapsed",
+			icon: ICON_CLOCK,
+		};
+		const draw = (left: FooterField[], right: FooterField[], drop?: FooterField[]): string =>
+			fitRow(left, right, width, nerd, activeTheme, drop);
 
-		if (width <= 69) {
-			const row = fitRow(
-				[
-					{ key: "model", text: shortModel, icon: ICON_MODEL },
-					{ key: "effort", text: effort, icon: "" },
-					{ key: "ctx", text: contextSummary.short, icon: ICON_CTX },
-					{ key: "elapsed", text: elapsed, icon: ICON_CLOCK },
-					{ key: "cost", text: cost, icon: "" },
-					{ key: "tokens", text: tokens, icon: "" },
-					{ key: "branch", text: safeBranch, icon: ICON_BRANCH },
-				],
-				COMPACT_DROP_ORDER,
-				width,
-				nerd,
-			);
-			return [styleLine(activeTheme, "dim", row)];
+		if (compact) {
+			const ctx: FooterField = {
+				value: contextSummary.short === "—" ? "" : contextSummary.short,
+				label: "ctx",
+				icon: ICON_CTX,
+			};
+			return [
+				draw([project, git], [model, thinking, ctx, elapsed], [elapsed, thinking, git, ctx, project]),
+			];
 		}
 
-		if (width <= 119) {
-			const row1 = fitRow(
-				[
-					{ key: "model", text: shortModel, icon: ICON_MODEL },
-					{ key: "effort", text: effort, icon: "" },
-					{ key: "branch", text: safeBranch, icon: ICON_BRANCH },
-				],
-				MID_ROW1_DROP_ORDER,
-				width,
-				nerd,
-			);
-			const row2 = fitRow(
-				[
-					{ key: "ctx", text: `ctx ${contextSummary.short}`, icon: ICON_CTX },
-					{ key: "tokens", text: `in/out ${tokens}`, icon: "" },
-					{ key: "cost", text: `cost ${cost}`, icon: "" },
-					{ key: "elapsed", text: `elapsed ${elapsed}`, icon: ICON_CLOCK },
-				],
-				MID_ROW2_DROP_ORDER,
-				width,
-				nerd,
-			);
-			return [styleLine(activeTheme, "muted", row1), styleLine(activeTheme, "dim", row2)];
+		const identity = draw([project, git], identityRight, [thinking, git, project]);
+		const ctx: FooterField = {
+			value: contextSummary.detail,
+			label: wide ? "context" : "ctx",
+			icon: ICON_CTX,
+		};
+		const tokens: FooterField = {
+			value: `${formatTokens(inputTokens)}/${formatTokens(outputTokens)}`,
+			label: "in/out",
+		};
+		const knownCost = formatCost(costValid, costTotal, assistantCount);
+		const cost: FooterField = { value: wide || knownCost !== "—" ? knownCost : "", label: "cost" };
+		if (!wide) {
+			return [identity, draw([ctx], [tokens, cost, elapsed], [cost, tokens, elapsed])];
 		}
-
-		const row1 = fitRow(
-			[
-				{ key: "model", text: fullModel, icon: ICON_MODEL },
-				{ key: "effort", text: effort ? `effort ${effort}` : "", icon: "" },
-			],
-			WIDE_ROW1_DROP_ORDER,
-			width,
-			nerd,
-		);
-		const row2 = fitRow(
-			[
-				{ key: "branch", text: safeBranch ? `branch ${safeBranch}` : "", icon: ICON_BRANCH },
-				{ key: "ctx", text: `context ${contextSummary.detail}`, icon: ICON_CTX },
-			],
-			WIDE_ROW2_DROP_ORDER,
-			width,
-			nerd,
-		);
-		const row3 = fitRow(
-			[
-				{ key: "tokens", text: `tokens ${tokens}`, icon: "" },
-				{ key: "cost", text: `cost ${cost}`, icon: "" },
-				{ key: "elapsed", text: `elapsed ${elapsed}`, icon: ICON_CLOCK },
-			],
-			WIDE_ROW3_DROP_ORDER,
-			width,
-			nerd,
-		);
-		return [
-			styleLine(activeTheme, "muted", row1),
-			styleLine(activeTheme, "dim", row2),
-			styleLine(activeTheme, "dim", row3),
-		];
+		return [identity, draw([ctx], [elapsed], [elapsed]), draw([tokens], [cost], [cost])];
 	};
 
 	recomputeUsage(initialCtx);

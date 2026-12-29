@@ -77,12 +77,13 @@ from sheba.pi_daily import (
 )
 from sheba.pi_daily_store import (
     guard_store_destination,
+    iter_verified_distribution_assets,
     planned_asset_path,
-    read_verified_distribution_asset,
     verify_sealed_asset_readonly,
 )
 from sheba.pi_guardrails import (
-    GUARDRAILS_FORCED_JITI_FS_CACHE_ENV,
+    GUARDRAILS_FORCED_LOADER_ENV,
+    GUARDRAILS_FORCED_LOADER_ENV_KEYS,
     PI_GUARDRAILS_TREE_SHA256,
     DailyGuardrailsEvidenceRecord,
     GuardrailsError,
@@ -102,6 +103,7 @@ from sheba.policy import (
     _denied_resource_assets,
     _path_is_or_under,
     _resource_asset_paths,
+    _same_inode,
     _surface_masked_assets,
     _VisibilityPolicy,
     authorize_native_defaults,
@@ -3581,6 +3583,7 @@ def _native_readiness_selections(
     possible_external_auth: frozenset[str],
     builtin_auth_verified: bool,
     has_active_extensions: bool,
+    inherit_defaults: bool = True,
 ) -> Iterator[tuple[str, str | None, bool]]:
     guaranteed_auth = _guaranteed_pi_auth_providers(
         catalog, env, has_active_extensions=has_active_extensions
@@ -3617,7 +3620,7 @@ def _native_readiness_selections(
             )
             guaranteed_scope |= guaranteed
             yield from ((model.provider, model.id, True) for model in matches)
-        if guaranteed_scope and not has_active_extensions:
+        if not inherit_defaults or (guaranteed_scope and not has_active_extensions):
             continue
         provider_id, model_id = _native_default_selectors(settings)
         if (
@@ -3667,6 +3670,88 @@ def _native_readiness_selections(
         yield from ((model.provider, model.id, False) for model in fallback)
         if can_cut_off_fallback and entries and provider_id in available_auth:
             return
+
+
+def _guardrails_native_env_conflicts(
+    catalog: _NativeModelCatalog,
+    plan: _PiAssistantPlan,
+    startup_env: Mapping[str, str],
+    *,
+    provider: ProviderRoute | None,
+    model_id: str | None,
+    possible_external_auth: frozenset[str],
+) -> frozenset[str]:
+    """Find forced loader variables referenced by native credentials the launch can use."""
+
+    def references_loader_env(route: dict[str, object]) -> bool:
+        keys = GUARDRAILS_FORCED_LOADER_ENV_KEYS
+        if not keys.isdisjoint(_pi_route_env_names(route, None, include_headers=True)):
+            return True
+        # Check model definitions and overrides for candidates. The final check
+        # below applies Pi's precedence rules to the models the launch can use.
+        overrides = route.get("modelOverrides")
+        model_overrides = overrides.values() if isinstance(overrides, dict) else ()
+        return any(
+            name in keys
+            for model in (*_route_models(route), *model_overrides)
+            if isinstance(headers := model.get("headers"), dict)
+            for value in headers.values()
+            for name in _pi_config_value_env_names(value)
+        )
+
+    referenced_routes = {
+        provider_id: route
+        for provider_id, route in catalog.routes.items()
+        if references_loader_env(route)
+    }
+    if not referenced_routes:
+        return frozenset()
+
+    loader_scrub = guardrails_scrub_env_keys(startup_env)
+    handoff_env = {name: value for name, value in startup_env.items() if name not in loader_scrub}
+    handoff_env.update(GUARDRAILS_FORCED_LOADER_ENV)
+    # A composite credential can become resolvable only after both the footer
+    # and loader settings are applied. Use the same values as the actual TUI.
+    if plan.pi_plan is not None and plan.pi_plan.footer_planned:
+        handoff_env[PI_FOOTER_NERD_FONT_ENV] = "1" if plan.pi_plan.footer_nerd_font else "0"
+    # Qualified Guardrails launches only retain pinned extensions without model registrations.
+    selected = {
+        (provider_id, selected_model)
+        for provider_id, selected_model, _ in _native_readiness_selections(
+            plan.candidates,
+            catalog,
+            handoff_env,
+            plan.groups,
+            possible_external_auth=possible_external_auth,
+            builtin_auth_verified=not catalog.auth_store_may_override,
+            has_active_extensions=False,
+            inherit_defaults=model_id is None,
+        )
+    }
+    if provider is not None:
+        verified_english = _is_verified_english_locale(handoff_env)
+        for provider_id in _matching_pi_provider_ids(provider.id, referenced_routes):
+            models = catalog.models.get(provider_id, ())
+            winners = (
+                _cli_model_contenders(
+                    provider_id, model_id, models, verified_english=verified_english
+                )
+                if model_id is not None
+                else []
+            )
+            if not winners and models:
+                # Pi can construct a custom model ID with the default model as its base.
+                default_id = _DEFAULT_MODEL_PER_PROVIDER.get(provider_id)
+                winners = [next((model for model in models if model.id == default_id), models[0])]
+            selected.update((provider_id, model.id) for model in winners)
+            selected.add((provider_id, None))
+
+    return GUARDRAILS_FORCED_LOADER_ENV_KEYS.intersection(
+        name
+        for provider_id, selected_model in selected
+        if (route := referenced_routes.get(provider_id)) is not None
+        for name in _pi_route_env_names(route, selected_model, include_headers=True)
+    )
 
 
 def _missing_pi_key_models(
@@ -6231,12 +6316,23 @@ def _check_pi_daily_store_overlap(
     except (ShebaError, OSError, ValueError):
         return
     store_pair = (Path(os.path.abspath(store_root)), Path(realpath_preserving_io(store_root)))
+    targets = tuple(
+        (target, target.parts, (target, *target.parents)) for target in dict.fromkeys(store_pair)
+    )
     for path in paths:
         lexical = Path(os.path.abspath(path))
         canonical = Path(realpath_preserving_io(path))
-        for candidate in (lexical, canonical):
-            for target in store_pair:
-                if _path_is_or_under(candidate, target) or _path_is_or_under(target, candidate):
+        for candidate in dict.fromkeys((lexical, canonical)):
+            parts = candidate.parts
+            ancestry = (candidate, *candidate.parents)
+            for target, target_parts, target_ancestry in targets:
+                # Keep each directional identity probe before the reverse path comparison.
+                if (
+                    parts[: len(target_parts)] == target_parts
+                    or any(_same_inode(parent, target) for parent in ancestry)
+                    or target_parts[: len(parts)] == parts
+                    or any(_same_inode(parent, candidate) for parent in target_ancestry)
+                ):
                     raise ConflictOrDeniedError(
                         "native root overlaps a Sheba Pi Daily store",
                         code="projected_root_reuse_denied",
@@ -7329,16 +7425,20 @@ def _check_isolated_caller_extension_packages(
                 )
 
 
+# Detect renamed copies after an upgrade, including the previous Daily footer.
+# Historical digests are for suppression only, never launch qualification.
+_SUPPRESSED_FOOTERS = (
+    (PI_FOOTER.content_size, PI_FOOTER.content_digest),
+    (PI_DAILY_FOOTER.content_size, PI_DAILY_FOOTER.content_digest),
+    (18382, "dfdcfee3f6fe7ffd495a085e540de268902f0298feaf5621475c60df8b8cc9bc"),
+)
+
+
 def _matches_footer(path: Path, info: os.stat_result) -> bool:
-    candidates = tuple(
-        comp
-        for comp in (PI_FOOTER, PI_DAILY_FOOTER)
-        if comp.content_size == info.st_size and comp.content_digest is not None
-    )
     if (
         not stat.S_ISREG(info.st_mode)
         or path.suffix not in _LOCAL_EXTENSION_SUFFIXES
-        or not candidates
+        or not any(size == info.st_size for size, _ in _SUPPRESSED_FOOTERS)
     ):
         return False
     size = info.st_size
@@ -7351,8 +7451,7 @@ def _matches_footer(path: Path, info: os.stat_result) -> bool:
         raise ConflictOrDeniedError(
             "Pi extension content could not be verified", code="surface_suppression_unverified"
         ) from None
-    digest = sha256_bytes(raw)
-    return any(digest == comp.content_digest for comp in candidates)
+    return (size, sha256_bytes(raw)) in _SUPPRESSED_FOOTERS
 
 
 def _path_overlaps_managed_store(path: Path, env: dict[str, str] | None) -> bool:
@@ -8748,7 +8847,8 @@ def _evaluate_daily_guardrails(
             "tree_invalid",
             "Pi Guardrails sealed cache is invalid or tampered",
             "Remove the corrupted sealed Guardrails object and re-run "
-            "`sheba bootstrap pi --with-guardrails --guardrails-source <DIR>`.",
+            "`sheba bootstrap pi --profile daily --with-guardrails --guardrails-source <DIR>` "
+            "with the restored original Guardrails 0.24.2 source directory.",
         )
     except ConflictOrDeniedError:
         materialization = "invalid"
@@ -8760,9 +8860,9 @@ def _evaluate_daily_guardrails(
         materialization = "missing"
         return _fail(
             "source_missing",
-            "Pi Guardrails 0.24.2 is not imported into the sealed cache",
-            "Run `sheba bootstrap pi --with-guardrails --guardrails-source <DIR>` "
-            "to import offline Guardrails.",
+            "The current sealed Pi Guardrails 0.24.2 object is missing",
+            "Run `sheba bootstrap pi --profile daily --with-guardrails --guardrails-source <DIR>` "
+            "with the restored original Guardrails 0.24.2 source directory.",
         )
     materialization = "verified"
     try:
@@ -10162,6 +10262,7 @@ class PiAdapter(HostAdapter):
         if parsed is None:
             parsed = self.parse_args([], cwd)
         readiness_pi_plan: PiDailyPlan | None = None
+        guardrails_native_conflicts: frozenset[str] = frozenset()
         try:
             active_resources = (
                 *resolution.skills_enabled,
@@ -10326,6 +10427,15 @@ class PiAdapter(HostAdapter):
                                 candidates, catalogs[0], startup_env, groups
                             ):
                                 add_selection(model.provider, model.id, False, required)
+                if readiness_pi_plan is not None and readiness_pi_plan.guardrails:
+                    guardrails_native_conflicts = _guardrails_native_env_conflicts(
+                        catalogs[0],
+                        assistant_plan,
+                        startup_env,
+                        provider=resolution.provider,
+                        model_id=model_id,
+                        possible_external_auth=possible_external_auth,
+                    )
         except (ShebaError, ValueError, RecursionError, OSError) as exc:
             reraise_if_io_error(exc)
             if isinstance(exc, ShebaError) and exc.code in (
@@ -10436,9 +10546,14 @@ class PiAdapter(HostAdapter):
             and readiness_pi_plan.guardrails_state.planned
             and "endpoint_lock_violation" not in blockers
         ):
-            loader_scrub = guardrails_scrub_env_keys(env) - {GUARDRAILS_FORCED_JITI_FS_CACHE_ENV}
-            extra_scrub_vars |= loader_scrub
-            startup_updates[GUARDRAILS_FORCED_JITI_FS_CACHE_ENV] = "0"
+            extra_scrub_vars |= guardrails_scrub_env_keys(env)
+            startup_updates.update(GUARDRAILS_FORCED_LOADER_ENV)
+            # The generic extension-aware scan can include saved defaults
+            # displaced by a guaranteed scope. For the pinned TUI, use the
+            # same selected native routes as launch for these reserved keys.
+            for key in GUARDRAILS_FORCED_LOADER_ENV_KEYS:
+                native_env_names.pop(key, None)
+            native_env_names.update(dict.fromkeys(sorted(guardrails_native_conflicts), True))
         if (
             readiness_pi_plan is not None
             and readiness_pi_plan.static_assets
@@ -10452,9 +10567,10 @@ class PiAdapter(HostAdapter):
                     env=env,
                     denied_roots=denied_roots,
                 )
-                for asset in readiness_pi_plan.static_assets:
-                    read_verified_distribution_asset(asset.relpath)
-                    verify_sealed_asset_readonly(state_dir_abs, asset.relpath)
+                for pin, _ in iter_verified_distribution_assets(
+                    asset.relpath for asset in readiness_pi_plan.static_assets
+                ):
+                    verify_sealed_asset_readonly(state_dir_abs, pin.path)
             except ConflictOrDeniedError as exc:
                 blockers[exc.code] = None
         return NativeReadiness(
@@ -10940,19 +11056,11 @@ class PiAdapter(HostAdapter):
             else:
                 env_updates.pop(PI_FOOTER_NERD_FONT_ENV, None)
                 extra_scrub_vars = frozenset({PI_FOOTER_NERD_FONT_ENV})
-            if (
-                assistant_plan.pi_plan is not None
-                and assistant_plan.pi_plan.guardrails_state is not None
-                and assistant_plan.pi_plan.guardrails_state.planned
-            ):
-                loader_scrub = guardrails_scrub_env_keys(env) - {
-                    GUARDRAILS_FORCED_JITI_FS_CACHE_ENV
-                }
-                extra_scrub_vars |= loader_scrub
-                env_updates[GUARDRAILS_FORCED_JITI_FS_CACHE_ENV] = "0"
         if assistant_plan.pi_plan is not None and assistant_plan.pi_plan.static_assets:
-            for asset in assistant_plan.pi_plan.static_assets:
-                read_verified_distribution_asset(asset.relpath)
+            for _ in iter_verified_distribution_assets(
+                asset.relpath for asset in assistant_plan.pi_plan.static_assets
+            ):
+                pass
 
         provider = route.id if route is not None else None
         if loaded_config is None and model_id is None and provider is None:
@@ -11007,6 +11115,26 @@ class PiAdapter(HostAdapter):
             has_active_extensions=has_active_extensions,
             grant_usage=grant_usage,
         )
+        if (
+            not is_preset
+            and assistant_plan.pi_plan is not None
+            and assistant_plan.pi_plan.guardrails_state is not None
+            and assistant_plan.pi_plan.guardrails_state.planned
+        ):
+            if _guardrails_native_env_conflicts(
+                catalogs[0],
+                assistant_plan,
+                startup_env,
+                provider=route,
+                model_id=model_id,
+                possible_external_auth=possible_external_auth,
+            ):
+                raise MissingBindingError(
+                    "required native Pi credential overlaps the Guardrails loader environment",
+                    code="missing_env_var",
+                )
+            extra_scrub_vars |= guardrails_scrub_env_keys(env)
+            env_updates.update(GUARDRAILS_FORCED_LOADER_ENV)
         return LaunchProjection(
             argv=argv,
             env_updates=env_updates,
