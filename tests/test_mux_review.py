@@ -13,6 +13,7 @@ import json
 import os
 import py_compile
 import re
+import secrets
 import shlex
 import shutil
 import signal
@@ -839,8 +840,13 @@ def non_git_cwd(tmp_path: Path) -> Iterator[Path]:
     # A shared temp root can itself contain a Git marker, independent of this fixture.
     if any(os.path.lexists(root / ".git") for root in (parent, *parent.parents)):
         parent = Path("/var/tmp").resolve()
-    with tempfile.TemporaryDirectory(prefix="shb-plain-", dir=parent) as directory:
-        yield Path(directory)
+    # The launcher screens the cwd for credentials. A tempfile suffix can contain "_hf_".
+    directory = parent / f"shb-plain-{secrets.token_hex(6)}"
+    directory.mkdir(mode=0o700)
+    try:
+        yield directory
+    finally:
+        shutil.rmtree(directory)
 
 
 def test_git_preflight_distinguishes_non_git_and_valid_worktrees(
