@@ -5299,7 +5299,17 @@ def test_t083_tmux_wait_follows_pane_moved_across_sessions(
         server, "display-message", "-t", server.session_name, "-p", "#{session_id} #{window_id}"
     ).split()
     destination, target_pane = _tmux_test_value(
-        server, "new-session", "-d", "-s", "other", "-P", "-F", "#{session_id} #{pane_id}"
+        server,
+        "new-session",
+        "-d",
+        "-s",
+        "other",
+        "-P",
+        "-F",
+        "#{session_id} #{pane_id}",
+        "--",
+        "/bin/sleep",
+        "300",
     ).split()
     v03_env.write_host_toml(
         _CONFIG_V1
