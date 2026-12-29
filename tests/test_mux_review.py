@@ -15686,9 +15686,18 @@ printf '%s\n' "${COMPREPLY[@]}"
 """
 _T031_ZSH_PROBE = r"""
 compdef() { return 0; }
+compset() {
+    [[ "$#" == 2 && "$1" == -P && "$2" == '*=' ]] || return 1
+    PREFIX="${PREFIX#*=}"
+}
 compadd() {
     [[ "$1" == -- ]] && shift
-    printf '%s\n' "$@"
+    local candidate
+    for candidate in "$@"; do
+        if [[ "$candidate" == "$PREFIX"* ]]; then
+            printf '%s\n' "$candidate"
+        fi
+    done
 }
 _files() {
     [[ "$#" == 1 && "$1" == -/ ]] || return 1
@@ -15698,6 +15707,7 @@ source "$1" || exit
 shift
 words=(sheba "$@")
 CURRENT=${#words}
+PREFIX="${words[CURRENT]}"
 _sheba_complete
 """
 
@@ -15940,6 +15950,9 @@ def _t031_completion_cases() -> dict[tuple[str, ...], set[str]]:
     }
 
 
+_T031_PI_THEMES = {"lytmode", "mocha", "tide", "system"}
+
+
 @pytest.mark.parametrize("shell", _T031_SHELLS)
 def test_t031_static_completion_command_scopes(
     shell: str, t031_audited_completion: Callable[[str], str]
@@ -15952,6 +15965,8 @@ def test_t031_static_completion_command_scopes(
         assert declarations[("bootstrap", "--guardrails-source")] == {
             "(__fish_complete_directories)"
         }
+        assert declarations[("bootstrap-theme",)] == {"--theme"}
+        assert declarations[("bootstrap-theme", "--theme")] == _T031_PI_THEMES
         return
 
     if shell == "zsh":
@@ -15969,6 +15984,7 @@ def test_t031_static_completion_command_scopes(
     (run_options,) = re.findall(r"(?m)^      run\) candidates='([^']*)' ;;$", script)
     assert set(run_options.split()) | set(run_hosts.split()) == cases[("run",)]
     assert all(expected in candidate_sets for words, expected in cases.items() if words != ("run",))
+    assert _T031_PI_THEMES in candidate_sets
 
 
 @pytest.mark.parametrize("shell", _T031_SHELLS)
@@ -15995,6 +16011,62 @@ def test_t031_completion_command_scopes(
                 f"unexpected {sorted(actual - expected)}"
             )
     assert not differences, "\n".join(differences)
+
+    bootstrap_flags = _t031_completion_cases()[("bootstrap",)] - {"pi", "codex", "agy"}
+    for host in ("pi", "codex", "agy"):
+        actual = _t031_query_completion(binary, shell, script_path, ("bootstrap", host), v03_env)
+        assert actual == bootstrap_flags | ({"--theme"} if host == "pi" else set())
+
+    assert (
+        _t031_query_completion(binary, shell, script_path, ("bootstrap", "pi", "--theme"), v03_env)
+        == _T031_PI_THEMES
+    )
+    assert _t031_query_completion(
+        binary, shell, script_path, ("bootstrap", "pi"), v03_env, current="--theme=moc"
+    ) == ({"mocha"} if shell == "zsh" else {"--theme=mocha"})
+    for words in (
+        ("bootstrap", "--instance", "managed", "pi", "--theme"),
+        ("bootstrap", "--instance=managed", "pi", "--theme"),
+    ):
+        assert "mocha" in _t031_query_completion(
+            binary, shell, script_path, words, v03_env, current="m"
+        )
+    for words in (
+        ("bootstrap", "--profile", "daily", "pi"),
+        ("bootstrap", "--profile=daily", "pi"),
+        ("bootstrap", "--model", "pi", "pi"),
+    ):
+        assert "--theme" in _t031_query_completion(
+            binary, shell, script_path, words, v03_env, current="--th"
+        )
+    for words in (
+        ("bootstrap", "pi", "--instance", "native"),
+        ("bootstrap", "--instance=native", "pi"),
+        ("bootstrap", "pi", "--profile", "clean"),
+        ("bootstrap", "--profile=clean", "pi"),
+        ("bootstrap", "--model", "pi"),
+        ("bootstrap", "--model=pi", "codex"),
+        ("bootstrap", "pi", "--"),
+    ):
+        assert "--theme" not in _t031_query_completion(
+            binary, shell, script_path, words, v03_env, current="--th"
+        )
+    if shell == "bash":
+        assert _t031_query_completion(
+            binary, shell, script_path, ("bootstrap", "pi", "--theme", "="), v03_env, current="mo"
+        ) == {"mocha"}
+        for value in ("managed", "native"):
+            words = ("bootstrap", "--instance", "=", value, "pi")
+            actual = _t031_query_completion(
+                binary, shell, script_path, words, v03_env, current="--th"
+            )
+            assert ("--theme" in actual) == (value == "managed")
+    assert (
+        _t031_query_completion(
+            binary, shell, script_path, ("run", "pi", "--"), v03_env, current="--theme"
+        )
+        == set()
+    )
 
     if shell in ("bash", "zsh"):
         completion_root = v03_env.root / "guardrails-inputs"

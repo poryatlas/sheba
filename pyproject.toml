@@ -40,15 +40,20 @@ exclude = ["/src/sheba/presets/catalog/**", "/src/sheba/data/pi-daily/v1/**"]
 "starters/standard-v1/catalog.toml" = "sheba/_bundled_starters/standard-v1/catalog.toml"
 "starters/standard-v1/examples/private-gateway.toml" = "sheba/_bundled_starters/standard-v1/examples/private-gateway.toml"
 "starters/standard-v1/global/config.toml" = "sheba/_bundled_starters/standard-v1/global/config.toml"
+"assets/pi-themes/sheba-lytmode.json" = "sheba/_bundled_pi_themes/sheba-lytmode.json"
+"assets/pi-themes/sheba-lytmode.LICENSE.txt" = "sheba/_bundled_pi_themes/sheba-lytmode.LICENSE.txt"
+"assets/pi-themes/sheba-tide.json" = "sheba/_bundled_pi_themes/sheba-tide.json"
+"assets/pi-themes/catppuccin-mocha.json" = "sheba/_bundled_pi_themes/catppuccin-mocha.json"
+"assets/pi-themes/catppuccin-mocha.LICENSE.txt" = "sheba/_bundled_pi_themes/catppuccin-mocha.LICENSE.txt"
 
 [tool.hatch.build.targets.wheel.shared-scripts]
 "scripts/sheba" = "sheba"
 "scripts/.sheba-python" = ".sheba-python"
 
 [tool.hatch.build.targets.sdist]
-# Retain VCS-filtered files and allowlist the starter assets separately.
+# Retain VCS-filtered files and allowlist bundled source assets separately.
 include = ["**", "/skills/"]
-exclude = ["/.specify/feature.json", "/starters/", "/src/sheba/data/pi-daily/v1/"]
+exclude = ["/.specify/feature.json", "/starters/", "/src/sheba/data/pi-daily/v1/", "/assets/pi-themes/"]
 
 [tool.hatch.build.targets.sdist.force-include]
 "src/sheba/data/pi-daily/v1/manifest.json" = "src/sheba/data/pi-daily/v1/manifest.json"
@@ -65,6 +70,12 @@ exclude = ["/.specify/feature.json", "/starters/", "/src/sheba/data/pi-daily/v1/
 "starters/standard-v1/catalog.toml" = "starters/standard-v1/catalog.toml"
 "starters/standard-v1/examples/private-gateway.toml" = "starters/standard-v1/examples/private-gateway.toml"
 "starters/standard-v1/global/config.toml" = "starters/standard-v1/global/config.toml"
+"assets/pi-themes/sheba-lytmode.json" = "assets/pi-themes/sheba-lytmode.json"
+"assets/pi-themes/sheba-lytmode.LICENSE.txt" = "assets/pi-themes/sheba-lytmode.LICENSE.txt"
+"assets/pi-themes/sheba-tide.json" = "assets/pi-themes/sheba-tide.json"
+"assets/pi-themes/catppuccin-mocha.json" = "assets/pi-themes/catppuccin-mocha.json"
+"assets/pi-themes/catppuccin-mocha.LICENSE.txt" = "assets/pi-themes/catppuccin-mocha.LICENSE.txt"
+"assets/pi-themes/README.md" = "assets/pi-themes/README.md"
 
 [tool.ruff]
 target-version = "py312"

@@ -1,3 +1,4 @@
+import hashlib
 import json
 import stat
 
@@ -24,6 +25,8 @@ def fake_pi(henv, version="1.10.0"):
 
 
 def test_managed_bootstrap_lifecycle(v02_env):
+    import tomllib
+
     env = fake_pi(v02_env)
     args = [
         "bootstrap",
@@ -43,6 +46,11 @@ def test_managed_bootstrap_lifecycle(v02_env):
     report = json.loads(preview.stdout)
     assert report["status"] == "preview"
     assert report["guardrails_status"] == "disabled"
+    assert report["initial_settings"] == {
+        "scope": "new_managed_instance",
+        "path": "settings.json",
+        "values": {"quietStartup": "header"},
+    }
     root = v02_env.xdg_data / "sheba" / "instances" / "pi" / "personal"
     assert not root.exists()
     assert not v02_env.sheba_state_dir.exists()
@@ -50,17 +58,346 @@ def test_managed_bootstrap_lifecycle(v02_env):
         [*args, "--accept-plan", report["plan_digest"]], env, cwd=v02_env.root
     )
     assert applied.returncode == 0, (applied.stdout, applied.stderr)
-    assert json.loads(applied.stdout)["status"] == "applied"
+    applied_report = json.loads(applied.stdout)
+    assert applied_report["status"] == "applied"
+    assert applied_report["initial_settings"] == report["initial_settings"]
     assert stat.S_IMODE(root.stat().st_mode) == 0o700
-    assert stat.S_IMODE((root / "settings.json").stat().st_mode) == 0o600
-    assert stat.S_IMODE((v02_env.sheba_config_dir / "host.toml").stat().st_mode) == 0o600
+    settings = root / "settings.json"
+    assert stat.S_IMODE(settings.stat().st_mode) == 0o600
+    assert json.loads(settings.read_bytes()) == {"quietStartup": "header"}
+    assert "initial_theme" not in report and not (root / "themes").exists()
+    machine = v02_env.sheba_config_dir / "host.toml"
+    assert stat.S_IMODE(machine.stat().st_mode) == 0o600
+    profiles = tomllib.loads(machine.read_text())["profiles"]
+    assert profiles["pi-clean"]["instance_id"] == profiles["pi-daily"]["instance_id"] == "personal"
     assert len(list(v02_env.sheba_bin_dir.iterdir())) == 9
     assert not (v02_env.root / "sheba.toml").exists()
-    (root / "settings.json").write_text('{"keep": true}\n')
-    repeat = run_sheba_subprocess([*args, "--yes"], env, cwd=v02_env.root)
-    assert repeat.returncode == 0, (repeat.stdout, repeat.stderr)
-    assert json.loads(repeat.stdout)["status"] == "unchanged"
-    assert (root / "settings.json").read_text() == '{"keep": true}\n'
+    for content in (b'{"keep": true}\n', b"{}\n", b"", None):
+        if content is None:
+            settings.unlink()
+        else:
+            settings.write_bytes(content)
+        before = settings.stat() if content is not None else None
+        repeat = run_sheba_subprocess([*args, "--yes"], env, cwd=v02_env.root)
+        assert repeat.returncode == 0, (repeat.stdout, repeat.stderr)
+        repeat_report = json.loads(repeat.stdout)
+        assert repeat_report["status"] == "unchanged"
+        assert "initial_settings" not in repeat_report
+        if content is None:
+            assert not settings.exists()
+        else:
+            assert settings.stat().st_ino == before.st_ino
+            assert settings.stat().st_mtime_ns == before.st_mtime_ns
+            assert settings.read_bytes() == content
+
+
+@pytest.mark.parametrize("theme", ["", "lytmode"])
+def test_managed_bootstrap_shows_initial_settings_before_confirmation(v02_env, monkeypatch, theme):
+    import io
+    import sys
+
+    from sheba import cli
+
+    env = fake_pi(v02_env)
+    # Keep the default model, skip Guardrails, choose a theme, and decline the plan.
+    stdin = io.StringIO(f"\nn\n{theme}\nn\n")
+    stderr = io.StringIO()
+    monkeypatch.setattr(stdin, "isatty", lambda: True)
+    monkeypatch.setattr(stderr, "isatty", lambda: True)
+    monkeypatch.setattr(sys, "stdin", stdin)
+    monkeypatch.setattr(sys, "stderr", stderr)
+    monkeypatch.setattr(cli, "_environment", lambda: env)
+    args = ["bootstrap", "pi", "--profile", "daily", "--instance", "managed"]
+    assert cli.main([*args, "--cwd", str(v02_env.root)]) == 4
+    prompts = stderr.getvalue()
+    preview, confirmation, _ = prompts.partition("Apply these changes? [y/N]")
+    assert confirmation
+    assert "Dark terminal theme (lytmode recommended, mocha, tide, system) [system]: " in preview
+    report = json.loads(preview[preview.index("{") :])
+    assert report["status"] == "preview"
+    values = {"quietStartup": "header"}
+    if theme:
+        values["theme"] = "system/sheba-lytmode"
+        assert report["initial_theme"]["name"] == "sheba-lytmode"
+    else:
+        assert "initial_theme" not in report
+    assert report["initial_settings"] == {
+        "scope": "new_managed_instance",
+        "path": "settings.json",
+        "values": values,
+    }
+    assert not (v02_env.xdg_data / "sheba" / "instances").exists()
+    assert not v02_env.sheba_state_dir.exists()
+
+
+@pytest.mark.parametrize(
+    ("theme", "theme_id", "has_notice"),
+    [
+        ("system", None, False),
+        ("lytmode", "sheba-lytmode", True),
+        ("mocha", "catppuccin-mocha", True),
+        ("tide", "sheba-tide", False),
+    ],
+)
+def test_managed_bootstrap_theme_preview_and_apply(v02_env, theme, theme_id, has_notice):
+    from sheba.pi_themes import load_pi_theme_files
+
+    env = fake_pi(v02_env)
+    args = ["bootstrap", "pi", "--instance", "managed", "--theme", theme, "--json"]
+    result = run_sheba_subprocess([*args, "--dry-run"], env, cwd=v02_env.root)
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    root = v02_env.xdg_data / "sheba" / "instances" / "pi" / "default"
+    assert not root.exists()
+    assert not (v02_env.sheba_config_dir / "host.toml").exists()
+    assert not v02_env.sheba_state_dir.exists()
+
+    expected_settings = {"quietStartup": "header"}
+    if theme_id is None:
+        assert "initial_theme" not in report
+        files = {}
+    else:
+        expected_settings["theme"] = f"system/{theme_id}"
+        files = load_pi_theme_files(theme_id)
+        names = [f"{theme_id}.json"]
+        if has_notice:
+            names.append(f"{theme_id}.LICENSE.txt")
+        assert set(files) == set(names)
+        assert report["initial_theme"] == {
+            "name": theme_id,
+            "files": [
+                {"path": f"themes/{name}", "sha256": hashlib.sha256(files[name]).hexdigest()}
+                for name in names
+            ],
+        }
+    assert report["initial_settings"]["values"] == expected_settings
+
+    accepted = run_sheba_subprocess(
+        [*args, "--accept-plan", report["plan_digest"]], env, cwd=v02_env.root
+    )
+    assert accepted.returncode == 0, accepted.stderr
+    assert json.loads(accepted.stdout).get("initial_theme") == report.get("initial_theme")
+    assert json.loads((root / "settings.json").read_bytes()) == expected_settings
+    theme_dir = root / "themes"
+    if files:
+        assert stat.S_IMODE(theme_dir.stat().st_mode) == 0o700
+        assert {item.name: item.read_bytes() for item in theme_dir.iterdir()} == files
+        assert all(stat.S_IMODE(item.stat().st_mode) == 0o600 for item in theme_dir.iterdir())
+    else:
+        assert not theme_dir.exists()
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["codex", "--theme", "lytmode"],
+        ["agy", "--theme", "mocha"],
+        ["pi", "--instance", "native", "--theme", "tide"],
+        ["pi", "--profile", "clean", "--theme", "system"],
+        ["pi", "--theme", "lytmode"],  # The fixture has an existing native Pi root.
+        ["pi", "--instance", "managed", "--theme", "invalid"],
+        ["pi", "--instance", "managed", "--theme", "lytmode", "--theme=lytmode"],
+    ],
+)
+def test_bootstrap_rejects_invalid_theme_arguments(v02_env, argv):
+    env = fake_pi(v02_env)
+    result = run_sheba_subprocess(
+        ["bootstrap", *argv, "--dry-run", "--json"], env, cwd=v02_env.root
+    )
+    assert result.returncode == 2, result.stderr
+    assert "invalid_arguments" in result.stderr
+    assert not (v02_env.xdg_data / "sheba" / "instances").exists()
+    assert not v02_env.sheba_state_dir.exists()
+
+
+@pytest.mark.parametrize("target", ["native", "clean", "codex", "registered", "explicit"])
+def test_bootstrap_skips_theme_prompt_outside_new_standard_daily(v02_env, target):
+    from dataclasses import replace
+
+    from sheba.bootstrap import BootstrapOptions, choose_bootstrap_options
+    from sheba.types import HostId
+
+    options = BootstrapOptions(host=HostId.PI, profile="daily", instance="managed")
+    if target == "native":
+        options = replace(options, instance="native")
+    elif target == "clean":
+        options = replace(options, profile="clean")
+    elif target == "codex":
+        options = replace(options, host=HostId.CODEX)
+    elif target == "registered":
+        root = v02_env.xdg_data / "registered-pi"
+        v02_env.write_host_toml(
+            "schema_version = 1\n[hosts.pi.instances.default]\n"
+            f'root_dir = "{root}"\nvisibility = "public"\n'
+        )
+    else:
+        options = replace(options, theme="system")
+
+    def ask(prompt):
+        assert not prompt.startswith("Dark terminal theme")
+        return ""
+
+    chosen = choose_bootstrap_options(str(v02_env.root), v02_env.env, options, ask)
+    assert chosen.theme == options.theme
+
+
+def test_bootstrap_does_not_reload_theme_for_registered_instance(v02_env, monkeypatch):
+    from sheba import bootstrap, pi_themes
+    from sheba.setup_plan import apply_setup_plan
+    from sheba.types import HostId
+
+    env = fake_pi(v02_env)
+    cwd = str(v02_env.root)
+
+    def plan(theme):
+        return bootstrap.build_bootstrap_plan(
+            cwd, env, bootstrap.BootstrapOptions(host=HostId.PI, instance="managed", theme=theme)
+        )
+
+    preview = plan("lytmode")
+    apply_setup_plan(preview, rebuild=lambda: plan("lytmode"), env=env)
+    root = v02_env.xdg_data / "sheba" / "instances" / "pi" / "default"
+    settings = root / "settings.json"
+    settings.write_bytes(b'{"theme":"manual-preference"}\n')
+    missing_notice = root / "themes" / "sheba-lytmode.LICENSE.txt"
+    missing_notice.unlink()
+
+    def unexpected_load(_name):
+        pytest.fail("a registered instance must not load bundled theme files")
+
+    monkeypatch.setattr(pi_themes, "load_pi_theme_files", unexpected_load)
+    for theme in (None, "mocha"):
+        preview = plan(theme)
+        report = apply_setup_plan(preview, rebuild=lambda theme=theme: plan(theme), env=env)
+        assert report["status"] == "unchanged"
+        assert "initial_theme" not in report and "initial_settings" not in report
+        if theme is not None:
+            assert {
+                "target": "instance",
+                "key": "theme",
+                "reason": "existing_instance_preserved",
+            } in report["skipped"]
+    assert settings.read_bytes() == b'{"theme":"manual-preference"}\n'
+    assert not missing_notice.exists()
+    assert not (root / "themes" / "catppuccin-mocha.json").exists()
+
+
+def test_bootstrap_theme_plan_rejects_changed_theme_or_notice(v02_env, monkeypatch):
+    from sheba import bootstrap, pi_themes
+    from sheba.setup_plan import apply_setup_plan
+    from sheba.types import ConflictOrDeniedError, HostId
+
+    env = fake_pi(v02_env)
+
+    def plan(theme):
+        return bootstrap.build_bootstrap_plan(
+            str(v02_env.root),
+            env,
+            bootstrap.BootstrapOptions(host=HostId.PI, instance="managed", theme=theme),
+        )
+
+    preview = plan("lytmode")
+    with pytest.raises(ConflictOrDeniedError) as exc:
+        apply_setup_plan(preview, rebuild=lambda: plan("mocha"), env=env)
+    assert exc.value.code == "setup_plan_changed"
+
+    files = pi_themes.load_pi_theme_files("sheba-lytmode")
+    files["sheba-lytmode.LICENSE.txt"] += b"changed notice\n"
+    monkeypatch.setattr(pi_themes, "load_pi_theme_files", lambda _name: files)
+    with pytest.raises(ConflictOrDeniedError) as exc:
+        apply_setup_plan(preview, rebuild=lambda: plan("lytmode"), env=env)
+    assert exc.value.code == "setup_plan_changed"
+    assert not (v02_env.xdg_data / "sheba" / "instances").exists()
+    assert not (v02_env.sheba_config_dir / "host.toml").exists()
+    assert not (v02_env.sheba_global_dir / "config.toml").exists()
+
+
+def test_bootstrap_rolls_back_theme_files_when_settings_write_fails(v02_env, monkeypatch):
+    from sheba import bootstrap, safeio
+    from sheba.setup_plan import apply_setup_plan
+    from sheba.types import HostId, StateIOError
+
+    env = fake_pi(v02_env)
+    root = v02_env.xdg_data / "sheba" / "instances" / "pi" / "default"
+    options = bootstrap.BootstrapOptions(host=HostId.PI, instance="managed", theme="mocha")
+    exclusive_create = safeio.exclusive_create_bytes
+    attempted_files = []
+
+    def create(parent, name, content, **kwargs):
+        if parent == root / "themes" or parent == root:
+            attempted_files.append(name)
+        if parent == root and name == "settings.json":
+            raise StateIOError("injected settings write failure")
+        return exclusive_create(parent, name, content, **kwargs)
+
+    def rebuild():
+        return bootstrap.build_bootstrap_plan(str(v02_env.root), env, options)
+
+    preview = rebuild()
+    monkeypatch.setattr(safeio, "exclusive_create_bytes", create)
+    with pytest.raises(StateIOError, match="injected settings write failure"):
+        apply_setup_plan(preview, rebuild=rebuild, env=env)
+    assert attempted_files == [
+        "catppuccin-mocha.json",
+        "catppuccin-mocha.LICENSE.txt",
+        "settings.json",
+    ]
+    assert not root.exists()
+    assert not (v02_env.sheba_config_dir / "host.toml").exists()
+    assert not (v02_env.sheba_global_dir / "config.toml").exists()
+
+
+@pytest.mark.parametrize("profile_source", ["clean", "global", "machine"])
+def test_managed_bootstrap_keeps_default_settings_outside_standard_daily(v02_env, profile_source):
+    from sheba.bootstrap import BootstrapOptions, choose_bootstrap_options
+    from sheba.types import HostId
+
+    env = fake_pi(v02_env)
+    profile = "clean"
+    if profile_source != "clean":
+        profile = "daily"
+        write_profile = (
+            v02_env.write_global_config if profile_source == "global" else v02_env.write_host_toml
+        )
+        write_profile(
+            'schema_version = 1\n[profiles.pi-daily]\nhost = "pi"\n'
+            'shim_name = "pi-daily"\narg_precedence = "profile-wins"\n'
+        )
+
+    def ask(prompt):
+        assert not prompt.startswith("Dark terminal theme")
+        return ""
+
+    options = BootstrapOptions(host=HostId.PI, profile=profile, instance="managed")
+    choose_bootstrap_options(str(v02_env.root), env, options, ask)
+    theme_args = ["--theme", "lytmode"] if profile == "daily" else []
+    result = run_sheba_subprocess(
+        [
+            "bootstrap",
+            "pi",
+            "--profile",
+            profile,
+            "--instance",
+            "managed",
+            *theme_args,
+            "--yes",
+            "--json",
+        ],
+        env,
+        cwd=v02_env.root,
+    )
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    report = json.loads(result.stdout)
+    assert "initial_settings" not in report and "initial_theme" not in report
+    if theme_args:
+        assert {
+            "target": "instance",
+            "key": "theme",
+            "reason": "custom_profile_preserved",
+        } in report["skipped"]
+    root = v02_env.xdg_data / "sheba" / "instances" / "pi" / "default"
+    assert (root / "settings.json").read_bytes() == b"{}\n"
+    assert not (root / "themes").exists()
 
 
 def test_managed_bootstrap_rejects_unqualified_guardrails(v02_env):
@@ -75,6 +412,8 @@ def test_managed_bootstrap_rejects_unqualified_guardrails(v02_env):
         "--instance-name",
         "personal",
         "--with-guardrails",
+        "--theme",
+        "mocha",
         "--model",
         "pi-sonnet",
         "--json",
@@ -86,6 +425,8 @@ def test_managed_bootstrap_rejects_unqualified_guardrails(v02_env):
     assert report["can_apply"] is False
     assert report["guardrails_status"] == "unverified"
     assert "source_missing" in report["blockers"]
+    assert "initial_settings" not in report and "initial_theme" not in report
+    assert not report["changes"]
     root = v02_env.xdg_data / "sheba" / "instances" / "pi" / "personal"
     assert not root.exists()
     assert not (v02_env.sheba_config_dir / "host.toml").exists()
@@ -103,7 +444,9 @@ def test_native_bootstrap_and_wrong_pin(v02_env):
     settings.write_text('{"keep": true}\n')
     result = run_sheba_subprocess(args, env, cwd=v02_env.root)
     assert result.returncode == 0, (result.stdout, result.stderr)
-    assert json.loads(result.stdout)["instance"] == "native"
+    report = json.loads(result.stdout)
+    assert report["instance"] == "native"
+    assert "initial_settings" not in report
     assert settings.read_text() == '{"keep": true}\n'
 
 
@@ -124,6 +467,31 @@ def test_managed_bootstrap_refuses_unrecorded_root_and_keeps_local_shim(v02_env)
     assert "shim_conflict" in result.stderr
     assert unmanaged.read_text() == "local script"
     assert not (v02_env.sheba_config_dir / "host.toml").exists()
+
+
+def test_managed_bootstrap_preserves_settings_created_after_preview(v02_env):
+    env = fake_pi(v02_env)
+    args = ["bootstrap", "pi", "--instance", "managed", "--json"]
+    preview = run_sheba_subprocess([*args, "--dry-run"], env, cwd=v02_env.root)
+    assert preview.returncode == 0, (preview.stdout, preview.stderr)
+    report = json.loads(preview.stdout)
+    assert report["initial_settings"]["values"] == {"quietStartup": "header"}
+
+    root = v02_env.xdg_data / "sheba" / "instances" / "pi" / "default"
+    root.mkdir(parents=True, mode=0o700)
+    settings = root / "settings.json"
+    settings.write_bytes(b"{}\n")
+    before = settings.stat()
+    accepted = run_sheba_subprocess(
+        [*args, "--accept-plan", report["plan_digest"]], env, cwd=v02_env.root
+    )
+    assert accepted.returncode == 4, (accepted.stdout, accepted.stderr)
+    assert "setup_root_conflict" in accepted.stderr
+    assert settings.stat().st_ino == before.st_ino
+    assert settings.stat().st_mtime_ns == before.st_mtime_ns
+    assert settings.read_bytes() == b"{}\n"
+    assert not (v02_env.sheba_config_dir / "host.toml").exists()
+    assert not v02_env.sheba_state_dir.exists()
 
 
 @pytest.mark.parametrize("instance", ["native", "managed"])
@@ -149,6 +517,7 @@ def test_bootstrap_codex_has_an_independent_public_home(v02_env, instance):
         ["bootstrap", "codex", "--instance", instance, "--yes", "--json"], env, cwd=v02_env.root
     )
     assert result.returncode == 0, (result.stdout, result.stderr)
+    assert "initial_settings" not in json.loads(result.stdout)
     config = tomllib.loads((v02_env.sheba_config_dir / "host.toml").read_text())
     host = config["hosts"]["codex"]
     if instance == "managed":

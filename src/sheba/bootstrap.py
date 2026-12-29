@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import subprocess
 import tomllib
@@ -78,6 +79,12 @@ _INITIAL_FILES = {
     HostId.CODEX: ("config.toml", b""),
     HostId.AGY: ("antigravity-cli/settings.json", b"{}\n"),
 }
+_PI_THEME_IDS = {
+    "lytmode": "sheba-lytmode",
+    "mocha": "catppuccin-mocha",
+    "tide": "sheba-tide",
+    "system": None,
+}
 
 
 @dataclass(frozen=True)
@@ -90,6 +97,7 @@ class BootstrapOptions:
     guardrails: bool = False
     guardrails_source: str | None = None
     dry_run: bool = False
+    theme: str | None = None
 
 
 _NATIVE_DIR_NAMES = frozenset({".pi", ".codex", ".gemini", "antigravity-cli"})
@@ -266,7 +274,20 @@ def _path_stamp(path: Path):
         return None
 
 
-def _new_root(plan: SetupPlan, root: Path, occupied: list[Path], env: dict[str, str]) -> None:
+def _managed_instances_dir(host: HostId, home: Path, env: dict[str, str]) -> Path:
+    data = Path(env.get("XDG_DATA_HOME") or home / ".local/share").absolute()
+    return data / "sheba" / "instances" / host.value
+
+
+def _new_root(
+    plan: SetupPlan,
+    root: Path,
+    occupied: list[Path],
+    env: dict[str, str],
+    *,
+    pi_daily_startup: bool = False,
+    pi_theme_id: str | None = None,
+) -> None:
     safeio.reject_secret_persisted_paths(root)
     if (
         _path_stamp(root) is not None
@@ -284,8 +305,35 @@ def _new_root(plan: SetupPlan, root: Path, occupied: list[Path], env: dict[str, 
     with safeio.open_publish_dir(ancestor, check_mode=False):
         pass
     relpath, content = _INITIAL_FILES[plan.host]
-    initial = root / relpath
     plan.directories.append(root)
+    if pi_daily_startup:
+        settings = {"quietStartup": "header"}
+        if pi_theme_id is not None:
+            from sheba.pi_themes import load_pi_theme_files
+
+            files = load_pi_theme_files(pi_theme_id)
+            theme_files = []
+            plan.directories.append(root / "themes")
+            for name in sorted(files, key=lambda name: (name != f"{pi_theme_id}.json", name)):
+                path = Path("themes") / name
+                raw = files[name]
+                plan.writes.append(Write("instance", Snapshot(root / path, None, None), raw))
+                theme_files.append(
+                    {"path": path.as_posix(), "sha256": hashlib.sha256(raw).hexdigest()}
+                )
+            initial_theme = {"name": pi_theme_id, "files": theme_files}
+            plan.details["initial_theme"] = initial_theme
+            plan.fingerprint["initial_theme"] = initial_theme
+            settings["theme"] = f"system/{pi_theme_id}"
+        content = (json.dumps(settings, indent=2) + "\n").encode()
+        initial_settings = {
+            "scope": "new_managed_instance",
+            "path": relpath,
+            "values": settings,
+        }
+        plan.details["initial_settings"] = initial_settings
+        plan.fingerprint["initial_settings"] = initial_settings
+    initial = root / relpath
     if initial.parent != root:
         plan.directories.append(initial.parent)
     plan.writes.append(Write("instance", Snapshot(initial, None, None), content))
@@ -334,11 +382,26 @@ def _bootstrap_profile(loaded: LoadedConfig | None, host: HostId, requested: str
     return chosen or f"{host}-daily"
 
 
+def _standard_pi_daily_layers(snapshots: tuple[Snapshot, Snapshot]) -> bool:
+    starter = load_standard_starter()
+    starter_daily = tomllib.loads(starter.global_bytes.decode())["profiles"][PI_DAILY_PROFILE_ID]
+    for snapshot in snapshots:
+        table = tomllib.loads(decode_host_toml_bytes(snapshot.raw or b"")).get("profiles", {})
+        if PI_DAILY_PROFILE_ID in table:
+            daily = table[PI_DAILY_PROFILE_ID]
+            if not (
+                _is_legacy_standard_pi_daily(daily)
+                or _is_standard_pi_daily_current(daily, starter_daily)
+            ):
+                return False
+    return True
+
+
 def choose_bootstrap_options(
     cwd: str, env: dict[str, str], options: BootstrapOptions, ask: Callable[[str], str]
 ) -> BootstrapOptions:
     """Offer defaults when an operator has requested an interactive setup."""
-    loaded, _, _ = _load_layers(env, cwd=cwd)
+    loaded, global_snapshot, machine_snapshot = _load_layers(env, cwd=cwd)
     default_host = merge_preferences(loaded, validate_references=False).host
     if default_host not in SUPPORTED_HOSTS:
         default_host = HostId.PI
@@ -382,9 +445,12 @@ def choose_bootstrap_options(
         if options.model is not None
         else ask("Model ID [keep current selection]: ") or None
     )
+    selected = (
+        default_profile if profile == options.profile else _bootstrap_profile(loaded, host, profile)
+    )
     guardrails = options.guardrails or (
         host is HostId.PI
-        and _bootstrap_profile(loaded, host, profile) in ("daily", "pi-daily")
+        and selected in ("daily", PI_DAILY_PROFILE_ID)
         and ask(
             "Enable offline Guardrails 0.24.2 for Pi Daily terminal-tui launches? "
             "(Adds startup overhead; excluded on RPC/headless) [y/N] "
@@ -392,16 +458,42 @@ def choose_bootstrap_options(
         in {"y", "yes"}
     )
     if options.guardrails_source is not None and (
-        not guardrails
-        or host is not HostId.PI
-        or _bootstrap_profile(loaded, host, profile) not in ("daily", "pi-daily")
+        not guardrails or host is not HostId.PI or selected not in ("daily", PI_DAILY_PROFILE_ID)
     ):
         raise InvalidInputError(
             "--guardrails-source requires --with-guardrails on the Pi daily profile",
             code="invalid_arguments",
         )
+    theme = options.theme
+    if (
+        theme is None
+        and host is HostId.PI
+        and selected == PI_DAILY_PROFILE_ID
+        and instance == "managed"
+    ):
+        bound = loaded.profiles.get(selected) if loaded else None
+        bound_instance = bound.instance_id if bound else None
+        name = options.instance_name or bound_instance or "default"
+        home = Path(safeio.resolve_home_dir(env))
+        candidate = _managed_instances_dir(host, home, env) / name
+        if (
+            bound_instance in (None, name)
+            and (settings is None or name not in settings.instances)
+            and _path_stamp(candidate) is None
+            and (bound is None or _standard_pi_daily_layers((global_snapshot, machine_snapshot)))
+        ):
+            theme = (
+                ask("Dark terminal theme (lytmode recommended, mocha, tide, system) [system]: ")
+                or None
+            )
     return replace(
-        options, host=host, instance=instance, profile=profile, model=model, guardrails=guardrails
+        options,
+        host=host,
+        instance=instance,
+        profile=profile,
+        model=model,
+        guardrails=guardrails,
+        theme=theme,
     )
 
 
@@ -412,6 +504,26 @@ def build_bootstrap_plan(cwd: str, env: dict[str, str], options: BootstrapOption
     if host not in SUPPORTED_HOSTS:
         host = HostId.PI
     selected = _bootstrap_profile(loaded, host, options.profile)
+    bound = loaded.profiles.get(selected) if loaded else None
+    settings = machine.hosts.get(host) if machine else None
+    native_root = _native_root(host, settings, cwd, env)
+    bound_instance = bound.instance_id if bound else None
+    instance = options.instance or (
+        "managed"
+        if bound_instance or _path_stamp(native_root) is None or options.instance_name
+        else "native"
+    )
+    theme = options.theme
+    if theme is not None and (
+        theme not in _PI_THEME_IDS
+        or host is not HostId.PI
+        or selected != PI_DAILY_PROFILE_ID
+        or instance != "managed"
+    ):
+        raise InvalidInputError(
+            "--theme requires a supported theme and the managed Pi daily profile",
+            code="invalid_arguments",
+        )
     if options.guardrails and (host is not HostId.PI or selected not in ("daily", "pi-daily")):
         raise InvalidInputError(
             "guardrails requires the Pi daily profile", code="invalid_arguments"
@@ -451,6 +563,8 @@ def build_bootstrap_plan(cwd: str, env: dict[str, str], options: BootstrapOption
             "guardrails": options.guardrails,
         },
     )
+    if theme is not None:
+        plan.fingerprint["theme_choice"] = theme
     starter = load_standard_starter()
     starter_data = tomllib.loads(starter.global_bytes.decode())
     plan.fingerprint["starter"] = [
@@ -496,8 +610,8 @@ def build_bootstrap_plan(cwd: str, env: dict[str, str], options: BootstrapOption
         ("defaults", "profiles", host.value): selected,
         ("hosts", host.value, "binary"): binary,
     }
+    pi_daily_customized = False
     if host is HostId.PI:
-        global_daily_customized = False
         if PI_DAILY_PROFILE_ID in global_profiles:
             existing_global_daily = global_profiles[PI_DAILY_PROFILE_ID]
             if _is_legacy_standard_pi_daily(existing_global_daily):
@@ -508,7 +622,7 @@ def build_bootstrap_plan(cwd: str, env: dict[str, str], options: BootstrapOption
                     existing_global_daily, starter_pi_daily
                 )
             elif not _is_standard_pi_daily_current(existing_global_daily, starter_pi_daily):
-                global_daily_customized = True
+                pi_daily_customized = True
                 plan.skipped.append(
                     {
                         "target": "global",
@@ -518,7 +632,7 @@ def build_bootstrap_plan(cwd: str, env: dict[str, str], options: BootstrapOption
                 )
         if PI_DAILY_PROFILE_ID in machine_profiles:
             existing_machine_daily = machine_profiles[PI_DAILY_PROFILE_ID]
-            if not global_daily_customized and _is_legacy_standard_pi_daily(existing_machine_daily):
+            if not pi_daily_customized and _is_legacy_standard_pi_daily(existing_machine_daily):
                 machine_fields.update(
                     _missing_pi_daily_leaves(existing_machine_daily, starter_pi_daily)
                 )
@@ -526,6 +640,7 @@ def build_bootstrap_plan(cwd: str, env: dict[str, str], options: BootstrapOption
                     existing_machine_daily, starter_pi_daily
                 )
             elif not _is_standard_pi_daily_current(existing_machine_daily, starter_pi_daily):
+                pi_daily_customized = True
                 plan.skipped.append(
                     {
                         "target": "machine",
@@ -533,15 +648,6 @@ def build_bootstrap_plan(cwd: str, env: dict[str, str], options: BootstrapOption
                         "reason": "custom_profile_preserved",
                     }
                 )
-    settings = machine.hosts.get(host) if machine else None
-    native_root = _native_root(host, settings, cwd, env)
-    bound = loaded.profiles.get(selected) if loaded else None
-    bound_instance = bound.instance_id if bound else None
-    instance = options.instance or (
-        "managed"
-        if bound_instance or _path_stamp(native_root) is None or options.instance_name
-        else "native"
-    )
     if options.instance_name and (
         instance == "native" or not ID_RE.fullmatch(options.instance_name)
     ):
@@ -551,8 +657,7 @@ def build_bootstrap_plan(cwd: str, env: dict[str, str], options: BootstrapOption
             "selected profile is already bound to an instance", code="setup_field_conflict"
         )
     home = Path(safeio.resolve_home_dir(env))
-    data = Path(env.get("XDG_DATA_HOME") or home / ".local/share").absolute()
-    instances = data / "sheba" / "instances" / host.value
+    instances = _managed_instances_dir(host, home, env)
     settings_by_host = machine.hosts if machine else {}
     process_cwd = os.getcwd()
     cwds = (cwd,) if os.path.abspath(cwd) == os.path.abspath(process_cwd) else (cwd, process_cwd)
@@ -595,9 +700,36 @@ def build_bootstrap_plan(cwd: str, env: dict[str, str], options: BootstrapOption
     if instance == "managed":
         name = options.instance_name or bound_instance or "default"
         registered = settings.instances.get(name) if settings else None
+        theme_id = None
+        if theme is not None:
+            if registered is not None or pi_daily_customized:
+                plan.skipped.append(
+                    {
+                        "target": "instance",
+                        "key": "theme",
+                        "reason": (
+                            "existing_instance_preserved"
+                            if registered is not None
+                            else "custom_profile_preserved"
+                        ),
+                    }
+                )
+            else:
+                theme_id = _PI_THEME_IDS[theme]
         root = instances / name
         if registered is None:
-            _new_root(plan, root, occupied, env)
+            _new_root(
+                plan,
+                root,
+                occupied,
+                env,
+                pi_daily_startup=(
+                    host is HostId.PI
+                    and selected == PI_DAILY_PROFILE_ID
+                    and not pi_daily_customized
+                ),
+                pi_theme_id=theme_id,
+            )
             machine_fields[("hosts", host.value, "instances", name, "root_dir")] = str(root)
             machine_fields[("hosts", host.value, "instances", name, "visibility")] = "public"
         else:
@@ -1027,6 +1159,9 @@ def build_bootstrap_plan(cwd: str, env: dict[str, str], options: BootstrapOption
                 plan.writes.clear()
                 plan.directories.clear()
                 plan.changes.clear()
+                for detail in ("initial_settings", "initial_theme"):
+                    plan.details.pop(detail, None)
+                    plan.fingerprint.pop(detail, None)
                 plan.publish = None
                 plan.prepare_locked = None
                 guardrails_status = "unverified"

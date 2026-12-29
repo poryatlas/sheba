@@ -565,7 +565,7 @@ second=$(_sheba_complete)
     else:
         script = r"""
 source $argv[1]
-complete -C 'sheba run --profile daily ' | string match -qx 'pi'
+complete -C 'sheba run --profile daily ' | string match -rq '^pi$'
 and not complete -C 'sheba run pi -- ' | string match -q '*profile*'
 """
         command = [executable, "--no-config", "-c", script, str(path)]

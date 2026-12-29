@@ -249,6 +249,7 @@ def test_sdist_allowlists_only_packaged_starter_files(tmp_path):
     for name in ("pyproject.toml", "README.md"):
         shutil.copyfile(checkout / name, copy / name)
     shutil.copytree(checkout / "starters", copy / "starters")
+    shutil.copytree(checkout / "assets" / "pi-themes", copy / "assets" / "pi-themes")
     shutil.copytree(
         checkout / "src" / "sheba" / "data" / "pi-daily" / "v1",
         copy / "src" / "sheba" / "data" / "pi-daily" / "v1",

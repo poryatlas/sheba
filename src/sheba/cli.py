@@ -192,6 +192,12 @@ def _parse_args(argv: list[str]):
         action=_SingletonOption,
     )
     bootstrap.add_argument("--guardrails-source", metavar="DIR", action=_SingletonOption)
+    bootstrap.add_argument(
+        "--theme",
+        choices=("lytmode", "mocha", "tide", "system"),
+        action=_SingletonOption,
+        help="initial dark terminal theme for managed Pi Daily",
+    )
     bootstrap.add_argument("--dry-run", action="store_true")
     bootstrap.add_argument("--json", action="store_true")
     for command in (native_import, bootstrap):
@@ -302,6 +308,12 @@ def _parse_args(argv: list[str]):
         ):
             raise _invalid_arguments()
         if args.guardrails and (args.host not in (None, HostId.PI) or args.profile == "clean"):
+            raise _invalid_arguments()
+        if args.theme is not None and (
+            args.host not in (None, HostId.PI)
+            or args.profile == "clean"
+            or args.instance == "native"
+        ):
             raise _invalid_arguments()
         if args.guardrails_source is not None:
             if not args.guardrails or args.host not in (None, HostId.PI) or args.profile == "clean":
@@ -2318,6 +2330,7 @@ def _setup_command(args) -> int:
             guardrails=args.guardrails,
             guardrails_source=args.guardrails_source,
             dry_run=args.dry_run,
+            theme=args.theme,
         )
         if interactive:
 

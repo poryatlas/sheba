@@ -228,8 +228,16 @@ def test_wheel_and_sdist_include_exact_pi_daily_files_and_isolated_install(
         assert result.returncode == 0, result.stderr
 
     expected_rel = set(pi_daily.PI_DAILY_ALL_RELPATHS)
+    theme_root = _CHECKOUT / "assets" / "pi-themes"
+    theme_files = {
+        "sheba-lytmode": ("sheba-lytmode.json", "sheba-lytmode.LICENSE.txt"),
+        "sheba-tide": ("sheba-tide.json",),
+        "catppuccin-mocha": ("catppuccin-mocha.json", "catppuccin-mocha.LICENSE.txt"),
+    }
+    wheel_themes = {rel for filenames in theme_files.values() for rel in filenames}
     with TemporaryDirectory(dir=v02_env.root) as dist:
-        run_uv("build", "--offline", "--wheel", "--sdist", "--out-dir", dist)
+        # The default builds the sdist and then builds the wheel from that sdist.
+        run_uv("build", "--offline", "--out-dir", dist)
         (wheel,) = Path(dist).glob("sheba-*.whl")
         (sdist,) = Path(dist).glob("sheba-*.tar.gz")
 
@@ -243,6 +251,13 @@ def test_wheel_and_sdist_include_exact_pi_daily_files_and_isolated_install(
                 assert zf.read(wheel_prefix + rel) == (_DIST_ROOT / rel).read_bytes()
             for r1_name, r1_digest in _R1_CATALOG_DIGESTS.items():
                 assert sha256_bytes(zf.read(f"sheba/presets/catalog/{r1_name}")) == r1_digest
+            theme_prefix = "sheba/_bundled_pi_themes/"
+            found_themes = [
+                name.removeprefix(theme_prefix) for name in names if name.startswith(theme_prefix)
+            ]
+            assert sorted(found_themes) == sorted(wheel_themes)
+            for rel in found_themes:
+                assert zf.read(theme_prefix + rel) == (theme_root / rel).read_bytes()
 
         with tarfile.open(sdist, "r:gz") as tf:
             members = [m.name for m in tf.getmembers() if m.isfile()]
@@ -255,6 +270,16 @@ def test_wheel_and_sdist_include_exact_pi_daily_files_and_isolated_install(
                 extracted = tf.extractfile(name)
                 assert extracted is not None
                 assert extracted.read() == (_DIST_ROOT / rel).read_bytes()
+            theme_marker = "/assets/pi-themes/"
+            found_themes = [name for name in members if theme_marker in name]
+            assert sorted(name.split(theme_marker, 1)[1] for name in found_themes) == sorted(
+                wheel_themes | {"README.md"}
+            )
+            for name in found_themes:
+                rel = name.split(theme_marker, 1)[1]
+                extracted = tf.extractfile(name)
+                assert extracted is not None
+                assert extracted.read() == (theme_root / rel).read_bytes()
 
         install_root = v02_env.root / "isolated-wheel"
         run_uv("venv", "--offline", "--python", sys.executable, str(install_root))
@@ -276,10 +301,11 @@ def test_wheel_and_sdist_include_exact_pi_daily_files_and_isolated_install(
     probe = subprocess.run(
         [
             str(install_root / "bin" / "python"),
+            "-I",
             "-c",
             (
-                "import json; "
-                "from sheba import pi_daily_store, resources, starters; "
+                "import hashlib, json; "
+                "from sheba import pi_daily_store, pi_themes, resources, starters; "
                 "root = pi_daily_store.pi_daily_distribution_root(); "
                 "skills = resources.pi_daily_bundled_skills(); "
                 "kit = starters.load_standard_starter(); "
@@ -288,7 +314,10 @@ def test_wheel_and_sdist_include_exact_pi_daily_files_and_isolated_install(
                 "'skills': sorted(skills), "
                 "'daily_tools': list(kit.global_config.profiles['pi-daily'].pi.tools_add), "
                 "'footer_bytes': len(pi_daily_store.read_verified_distribution_asset("
-                "'extensions/sheba-pi-footer.ts'))"
+                "'extensions/sheba-pi-footer.ts')), "
+                "'themes': {theme: {name: hashlib.sha256(data).hexdigest() "
+                "for name, data in pi_themes.load_pi_theme_files(theme).items()} "
+                f"for theme in {list(theme_files)!r}}}"
                 "}))"
             ),
         ],
@@ -304,6 +333,10 @@ def test_wheel_and_sdist_include_exact_pi_daily_files_and_isolated_install(
     assert payload["skills"] == sorted(pi_daily.PI_DAILY_SKILL_IDS)
     assert payload["daily_tools"] == ["+grep", "+find", "+ls", "+codemode"]
     assert payload["footer_bytes"] == pi_daily.PI_DAILY_FOOTER_PIN.bytes
+    assert payload["themes"] == {
+        theme: {rel: sha256_bytes((theme_root / rel).read_bytes()) for rel in filenames}
+        for theme, filenames in theme_files.items()
+    }
 
 
 def test_pi_daily_store_publish_reuse_tamper_overlap_and_root_rejection(

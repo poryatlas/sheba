@@ -76,8 +76,52 @@ _sheba_complete() {
         fi
         ;;
     esac
-    if [[ "$command" == bootstrap ]] && (( index == 2 )); then
-      candidates='"'"'--profile --instance --instance-name --model --with-guardrails --guardrails --guardrails-source --cwd --dry-run --yes --accept-plan --json --help -h pi codex agy'"'"'
+    if [[ "$command" == bootstrap ]]; then
+      local bootstrap_host='"'"''"'"' bootstrap_profile='"'"''"'"' bootstrap_instance='"'"''"'"'
+      local bootstrap_option='"'"''"'"' token option value
+      for (( i = 2; i < index; i++ )); do
+        token="${arguments[i + offset]}"
+        if [[ -n "$bootstrap_option" ]]; then
+          if [[ "$token" == = ]]; then
+            continue
+          fi
+          option="$bootstrap_option"
+          bootstrap_option='"'"''"'"'
+          value="$token"
+        else
+          case "$token" in
+            --*=*) option="${token%%=*}"; value="${token#*=}" ;;
+            --profile|--instance|--instance-name|--model|--guardrails-source|--cwd|--accept-plan|--theme) bootstrap_option="$token"; continue ;;
+            pi|codex|agy) bootstrap_host="$token"; continue ;;
+            *) continue ;;
+          esac
+        fi
+        case "$option" in
+          --profile) bootstrap_profile="$value" ;;
+          --instance) bootstrap_instance="$value" ;;
+        esac
+      done
+      previous="$bootstrap_option"
+      if (( index == 2 )); then
+        candidates='"'"'--profile --instance --instance-name --model --with-guardrails --guardrails --guardrails-source --cwd --dry-run --yes --accept-plan --json --help -h pi codex agy'"'"'
+      elif [[ "$bootstrap_host" == pi && "$bootstrap_profile" != clean &&
+              "$bootstrap_instance" != native ]]; then
+        candidates+='"'"' --theme'"'"'
+      fi
+      if [[ "$current" == = && -n "$previous" ]]; then
+        current='"'"''"'"'
+      elif [[ "$current" == --*=* && -z "$previous" ]]; then
+        case "${current%%=*}" in
+          --profile|--instance|--instance-name|--model|--guardrails-source|--cwd|--accept-plan|--theme)
+            previous="${current%%=*}"
+            prefix="$previous="
+            current="${current#*=}"
+            ;;
+        esac
+      fi
+      if [[ "$previous" == --theme && " $candidates " != *'"'"' --theme '"'"'* ]]; then
+        candidates='"'"''"'"'
+      fi
     fi
     if [[ "$command" == run || "$command" == check || "$command" == doctor ]]; then
       local expect='"'"''"'"' seen_host='"'"''"'"' token
@@ -144,6 +188,11 @@ _sheba_complete() {
       case "$previous" in
           --instance) candidates='"'"'native managed'"'"' ;;
           --profile) candidates='"'"'clean daily'"'"' ;;
+        --theme)
+          if [[ " $candidates " == *'"'"' --theme '"'"'* ]]; then
+            candidates='"'"'lytmode mocha tide system'"'"'
+          fi
+          ;;
       esac
     fi
   fi
@@ -230,8 +279,52 @@ fi
         fi
         ;;
     esac
-    if [[ "$command" == bootstrap ]] && (( index == 2 )); then
-      candidates='"'"'--profile --instance --instance-name --model --with-guardrails --guardrails --guardrails-source --cwd --dry-run --yes --accept-plan --json --help -h pi codex agy'"'"'
+    if [[ "$command" == bootstrap ]]; then
+      local bootstrap_host='"'"''"'"' bootstrap_profile='"'"''"'"' bootstrap_instance='"'"''"'"'
+      local bootstrap_option='"'"''"'"' token option value
+      for (( i = 2; i < index; i++ )); do
+        token="${arguments[i + offset]}"
+        if [[ -n "$bootstrap_option" ]]; then
+          if [[ "$token" == = ]]; then
+            continue
+          fi
+          option="$bootstrap_option"
+          bootstrap_option='"'"''"'"'
+          value="$token"
+        else
+          case "$token" in
+            --*=*) option="${token%%=*}"; value="${token#*=}" ;;
+            --profile|--instance|--instance-name|--model|--guardrails-source|--cwd|--accept-plan|--theme) bootstrap_option="$token"; continue ;;
+            pi|codex|agy) bootstrap_host="$token"; continue ;;
+            *) continue ;;
+          esac
+        fi
+        case "$option" in
+          --profile) bootstrap_profile="$value" ;;
+          --instance) bootstrap_instance="$value" ;;
+        esac
+      done
+      previous="$bootstrap_option"
+      if (( index == 2 )); then
+        candidates='"'"'--profile --instance --instance-name --model --with-guardrails --guardrails --guardrails-source --cwd --dry-run --yes --accept-plan --json --help -h pi codex agy'"'"'
+      elif [[ "$bootstrap_host" == pi && "$bootstrap_profile" != clean &&
+              "$bootstrap_instance" != native ]]; then
+        candidates+='"'"' --theme'"'"'
+      fi
+      if [[ "$current" == = && -n "$previous" ]]; then
+        current='"'"''"'"'
+      elif [[ "$current" == --*=* && -z "$previous" ]]; then
+        case "${current%%=*}" in
+          --profile|--instance|--instance-name|--model|--guardrails-source|--cwd|--accept-plan|--theme)
+            previous="${current%%=*}"
+            prefix="$previous="
+            current="${current#*=}"
+            ;;
+        esac
+      fi
+      if [[ "$previous" == --theme && " $candidates " != *'"'"' --theme '"'"'* ]]; then
+        candidates='"'"''"'"'
+      fi
     fi
     if [[ "$command" == run || "$command" == check || "$command" == doctor ]]; then
       local expect='"'"''"'"' seen_host='"'"''"'"' token
@@ -298,6 +391,11 @@ fi
       case "$previous" in
           --instance) candidates='"'"'native managed'"'"' ;;
           --profile) candidates='"'"'clean daily'"'"' ;;
+        --theme)
+          if [[ " $candidates " == *'"'"' --theme '"'"'* ]]; then
+            candidates='"'"'lytmode mocha tide system'"'"'
+          fi
+          ;;
       esac
     fi
   fi
@@ -345,6 +443,36 @@ complete -F _sheba_complete sheba
         test $expect_value -eq 0
     else if test "$argv[1]" = bootstrap-host
         test (count $tokens) -eq 2; and test "$tokens[2]" = bootstrap
+    else if test "$argv[1]" = bootstrap-theme
+        test "$tokens[2]" = bootstrap; or return 1
+        set -l host
+        set -l profile
+        set -l instance
+        set -l expect
+        for token in $tokens[3..-1]
+            set -l option
+            set -l value
+            if test -n "$expect"
+                set option "$expect"
+                set expect '"'"''"'"'
+                set value "$token"
+            else if string match -q -- '"'"'--*=*'"'"' "$token"
+                set -l pair (string split -m 1 -- = "$token")
+                set option "$pair[1]"
+                set value "$pair[2]"
+            else if contains -- "$token" --profile --instance --instance-name --model --guardrails-source --cwd --accept-plan --theme
+                set expect "$token"
+            else if contains -- "$token" pi codex agy
+                set host "$token"
+            end
+            switch "$option"
+                case --profile
+                    set profile "$value"
+                case --instance
+                    set instance "$value"
+            end
+        end
+        test "$host" = pi; and test "$profile" != clean; and test "$instance" != native
     else if contains -- "$argv[1]" model mux preset
         test (count $tokens) -eq 2; and test "$tokens[2]" = "$argv[1]"
     else
@@ -359,6 +487,7 @@ complete -c sheba -n '"'"'__sheba_context preset'"'"' -a '"'"'apply remove recov
 complete -c sheba -n '"'"'__sheba_context completion'"'"' -a '"'"'zsh bash fish'"'"'
 complete -c sheba -n '"'"'__sheba_context run-host'"'"' -a '"'"'pi codex agy'"'"'
 complete -c sheba -n '"'"'__sheba_context bootstrap-host'"'"' -a '"'"'pi codex agy'"'"'
+complete -c sheba -n '"'"'__sheba_context bootstrap-theme'"'"' -l theme -r -f -a '"'"'lytmode mocha tide system'"'"'
 complete -c sheba -n '"'"'__sheba_context root'"'"' -l help
 complete -c sheba -n '"'"'__sheba_context root'"'"' -s h
 complete -c sheba -n '"'"'__sheba_context run'"'"' -l profile -r -f -a '"'"'clean daily'"'"'
