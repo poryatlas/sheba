@@ -51,8 +51,11 @@ def test_diagnostics_gate_daily_only_enhancements_by_version(
 
 @pytest.mark.parametrize("command", ["check", "doctor"])
 @pytest.mark.parametrize(("version", "supported"), [("0.9.0", False), ("1.10.0", True)])
+@pytest.mark.parametrize(
+    "skills", [[], ["sheba-repo-navigation"]], ids=["daily-only", "with-skill"]
+)
 def test_daily_enhancement_previews_follow_version_gate(
-    daily_cli, capsys, command, version, supported
+    daily_cli, capsys, command, version, supported, skills
 ):
     _install_pi(daily_cli, version)
     daily_cli.write_global_config(
@@ -62,6 +65,7 @@ def test_daily_enhancement_previews_follow_version_gate(
             prompt_templates=["sheba-do"],
             footer=True,
             footer_nerd_font=True,
+            skills=skills,
         )
     )
 
@@ -69,8 +73,12 @@ def test_daily_enhancement_previews_follow_version_gate(
     launch = report["readiness"]["launch"]
     daily = launch["pi"]
     blocker = "resource_projection_unverified"
-    assert report["resources"]["effective"] == []
-    assert (blocker in report["blockers"]) == (not supported)
+    assert [resource["id"] for resource in report["resources"]["effective"]] == skills
+    assert report["blockers"].count(blocker) == (0 if supported else 1)
+    if not supported:
+        with pytest.raises(ConflictOrDeniedError) as exc:
+            _plan(daily_cli, [], "pi-daily")
+        assert exc.value.code == blocker
     assert daily["tools_add_requested"] == ["+grep"]
     assert daily["tools_add_planned"] == (["+grep"] if supported else [])
     assert daily["tools_skipped"] == ([] if supported else [{"tool": "+grep", "reason": blocker}])
@@ -87,12 +95,45 @@ def test_daily_enhancement_previews_follow_version_gate(
     )
     captured = capsys.readouterr()
     assert not captured.err
+    assert captured.out.splitlines().count(f"Blocker {blocker}") == (0 if supported else 1)
     if supported:
         assert "tools=+grep rules=on prompts=sheba-do footer=on (nerd-font)" in captured.out
     else:
         assert "tools=none rules=off prompts=none footer=off" in captured.out
     for scope in scopes:
         assert f"Component {scope} {action} ({reason})" in captured.out
+
+
+def test_daily_preview_uses_active_mcp_transport_capability(daily_cli, capsys):
+    _install_pi(daily_cli)
+    daily_cli.write_global_config(
+        _daily_global(tools_add=["+grep"], footer=True)
+        + """
+[mcps.fixture]
+transport = "stdio"
+command = "fixture-mcp"
+hosts = ["pi"]
+enabled_by_default = true
+surfaces = ["terminal-tui"]
+"""
+    )
+
+    with pytest.raises(ConflictOrDeniedError) as exc:
+        _plan(daily_cli, [], "pi-daily")
+    blocker = "resource_projection_unverified"
+    assert exc.value.code == blocker
+    terminal = _diagnose(capsys, "--surface", "terminal-tui")
+    (resource,) = terminal["resources"]["effective"]
+    assert (resource["kind"], resource["host_capability"]) == ("mcp", "unverified")
+    assert terminal["blockers"].count(blocker) == 1
+    launch = terminal["readiness"]["launch"]
+    assert {"scope": "pi.footer", "action": "blocked", "reason": blocker} in launch["components"]
+    assert launch["pi"]["tools_skipped"] == [{"tool": "+grep", "reason": blocker}]
+
+    rpc = _diagnose(capsys, "--surface", "t3-rpc")
+    assert rpc["resources"]["effective"] == []
+    assert blocker not in rpc["blockers"]
+    assert rpc["readiness"]["launch"]["pi"]["tools_add_planned"] == ["+grep"]
 
 
 @pytest.mark.parametrize("tools", [[], ["+grep"]], ids=["footer-only", "with-tools"])
@@ -125,10 +166,17 @@ def test_footer_version_gate_preserves_surface_exclusion(daily_cli, capsys, tool
     assert rpc_launch["pi"]["footer"] == terminal_launch["pi"]["footer"]
 
 
-def test_endpoint_lock_takes_priority_for_footer_with_failed_version_gate(daily_cli, capsys):
+@pytest.mark.parametrize(
+    "skills", [[], ["sheba-repo-navigation"]], ids=["daily-only", "with-skill"]
+)
+def test_endpoint_lock_takes_priority_for_footer_with_failed_version_gate(
+    daily_cli, capsys, skills
+):
     _install_pi(daily_cli, "0.9.0")
     _setup_locked_provider(daily_cli)
-    daily_cli.write_global_config(_daily_global(tools_add=["+grep", "+codemode"], footer=True))
+    daily_cli.write_global_config(
+        _daily_global(tools_add=["+grep", "+codemode"], footer=True, skills=skills)
+    )
 
     report = _diagnose(capsys, "--model", "m1", "--surface", "terminal-tui")
 

@@ -1326,19 +1326,26 @@ def _check(args) -> dict:
     pi_daily = native_readiness.pi_daily if native_readiness is not None else None
     is_pi_assistant = bool(host is HostId.PI and parsed.pi_assistant)
     pi_enhancement_blocker = None
-    if (
-        is_pi_assistant
-        and isinstance(pi_daily, PiDailyPlan)
-        and pi_daily.has_enhancements
-        and not (resolution.skills_enabled or resolution.mcps_enabled or resolution.rules_enabled)
-    ):
-        context = resolution.surface_context
-        assert context is not None and context.entry_mode is not None
-        try:
-            verify_pi_daily_enhancement_capability(capability, version, context.entry_mode)
-        except (ConflictOrDeniedError, HostUnavailableError) as exc:
-            pi_enhancement_blocker = exc.code
-            blockers.append(exc.code)
+    if is_pi_assistant and isinstance(pi_daily, PiDailyPlan) and pi_daily.has_enhancements:
+        project_resources = (
+            *resolution.skills_enabled,
+            *resolution.mcps_enabled,
+            *resolution.rules_enabled,
+        )
+        if project_resources:
+            # Launch stops at the first capability failure in projection order.
+            for resource in project_resources:
+                pi_enhancement_blocker = component_blockers.get(f"{resource.kind}:{resource.id}")
+                if pi_enhancement_blocker is not None:
+                    break
+        else:
+            context = resolution.surface_context
+            assert context is not None and context.entry_mode is not None
+            try:
+                verify_pi_daily_enhancement_capability(capability, version, context.entry_mode)
+            except (ConflictOrDeniedError, HostUnavailableError) as exc:
+                pi_enhancement_blocker = exc.code
+                blockers.append(exc.code)
     if (
         host is HostId.PI
         and isinstance(pi_daily, PiDailyPlan)
