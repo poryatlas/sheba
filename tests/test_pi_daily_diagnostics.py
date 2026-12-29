@@ -49,6 +49,104 @@ def test_diagnostics_gate_daily_only_enhancements_by_version(
     assert "resource_projection_unverified" in report["blockers"]
 
 
+@pytest.mark.parametrize("command", ["check", "doctor"])
+@pytest.mark.parametrize(("version", "supported"), [("0.9.0", False), ("1.10.0", True)])
+def test_daily_enhancement_previews_follow_version_gate(
+    daily_cli, capsys, command, version, supported
+):
+    _install_pi(daily_cli, version)
+    daily_cli.write_global_config(
+        _daily_global(
+            tools_add=["+grep"],
+            engineering_rules=True,
+            prompt_templates=["sheba-do"],
+            footer=True,
+            footer_nerd_font=True,
+        )
+    )
+
+    report = _diagnose(capsys, "--surface", "terminal-tui", command=command)
+    launch = report["readiness"]["launch"]
+    daily = launch["pi"]
+    blocker = "resource_projection_unverified"
+    assert report["resources"]["effective"] == []
+    assert (blocker in report["blockers"]) == (not supported)
+    assert daily["tools_add_requested"] == ["+grep"]
+    assert daily["tools_add_planned"] == (["+grep"] if supported else [])
+    assert daily["tools_skipped"] == ([] if supported else [{"tool": "+grep", "reason": blocker}])
+    assert daily["engineering_rules"] is supported
+    assert daily["prompt_templates"] == (["sheba-do"] if supported else [])
+    assert daily["footer"] == {"requested": True, "planned": supported, "nerd_font": supported}
+    action, reason = ("enabled", "surface_allowed") if supported else ("blocked", blocker)
+    scopes = ("pi.engineering_rules", "pi.prompt:sheba-do", "pi.footer")
+    for scope in scopes:
+        assert {"scope": scope, "action": action, "reason": reason} in launch["components"]
+
+    assert (
+        cli.main([command, "--host", "pi", "--profile", "daily", "--surface", "terminal-tui"]) == 0
+    )
+    captured = capsys.readouterr()
+    assert not captured.err
+    if supported:
+        assert "tools=+grep rules=on prompts=sheba-do footer=on (nerd-font)" in captured.out
+    else:
+        assert "tools=none rules=off prompts=none footer=off" in captured.out
+    for scope in scopes:
+        assert f"Component {scope} {action} ({reason})" in captured.out
+
+
+@pytest.mark.parametrize("tools", [[], ["+grep"]], ids=["footer-only", "with-tools"])
+def test_footer_version_gate_preserves_surface_exclusion(daily_cli, capsys, tools):
+    _install_pi(daily_cli, "0.9.0")
+    daily_cli.write_global_config(_daily_global(tools_add=tools, footer=True))
+
+    terminal = _diagnose(capsys, "--surface", "terminal-tui")
+    terminal_launch = terminal["readiness"]["launch"]
+    assert "resource_projection_unverified" in terminal["blockers"]
+    assert {
+        "scope": "pi.footer",
+        "action": "blocked",
+        "reason": "resource_projection_unverified",
+    } in terminal_launch["components"]
+    assert terminal_launch["pi"]["footer"] == {
+        "requested": True,
+        "planned": False,
+        "nerd_font": False,
+    }
+
+    rpc = _diagnose(capsys, "--surface", "t3-rpc")
+    rpc_launch = rpc["readiness"]["launch"]
+    assert ("resource_projection_unverified" in rpc["blockers"]) == bool(tools)
+    assert {
+        "scope": "pi.footer",
+        "action": "excluded",
+        "reason": "terminal_ui_only",
+    } in rpc_launch["components"]
+    assert rpc_launch["pi"]["footer"] == terminal_launch["pi"]["footer"]
+
+
+def test_endpoint_lock_takes_priority_for_footer_with_failed_version_gate(daily_cli, capsys):
+    _install_pi(daily_cli, "0.9.0")
+    _setup_locked_provider(daily_cli)
+    daily_cli.write_global_config(_daily_global(tools_add=["+grep", "+codemode"], footer=True))
+
+    report = _diagnose(capsys, "--model", "m1", "--surface", "terminal-tui")
+
+    assert {"resource_projection_unverified", "endpoint_lock_violation"} <= set(report["blockers"])
+    launch = report["readiness"]["launch"]
+    assert {
+        "scope": "pi.footer",
+        "action": "blocked",
+        "reason": "endpoint_lock_violation",
+    } in launch["components"]
+    assert launch["pi"]["footer"]["planned"] is False
+    assert launch["pi"]["tools_add_planned"] == []
+    assert launch["pi"]["tools_skipped"] == [
+        {"tool": "+grep", "reason": "resource_projection_unverified"},
+        {"tool": "+codemode", "reason": "endpoint_lock_violation"},
+    ]
+
+
 def test_endpoint_lock_tightening_alone_keeps_older_plan_compatible(daily_cli, capsys):
     _install_pi(daily_cli, "0.9.0")
     _setup_locked_provider(daily_cli)

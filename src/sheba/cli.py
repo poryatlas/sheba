@@ -1325,6 +1325,7 @@ def _check(args) -> dict:
     effective_env["SHEBA_SHIM_DEPTH"] = "1"
     pi_daily = native_readiness.pi_daily if native_readiness is not None else None
     is_pi_assistant = bool(host is HostId.PI and parsed.pi_assistant)
+    pi_enhancement_blocker = None
     if (
         is_pi_assistant
         and isinstance(pi_daily, PiDailyPlan)
@@ -1336,6 +1337,7 @@ def _check(args) -> dict:
         try:
             verify_pi_daily_enhancement_capability(capability, version, context.entry_mode)
         except (ConflictOrDeniedError, HostUnavailableError) as exc:
+            pi_enhancement_blocker = exc.code
             blockers.append(exc.code)
     if (
         host is HostId.PI
@@ -1407,6 +1409,7 @@ def _check(args) -> dict:
         component_blockers,
         pi_daily=pi_daily,
         is_pi_assistant=is_pi_assistant,
+        pi_enhancement_blocker=pi_enhancement_blocker,
         blockers=blockers,
     )
 

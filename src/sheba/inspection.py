@@ -110,6 +110,7 @@ def launch_preview_report(
     *,
     pi_daily: object | None = None,
     is_pi_assistant: bool = False,
+    pi_enhancement_blocker: str | None = None,
     blockers: Collection[str] = (),
 ) -> dict[str, object]:
     from sheba.pi_daily import PI_DAILY_GUARDRAILS_VERSION, PiDailyPlan, resolve_pi_intent
@@ -148,6 +149,12 @@ def launch_preview_report(
     asset_blocked = (
         "pi_daily_asset_invalid" in blocker_set or "pi_daily_store_overlap" in blocker_set
     )
+    planned_asset_blocker = "pi_daily_asset_invalid" if asset_blocked else pi_enhancement_blocker
+    enhancement_decision = (
+        ("enabled", "surface_allowed")
+        if pi_enhancement_blocker is None
+        else ("blocked", pi_enhancement_blocker)
+    )
     if pi_plan is not None:
         for item in pi_plan.decisions:
             if item.scope == "pi.guardrails":
@@ -170,7 +177,7 @@ def launch_preview_report(
             if asset_blocked:
                 merged_decisions["pi.engineering_rules"] = ("blocked", "pi_daily_asset_invalid")
             elif pi_plan.engineering_rules_planned:
-                merged_decisions["pi.engineering_rules"] = ("enabled", "surface_allowed")
+                merged_decisions["pi.engineering_rules"] = enhancement_decision
         for template_id in pi_plan.intent.prompt_templates_requested:
             scope = f"pi.prompt:{template_id}"
             if scope in merged_decisions:
@@ -178,14 +185,14 @@ def launch_preview_report(
             if asset_blocked:
                 merged_decisions[scope] = ("blocked", "pi_daily_asset_invalid")
             elif template_id in pi_plan.prompt_templates_planned:
-                merged_decisions[scope] = ("enabled", "surface_allowed")
+                merged_decisions[scope] = enhancement_decision
         if pi_plan.intent.footer_requested and "pi.footer" not in merged_decisions:
             if endpoint_blocked:
                 merged_decisions["pi.footer"] = ("blocked", "endpoint_lock_violation")
             elif asset_blocked:
                 merged_decisions["pi.footer"] = ("blocked", "pi_daily_asset_invalid")
             elif pi_plan.footer_planned:
-                merged_decisions["pi.footer"] = ("enabled", "surface_allowed")
+                merged_decisions["pi.footer"] = enhancement_decision
 
     guardrails_action = merged_decisions.get("pi.guardrails", (None,))[0]
     if guardrails_action in ("pending", "enabled"):
@@ -193,8 +200,8 @@ def launch_preview_report(
             merged_decisions["pi.guardrails"] = ("blocked", "endpoint_lock_violation")
         elif guardrails_action == "pending":
             merged_decisions["pi.guardrails"] = ("blocked", "pi_guardrails_unverified")
-        elif asset_blocked:
-            merged_decisions["pi.guardrails"] = ("blocked", "pi_daily_asset_invalid")
+        elif planned_asset_blocker is not None:
+            merged_decisions["pi.guardrails"] = ("blocked", planned_asset_blocker)
 
     report: dict[str, object] = {
         "surface": context.surface,
@@ -218,21 +225,34 @@ def launch_preview_report(
         and (is_pi_assistant or pi_plan is not None)
     ):
         if pi_plan is not None:
-            tools_planned = [
-                tool
-                for tool in pi_plan.tool_delta
-                if not (endpoint_blocked and tool == "+codemode")
+            tools_planned = []
+            tools_skipped = [
+                {"tool": item.tool, "reason": item.reason} for item in pi_plan.tool_reasons
             ]
-            footer_planned = pi_plan.footer_planned and not endpoint_blocked and not asset_blocked
-            rules_planned = pi_plan.engineering_rules_planned and not asset_blocked
-            prompts_planned = [] if asset_blocked else list(pi_plan.prompt_templates_planned)
+            for tool in pi_plan.tool_delta:
+                tool_blocker = (
+                    "endpoint_lock_violation"
+                    if endpoint_blocked and tool == "+codemode"
+                    else pi_enhancement_blocker
+                )
+                if tool_blocker is None:
+                    tools_planned.append(tool)
+                else:
+                    tools_skipped.append({"tool": tool, "reason": tool_blocker})
+            footer_planned = (
+                pi_plan.footer_planned and not endpoint_blocked and planned_asset_blocker is None
+            )
+            rules_planned = pi_plan.engineering_rules_planned and planned_asset_blocker is None
+            prompts_planned = (
+                list(pi_plan.prompt_templates_planned) if planned_asset_blocker is None else []
+            )
             guardrails_info = pi_plan.guardrails_state
             if guardrails_info is not None:
                 gr_blocker = component_blockers.get("pi.guardrails")
                 gr_planned = (
                     guardrails_info.planned
                     and not endpoint_blocked
-                    and not asset_blocked
+                    and planned_asset_blocker is None
                     and gr_blocker is None
                 )
                 gr_detail = guardrails_info.detail
@@ -244,8 +264,8 @@ def launch_preview_report(
                     gr_detail = "endpoint_lock_violation"
                 elif gr_blocker is not None:
                     gr_detail = gr_blocker
-                elif asset_blocked and guardrails_info.planned:
-                    gr_detail = "pi_daily_asset_invalid"
+                elif planned_asset_blocker is not None and guardrails_info.planned:
+                    gr_detail = planned_asset_blocker
                 guardrails_report = {
                     "requested": guardrails_info.requested,
                     "planned": gr_planned,
@@ -267,9 +287,7 @@ def launch_preview_report(
                 "resource_loading": pi_plan.intent.resource_loading.value,
                 "tools_add_requested": list(pi_plan.intent.tools_add_requested),
                 "tools_add_planned": tools_planned,
-                "tools_skipped": [
-                    {"tool": item.tool, "reason": item.reason} for item in pi_plan.tool_reasons
-                ],
+                "tools_skipped": tools_skipped,
                 "engineering_rules": rules_planned,
                 "prompt_templates": prompts_planned,
                 "footer": {
