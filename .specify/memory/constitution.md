@@ -32,7 +32,8 @@
 ### VI. Honest Evidence, Observable Facts & Repository Hygiene
 - Observation contracts MUST keep `Declared`, `On-Disk`, and entry-specific `Runtime Observed` strictly separate: read-only checks observing drift MUST exit `0` with `drifted: true`, while write commands encountering drift or conflict MUST exit `4` (except explicit ledger-only reconciliation via `claim --accept-current` for `converged_unrecorded` `C == D != B`). Resource footprint reports MUST separate rule bytes, skill index/frontmatter bytes, and on-demand skill body bytes, mark dynamic MCP tool schemas as `unknown`, and MUST NOT fabricate token counts or billing from byte counts.
 - Verification reporting MUST keep test execution statuses (`PASS`, `FAIL`, `BLOCKED`, `NOT RUN`) strictly separate from capability states (`passed`, `failed`, `unmet`, `unverified`). Missing binaries, unavailable OS tracers, or skipped tests MUST log `BLOCKED` and keep capabilities `unverified` (never `PASS`). Lower tiers (`L0`/`L1`) MUST NEVER vouch for higher tiers (`L2`/`L3`), and terminal runs MUST NEVER vouch for orchestrator threads.
-- Contributors MUST NEVER develop directly on `main`, MUST follow Conventional Commits 1.0 with valid author identity, MUST keep temporary/runtime/sensitive files out of Git, and MUST keep English documentation authoritative with only optional `README.zh-CN.md`.
+- Contributors MUST NEVER develop directly on `main`, MUST follow Conventional Commits 1.0 with valid author identity, and MUST keep temporary/runtime/sensitive files out of Git.
+- English documentation MUST remain authoritative. For user-facing changes, contributors MUST update `README.md` first and bring `README.zh-CN.md` into sync in the same pull request. Internal documents may remain in English only.
 
 ## Technology & Security Constraints
 
@@ -57,4 +58,4 @@
 - **Future Scope Boundary**: Items under `ROADMAP.md` `Future` are uncommitted candidates and become delivery commitments ONLY when assigned an explicit milestone and standalone acceptance gate.
 - **Versioning Policy**: Semantic versioning (`MAJOR.MINOR.PATCH`): `MAJOR` for backward-incompatible principle removals or redefinitions, `MINOR` for new principles or materially expanded mandatory scope, `PATCH` for clarifications and wording refinements.
 
-**Version**: 1.1.0 | **Ratified**: 2026-12-01 | **Last Amended**: 2026-12-01
+**Version**: 1.2.0 | **Ratified**: 2026-12-01 | **Last Amended**: 2026-12-29

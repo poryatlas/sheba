@@ -17,5 +17,5 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) for full workflow details. Authoritative
 4. **Stay Aligned with Design & Milestone Boundaries**:
    - Follow [docs/DESIGN.md](docs/DESIGN.md) and [ROADMAP.md](ROADMAP.md): 3-tier config & fail-closed visibility first, unmodified native hosts & launch-time shims (`sheba export-bin`) first, zero-secret-open boundaries, safe 3-way drift-protected native writes only within verified write windows, and thin clients (`sheba.nvim`, `MuxAdapter`, `ReviewBridge`) over the CLI core.
 5. **Keep Docs Concise & Evidence Honest**:
-   - English (`README.md`, `ROADMAP.md`, `docs/DESIGN.md`, `CONTRIBUTING.md`) is authoritative; keep optional [README.zh-CN.md](README.zh-CN.md) aligned when user-facing status or examples change, and do not add intermediate or duplicate translated spec documents.
+   - English is authoritative. For user-facing changes, update [README.md](README.md) first and keep [README.zh-CN.md](README.zh-CN.md) in sync in the same pull request. Internal documents need no translation. Do not add intermediate or duplicate translated specs.
    - Keep test execution statuses (`PASS` / `FAIL` / `BLOCKED` / `NOT RUN`) separate from capability states (`passed` / `failed` / `unmet` / `unverified`); never let disk state vouch for runtime selection or terminal tests vouch for orchestrator sessions.

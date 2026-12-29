@@ -18,5 +18,6 @@
 
 ## Documentation & Compatibility
 
-- [ ] Updated `README.md`, `ROADMAP.md`, or `docs/DESIGN.md` (and optional `README.zh-CN.md` if user-facing status/examples changed)
+- [ ] For user-facing changes, updated the English `README.md` first and synced `README.zh-CN.md` in this PR
+- [ ] Updated `ROADMAP.md` and `docs/DESIGN.md` where applicable
 - [ ] No unintended breaking changes to CLI flags, exit codes, JSON contracts, or schemas
