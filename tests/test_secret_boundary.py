@@ -1505,14 +1505,16 @@ def _run_wheel_setup(*argv: str) -> None:
     assert result.returncode == 0, result.stderr
 
 
-def _install_wheel(wheel: Path, python: str | Path, *options: str) -> None:
+def _install_wheel(
+    wheel: Path, python: str | Path, *options: str, compile_bytecode: bool = False
+) -> None:
     _run_wheel_setup(
         "pip",
         "install",
         "--offline",
         "--no-build",
         "--no-deps",
-        "--no-compile",
+        "--compile-bytecode" if compile_bytecode else "--no-compile",
         "--link-mode",
         "copy",
         "--python",
@@ -1549,6 +1551,50 @@ def wheel_venv(boundary_env: HermeticEnv, sheba_wheel: Path) -> Path:
         shutil.rmtree(cache)
     assert not list(install_root.rglob("*.pyc"))
     return install_root
+
+
+def test_installed_console_reuses_precompiled_bytecode(
+    boundary_env: HermeticEnv, repo: Path, sheba_wheel: Path
+) -> None:
+    install_root = boundary_env.root / "compiled-install"
+    _run_wheel_setup("venv", "--offline", "--python", sys.executable, str(install_root))
+    _install_wheel(sheba_wheel, install_root / "bin" / "python", compile_bytecode=True)
+    (site_packages,) = install_root.glob("lib/python*/site-packages")
+    cli_source = site_packages / "sheba" / "cli.py"
+    (bytecode,) = cli_source.parent.glob("__pycache__/cli.*.pyc")
+
+    probe_dir = boundary_env.root / "compile-probe"
+    probe_dir.mkdir()
+    marker = "compiled installed sheba.cli"
+    (probe_dir / "sitecustomize.py").write_text(
+        "import sys\n"
+        "def audit(event, args):\n"
+        f"    if event == 'compile' and args[1] == {str(cli_source)!r}:\n"
+        f"        print({marker!r}, file=sys.stderr)\n"
+        "sys.addaudithook(audit)\n",
+        encoding="utf-8",
+    )
+    env = boundary_env.env | {"PYTHONPATH": str(probe_dir)}
+    del env["PYTHONDONTWRITEBYTECODE"]
+
+    for expect_compile in (False, True):
+        if expect_compile:
+            # Verify that the same launch compiles cli.py when its cache is missing.
+            bytecode.unlink()
+        before_install = _snapshot_tree(install_root)
+        result = subprocess.run(
+            [str(install_root / "bin" / "sheba"), "check", "--json"],
+            cwd=repo,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=20,
+        )
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout)["schema_version"] == 1
+        assert (marker in result.stderr.splitlines()) is expect_compile, result.stderr
+        assert _snapshot_tree(install_root) == before_install
 
 
 def test_installed_diagnostics_are_read_only_with_cold_python_cache(

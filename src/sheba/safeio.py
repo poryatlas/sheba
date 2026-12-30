@@ -553,6 +553,11 @@ def is_inside_any_git_worktree(path: str | Path) -> bool:
     return False
 
 
+def path_parts_overlap(parts: tuple[str, ...], root_parts: tuple[str, ...]) -> bool:
+    """Check containment in either direction for absolute POSIX path parts with anchors."""
+    return parts[: len(root_parts)] == root_parts or root_parts[: len(parts)] == parts
+
+
 def paths_overlap_projection_root(
     candidates: Iterable[str | Path | None],
     env: dict[str, str],
@@ -562,11 +567,8 @@ def paths_overlap_projection_root(
     """Recognize both the current projection root and roots belonging to other state homes."""
     projected = resolve_state_dir(env) / "projected"
     reject_protected_path(projected)
-    lexical_root = Path(os.path.abspath(projected))
-    canonical_root = None
-
-    def overlaps(path: Path, root: Path) -> bool:
-        return path.is_relative_to(root) or root.is_relative_to(path)
+    lexical_root_parts = Path(os.path.abspath(projected)).parts
+    canonical_root_parts = None
 
     def exists(path: Path) -> bool:
         try:
@@ -594,20 +596,27 @@ def paths_overlap_projection_root(
             if candidate is None or candidate == "":
                 continue
             lexical = Path(os.path.abspath(candidate))
+            lexical_parts = lexical.parts
             # A known lexical overlap needs no filesystem metadata.
-            if overlaps(lexical, lexical_root) or _PROJECTION_PATH_RE.search(lexical.as_posix()):
-                return True
-            canonical = Path(realpath_preserving_io(candidate))
-            if overlaps(canonical, lexical_root) or _PROJECTION_PATH_RE.search(
-                canonical.as_posix()
+            if path_parts_overlap(lexical_parts, lexical_root_parts) or _PROJECTION_PATH_RE.search(
+                lexical.as_posix()
             ):
                 return True
-            if canonical_root is None:
-                canonical_root = Path(realpath_preserving_io(projected))
+            canonical = Path(realpath_preserving_io(candidate))
+            if canonical != lexical and (
+                path_parts_overlap(canonical.parts, lexical_root_parts)
+                or _PROJECTION_PATH_RE.search(canonical.as_posix())
+            ):
+                return True
+            if canonical_root_parts is None:
+                canonical_root_parts = Path(realpath_preserving_io(projected)).parts
             for path in dict.fromkeys((lexical, canonical)):
-                if overlaps(path, canonical_root):
+                parts = path.parts
+                if canonical_root_parts != lexical_root_parts and path_parts_overlap(
+                    parts, canonical_root_parts
+                ):
                     return True
-                if any(
+                if "projected" in parts and any(
                     ancestor.name == "projected" and has_state_marker(ancestor.parent)
                     for ancestor in (path, *path.parents)
                 ):

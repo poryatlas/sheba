@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import subprocess
 import tomllib
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from shlex import join
 
@@ -16,6 +18,26 @@ from sheba.config import _has_link, merge_preferences
 from sheba.hosts import get_adapter
 from sheba.hosts.agy import _validate_acp_plugin_projection, _validate_standalone_plugins
 from sheba.hosts.import_config import _HOME_DEFAULTS, _ROOT_FIELDS, _expand_home
+from sheba.pi_daily import PI_DAILY_PROFILE_ID, PI_DAILY_SKILL_IDS_SET
+from sheba.pi_daily_store import guard_store_destination
+from sheba.pi_guardrails import (
+    PI_GUARDRAILS_IMPORT_KEY,
+    PI_GUARDRAILS_MANIFEST_ID,
+    PI_GUARDRAILS_SOURCE_TREE_SHA256,
+    PI_GUARDRAILS_TREE_SHA256,
+    GuardrailsError,
+    check_guardrails_policy_overrides,
+    check_guardrails_shadow_node_modules,
+    default_guardrails_source_dir,
+    guardrails_evidence_state,
+    guardrails_sealed_root,
+    publish_guardrails_tree_locked,
+    read_and_verify_guardrails_source,
+    rollback_guardrails_preparation,
+    validate_guardrails_source_arg,
+    verify_guardrails_host_target,
+    verify_sealed_guardrails_tree,
+)
 from sheba.policy import resolve_effective
 from sheba.provenance import redact_identifier, redact_launcher_label, redact_path
 from sheba.setup_plan import (
@@ -39,12 +61,16 @@ from sheba.starters import load_standard_starter
 from sheba.tomledit import decode_host_toml_bytes
 from sheba.types import (
     ID_RE,
+    CapabilityState,
     ConflictOrDeniedError,
+    ExitCode,
     HostId,
     HostUnavailableError,
     InvalidInputError,
     LoadedConfig,
     MissingBindingError,
+    Surface,
+    SurfaceContext,
     Visibility,
 )
 
@@ -53,6 +79,12 @@ _INITIAL_FILES = {
     HostId.PI: ("settings.json", b"{}\n"),
     HostId.CODEX: ("config.toml", b""),
     HostId.AGY: ("antigravity-cli/settings.json", b"{}\n"),
+}
+_PI_THEME_IDS = {
+    "lytmode": "sheba-lytmode",
+    "mocha": "catppuccin-mocha",
+    "tide": "sheba-tide",
+    "system": None,
 }
 
 
@@ -64,10 +96,123 @@ class BootstrapOptions:
     instance_name: str | None = None
     model: str | None = None
     guardrails: bool = False
+    guardrails_source: str | None = None
     dry_run: bool = False
+    theme: str | None = None
 
 
 _NATIVE_DIR_NAMES = frozenset({".pi", ".codex", ".gemini", "antigravity-cli"})
+_LEGACY_PI_DAILY_KEYS = frozenset(
+    {"host", "shim_name", "arg_precedence", "instance_id", "default_model", "pi"}
+)
+_PI_DAILY_PRESERVED_KEYS = frozenset({"instance_id", "default_model", "pi"})
+_PI_DAILY_PRESERVED_PI_KEYS = frozenset({"guardrails", "footer_nerd_font"})
+
+
+def _flatten_leaf_fields(
+    prefix: tuple[str, ...], table: Mapping[str, object]
+) -> dict[tuple[str, ...], object]:
+    """Expand nested TOML tables into leaf key tuples, preserving empty nested tables."""
+    leaves: dict[tuple[str, ...], object] = {}
+    for key, value in table.items():
+        path = (*prefix, key)
+        if isinstance(value, dict) and value:
+            leaves.update(_flatten_leaf_fields(path, value))
+        else:
+            leaves[path] = value
+    return leaves
+
+
+def _set_leaf_field(
+    fields: dict[tuple[str, ...], object], key: tuple[str, ...], value: object
+) -> None:
+    """Insert a leaf key and remove any empty ancestor table placeholder."""
+    for idx in range(1, len(key)):
+        if fields.get(key[:idx]) == {}:
+            fields.pop(key[:idx], None)
+    fields[key] = value
+
+
+def _prune_empty_ancestors(fields: dict[tuple[str, ...], object]) -> None:
+    """Remove empty table placeholders whenever a descendant leaf key is present."""
+    for key in list(fields):
+        for idx in range(1, len(key)):
+            ancestor = key[:idx]
+            if fields.get(ancestor) == {}:
+                fields.pop(ancestor, None)
+
+
+def _is_legacy_standard_pi_daily(table: object) -> bool:
+    """Match an unmodified PR 1/2 standard ``profiles.pi-daily`` table."""
+    if not isinstance(table, dict):
+        return False
+    if (
+        table.get("host") != "pi"
+        or table.get("shim_name") != "pi-daily"
+        or table.get("arg_precedence") != "caller-wins"
+    ):
+        return False
+    if not set(table.keys()).issubset(_LEGACY_PI_DAILY_KEYS):
+        return False
+    if "pi" in table:
+        pi_table = table["pi"]
+        if (
+            not isinstance(pi_table, dict)
+            or not pi_table
+            or set(pi_table.keys()) != {"guardrails"}
+            or type(pi_table["guardrails"]) is not bool
+        ):
+            return False
+    return True
+
+
+def _is_standard_pi_daily_current(table: object, starter_daily: Mapping[str, object]) -> bool:
+    """Return True when ``table`` matches the current starter Pi Daily defaults."""
+    if not isinstance(table, dict):
+        return False
+    expected_top = {
+        key: value for key, value in starter_daily.items() if key not in _PI_DAILY_PRESERVED_KEYS
+    }
+    actual_top = {key: value for key, value in table.items() if key not in _PI_DAILY_PRESERVED_KEYS}
+    if actual_top != expected_top:
+        return False
+    if not set(table.keys()).issubset(set(starter_daily) | _PI_DAILY_PRESERVED_KEYS):
+        return False
+    pi_table = table.get("pi")
+    starter_pi = starter_daily.get("pi")
+    if not isinstance(pi_table, dict) or not isinstance(starter_pi, dict):
+        return False
+    actual_pi = {
+        key: value for key, value in pi_table.items() if key not in _PI_DAILY_PRESERVED_PI_KEYS
+    }
+    if actual_pi != starter_pi:
+        return False
+    return set(pi_table.keys()).issubset(set(starter_pi) | _PI_DAILY_PRESERVED_PI_KEYS)
+
+
+def _missing_pi_daily_leaves(
+    table: Mapping[str, object], starter_daily: Mapping[str, object]
+) -> dict[tuple[str, ...], object]:
+    """Return leaf additions needed to upgrade a legacy standard ``pi-daily`` table."""
+    existing = _flatten_leaf_fields(("profiles", PI_DAILY_PROFILE_ID), table)
+    desired = _flatten_leaf_fields(("profiles", PI_DAILY_PROFILE_ID), starter_daily)
+    return {path: value for path, value in desired.items() if path not in existing}
+
+
+def _merged_legacy_pi_daily(
+    table: Mapping[str, object], starter_daily: Mapping[str, object]
+) -> dict[str, object]:
+    merged: dict[str, object] = dict(table)
+    for key, value in starter_daily.items():
+        if key == "pi" and isinstance(value, dict):
+            existing_pi = table.get("pi")
+            merged_pi = dict(existing_pi) if isinstance(existing_pi, dict) else {}
+            for subkey, subval in value.items():
+                merged_pi.setdefault(subkey, subval)
+            merged["pi"] = merged_pi
+        else:
+            merged.setdefault(key, value)
+    return merged
 
 
 def _has_native_dir_part(path: Path) -> bool:
@@ -130,7 +275,20 @@ def _path_stamp(path: Path):
         return None
 
 
-def _new_root(plan: SetupPlan, root: Path, occupied: list[Path], env: dict[str, str]) -> None:
+def _managed_instances_dir(host: HostId, home: Path, env: dict[str, str]) -> Path:
+    data = Path(env.get("XDG_DATA_HOME") or home / ".local/share").absolute()
+    return data / "sheba" / "instances" / host.value
+
+
+def _new_root(
+    plan: SetupPlan,
+    root: Path,
+    occupied: list[Path],
+    env: dict[str, str],
+    *,
+    pi_daily_startup: bool = False,
+    pi_theme_id: str | None = None,
+) -> None:
     safeio.reject_secret_persisted_paths(root)
     if (
         _path_stamp(root) is not None
@@ -148,8 +306,35 @@ def _new_root(plan: SetupPlan, root: Path, occupied: list[Path], env: dict[str, 
     with safeio.open_publish_dir(ancestor, check_mode=False):
         pass
     relpath, content = _INITIAL_FILES[plan.host]
-    initial = root / relpath
     plan.directories.append(root)
+    if pi_daily_startup:
+        settings = {"quietStartup": "header"}
+        if pi_theme_id is not None:
+            from sheba.pi_themes import load_pi_theme_files
+
+            files = load_pi_theme_files(pi_theme_id)
+            theme_files = []
+            plan.directories.append(root / "themes")
+            for name in sorted(files, key=lambda name: (name != f"{pi_theme_id}.json", name)):
+                path = Path("themes") / name
+                raw = files[name]
+                plan.writes.append(Write("instance", Snapshot(root / path, None, None), raw))
+                theme_files.append(
+                    {"path": path.as_posix(), "sha256": hashlib.sha256(raw).hexdigest()}
+                )
+            initial_theme = {"name": pi_theme_id, "files": theme_files}
+            plan.details["initial_theme"] = initial_theme
+            plan.fingerprint["initial_theme"] = initial_theme
+            settings["theme"] = f"system/{pi_theme_id}"
+        content = (json.dumps(settings, indent=2) + "\n").encode()
+        initial_settings = {
+            "scope": "new_managed_instance",
+            "path": relpath,
+            "values": settings,
+        }
+        plan.details["initial_settings"] = initial_settings
+        plan.fingerprint["initial_settings"] = initial_settings
+    initial = root / relpath
     if initial.parent != root:
         plan.directories.append(initial.parent)
     plan.writes.append(Write("instance", Snapshot(initial, None, None), content))
@@ -198,11 +383,26 @@ def _bootstrap_profile(loaded: LoadedConfig | None, host: HostId, requested: str
     return chosen or f"{host}-daily"
 
 
+def _standard_pi_daily_layers(snapshots: tuple[Snapshot, Snapshot]) -> bool:
+    starter = load_standard_starter()
+    starter_daily = tomllib.loads(starter.global_bytes.decode())["profiles"][PI_DAILY_PROFILE_ID]
+    for snapshot in snapshots:
+        table = tomllib.loads(decode_host_toml_bytes(snapshot.raw or b"")).get("profiles", {})
+        if PI_DAILY_PROFILE_ID in table:
+            daily = table[PI_DAILY_PROFILE_ID]
+            if not (
+                _is_legacy_standard_pi_daily(daily)
+                or _is_standard_pi_daily_current(daily, starter_daily)
+            ):
+                return False
+    return True
+
+
 def choose_bootstrap_options(
     cwd: str, env: dict[str, str], options: BootstrapOptions, ask: Callable[[str], str]
 ) -> BootstrapOptions:
     """Offer defaults when an operator has requested an interactive setup."""
-    loaded, _, _ = _load_layers(env, cwd=cwd)
+    loaded, global_snapshot, machine_snapshot = _load_layers(env, cwd=cwd)
     default_host = merge_preferences(loaded, validate_references=False).host
     if default_host not in SUPPORTED_HOSTS:
         default_host = HostId.PI
@@ -246,13 +446,55 @@ def choose_bootstrap_options(
         if options.model is not None
         else ask("Model ID [keep current selection]: ") or None
     )
+    selected = (
+        default_profile if profile == options.profile else _bootstrap_profile(loaded, host, profile)
+    )
     guardrails = options.guardrails or (
         host is HostId.PI
-        and _bootstrap_profile(loaded, host, profile) in ("daily", "pi-daily")
-        and ask("Record Guardrails intent? [y/N] ").lower() in {"y", "yes"}
+        and selected in ("daily", PI_DAILY_PROFILE_ID)
+        and ask(
+            "Enable offline Guardrails 0.24.2 for Pi Daily terminal-tui launches? "
+            "(Adds startup overhead; excluded on RPC/headless) [y/N] "
+        ).lower()
+        in {"y", "yes"}
     )
+    if options.guardrails_source is not None and (
+        not guardrails or host is not HostId.PI or selected not in ("daily", PI_DAILY_PROFILE_ID)
+    ):
+        raise InvalidInputError(
+            "--guardrails-source requires --with-guardrails on the Pi daily profile",
+            code="invalid_arguments",
+        )
+    theme = options.theme
+    if (
+        theme is None
+        and host is HostId.PI
+        and selected == PI_DAILY_PROFILE_ID
+        and instance == "managed"
+    ):
+        bound = loaded.profiles.get(selected) if loaded else None
+        bound_instance = bound.instance_id if bound else None
+        name = options.instance_name or bound_instance or "default"
+        home = Path(safeio.resolve_home_dir(env))
+        candidate = _managed_instances_dir(host, home, env) / name
+        if (
+            bound_instance in (None, name)
+            and (settings is None or name not in settings.instances)
+            and _path_stamp(candidate) is None
+            and (bound is None or _standard_pi_daily_layers((global_snapshot, machine_snapshot)))
+        ):
+            theme = (
+                ask("Dark terminal theme (lytmode recommended, mocha, tide, system) [system]: ")
+                or None
+            )
     return replace(
-        options, host=host, instance=instance, profile=profile, model=model, guardrails=guardrails
+        options,
+        host=host,
+        instance=instance,
+        profile=profile,
+        model=model,
+        guardrails=guardrails,
+        theme=theme,
     )
 
 
@@ -263,10 +505,38 @@ def build_bootstrap_plan(cwd: str, env: dict[str, str], options: BootstrapOption
     if host not in SUPPORTED_HOSTS:
         host = HostId.PI
     selected = _bootstrap_profile(loaded, host, options.profile)
+    bound = loaded.profiles.get(selected) if loaded else None
+    settings = machine.hosts.get(host) if machine else None
+    native_root = _native_root(host, settings, cwd, env)
+    bound_instance = bound.instance_id if bound else None
+    instance = options.instance or (
+        "managed"
+        if bound_instance or _path_stamp(native_root) is None or options.instance_name
+        else "native"
+    )
+    theme = options.theme
+    if theme is not None and (
+        theme not in _PI_THEME_IDS
+        or host is not HostId.PI
+        or selected != PI_DAILY_PROFILE_ID
+        or instance != "managed"
+    ):
+        raise InvalidInputError(
+            "--theme requires a supported theme and the managed Pi daily profile",
+            code="invalid_arguments",
+        )
     if options.guardrails and (host is not HostId.PI or selected not in ("daily", "pi-daily")):
         raise InvalidInputError(
             "guardrails requires the Pi daily profile", code="invalid_arguments"
         )
+    explicit_guardrails_source: Path | None = None
+    if options.guardrails_source is not None:
+        if not options.guardrails or host is not HostId.PI or selected not in ("daily", "pi-daily"):
+            raise InvalidInputError(
+                "--guardrails-source requires --with-guardrails on the Pi daily profile",
+                code="invalid_arguments",
+            )
+        explicit_guardrails_source = validate_guardrails_source_arg(options.guardrails_source)
 
     if any(
         redact_identifier(value) != value
@@ -294,6 +564,8 @@ def build_bootstrap_plan(cwd: str, env: dict[str, str], options: BootstrapOption
             "guardrails": options.guardrails,
         },
     )
+    if theme is not None:
+        plan.fingerprint["theme_choice"] = theme
     starter = load_standard_starter()
     starter_data = tomllib.loads(starter.global_bytes.decode())
     plan.fingerprint["starter"] = [
@@ -304,41 +576,100 @@ def build_bootstrap_plan(cwd: str, env: dict[str, str], options: BootstrapOption
     machine_data = tomllib.loads(decode_host_toml_bytes(machine_snapshot.raw or b""))
     global_profiles = global_data.get("profiles", {})
     machine_profiles = machine_data.get("profiles", {})
+    starter_pi_daily = starter_data["profiles"][PI_DAILY_PROFILE_ID]
+    migrated_global_pi_daily: dict[str, object] | None = None
+    migrated_machine_pi_daily: dict[str, object] | None = None
+    guardrails_reimport = (
+        host is HostId.PI
+        and selected == PI_DAILY_PROFILE_ID
+        and options.guardrails
+        and bound is not None
+        and bound.pi is not None
+        and bound.pi.guardrails
+    )
+    managed_guardrails_reimport = guardrails_reimport and instance == "managed"
 
     def materialize_profile(profile_id):
-        fields = (
-            machine_profiles.get(profile_id)
-            or global_profiles.get(profile_id)
-            or starter_data["profiles"][profile_id]
-        )
-        machine_fields.update(
-            {("profiles", profile_id, key): value for key, value in fields.items()}
-        )
+        if profile_id == PI_DAILY_PROFILE_ID and host is HostId.PI:
+            if migrated_machine_pi_daily is not None:
+                fields = migrated_machine_pi_daily
+            elif profile_id in machine_profiles:
+                fields = machine_profiles[profile_id]
+            elif migrated_global_pi_daily is not None:
+                fields = migrated_global_pi_daily
+            elif profile_id in global_profiles:
+                fields = global_profiles[profile_id]
+            else:
+                fields = starter_data["profiles"][profile_id]
+        else:
+            fields = (
+                machine_profiles.get(profile_id)
+                or global_profiles.get(profile_id)
+                or starter_data["profiles"][profile_id]
+            )
+        machine_fields.update(_flatten_leaf_fields(("profiles", profile_id), fields))
 
-    global_fields = {("schema_version",): 1}
+    global_fields: dict[tuple[str, ...], object] = {("schema_version",): 1}
     for section in ("profiles", "model_templates"):
-        global_fields.update(
-            {
-                (section, name, key): value
-                for name, item in starter_data[section].items()
-                if section != "profiles" or name not in global_profiles
-                for key, value in item.items()
-            }
-        )
-    machine_fields = {
+        for name, item in starter_data[section].items():
+            if section == "profiles" and (
+                name in global_profiles or (managed_guardrails_reimport and name != selected)
+            ):
+                continue
+            global_fields.update(_flatten_leaf_fields((section, name), item))
+    machine_fields: dict[tuple[str, ...], object] = {
         ("schema_version",): 1,
-        ("defaults", "profiles", host.value): selected,
         ("hosts", host.value, "binary"): binary,
     }
-    settings = machine.hosts.get(host) if machine else None
-    native_root = _native_root(host, settings, cwd, env)
-    bound = loaded.profiles.get(selected) if loaded else None
-    bound_instance = bound.instance_id if bound else None
-    instance = options.instance or (
-        "managed"
-        if bound_instance or _path_stamp(native_root) is None or options.instance_name
-        else "native"
-    )
+    preserve_default = guardrails_reimport and _bootstrap_profile(loaded, host, None) != selected
+    if preserve_default:
+        plan.skipped.append(
+            {
+                "target": "machine",
+                "key": "defaults.profiles.pi",
+                "reason": "existing_default_preserved",
+            }
+        )
+    else:
+        machine_fields[("defaults", "profiles", host.value)] = selected
+    pi_daily_customized = False
+    if host is HostId.PI:
+        if PI_DAILY_PROFILE_ID in global_profiles:
+            existing_global_daily = global_profiles[PI_DAILY_PROFILE_ID]
+            if _is_legacy_standard_pi_daily(existing_global_daily):
+                global_fields.update(
+                    _missing_pi_daily_leaves(existing_global_daily, starter_pi_daily)
+                )
+                migrated_global_pi_daily = _merged_legacy_pi_daily(
+                    existing_global_daily, starter_pi_daily
+                )
+            elif not _is_standard_pi_daily_current(existing_global_daily, starter_pi_daily):
+                pi_daily_customized = True
+                plan.skipped.append(
+                    {
+                        "target": "global",
+                        "key": f"profiles.{PI_DAILY_PROFILE_ID}",
+                        "reason": "custom_profile_preserved",
+                    }
+                )
+        if PI_DAILY_PROFILE_ID in machine_profiles:
+            existing_machine_daily = machine_profiles[PI_DAILY_PROFILE_ID]
+            if not pi_daily_customized and _is_legacy_standard_pi_daily(existing_machine_daily):
+                machine_fields.update(
+                    _missing_pi_daily_leaves(existing_machine_daily, starter_pi_daily)
+                )
+                migrated_machine_pi_daily = _merged_legacy_pi_daily(
+                    existing_machine_daily, starter_pi_daily
+                )
+            elif not _is_standard_pi_daily_current(existing_machine_daily, starter_pi_daily):
+                pi_daily_customized = True
+                plan.skipped.append(
+                    {
+                        "target": "machine",
+                        "key": f"profiles.{PI_DAILY_PROFILE_ID}",
+                        "reason": "custom_profile_preserved",
+                    }
+                )
     if options.instance_name and (
         instance == "native" or not ID_RE.fullmatch(options.instance_name)
     ):
@@ -348,8 +679,7 @@ def build_bootstrap_plan(cwd: str, env: dict[str, str], options: BootstrapOption
             "selected profile is already bound to an instance", code="setup_field_conflict"
         )
     home = Path(safeio.resolve_home_dir(env))
-    data = Path(env.get("XDG_DATA_HOME") or home / ".local/share").absolute()
-    instances = data / "sheba" / "instances" / host.value
+    instances = _managed_instances_dir(host, home, env)
     settings_by_host = machine.hosts if machine else {}
     process_cwd = os.getcwd()
     cwds = (cwd,) if os.path.abspath(cwd) == os.path.abspath(process_cwd) else (cwd, process_cwd)
@@ -392,9 +722,36 @@ def build_bootstrap_plan(cwd: str, env: dict[str, str], options: BootstrapOption
     if instance == "managed":
         name = options.instance_name or bound_instance or "default"
         registered = settings.instances.get(name) if settings else None
+        theme_id = None
+        if theme is not None:
+            if registered is not None or pi_daily_customized:
+                plan.skipped.append(
+                    {
+                        "target": "instance",
+                        "key": "theme",
+                        "reason": (
+                            "existing_instance_preserved"
+                            if registered is not None
+                            else "custom_profile_preserved"
+                        ),
+                    }
+                )
+            else:
+                theme_id = _PI_THEME_IDS[theme]
         root = instances / name
         if registered is None:
-            _new_root(plan, root, occupied, env)
+            _new_root(
+                plan,
+                root,
+                occupied,
+                env,
+                pi_daily_startup=(
+                    host is HostId.PI
+                    and selected == PI_DAILY_PROFILE_ID
+                    and not pi_daily_customized
+                ),
+                pi_theme_id=theme_id,
+            )
             machine_fields[("hosts", host.value, "instances", name, "root_dir")] = str(root)
             machine_fields[("hosts", host.value, "instances", name, "visibility")] = "public"
         else:
@@ -418,7 +775,12 @@ def build_bootstrap_plan(cwd: str, env: dict[str, str], options: BootstrapOption
             with safeio.open_publish_dir(root, check_mode=False):
                 pass
         plan.fingerprint["instance"] = [instance, name, str(root), _path_stamp(root)]
-        for profile_id in dict.fromkeys((f"{host}-clean", f"{host}-daily", selected)):
+        profile_ids = (
+            (selected,)
+            if managed_guardrails_reimport
+            else (f"{host}-clean", f"{host}-daily", selected)
+        )
+        for profile_id in dict.fromkeys(profile_ids):
             materialize_profile(profile_id)
             key = ("profiles", profile_id, "instance_id")
             if profile_id == selected and bound_instance not in (None, name):
@@ -483,10 +845,22 @@ def build_bootstrap_plan(cwd: str, env: dict[str, str], options: BootstrapOption
             )
     if options.guardrails:
         key = ("profiles", selected, "pi", "guardrails")
-        if machine_fields.get(key[:-1], {}).get("guardrails", True) is False:
+        existing_pi_dict = machine_fields.get(key[:-1])
+        explicit_false = machine_fields.get(key) is False or (
+            isinstance(existing_pi_dict, dict) and existing_pi_dict.get("guardrails") is False
+        )
+        if explicit_false:
             raise ConflictOrDeniedError("profile disables Guardrails", code="setup_field_conflict")
-        machine_fields[key] = True
+        if selected == PI_DAILY_PROFILE_ID and existing_pi_dict == {}:
+            _set_leaf_field(
+                machine_fields,
+                ("profiles", selected, "pi", "resource_loading"),
+                "additive",
+            )
+        _set_leaf_field(machine_fields, key, True)
 
+    _prune_empty_ancestors(global_fields)
+    _prune_empty_ancestors(machine_fields)
     merged = plan.configure(global_fields, machine_fields)
     state_dir = Path(os.path.abspath(safeio.resolve_state_dir(env)))
     bin_dir = Path(resolve_bin_dir(env, merged)[0])
@@ -582,13 +956,311 @@ def build_bootstrap_plan(cwd: str, env: dict[str, str], options: BootstrapOption
         host is not HostId.AGY
         or (standalone_blocker is None and acp_blocker is None and selection.model_id is None)
     )
+    guardrails_materialization = "not_checked"
+    guardrails_qualification = CapabilityState.UNVERIFIED.value
+    guardrails_status = "disabled"
+    guardrails_next_action: str | None = None
+    guardrails_blocked_code: str | None = None
+    guardrails_blocked_exit = ExitCode.CONFLICT_OR_DENIED
+    if host is HostId.PI and selected_profile.name == PI_DAILY_PROFILE_ID:
+        if options.guardrails:
+            from sheba.hosts.pi import (
+                _check_pi_endpoint_lock,
+                _native_model_catalogs,
+                _native_model_selections,
+                _native_route_bindings,
+                _observe_binary,
+                _plan_pi_assistant,
+                _possible_external_pi_auth,
+            )
+            from sheba.pi_daily import PI_DAILY_LAUNCHER_POLICY_REVISION
+
+            denied_for_guardrails = _denied_machine_instance_roots(
+                merged.machine_config, authorized_instance=None
+            )
+            cache_state: str = "missing"
+            cache_target = guardrails_sealed_root(state_dir)
+            try:
+                guard_store_destination(
+                    state_dir,
+                    config=merged,
+                    env=env,
+                    denied_roots=denied_for_guardrails,
+                    shim_dir=bin_dir,
+                )
+                cache_state = verify_sealed_guardrails_tree(state_dir)
+            except ConflictOrDeniedError as exc:
+                cache_state = "invalid"
+                guardrails_materialization = "invalid"
+                guardrails_blocked_code = "tree_invalid"
+                guardrails_next_action = (
+                    "Check the Daily store location for overlap with a protected directory."
+                    if exc.code == "pi_daily_store_overlap"
+                    else "Check the Guardrails store path, permissions and sealed files before "
+                    "retrying with the restored original Guardrails 0.24.2 source directory."
+                )
+            source_to_import: Path | None = None
+            source_identity: tuple[int, ...] | None = None
+            if guardrails_blocked_code is None and (
+                explicit_guardrails_source is not None or cache_state == "missing"
+            ):
+                candidate_source = explicit_guardrails_source or default_guardrails_source_dir(env)
+                if candidate_source is None or (
+                    explicit_guardrails_source is None and not candidate_source.exists()
+                ):
+                    guardrails_materialization = "missing"
+                    guardrails_blocked_code = "source_missing"
+                    guardrails_next_action = (
+                        "Run `sheba bootstrap pi --profile daily --with-guardrails "
+                        "--guardrails-source <DIR>` "
+                        "with the restored original Guardrails 0.24.2 source directory."
+                    )
+                else:
+                    try:
+                        read_and_verify_guardrails_source(
+                            candidate_source,
+                            excluded=(state_dir,),
+                            denied_roots=denied_for_guardrails,
+                        )
+                        source_identity = _path_stamp(candidate_source)
+                    except GuardrailsError as exc:
+                        guardrails_materialization = (
+                            "verified" if cache_state == "verified" else "invalid"
+                        )
+                        guardrails_blocked_code = exc.detail
+                        guardrails_next_action = exc.hint or (
+                            "Supply the restored original Guardrails 0.24.2 source directory."
+                        )
+                    else:
+                        if cache_state == "missing":
+                            source_to_import = candidate_source
+            if guardrails_blocked_code is None:
+                guardrails_materialization = cache_state
+                try:
+                    check_guardrails_shadow_node_modules(state_dir)
+                except GuardrailsError as exc:
+                    if cache_state == "verified":
+                        guardrails_materialization = "invalid"
+                    guardrails_blocked_code = exc.detail
+                    guardrails_next_action = exc.hint
+            if guardrails_blocked_code is None:
+                try:
+                    verify_guardrails_host_target(binary, denied_roots=denied_for_guardrails)
+                except GuardrailsError as exc:
+                    guardrails_blocked_code = exc.detail
+                    guardrails_next_action = (
+                        "Install the pinned standalone Pi 1.10.0 distribution before enabling "
+                        "Guardrails."
+                    )
+            if guardrails_blocked_code is None:
+                try:
+                    check_guardrails_policy_overrides(cwd, root)
+                except GuardrailsError as exc:
+                    guardrails_blocked_code = exc.detail
+                    guardrails_next_action = (
+                        "Remove guardrails.json override files or omit --with-guardrails."
+                    )
+            tui_context = SurfaceContext(
+                HostId.PI, Surface.TERMINAL_TUI, "standalone", False, True, True
+            )
+            tui_parsed = adapter.parse_args([], cwd)
+            try:
+                tui_resolution = resolve_effective(
+                    merged,
+                    effective_cwd=cwd,
+                    env=env,
+                    host=HostId.PI,
+                    cli_profile=selected,
+                    surface_context=tui_context,
+                    enforce_required_env_vars=False,
+                    raise_on_denied=True,
+                )
+                # Guardrails enables extensions, which invalidate an endpoint lock.
+                _check_pi_endpoint_lock(tui_resolution, (), env, has_active_extensions=True)
+                home_dir = env.get("HOME") or os.path.expanduser("~")
+                tui_plan = _plan_pi_assistant(
+                    tui_parsed,
+                    tui_resolution,
+                    merged,
+                    str(root),
+                    home_dir,
+                    env,
+                    denied_roots=denied_for_guardrails,
+                    for_readiness=True,
+                    public_only=False,
+                    real_binary=binary,
+                )
+                _, _, _, gen_at = _observe_binary(cwd, env, merged.machine_config)
+                catalogs = _native_model_catalogs(cwd, str(root), generated_at=gen_at)
+                defaults, selections = _native_model_selections(
+                    merged,
+                    tui_plan.endpoint_candidates,
+                    catalogs,
+                    env,
+                    groups=tui_plan.groups,
+                    inherit_defaults=tui_resolution.model is None,
+                    possible_external_auth=_possible_external_pi_auth(env, cwd, home_dir),
+                    static_registry_verified=False,
+                    builtin_auth_verified=False,
+                    has_active_extensions=True,
+                )
+                tui_bindings = list(
+                    _native_route_bindings(merged, tui_resolution, defaults, selections)
+                )
+                for eff, model_ids in tui_bindings:
+                    _check_pi_endpoint_lock(
+                        eff,
+                        catalogs,
+                        env,
+                        inherited_model=model_ids is None,
+                        scoped_models=model_ids or (),
+                        has_active_extensions=True,
+                    )
+                if guardrails_blocked_code is None:
+                    # Re-evaluate extension conflict & codemode selection on the merged plan.
+                    merged_gs = tui_plan.pi_plan.guardrails_state if tui_plan.pi_plan else None
+                    if (
+                        tui_plan.guardrails_error is not None
+                        and tui_plan.guardrails_error.detail
+                        not in ("source_missing", "evidence_missing")
+                    ):
+                        guardrails_blocked_code = tui_plan.guardrails_error.detail
+                        guardrails_next_action = (
+                            tui_plan.guardrails_error.hint
+                            or "Resolve the Pi Guardrails conflict and re-run bootstrap."
+                        )
+                    else:
+                        merged_codemode = tui_plan.guardrails_codemode_enabled
+                        merged_footer = bool(
+                            tui_plan.pi_plan is not None and tui_plan.pi_plan.footer_planned
+                        )
+                        ev_state = (
+                            CapabilityState.UNVERIFIED
+                            if merged_codemode is None
+                            else guardrails_evidence_state(
+                                footer_enabled=merged_footer,
+                                codemode_enabled=merged_codemode,
+                                surface=Surface.TERMINAL_TUI,
+                            )
+                        )
+                        if ev_state is not CapabilityState.PASSED:
+                            guardrails_blocked_code = "evidence_missing"
+                            guardrails_qualification = ev_state.value
+                            guardrails_next_action = (
+                                "No passing L2 evidence matches this Pi Guardrails launch "
+                                "combination."
+                            )
+                        else:
+                            guardrails_qualification = CapabilityState.PASSED.value
+                            if merged_gs is not None and merged_gs.materialization == "missing":
+                                guardrails_materialization = "missing"
+                            elif cache_state == "verified":
+                                guardrails_materialization = "verified"
+            except InvalidInputError as exc:
+                if exc.code == "endpoint_lock_violation":
+                    guardrails_blocked_code = "endpoint_lock_violation"
+                    guardrails_blocked_exit = ExitCode.INVALID_INPUT_OR_SECURITY
+                    guardrails_next_action = (
+                        "Endpoint lock conflicts with Guardrails. Use `--profile clean` "
+                        "with `--no-extensions` or omit --with-guardrails."
+                    )
+                elif guardrails_blocked_code is None:
+                    guardrails_blocked_code = "extension_conflict"
+                    guardrails_next_action = "Resolve the Pi configuration conflict first."
+            except (ConflictOrDeniedError, MissingBindingError, HostUnavailableError) as exc:
+                if guardrails_blocked_code is None:
+                    guardrails_blocked_code = (
+                        exc.detail if isinstance(exc, GuardrailsError) else "extension_conflict"
+                    )
+                    guardrails_next_action = "Resolve the Pi Guardrails conflict and retry."
+
+            plan.fingerprint["guardrails"] = {
+                "manifest_id": PI_GUARDRAILS_MANIFEST_ID,
+                "source_tree_digest": PI_GUARDRAILS_SOURCE_TREE_SHA256,
+                "tree_digest": PI_GUARDRAILS_TREE_SHA256,
+                "policy_revision": PI_DAILY_LAUNCHER_POLICY_REVISION,
+                "source_identity": source_identity,
+                "target_exists": cache_state != "missing",
+                "target_identity": None if cache_state == "invalid" else _path_stamp(cache_target),
+            }
+            if guardrails_blocked_code is not None:
+                plan.blockers.append(guardrails_blocked_code)
+                plan.exit_code = guardrails_blocked_exit
+                plan.writes.clear()
+                plan.directories.clear()
+                plan.changes.clear()
+                for detail in ("initial_settings", "initial_theme"):
+                    plan.details.pop(detail, None)
+                    plan.fingerprint.pop(detail, None)
+                plan.publish = None
+                plan.prepare_locked = None
+                standalone_blocker = guardrails_blocked_code
+                daemon_candidate = False
+                guardrails_status = "unverified"
+            elif source_to_import is not None:
+                guardrails_materialization = "missing"
+                guardrails_status = "unverified"
+                plan.changes.append(
+                    {"target": "pi_daily", "action": "import", "key": PI_GUARDRAILS_IMPORT_KEY}
+                )
+                import_source = source_to_import
+
+                def _record_guardrails_preparation(
+                    target: Path, parent_identity: tuple[int, int], stage_identity: tuple[int, int]
+                ) -> None:
+                    plan.record_preparation(
+                        partial(
+                            rollback_guardrails_preparation, target, parent_identity, stage_identity
+                        )
+                    )
+
+                def _import_guardrails_locked() -> None:
+                    publish_guardrails_tree_locked(
+                        state_dir,
+                        source=import_source,
+                        config=merged,
+                        env=env,
+                        denied_roots=denied_for_guardrails,
+                        shim_dir=bin_dir,
+                        on_staged=_record_guardrails_preparation,
+                    )
+                    if verify_sealed_guardrails_tree(state_dir) != "verified":
+                        raise GuardrailsError(
+                            "Guardrails sealed cache verification failed after import",
+                            detail="tree_invalid",
+                        )
+                    plan.details["guardrails_status"] = "qualified"
+                    pi_daily_details = plan.details.get("pi_daily")
+                    if isinstance(pi_daily_details, dict):
+                        pi_daily_details["guardrails_materialization"] = "verified"
+                        pi_daily_details["guardrails_qualification"] = CapabilityState.PASSED.value
+
+                plan.prepare_locked = _import_guardrails_locked
+            else:
+                guardrails_materialization = "verified"
+                guardrails_status = "qualified"
+        elif guardrails:
+            guardrails_status = "unverified"
+            guardrails_next_action = (
+                "Run `sheba check --host pi --profile daily --surface terminal-tui` "
+                "to verify Guardrails for this launch."
+            )
+        else:
+            guardrails_status = "disabled"
+    else:
+        guardrails_status = "unverified" if guardrails else "disabled"
+
+    check_args = ["sheba", "check", "--host", host]
+    if preserve_default:
+        check_args.extend(("--profile", "daily", "--surface", "terminal-tui"))
+    check_command = join([*check_args, "--json"])
     plan.details.update(
         pin=version,
         profile=redact_identifier(selected),
         instance=instance,
         instance_root=redact_path(str(root)),
         instance_visibility="public" if instance == "managed" else None,
-        guardrails_status="unverified" if guardrails else "disabled",
+        guardrails_status=guardrails_status,
         entry_readiness={
             "standalone": "unverified" if standalone_blocker or missing_binding else "configured",
             "standalone_blocker": standalone_blocker
@@ -605,9 +1277,10 @@ def build_bootstrap_plan(cwd: str, env: dict[str, str], options: BootstrapOption
             }
             for entry in shims.entries
             if entry["host"] == host
+            and (guardrails_blocked_code is None or entry["action"] == "unchanged")
         ],
         credential_required=missing_credential,
-        check_command=join(["sheba", "check", "--host", host, "--json"]),
+        check_command=check_command,
         t3_candidate=next(
             (redact_path(entry["path"]) for entry in shims.entries if entry["profile"] == selected),
             None,
@@ -615,10 +1288,32 @@ def build_bootstrap_plan(cwd: str, env: dict[str, str], options: BootstrapOption
         if daemon_candidate
         else None,
     )
-    if missing_binding:
+    if host is HostId.PI and selected_profile.name == PI_DAILY_PROFILE_ID:
+        pi_cfg = selected_profile.pi
+        plan.details["pi_daily"] = {
+            "resource_loading": (
+                pi_cfg.resource_loading.value if pi_cfg is not None else "additive"
+            ),
+            "tools_add": list(pi_cfg.tools_add) if pi_cfg is not None else [],
+            "skills": [
+                skill_id
+                for skill_id in selected_profile.skills
+                if skill_id in PI_DAILY_SKILL_IDS_SET
+            ],
+            "prompt_templates": list(pi_cfg.prompt_templates) if pi_cfg is not None else [],
+            "engineering_rules": bool(pi_cfg and pi_cfg.engineering_rules),
+            "footer": bool(pi_cfg and pi_cfg.footer),
+            "footer_nerd_font": bool(pi_cfg and pi_cfg.footer_nerd_font),
+            "guardrails_requested": bool(pi_cfg and pi_cfg.guardrails),
+            "guardrails_materialization": guardrails_materialization,
+            "guardrails_qualification": guardrails_qualification,
+        }
+    if guardrails_next_action is not None:
+        plan.next_action = guardrails_next_action
+    elif missing_binding:
         plan.next_action = "Bind the provider's env_var in Machine config before launching."
     elif missing_credential:
         plan.next_action = f"Set {missing_credential} before launching."
     else:
-        plan.next_action = f"Run `{join(['sheba', 'check', '--host', host, '--json'])}`."
+        plan.next_action = f"Run `{check_command}`."
     return plan

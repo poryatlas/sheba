@@ -188,6 +188,67 @@ shim_name = "{host}-daily"
     assert manifest.read_bytes() == before
 
 
+def test_v031_surface_projection_capacity_guidance_for_run_and_shim(v02_env):
+    _fake_host(v02_env, "pi", "pi 1.10.0")
+    sheba = v02_env.root / "tools" / "sheba"
+    # Reach publication admission with one generation, including when tests run as root.
+    sheba.write_text(
+        f"#!{sys.executable}\n"
+        "from functools import partial\n"
+        "from sheba import shims\n"
+        "from sheba.cli import main\n"
+        "from sheba.resources import projections\n"
+        "shims.launch_host = partial(shims.launch_host, effective_uid_fn=lambda: 1001)\n"
+        "projections.MAX_PROJECTION_INDEX_PUBLISH_BYTES = 1\n"
+        "raise SystemExit(main())\n",
+        encoding="utf-8",
+    )
+    sheba.chmod(0o700)
+    v02_env.write_global_config("""
+[profiles.capacity-fixture]
+host = "pi"
+shim_name = "capacity-fixture"
+
+[rules.capacity-rule]
+text = "fixture rule body"
+visibility = "public"
+enabled_by_default = true
+hosts = ["pi"]
+""")
+    bin_dir = v02_env.root / "bin"
+    result = subprocess.run(
+        [sheba, "export-bin", "--bin-dir", bin_dir],
+        cwd=v02_env.root,
+        env=v02_env.env,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+    for command in (
+        [sheba, "run", "pi", "--profile", "capacity-fixture", "--"],
+        [bin_dir / "capacity-fixture"],
+    ):
+        result = subprocess.run(
+            [*command, "--mode=rpc", "--", "fixture-private-prompt\nsecond line"],
+            cwd=v02_env.root,
+            env=v02_env.env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == ExitCode.CONFLICT_OR_DENIED
+        assert result.stdout == ""
+        assert result.stderr == (
+            "sheba: projection_index_capacity_reached. Close sessions using older resources. "
+            "Review the native settings writes that sync may perform. If needed, run "
+            "`sheba sync --host HOST [--profile PROFILE]` in the affected workspace "
+            "to reconcile obsolete projections. If capacity is still exhausted, "
+            "see `sheba sync --help` for retired tombstone cleanup requirements.\n"
+        )
+    assert load_projection_index_readonly(v02_env.sheba_state_dir) is None
+
+
 def test_v031_surface_run_preserves_native_signals(v02_env):
     native = _fake_host(v02_env, "pi", "pi 1.10.0").binary
     native.write_text("#!/bin/sh\nkill -TERM $$\n")
@@ -376,6 +437,23 @@ surfaces = ["terminal-tui"]
             {"scope": "pi.guardrails", "action": "excluded", "reason": "terminal_ui_only"},
             {"scope": "rule:sample", "action": "excluded", "reason": "surface_excluded"},
         ],
+        "pi": {
+            "resource_loading": "additive",
+            "tools_add_requested": [],
+            "tools_add_planned": [],
+            "tools_skipped": [],
+            "engineering_rules": False,
+            "prompt_templates": [],
+            "footer": {"requested": False, "planned": False, "nerd_font": False},
+            "guardrails": {
+                "requested": True,
+                "planned": False,
+                "version": "0.24.2",
+                "materialization": "not_checked",
+                "qualification": "unverified",
+                "detail": None,
+            },
+        },
     }
     assert report["runtime_observed"]["surface_verified"] is False
     resource = next(item for item in report["resources"]["catalog"] if item["id"] == "sample")
@@ -487,7 +565,7 @@ second=$(_sheba_complete)
     else:
         script = r"""
 source $argv[1]
-complete -C 'sheba run --profile daily ' | string match -qx 'pi'
+complete -C 'sheba run --profile daily ' | string match -rq '^pi$'
 and not complete -C 'sheba run pi -- ' | string match -q '*profile*'
 """
         command = [executable, "--no-config", "-c", script, str(path)]

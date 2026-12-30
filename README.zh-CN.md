@@ -16,13 +16,15 @@
 ```sh
 uv venv
 uv pip install --offline \
-  --no-build --link-mode copy \
+  --no-build --link-mode copy --compile-bytecode \
   dist/sheba-*.whl
 . .venv/bin/activate
 sheba check --json
 ```
 
 这项检查只读，无需登录。请查看 `readiness` 和 `blockers`。如果缺少宿主（`missing_host_binary`），请参阅[宿主设置与恢复](#初次设置)。
+
+可选的 `--compile-bytecode` 会预编译虚拟环境中的 Python 文件，有助于缩短启动时间，但会增加安装耗时和磁盘占用。无论是否预编译，已安装的 `sheba` 启动器都不会在启动时写入字节码。
 
 `--link-mode copy` 使内置技能文件通过单硬链接检查。运行 `deactivate` 退出虚拟环境。只要导出的启动器还指向该环境，就应保留它。[离线安装与验证](specs/002-v02-resources-hosts/quickstart.md#2-offline-l0--l1-core-suites--wheel-packaging-check)。
 
@@ -75,7 +77,7 @@ sheba bootstrap pi --profile daily
 sheba check --host pi --json
 ```
 
-自动化时，保留相同的设置选项，将 `--dry-run` 换成 `--accept-plan DIGEST`，其中 `DIGEST` 取自预览的 `plan_digest`。也可用 `--yes` 确认当前计划。省略 `--profile` 时，全新配置默认使用 `daily`，已有选择时沿用。用 `--model` 显式选择模型。Pi daily 的 `--guardrails` 记录启用意图，状态仍为 `unverified`。
+自动化时，保留相同的设置选项，将 `--dry-run` 换成 `--accept-plan DIGEST`，其中 `DIGEST` 取自预览的 `plan_digest`。也可用 `--yes` 确认当前计划。省略 `--profile` 时，全新配置默认使用 `daily`，已有选择时沿用。用 `--model` 显式选择模型。
 
 **登录。** 默认启动器为 `sheba-pi`、`sheba-codex` 和 `sheba-agy`。如需登录 Pi，请从选定的交互式启动器进入。登录 Codex 时，将 `CODEX_HOME` 指向目标目录，再走 Codex 原生登录流程。app-server 的公共目录可能需要单独登录。托管 AGY 独立启动仍未验证，启动保护返回退出码 4。DSH 需显式使用 `sheba export-bin --include-unverified` 导出。
 
@@ -87,6 +89,33 @@ sheba check --host pi --json
 4. 重新运行 `sheba check --host pi --json`，将 profile、启动器状态和阻塞项与初始结果对照。
 
 运行 `sheba import --dry-run --host pi --json` 查看原生配置候选。用 `sheba import --apply --host pi` 预览并确认可安全写入的绑定。未知网关按授权项目可见性写入 Machine，默认选择和项目授权由用户管理。
+
+### Pi Daily 终端设置
+
+日常使用可直接运行 `sheba run pi --profile daily`。默认配方增加 `grep`、`find`、`ls` 和 `codemode`，提供仓库导航、脚本编写、反例审查三个 Sheba 技能，以及 `/sheba-do`、`/sheba-review` 两条提示词命令、工程规范和自适应终端状态栏。
+
+状态栏显示当前目录名和模型，空间足够时还会显示 Git 分支。用标准 Pi Daily 配方新建托管实例时，首屏保留 Pi 版本和快捷键提示，收起启动资源清单。运行 `sheba run pi --profile daily -- --verbose` 可临时查看完整清单。
+
+Bootstrap 保留原生实例和已有实例的设置。已有实例可在 `settings.json` 中设置 `"quietStartup": "header"` 来精简首屏。这个偏好适用于共用该实例的所有入口，包括 `clean`。
+
+交互式使用标准 Pi Daily 配方新建托管实例时，可选深色终端主题。推荐 `lytmode`。直接按 **Enter** 选择 `system`，沿用 Pi 默认主题。也可以显式指定主题。
+
+```sh
+sheba bootstrap pi --profile daily --instance managed --theme lytmode --dry-run --json
+sheba bootstrap pi --profile daily --instance managed --theme lytmode
+```
+
+可选 `lytmode`、`mocha`、`tide` 或 `system`。非交互设置省略 `--theme`，或选择 `system` 时，沿用 Pi 默认主题，不写入主题偏好。Pi 自行识别终端外观，深色时使用所选主题，浅色时使用 Pi System。偏好按实例生效，`clean` 共用该实例时也会使用同一偏好。
+
+已有托管实例和定制 Daily profile 会跳过主题设置。原生模式、其他宿主和 `clean` 均拒绝此 bootstrap 选项。参见[随包分发的主题、单次试用及已有托管实例的手动选用方法](assets/pi-themes/README.md)。
+
+**人工审批默认关闭**。由 Sheba 管理的 Pi Daily 可在固定的 Linux x86_64 Pi 1.10.0 独立发行版交互终端上选用 Guardrails 0.24.2。Guardrails 支持会话授权，不能保证每次操作都弹窗，也不提供 Shell 命令隔离。Pi RPC 和无头启动会跳过此扩展。
+
+Daily 策略 4 缩短了 Guardrails 的设置、示例和 Add policy 面板。示例的 Review 内容较长时，可用方向键或 `j`/`k` 滚动。新增策略时，在 Review 页按 **Enter** 创建草稿并打开编辑器。**Ctrl+S** 会保存设置中所有待处理的更改。要临时试用，请选择 Memory，退出当前 Pi 进程后策略即失效。固定版本的 Linux 原生终端已通过页脚和 codemode 四种开关组合的验证。
+
+首次设置或一次性升级到策略 4 时，先离线还原原版 Guardrails 0.24.2 的完整依赖树，并沿用已有的 Pi 实例选择。先运行 `sheba bootstrap pi --profile daily --with-guardrails --dry-run --json`，查看计划中可能对既有导出启动器的更新，再去掉 `--dry-run --json` 并确认执行。如果依赖树还原在其他位置，用 `--guardrails-source DIR` 指定绝对路径。启用了 Guardrails 的交互终端启动需要策略 4 的封存副本。升级会保留旧封存副本和 Pi Lite。详见[离线准备、适用范围和回退方法](docs/daily-presets.md#8-pi-daily-offline-guardrails)。
+
+如果设置受阻，先查看预览中的 `blockers`。已有 Daily 配置时，可运行 `sheba check --host pi --profile daily --surface terminal-tui --json`。目录冲突或上层的 `node_modules` 也可能导致 `tree_invalid`，请先检查这些路径，再决定是否需要处理缓存。
 
 ## 启动与诊断
 

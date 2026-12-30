@@ -9,6 +9,11 @@ from pathlib import Path
 from sheba.types import HostId, PathError, ProvenanceField, SkillResource, SourceLayer, Visibility
 
 BUNDLED_SKILL_IDS = ("multi-model-collab", "adversarial-review", "ai-diff-review")
+PI_DAILY_BUNDLED_SKILL_IDS = (
+    "sheba-repo-navigation",
+    "sheba-safe-scripting",
+    "sheba-adversarial-review",
+)
 
 
 def _is_editable_sheba_checkout(checkout: Path) -> bool:
@@ -78,12 +83,18 @@ def bundled_skill(skill_id: str) -> SkillResource:
     return _bundled_skill(skill_id, _bundled_root())
 
 
-def _bundled_skill(skill_id: str, root: Path) -> SkillResource:
+def _pi_daily_skills_root() -> Path:
+    return Path(__file__).resolve().parents[1] / "data" / "pi-daily" / "v1" / "skills"
+
+
+def _bundled_skill(
+    skill_id: str, root: Path, *, hosts: tuple[HostId, ...] = tuple(HostId)
+) -> SkillResource:
     values = {
         "path": skill_id,
         "visibility": Visibility.PUBLIC,
         "enabled_by_default": False,
-        "hosts": tuple(HostId),
+        "hosts": hosts,
     }
     return SkillResource(
         id=skill_id,
@@ -91,12 +102,36 @@ def _bundled_skill(skill_id: str, root: Path) -> SkillResource:
         asset_root=str(root),
         path=skill_id,
         visibility=Visibility.PUBLIC,
-        hosts=tuple(HostId),
+        hosts=hosts,
         field_provenance={
             key: ProvenanceField(value, SourceLayer.BUNDLED, "bundled", f"skills.{skill_id}.{key}")
             for key, value in values.items()
         },
     )
+
+
+def pi_daily_bundled_skill(skill_id: str) -> SkillResource:
+    """Return the reserved definition of a first-party Pi Daily skill."""
+    return _bundled_skill(skill_id, _pi_daily_skills_root(), hosts=(HostId.PI,))
+
+
+def pi_daily_bundled_skills() -> dict[str, SkillResource]:
+    """Discover installed Pi Daily skills without searching the current directory."""
+    root = _pi_daily_skills_root()
+    try:
+        if not stat.S_ISDIR(root.lstat().st_mode):
+            raise PathError("Pi Daily skill catalog is not a safe directory")
+    except FileNotFoundError:
+        return {}
+
+    catalog = {}
+    for skill_id in PI_DAILY_BUNDLED_SKILL_IDS:
+        try:
+            (root / skill_id).lstat()
+        except FileNotFoundError:
+            continue
+        catalog[skill_id] = _bundled_skill(skill_id, root, hosts=(HostId.PI,))
+    return catalog
 
 
 def bundled_skills() -> dict[str, SkillResource]:

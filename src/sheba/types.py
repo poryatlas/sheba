@@ -184,6 +184,11 @@ class SurfaceDecision:
     reason: str
 
 
+class PiResourceLoading(StrEnum):
+    ADDITIVE = "additive"
+    ISOLATED = "isolated"
+
+
 class ResourceKind(StrEnum):
     SKILL = "skill"
     MCP = "mcp"
@@ -405,6 +410,7 @@ class HostInstance:
     host: HostId
     root_dir: str
     visibility: Visibility = Visibility.GRANTED_PROJECTS
+    resource_loading: PiResourceLoading | None = None
 
 
 @dataclass(frozen=True)
@@ -455,6 +461,12 @@ class SharedResourceSelection:
 @dataclass(frozen=True)
 class PiProfileConfig:
     guardrails: bool = False
+    resource_loading: PiResourceLoading = PiResourceLoading.ADDITIVE
+    tools_add: tuple[str, ...] = ()
+    engineering_rules: bool = False
+    prompt_templates: tuple[str, ...] = ()
+    footer: bool = False
+    footer_nerd_font: bool = False
 
 
 @dataclass(frozen=True)

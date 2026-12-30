@@ -10,7 +10,7 @@ import sys
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass
-from functools import cache
+from functools import cache, lru_cache
 from pathlib import Path
 from secrets import token_hex
 from shutil import rmtree
@@ -150,19 +150,22 @@ def _path(value: object, checked_segments: set[str] | None = None) -> str:
         _require(False, "relative path")
     if type(value) is not str:
         checked_segments = None
+    # The segment alphabet excludes whitespace, so a Basic credential cannot
+    # span path separators. Check credential shapes once per inventory segment.
     for segment in value.split("/"):
         if checked_segments is not None and segment in checked_segments:
             continue
         _require(
             bool(_SEGMENT.fullmatch(segment))
             and not safeio.is_protected_segment(segment)
-            and (segment == "node_modules" or segment.casefold() != "node_modules"),
+            and (segment == "node_modules" or segment.casefold() != "node_modules")
+            and (checked_segments is None or not safeio.contains_secret_component(segment)),
             "relative path",
         )
         if checked_segments is not None:
             checked_segments.add(segment)
-    # Credential patterns can span segments and must be checked against the full path.
-    _require(not safeio.has_secret_path_component(value), "relative path")
+    if checked_segments is None:
+        _require(not safeio.has_secret_path_component(value), "relative path")
     return value
 
 
@@ -837,6 +840,12 @@ class Catalog:
         )
 
 
+@lru_cache(maxsize=4)
+def _parse_catalog(raw: bytes) -> Catalog:
+    # Decoding constructs frozen records with immutable fields and read-only mappings.
+    return Catalog.parse(raw)
+
+
 def load_catalog(name: str) -> Catalog:
     """Load a named catalog from the installed package."""
     try:
@@ -845,7 +854,7 @@ def load_catalog(name: str) -> Catalog:
         raise MissingBindingError(
             "preset catalog is unavailable", code="preset_catalog_missing"
         ) from None
-    catalog = Catalog.parse(raw)
+    catalog = _parse_catalog(raw)
     _require(
         bool(catalog.recipes) and all(recipe.name == name for recipe in catalog.recipes),
         "catalog name",

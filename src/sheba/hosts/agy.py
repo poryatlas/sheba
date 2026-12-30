@@ -557,6 +557,7 @@ class AgyAdapter(HostAdapter):
         loaded_config: LoadedConfig | None,
         *,
         authorized_instance: HostInstance | None = None,
+        resolution: EffectiveResolution | None = None,
     ) -> NativeObservation:
         self.native_config_root(cwd, env, loaded_config, authorized_instance=authorized_instance)
         return self.observe_native_write_version(

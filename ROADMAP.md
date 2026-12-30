@@ -106,7 +106,9 @@ The L2 surface cases in [the host evidence suite](tests/test_host_evidence.py) u
 
 The isolated PR 2 run observed Pi 1.10.0 launch, terminal, RPC, print, and authorization cases plus the Pi Lite r1 export regression. AGY 1.6.2 reached protocol 1 and the unauthenticated gates. Native plugin inventory verified the rendered toggles, and authenticated selection stays `unverified`. The Codex 0.179.0 matrix is `BLOCKED / unverified` until a permitted pinned binary is available.
 
-PR 3 owns Pi Daily's additive skills, rules and templates, the `grep`, `find`, `ls` and `codemode` tool additions, standalone Footer and optional Guardrails. PR 4 owns Codex stable homes, further AGY verification, and real T3 Code continuity through first use, cancellation, replacement, resume and restarts. Real T3 Code L3 remains `NOT RUN / unverified`. The isolated pinned-host matrix does not complete the release gates.
+PR 3 adds Pi Daily skills, guidance, prompt templates, `grep`, `find`, `ls`, `codemode` and a terminal footer. [Optional offline Guardrails](docs/daily-presets.md#8-pi-daily-offline-guardrails) covers the pinned Linux x86_64 Pi 1.10.0 standalone terminal. Native L2 tests cover direct calls in all four footer and codemode configurations and nested calls in the two with codemode enabled. RPC and headless launches skip the Daily approval extension.
+
+PR 4 covers Codex stable homes, further AGY verification, and real T3 Code continuity through first use, cancellation, replacement, resume and restarts. Real T3 Code L3 remains `NOT RUN` / `unverified`. The isolated pinned-host tests alone cannot complete the release gates.
 
 ## v0.4 · `sheba.nvim` Interactive Management Frontend
 

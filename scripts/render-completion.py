@@ -63,6 +63,8 @@ _PRESET_OPTIONS = {
 _RUN_HOSTS = ("pi", "codex", "agy")
 _BOOTSTRAP_HOSTS = ("pi", "codex", "agy")
 _BOOTSTRAP_ENUMS = {"--instance": ("native", "managed"), "--profile": ("clean", "daily")}
+_BOOTSTRAP_GUARDRAILS_OPTIONS = ("--with-guardrails", "--guardrails", "--guardrails-source")
+_PI_THEMES = ("lytmode", "mocha", "tide", "system")
 _PUBLIC_OPTIONS = {
     "run": _RUN,
     "check": _CHECK,
@@ -74,7 +76,6 @@ _PUBLIC_OPTIONS = {
         "--instance",
         "--instance-name",
         "--model",
-        "--guardrails",
         "--cwd",
         "--dry-run",
         "--yes",
@@ -134,6 +135,7 @@ _FREE_FORM_OPTIONS = (
     "-C",
     "--profile",
     "--model",
+    "--guardrails-source",
     "--preset",
     "--revision",
     "--instance",
@@ -151,6 +153,14 @@ _FREE_FORM_OPTIONS = (
     "--annotations",
 )
 _TAKES_VALUE = {*_FREE_FORM_OPTIONS, *_ENUMS}
+_BOOTSTRAP_VALUE_OPTIONS = (
+    *(
+        flag
+        for flag in (*_PUBLIC_OPTIONS["bootstrap"], *_BOOTSTRAP_GUARDRAILS_OPTIONS)
+        if flag in _TAKES_VALUE
+    ),
+    "--theme",
+)
 
 
 def _bash_or_zsh(shell: str) -> str:
@@ -201,8 +211,56 @@ def _bash_or_zsh(shell: str) -> str:
       completion) candidates='{shells} {help_options}' ;;
 {nested_options}
     esac
-    if [[ "$command" == bootstrap ]] && (( index == 2 )); then
-      candidates='{" ".join((*_PUBLIC_OPTIONS["bootstrap"], *_HELP, *_BOOTSTRAP_HOSTS))}'
+    if [[ "$command" == bootstrap ]]; then
+      local bootstrap_host='' bootstrap_profile='' bootstrap_instance=''
+      local bootstrap_option='' token option value
+      local bootstrap_guardrails=0
+      for (( i = 2; i < index; i++ )); do
+        token="${{arguments[i + offset]}}"
+        if [[ -n "$bootstrap_option" ]]; then
+          if [[ "$token" == = ]]; then
+            continue
+          fi
+          option="$bootstrap_option"
+          bootstrap_option=''
+          value="$token"
+        else
+          case "$token" in
+            --*=*) option="${{token%%=*}}"; value="${{token#*=}}" ;;
+            {"|".join(_BOOTSTRAP_VALUE_OPTIONS)}) bootstrap_option="$token"; continue ;;
+            {"|".join(_BOOTSTRAP_HOSTS)}) bootstrap_host="$token"; continue ;;
+            *) continue ;;
+          esac
+        fi
+        case "$option" in
+          --profile) bootstrap_profile="$value" ;;
+          --instance) bootstrap_instance="$value" ;;
+        esac
+      done
+      previous="$bootstrap_option"
+      if (( index == 2 )); then
+        candidates='{" ".join((*_PUBLIC_OPTIONS["bootstrap"], *_HELP, *_BOOTSTRAP_HOSTS))}'
+      elif [[ "$bootstrap_host" == pi && "$bootstrap_profile" != clean ]]; then
+        bootstrap_guardrails=1
+        candidates+=' {" ".join(_BOOTSTRAP_GUARDRAILS_OPTIONS)}'
+        if [[ "$bootstrap_instance" != native ]]; then
+          candidates+=' --theme'
+        fi
+      fi
+      if [[ "$current" == = && -n "$previous" ]]; then
+        current=''
+      elif [[ "$current" == --*=* && -z "$previous" ]]; then
+        case "${{current%%=*}}" in
+          {"|".join(_BOOTSTRAP_VALUE_OPTIONS)})
+            previous="${{current%%=*}}"
+            prefix="$previous="
+            current="${{current#*=}}"
+            ;;
+        esac
+      fi
+      if [[ "$previous" == --theme && " $candidates " != *' --theme '* ]]; then
+        candidates=''
+      fi
     fi
     if [[ "$command" == run || "$command" == check || "$command" == doctor ]]; then
       local expect='' seen_host='' token
@@ -263,6 +321,11 @@ def _bash_or_zsh(shell: str) -> str:
     if [[ "$command" == bootstrap ]]; then
       case "$previous" in
 {local_enums}
+        --theme)
+          if [[ " $candidates " == *' --theme '* ]]; then
+            candidates='{" ".join(_PI_THEMES)}'
+          fi
+          ;;
       esac
     fi
   fi
@@ -288,6 +351,14 @@ def _bash_or_zsh(shell: str) -> str:
             + guard
             + body
             + """  COMPREPLY=()
+  if [[ "$command" == bootstrap && "$previous" == --guardrails-source ]]; then
+    if [[ "$bootstrap_guardrails" == 1 ]]; then
+      while IFS= read -r match; do
+        COMPREPLY+=("$prefix$match")
+      done < <(compgen -d -- "$current")
+    fi
+    return 0
+  fi
   if [[ -n "$candidates" ]]; then
     while IFS= read -r match; do
       COMPREPLY+=("$prefix$match")
@@ -319,7 +390,18 @@ _sheba_complete() {
 """
         + guard
         + body
-        + """  if [[ -n "$candidates" ]]; then
+        + """  if [[ "$command" == bootstrap && "$previous" == --guardrails-source ]]; then
+    if [[ "$bootstrap_guardrails" == 1 ]]; then
+      if [[ -n "$prefix" ]]; then
+        compset -P "$prefix"
+      fi
+      # _path_files uses extended glob qualifiers after emulate resets the options.
+      setopt extendedglob
+      _files -/
+    fi
+    return 0
+  fi
+  if [[ -n "$candidates" ]]; then
     if [[ -n "$prefix" ]]; then
       compset -P '*='
     fi
@@ -337,7 +419,7 @@ fi
 
 def _fish() -> str:
     lines = [
-        """function __sheba_context
+        f"""function __sheba_context
     set -l tokens (commandline -opc)
     if contains -- -- $tokens
         return 1
@@ -365,6 +447,37 @@ def _fish() -> str:
         test $expect_value -eq 0
     else if test "$argv[1]" = bootstrap-host
         test (count $tokens) -eq 2; and test "$tokens[2]" = bootstrap
+    else if contains -- "$argv[1]" bootstrap-theme bootstrap-guardrails
+        test "$tokens[2]" = bootstrap; or return 1
+        set -l host
+        set -l profile
+        set -l instance
+        set -l expect
+        for token in $tokens[3..-1]
+            set -l option
+            set -l value
+            if test -n "$expect"
+                set option "$expect"
+                set expect ''
+                set value "$token"
+            else if string match -q -- '--*=*' "$token"
+                set -l pair (string split -m 1 -- = "$token")
+                set option "$pair[1]"
+                set value "$pair[2]"
+            else if contains -- "$token" {" ".join(_BOOTSTRAP_VALUE_OPTIONS)}
+                set expect "$token"
+            else if contains -- "$token" pi codex agy
+                set host "$token"
+            end
+            switch "$option"
+                case --profile
+                    set profile "$value"
+                case --instance
+                    set instance "$value"
+            end
+        end
+        test "$host" = pi; and test "$profile" != clean; or return 1
+        test "$argv[1]" = bootstrap-guardrails; or test "$instance" != native
     else if contains -- "$argv[1]" model mux preset
         test (count $tokens) -eq 2; and test "$tokens[2]" = "$argv[1]"
     else
@@ -379,6 +492,8 @@ end""",
         f"complete -c sheba -n '__sheba_context completion' -a '{' '.join(SHELLS)}'",
         f"complete -c sheba -n '__sheba_context run-host' -a '{' '.join(_RUN_HOSTS)}'",
         f"complete -c sheba -n '__sheba_context bootstrap-host' -a '{' '.join(_BOOTSTRAP_HOSTS)}'",
+        f"complete -c sheba -n '__sheba_context bootstrap-theme' -l theme -r -f "
+        f"-a '{' '.join(_PI_THEMES)}'",
     ]
     command_options = {
         "root": (),
@@ -404,6 +519,11 @@ end""",
             if values:
                 option += f" -a '{' '.join(values)}'"
             lines.append(f"complete -c sheba -n '__sheba_context {command}' {option}")
+    for flag in _BOOTSTRAP_GUARDRAILS_OPTIONS:
+        option = f"-l {flag[2:]}"
+        if flag == "--guardrails-source":
+            option += " -r -f -a '(__fish_complete_directories)'"
+        lines.append(f"complete -c sheba -n '__sheba_context bootstrap-guardrails' {option}")
     return "\n".join(lines) + "\n"
 
 

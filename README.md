@@ -16,13 +16,15 @@ Use Python 3.12+ and `uv` in a directory without an existing `.venv`. Make sure 
 ```sh
 uv venv
 uv pip install --offline \
-  --no-build --link-mode copy \
+  --no-build --link-mode copy --compile-bytecode \
   dist/sheba-*.whl
 . .venv/bin/activate
 sheba check --json
 ```
 
 The check is read-only and needs no sign-in. Inspect `readiness` and `blockers`. If a host is missing (`missing_host_binary`), follow [host setup and recovery](#day-0-setup).
+
+The optional `--compile-bytecode` precompiles Python files in the environment. It can shorten startup at the cost of extra installation time and disk space. The installed `sheba` launcher avoids bytecode writes at startup either way.
 
 `--link-mode copy` keeps the bundled skills single-linked. Run `deactivate` to leave the environment. Keep it while any exported launcher points to it. [Offline installation and validation](specs/002-v02-resources-hosts/quickstart.md#2-offline-l0--l1-core-suites--wheel-packaging-check).
 
@@ -83,7 +85,7 @@ sheba bootstrap pi --profile daily
 sheba check --host pi --json
 ```
 
-For automation, replace `--dry-run` with `--accept-plan DIGEST` using the preview's `plan_digest` and keep the other options. Alternatively, use `--yes` to approve the current plan. Without `--profile`, a fresh setup defaults to `daily` and an existing selection is preserved. `--model` opts into a specific model. `--guardrails` records intent for Pi daily and reports it as unverified.
+For automation, replace `--dry-run` with `--accept-plan DIGEST` using the preview's `plan_digest` and keep the other options. Alternatively, use `--yes` to approve the current plan. Without `--profile`, a fresh setup defaults to `daily` and an existing selection is preserved. `--model` opts into a specific model.
 
 **Sign-in.** The default launchers are `sheba-pi`, `sheba-codex`, and `sheba-agy`. If needed, sign in to Pi through the chosen interactive launcher. Use Codex's native login with `CODEX_HOME` set to the intended root. The public app-server root may need a separate login. Managed AGY standalone remains unverified and its launch guard returns exit 4. Export DSH explicitly with `sheba export-bin --include-unverified`.
 
@@ -95,6 +97,33 @@ For automation, replace `--dry-run` with `--accept-plan DIGEST` using the previe
 4. Rerun `sheba check --host pi --json` and compare the profile, launcher status and blockers with the initial check.
 
 To inspect native bindings, run `sheba import --dry-run --host pi --json`. Use `sheba import --apply --host pi` to preview and confirm the verified subset. Unknown gateways are written to Machine configuration with grant-scoped visibility. Import leaves default selections and project grants under your control.
+
+### Pi Daily terminal setup
+
+Start Pi with `sheba run pi --profile daily`. The starter adds `grep`, `find`, `ls` and `codemode`, three Sheba skills for navigation, scripting and review, the `/sheba-do` and `/sheba-review` prompts, engineering guidance and an adaptive terminal footer.
+
+The footer shows the directory and model, with the Git branch when space allows. New managed instances created with the standard Pi Daily profile show the Pi version and key hints and hide the startup resource list. Run `sheba run pi --profile daily -- --verbose` to see the list once.
+
+Bootstrap preserves native and existing settings. To use the shorter screen on an existing instance, set `"quietStartup": "header"` in its `settings.json`. The preference applies to every launch sharing that instance, including `clean`.
+
+When interactive setup creates a managed instance with the standard Pi Daily profile, choose a dark terminal theme. We recommend `lytmode`. Press **Enter** for `system` to keep Pi’s default. You can also pass a choice explicitly.
+
+```sh
+sheba bootstrap pi --profile daily --instance managed --theme lytmode --dry-run --json
+sheba bootstrap pi --profile daily --instance managed --theme lytmode
+```
+
+Choose `lytmode`, `mocha`, `tide` or `system`. Omitting `--theme` in non-interactive setup or choosing `system` keeps Pi’s default without writing a theme preference. Pi detects the terminal appearance and uses the chosen palette in dark mode and Pi System in light mode. The preference applies to the instance, including `clean` when it shares that instance.
+
+Bootstrap skips theme setup for existing managed instances and custom Daily profiles. Native mode, other hosts and `clean` reject the bootstrap option. See the [bundled themes, one-session trial and manual selection for existing managed instances](assets/pi-themes/README.md).
+
+**Manual approval is off by default.** Sheba-managed Pi Daily can opt into Guardrails 0.24.2 on the pinned Linux x86_64 Pi 1.10.0 standalone terminal. Guardrails supports session grants. It does not guarantee a prompt for every action or isolate shell commands. Pi RPC and headless launches skip this extension.
+
+Daily policy 4 uses shorter Guardrails panels for Settings, Examples and Add policy. Use the arrow keys or `j`/`k` to scroll a long Examples Review. In Add policy, press **Enter** on Review to add a draft and open its editor. **Ctrl+S** saves all pending Settings changes. Use Memory to try a policy for this process. All four footer and codemode combinations passed native terminal checks on the pinned Linux build.
+
+For first-time setup or a one-time upgrade to policy 4, restore the complete original Guardrails 0.24.2 dependency tree offline. Keep your existing Pi instance selection. Preview `sheba bootstrap pi --profile daily --with-guardrails --dry-run --json` and review any updates to existing exported launchers before confirming the same command without `--dry-run --json`. Use `--guardrails-source DIR` if you restored the tree at a different absolute path. An opted-in terminal launch requires the policy 4 sealed copy. The upgrade preserves earlier sealed copies and Pi Lite. See [offline setup, scope and rollback](docs/daily-presets.md#8-pi-daily-offline-guardrails).
+
+If setup is blocked, review the preview’s `blockers`. For an existing Daily profile, run `sheba check --host pi --profile daily --surface terminal-tui --json`. A `tree_invalid` result can indicate a conflicting directory or a parent `node_modules`. Check those paths before changing the cache.
 
 ## Launch and Inspect
 

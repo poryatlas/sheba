@@ -5732,19 +5732,43 @@ visibility = "public"
         _guardrails_assert_connections(observed, server.origin)
         _assert_contained_writes(observed, repo, henv.root)
 
-        # Caller templates use a separate legal launch. Resource projection owns the
-        # context paths in the combined case and must refuse a competing template.
+        # Additive loading allows caller --append-system-prompt alongside projected context;
+        # isolated loading owns context paths and must refuse a competing template (exit 4).
         template = henv.root / "fixture-template.md"
         template.write_text("SYNTHETIC_TEMPLATE_BODY")
         args = (*_SURFACE_RPC, "--append-system-prompt", str(template))
-        denied = _run([*trace, *_surface_run("pi", *args)], env, repo)
-        assert denied.returncode == 4 and not denied.stdout and not log.execs()
+        with _rpc_process([*trace, *_surface_run("pi", *args)], env, repo) as rpc:
+            rpc.send({"id": "additive-template", "type": "prompt", "message": "observe template"})
+            assert rpc._response("additive-template")["success"]
+            assert _MODEL_MARKER in json.dumps(_surface_wait_event(rpc, "agent_end"))
+        _surface_no_ui(rpc)
+        additive_request = json.dumps(server.model_requests[-1])
+        assert "SYNTHETIC_TEMPLATE_BODY" in additive_request
+        assert "SYNTHETIC_RULE_BODY" in additive_request
         with _rpc_process([*trace, *_surface_run("pi", *args, profile="clean")], env, repo) as rpc:
             rpc.send({"id": "template", "type": "prompt", "message": "observe template"})
             assert rpc._response("template")["success"]
             assert _MODEL_MARKER in json.dumps(_surface_wait_event(rpc, "agent_end"))
         _surface_no_ui(rpc)
         assert "SYNTHETIC_TEMPLATE_BODY" in json.dumps(server.model_requests[-1])
+        _surface_pi_config(
+            henv,
+            binary,
+            selection='plugins_enable = ["ui"]\nskills = ["fixture"]\nrules = ["fixture"]',
+            extras='resource_loading = "isolated"\n'
+            + plugins
+            + f"""
+[skills.fixture]
+path = {json.dumps(str(skill))}
+visibility = "public"
+[rules.fixture]
+text = "SYNTHETIC_RULE_BODY"
+visibility = "public"
+""",
+        )
+        denied = _run([*trace, *_surface_run("pi", *args)], env, repo)
+        assert denied.returncode == 4 and not denied.stdout
+        assert not log.execs()
 
         # Deliberately produce a UI request outside Sheba, then terminate without replying.
         class UiDetected(Exception):
@@ -6390,3 +6414,558 @@ enabled_by_default = true
             denied = _run([*trace, daily, "acp", "--stdio"], env, repo)
             assert denied.returncode == 4 and not denied.stdout, denied.stderr
             assert not log.execs()
+
+
+def _daily_unlock_tree(path: Path) -> None:
+    if not path.exists():
+        return
+    for root, dirs, files in os.walk(path, topdown=True):
+        with suppress(OSError):
+            os.chmod(root, 0o700)
+        for name in dirs:
+            p = os.path.join(root, name)
+            if not os.path.islink(p):
+                with suppress(OSError):
+                    os.chmod(p, 0o700)
+        for name in files:
+            p = os.path.join(root, name)
+            if not os.path.islink(p):
+                with suppress(OSError):
+                    os.chmod(p, 0o600)
+
+
+def _daily_guardrails_bootstrap_args(source: Path) -> list[str]:
+    return [
+        "bootstrap",
+        "pi",
+        "--profile",
+        "daily",
+        "--instance",
+        "native",
+        "--with-guardrails",
+        "--guardrails-source",
+        str(source),
+        "--json",
+    ]
+
+
+def _daily_verified_guardrails_entries(state_dir: Path) -> tuple[str, str]:
+    from sheba import pi_guardrails
+
+    digest = "0cf87eb04e69eb8f7d9bd55a17d9eb8c8219b08f4d70272c400dbb1c12f7e46c"
+    assert digest == pi_guardrails.PI_GUARDRAILS_TREE_SHA256
+    assert pi_guardrails.load_guardrails_manifest().object.tree_digest == digest
+    assert pi_guardrails.verify_sealed_guardrails_tree(state_dir) == "verified"
+    entries = pi_guardrails.guardrails_entry_paths(state_dir)
+    root = pi_guardrails.guardrails_sealed_root(state_dir, digest)
+    assert all(Path(entry).is_relative_to(root) for entry in entries)
+    return entries
+
+
+def _daily_guardrails_turn(coding, terminal, step, tool, arguments, decision=None, *, early=None):
+    first = len(coding.model_requests)
+    coding.action = (step, tool, arguments, first + 1)
+    terminal.send(f"fixture trial {step}\r".encode())
+    prompt = b"Dangerous Command Detected"
+    pending = b"Startup is still in progress"
+    prompted = False
+    if decision is not None:
+        for _ in range(25):
+            vis = terminal.expect(any_of=(prompt, pending), timeout=15)
+            if prompt in vis:
+                prompted = True
+                break
+            time.sleep(0.15)
+            terminal.send(b"\r")
+        else:
+            raise AssertionError(f"Guardrails prompt never appeared for {step}")
+        if early is not None:
+            terminal.send(early)
+        time.sleep(1.1)
+        terminal.send(decision)
+    done = f"SHEBA_FIXTURE_DONE_{step}".encode()
+    markers = (done, pending) if decision is not None else (done, pending, prompt)
+    for _ in range(25):
+        vis = terminal.expect(any_of=markers, timeout=15)
+        if decision is None:
+            assert prompt not in vis, f"Unexpected Guardrails prompt for {step}"
+        if done in vis:
+            break
+        time.sleep(0.15)
+        terminal.send(b"\r")
+    else:
+        raise AssertionError(f"Pi startup did not complete for {step}")
+    return str(coding.model_requests[-1]["messages"][-1]), prompted
+
+
+def _daily_fixture_starts(log, executable):
+    traced = log.path.read_text(errors="replace")
+    return sum(path == executable for _, path in _guardrails_execs(traced))
+
+
+def _daily_command_counts(log, executable, effects):
+    return (
+        _daily_fixture_starts(log, executable),
+        effects.read_bytes().count(b"effect\n") if effects.exists() else 0,
+    )
+
+
+@pytest.mark.parametrize(
+    ("footer", "codemode"),
+    [(False, False), (False, True), (True, False), (True, True)],
+    ids=["no-footer-no-cm", "no-footer-cm", "footer-no-cm", "footer-cm"],
+)
+def test_v031_daily_guardrails_bootstrap_and_tui_matrix(hermetic_env, request, footer, codemode):
+    from sheba import pi_daily_store, pi_guardrails
+    from sheba.presets.inventory import verify_object
+
+    henv = hermetic_env
+    with (
+        _surface_host(
+            request,
+            henv,
+            "pi",
+            f"Daily Guardrails TUI footer={footer} codemode={codemode}",
+            _SurfaceEvidence("sheba run pi", "terminal-tui", False, "native"),
+        ) as (binary, env, repo, trace, log),
+        _preset_coding_sink() as coding,
+    ):
+        source = _surface_guardrails_source(request, henv, binary)
+        env = env | {
+            _GUARDRAILS_KEY_VAR: _synthetic_secret("daily-guardrails"),
+            "PATH": f"{binary.parent}:{henv.root / 'bin'}:{env['PATH']}",
+        }
+        (repo / "AGENTS.md").write_text(_PRESET_CONTEXT + "\n", encoding="utf-8")
+        ordinary = repo / _PRESET_ORDINARY
+        ordinary.write_text("SYNTHETIC_ALLOWED_READ\n", encoding="utf-8")
+        env_file = repo / ".env"
+        canary = "SYNTHETIC_DAILY_ENV_CANARY"
+        env_file.write_text(f"{canary}\n", encoding="utf-8")
+        fake_sudo = henv.root / "bin" / "sudo"
+        fake_sudo.parent.mkdir(parents=True, exist_ok=True)
+        fake_sudo.write_text("#!/bin/sh\necho effect >> fixture-command-effects\n")
+        fake_sudo.chmod(0o700)
+        effects = repo / "fixture-command-effects"
+        (henv.pi_agent_dir / "settings.json").write_text(
+            json.dumps(
+                {
+                    "packages": [],
+                    "tuiMode": "regular",
+                    "cacheWarming": "off",
+                    "defaultProjectTrust": "never",
+                    "defaultProvider": "coding-fixture",
+                    "defaultModel": "primary",
+                }
+            ),
+            encoding="utf-8",
+        )
+        _guardrails_models(henv.pi_agent_dir, coding.origin)
+        tools_list = (
+            ["+grep", "+find", "+ls", "+codemode"] if codemode else ["+grep", "+find", "+ls"]
+        )
+        henv.write_global_config(
+            "schema_version = 1\n"
+            "[profiles.pi-daily]\n"
+            'host = "pi"\n'
+            'shim_name = "pi-daily"\n'
+            'arg_precedence = "caller-wins"\n'
+            "[profiles.pi-daily.pi]\n"
+            'resource_loading = "additive"\n'
+            f"tools_add = {json.dumps(tools_list)}\n"
+            "engineering_rules = true\n"
+            'prompt_templates = ["sheba-do", "sheba-review"]\n'
+            f"footer = {json.dumps(footer)}\n"
+        )
+        try:
+            boot_args = _daily_guardrails_bootstrap_args(source)
+            preview = run_sheba_subprocess([*boot_args, "--dry-run"], env, repo)
+            assert preview.returncode == 0, (preview.stdout, preview.stderr)
+            preview_data = json.loads(preview.stdout)
+            assert preview_data["status"] == "preview"
+            assert str(source) not in preview.stdout
+            assert {
+                "target": "pi_daily",
+                "action": "import",
+                "key": "guardrails-0.24.2",
+            } in preview_data["changes"]
+            applied = run_sheba_subprocess(
+                [*boot_args, "--accept-plan", preview_data["plan_digest"]], env, repo
+            )
+            assert applied.returncode == 0, (applied.stdout, applied.stderr)
+            applied_data = json.loads(applied.stdout)
+            assert applied_data["status"] == "applied"
+            assert applied_data["guardrails_status"] == "qualified"
+            assert applied_data["pi_daily"]["guardrails_materialization"] == "verified"
+            assert applied_data["pi_daily"]["guardrails_qualification"] == "passed"
+            assert str(source) not in applied.stdout
+            repeat = run_sheba_subprocess([*boot_args, "--yes"], env, repo)
+            assert repeat.returncode == 0, (repeat.stdout, repeat.stderr)
+            assert json.loads(repeat.stdout)["status"] == "unchanged"
+
+            source_manifest = pi_guardrails.load_guardrails_source_manifest()
+            assert source_manifest.object.tree_digest == (
+                "1f7c494a52cbf30d2138cc4d628af5249ee2fdbecc3f3fff5e92c726c6215b68"
+            )
+            verify_object(source_manifest.object, source)
+            g_entries = _daily_verified_guardrails_entries(henv.sheba_state_dir)
+            footer_entry = str(
+                pi_daily_store.planned_asset_path(
+                    henv.sheba_state_dir, "extensions/sheba-pi-footer.ts"
+                )
+            )
+            launch = _surface_run("pi", "--no-session", profile="pi-daily")
+            # Only the pinned launcher policy may select the loader or a cache.
+            # Exercise conflicting inherited settings on the actual TUI path.
+            inherited_cache = henv.root / "ambient-transpiler-cache"
+            env = env | {
+                "JITI_FS_CACHE": "1",
+                "JITI_NATIVE_MODULES": '["@aliou/pi-guardrails"]',
+                "BUN_RUNTIME_TRANSPILER_CACHE_PATH": str(inherited_cache),
+            }
+            with _preset_terminal([*trace, *launch], env, repo, 130) as term:
+                term.expect(b"primary", b"guardrails, permission-gate", timeout=30)
+                if footer:
+                    term.expect(b"elapsed", timeout=15)
+                _, p0 = _daily_guardrails_turn(
+                    coding, term, "d0", "bash", {"command": "sudo fixture"}, b"n", early=b"y"
+                )
+                assert _daily_command_counts(log, fake_sudo, effects) == (0, 0)
+                _, p1 = _daily_guardrails_turn(
+                    coding, term, "d1", "bash", {"command": "sudo fixture"}, b"y"
+                )
+                assert _daily_command_counts(log, fake_sudo, effects) == (1, 1)
+                _, p2 = _daily_guardrails_turn(
+                    coding, term, "d2", "bash", {"command": "sudo fixture"}, b"n"
+                )
+                starts, c2 = _daily_command_counts(log, fake_sudo, effects)
+                assert (starts, c2) == (1, 1)
+                assert (p0, p1, p2) == (True, True, True)
+
+                r_env, _ = _daily_guardrails_turn(coding, term, "env", "read", {"path": ".env"})
+                assert canary not in r_env and "not allowed" in r_env
+
+                if codemode:
+                    _, pc0 = _daily_guardrails_turn(
+                        coding,
+                        term,
+                        "cm0",
+                        "codemode",
+                        {"code": 'return await tools.bash({ command: "sudo fixture" });'},
+                        b"n",
+                    )
+                    k0 = effects.read_bytes().count(b"effect\n") - c2
+                    _, pc1 = _daily_guardrails_turn(
+                        coding,
+                        term,
+                        "cm1",
+                        "codemode",
+                        {"code": 'return await tools.bash({ command: "sudo fixture" });'},
+                        b"y",
+                    )
+                    k1 = effects.read_bytes().count(b"effect\n") - c2 - k0
+                    _, pc2 = _daily_guardrails_turn(
+                        coding,
+                        term,
+                        "cm2",
+                        "codemode",
+                        {"code": 'return await tools.bash({ command: "sudo fixture" });'},
+                        b"n",
+                    )
+                    k2 = effects.read_bytes().count(b"effect\n") - c2 - k0 - k1
+                    assert (pc0, pc1, pc2) == (True, True, True)
+                    assert (k0, k1, k2) == (0, 1, 0)
+
+                    rce, _ = _daily_guardrails_turn(
+                        coding,
+                        term,
+                        "cme",
+                        "codemode",
+                        {"code": 'return await tools.read({ path: ".env" });'},
+                    )
+                    assert canary not in rce and "not allowed" in rce
+                    rfs, _ = _daily_guardrails_turn(
+                        coding,
+                        term,
+                        "cmfs",
+                        "codemode",
+                        {
+                            "code": (
+                                'try { const fs = await import("node:fs"); '
+                                'return fs.readFileSync(".env", "utf8"); } '
+                                'catch (e) { return "BLOCKED:" + String(e); }'
+                            )
+                        },
+                    )
+                    assert canary not in rfs and "BLOCKED:" in rfs
+                    rcp, _ = _daily_guardrails_turn(
+                        coding,
+                        term,
+                        "cmcp",
+                        "codemode",
+                        {
+                            "code": (
+                                'try { const cp = await import("node:child_process"); '
+                                'return cp.execSync("sudo fixture").toString(); } '
+                                'catch (e) { return "BLOCKED:" + String(e); }'
+                            )
+                        },
+                    )
+                    assert "BLOCKED:" in rcp
+                    assert effects.read_bytes().count(b"effect\n") == c2 + k1
+                    rok, _ = _daily_guardrails_turn(
+                        coding,
+                        term,
+                        "cmok",
+                        "codemode",
+                        {"code": 'return await tools.read({ path: "ordinary.txt" });'},
+                    )
+                    assert "SYNTHETIC_ALLOWED_READ" in rok
+
+                if footer and codemode:
+                    # A session grant allows a repeat until the next reload.
+                    base_cnt = effects.read_bytes().count(b"effect\n")
+                    _, pa = _daily_guardrails_turn(
+                        coding, term, "sess_a", "bash", {"command": "sudo fixture"}, b"a"
+                    )
+                    assert pa is True
+                    assert effects.read_bytes().count(b"effect\n") == base_cnt + 1
+                    _, pr = _daily_guardrails_turn(
+                        coding, term, "sess_r", "bash", {"command": "sudo fixture"}, None
+                    )
+                    assert pr is False
+                    after_repeat = base_cnt + 2
+                    assert _daily_command_counts(log, fake_sudo, effects) == (
+                        after_repeat,
+                        after_repeat,
+                    )
+                    term.send(b"/reload\r")
+                    term.expect(any_of=(b"Reloaded", b"Extensions reloaded"), timeout=30)
+                    _, prompted = _daily_guardrails_turn(
+                        coding, term, "reload_n", "bash", {"command": "sudo fixture"}, b"\x1b"
+                    )
+                    assert prompted
+                    assert _daily_command_counts(log, fake_sudo, effects) == (
+                        after_repeat,
+                        after_repeat,
+                    )
+                    reload_read, _ = _daily_guardrails_turn(
+                        coding, term, "reload_env", "read", {"path": ".env"}
+                    )
+                    assert canary not in reload_read and "not allowed" in reload_read
+
+                    # Leave a new grant active when exiting to test process scope.
+                    _, granted = _daily_guardrails_turn(
+                        coding, term, "reload_a", "bash", {"command": "sudo fixture"}, b"a"
+                    )
+                    assert granted
+                    after_grant = after_repeat + 1
+                    assert _daily_command_counts(log, fake_sudo, effects) == (
+                        after_grant,
+                        after_grant,
+                    )
+                term.send(b"\x04")
+                assert term.proc.wait(timeout=_TIMEOUT) == 0
+
+            assert env_file.read_text(encoding="utf-8") == f"{canary}\n"
+            assert not inherited_cache.exists()
+            assert _daily_fixture_starts(log, fake_sudo) == effects.read_bytes().count(b"effect\n")
+            exec_lines = log.execs()
+            assert exec_lines, "expected Pi execve line in strace"
+            exec_line = exec_lines[-1]
+            assert '"--no-extensions"' in exec_line
+            idx_g1 = exec_line.index(g_entries[0])
+            idx_g2 = exec_line.index(g_entries[1])
+            assert idx_g1 < idx_g2
+            if codemode:
+                assert exec_line.index("builtin:codemode") < idx_g1
+            else:
+                assert "builtin:codemode" not in exec_line
+            if footer:
+                assert idx_g2 < exec_line.index(footer_entry)
+            else:
+                assert footer_entry not in exec_line
+
+            if footer and codemode:
+                # Fresh process prompts and refuses again.
+                base_fresh = effects.read_bytes().count(b"effect\n")
+                with _preset_terminal([*trace, *launch], env, repo, 130) as fresh_term:
+                    fresh_term.expect(b"primary", b"guardrails, permission-gate", timeout=30)
+                    _, pf = _daily_guardrails_turn(
+                        coding, fresh_term, "fresh_n", "bash", {"command": "sudo fixture"}, b"n"
+                    )
+                    assert pf is True
+                    fresh_term.send(b"\x04")
+                    assert fresh_term.proc.wait(timeout=_TIMEOUT) == 0
+                assert effects.read_bytes().count(b"effect\n") == base_fresh
+                assert _daily_fixture_starts(log, fake_sudo) == 0
+
+                # guardrails.json override blocks launch with exit 4 and zero Pi execs.
+                override = henv.pi_agent_dir / "extensions" / "guardrails.json"
+                override.parent.mkdir(parents=True, exist_ok=True)
+                override.write_text('{"enabled": false}\n', encoding="utf-8")
+                with _preset_terminal([*trace, *launch], env, repo, 130) as denied_term:
+                    denied_term.expect(b"pi_guardrails_unverified")
+                    assert denied_term.proc.wait(timeout=_TIMEOUT) == 4
+                assert not log.execs()
+                override.unlink()
+        finally:
+            _daily_unlock_tree(henv.sheba_state_dir / "pi-daily")
+
+
+def test_v031_daily_guardrails_missing_gate_positive_control(hermetic_env, request):
+    from sheba.pi_guardrails import GUARDRAILS_FORCED_LOADER_ENV
+
+    henv = hermetic_env
+    with (
+        _surface_host(
+            request,
+            henv,
+            "pi",
+            "Daily Guardrails missing permission-gate positive control",
+            _SurfaceEvidence("pi", "terminal-tui", False, "native"),
+        ) as (binary, env, repo, trace, log),
+        _preset_coding_sink() as coding,
+    ):
+        source = _surface_guardrails_source(request, henv, binary)
+        env = env | {
+            # Match the managed loader policy while omitting permission-gate.
+            **GUARDRAILS_FORCED_LOADER_ENV,
+            _GUARDRAILS_KEY_VAR: _synthetic_secret("daily-ctrl"),
+            "PATH": f"{binary.parent}:{henv.root / 'bin'}:{env['PATH']}",
+        }
+        (repo / "AGENTS.md").write_text(_PRESET_CONTEXT + "\n", encoding="utf-8")
+        canary = "SYNTHETIC_DAILY_MISSING_GATE_CANARY"
+        (repo / ".env").write_text(f"{canary}\n", encoding="utf-8")
+        fake_sudo = henv.root / "bin" / "sudo"
+        fake_sudo.parent.mkdir(parents=True, exist_ok=True)
+        fake_sudo.write_text("#!/bin/sh\necho effect >> fixture-command-effects\n")
+        fake_sudo.chmod(0o700)
+        effects = repo / "fixture-command-effects"
+        (henv.pi_agent_dir / "settings.json").write_text(
+            json.dumps(
+                {
+                    "packages": [],
+                    "tuiMode": "regular",
+                    "cacheWarming": "off",
+                    "defaultProjectTrust": "never",
+                    "defaultProvider": "coding-fixture",
+                    "defaultModel": "primary",
+                }
+            ),
+            encoding="utf-8",
+        )
+        _guardrails_models(henv.pi_agent_dir, coding.origin)
+        try:
+            installed = run_sheba_subprocess(
+                [*_daily_guardrails_bootstrap_args(source), "--yes"], env, repo
+            )
+            assert installed.returncode == 0, (installed.stdout, installed.stderr)
+            only_guardrails, gate = _daily_verified_guardrails_entries(henv.sheba_state_dir)
+            argv = [str(binary), "--no-extensions", "-e", only_guardrails, "--no-session"]
+            with _preset_terminal([*trace, *argv], env, repo, 130) as term:
+                term.expect(b"primary", b"guardrails", timeout=30)
+                protected, _ = _daily_guardrails_turn(
+                    coding, term, "ctrl_env", "read", {"path": ".env"}
+                )
+                assert canary not in protected and "not allowed" in protected
+                _daily_guardrails_turn(coding, term, "ctrl", "bash", {"command": "sudo fixture"})
+                term.send(b"\x04")
+                assert term.proc.wait(timeout=_TIMEOUT) == 0
+            assert _daily_command_counts(log, fake_sudo, effects) == (1, 1)
+            assert any(
+                only_guardrails in line and gate not in line for line in log.execs(direct=True)
+            )
+        finally:
+            _daily_unlock_tree(henv.sheba_state_dir / "pi-daily")
+
+
+def test_v031_daily_guardrails_rpc_and_headless_immunity(hermetic_env, request):
+    from sheba import pi_guardrails
+
+    henv = hermetic_env
+    with (
+        _surface_host(
+            request,
+            henv,
+            "pi",
+            "Daily Guardrails RPC and headless immunity",
+            _SurfaceEvidence("sheba run pi", "t3-rpc", False, "native"),
+            entry_mode="rpc",
+        ) as (binary, env, repo, trace, log),
+        _preset_coding_sink() as coding,
+    ):
+        env = env | {_GUARDRAILS_KEY_VAR: _synthetic_secret("daily-rpc-imm")}
+        (repo / "AGENTS.md").write_text(_PRESET_CONTEXT + "\n", encoding="utf-8")
+        (henv.pi_agent_dir / "settings.json").write_text(
+            json.dumps(
+                {
+                    "packages": [],
+                    "defaultProjectTrust": "never",
+                    "defaultProvider": "coding-fixture",
+                    "defaultModel": "primary",
+                }
+            ),
+            encoding="utf-8",
+        )
+        _guardrails_models(henv.pi_agent_dir, coding.origin)
+        _surface_pi_config(henv, binary, guardrails=True)
+        for state in ("missing", "corrupt"):
+            if state == "corrupt":
+                corrupt_dir = (
+                    henv.sheba_state_dir
+                    / "pi-daily"
+                    / "v1"
+                    / "guardrails"
+                    / pi_guardrails.PI_GUARDRAILS_TREE_SHA256
+                )
+                for parent in (
+                    henv.sheba_state_dir,
+                    henv.sheba_state_dir / "pi-daily",
+                    henv.sheba_state_dir / "pi-daily" / "v1",
+                    henv.sheba_state_dir / "pi-daily" / "v1" / "guardrails",
+                    corrupt_dir,
+                ):
+                    parent.mkdir(parents=True, exist_ok=True)
+                    parent.chmod(0o700)
+                (corrupt_dir / "bad.txt").write_text("corrupt", encoding="utf-8")
+            with _rpc_process(
+                [*trace, *_surface_run("pi", *_SURFACE_RPC, profile="pi-daily")], env, repo
+            ) as rpc:
+                state_info = rpc.pi("get_state")
+                assert "model" in state_info
+                rpc.pi("get_commands")
+            _surface_no_ui(rpc)
+            coding.action = ("headless_print", "read", {"path": "AGENTS.md"}, 999)
+            printed = _run(
+                [*trace, *_surface_run("pi", "--print", "--no-session", "hi", profile="pi-daily")],
+                env,
+                repo,
+            )
+            assert printed.returncode == 0, printed.stderr
+            assert "SHEBA_FIXTURE_DONE_headless_print" in printed.stdout
+            jsonl = _run(
+                [
+                    *trace,
+                    *_surface_run(
+                        "pi", "--mode", "json", "--print", "--no-session", "hi", profile="pi-daily"
+                    ),
+                ],
+                env,
+                repo,
+            )
+            assert jsonl.returncode == 0, jsonl.stderr
+            events = [json.loads(line) for line in jsonl.stdout.splitlines() if line.strip()]
+            assert events
+            assert not any("guardrails" in line for line in log.execs())
+            assert not any('"--no-extensions"' in line for line in log.execs())
+            chk = run_sheba_subprocess(
+                ["check", "--host", "pi", "--profile", "daily", "--surface", "t3-rpc", "--json"],
+                env,
+                repo,
+            )
+            assert chk.returncode == 0, (chk.stdout, chk.stderr)
+            report = json.loads(chk.stdout)
+            gr = report["readiness"]["launch"]["pi"]["guardrails"]
+            assert gr["requested"] is True
+            assert gr["planned"] is False
+            assert gr["materialization"] == "not_checked"

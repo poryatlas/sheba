@@ -573,6 +573,50 @@ def run_sheba_subprocess(
     )
 
 
+@contextmanager
+def synthetic_passwd_home(henv: HermeticEnv) -> Iterator[HermeticEnv]:
+    """Keep HOME unset while isolating Python's passwd lookup for one Sheba invocation."""
+    assert "HOME" not in henv.env
+    # Diagnostics verify that the fixture tree is read-only, including its timestamps.
+    with tempfile.TemporaryDirectory(prefix="sheba-test-passwd-", dir=henv.root.parent) as temp:
+        hook_dir = Path(temp)
+        marker = hook_dir / "resolved-home"
+        startup_env = {
+            "PYTHONPATH": os.pathsep.join(filter(None, (temp, henv.env.get("PYTHONPATH")))),
+            "PYTHONUSERBASE": temp,
+            "PYTHONNOUSERSITE": "1",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        original_env = {key: henv.env.get(key) for key in startup_env}
+        (hook_dir / "sitecustomize.py").write_text(
+            dedent(f"""\
+                import os
+                import pwd
+                from pathlib import Path
+
+                def synthetic_getpwuid(uid):
+                    if uid != os.getuid():
+                        raise KeyError(uid)
+                    return pwd.struct_passwd((
+                        'sheba-test', 'x', uid, os.getgid(), '', {str(henv.home)!r}, '/bin/sh',
+                    ))
+
+                pwd.getpwuid = synthetic_getpwuid
+                for key, value in {original_env!r}.items():
+                    if value is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = value
+                if 'HOME' not in os.environ:
+                    Path({str(marker)!r}).write_text(str(Path.home()), encoding='utf-8')
+                """),
+            encoding="utf-8",
+        )
+        yield replace(henv, env=henv.env | startup_env)
+        assert marker.is_file(), "Sheba skipped the synthetic passwd startup hook"
+        assert marker.read_text(encoding="utf-8") == str(henv.home)
+
+
 _STRACE_LINE_RE = re.compile(r"(?P<pid>\d+)\s+(?P<call>.*)")
 _STRACE_PATH = r'"(?P<path>(?:[^"\\]|\\.)*)"'
 _STRACE_OPEN_FLAGS = (

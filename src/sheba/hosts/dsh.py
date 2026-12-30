@@ -106,6 +106,7 @@ class DshAdapter(HostAdapter):
         loaded_config: LoadedConfig | None,
         *,
         authorized_instance: HostInstance | None = None,
+        resolution: EffectiveResolution | None = None,
     ) -> NativeObservation:
         self._guard_roots(env, loaded_config, authorized_instance)
         machine = loaded_config.machine_config if loaded_config is not None else None

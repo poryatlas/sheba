@@ -509,3 +509,220 @@ uv run --frozen --offline pytest -q tests/test_config_visibility.py tests/test_s
 ```
 
 A missing dependency blocks its own evidence. Actual host, entry and platform combinations need their own isolated L2 runs. L3 claims require actual terminal and orchestrator evidence. The existing [milestone verification](../ROADMAP.md) and separate native-write admission continue to apply.
+
+## 8. Pi Daily offline Guardrails
+
+The standard `pi-daily` starter leaves Guardrails off. Its optional manual approval prompts are available for interactive terminals on the pinned Linux x86_64 Pi 1.10.0 standalone distribution. Guardrails 0.24.2 supports session grants. It does not provide continuous enforcement, shell isolation or model-based approval.
+
+At the Guardrails command prompt, pause for **one second** before answering. An early keypress has no effect and restarts the quiet period. **Enter** or **y** allows one execution. **a** remembers that exact command for this session. **Esc** or **n** rejects the request. **s** rejects it and stops the turn. The footer reports session information separately from this decision.
+
+The Daily footer uses the last component of Pi's working directory and the native Git branch and theme. Below 70 columns it fits the directory, model and context usage on one line when possible. At 70 columns it separates identity from usage. At 120 columns it adds a third line for tokens and cost. A dash means no usable estimate.
+
+The standard Daily profile initializes a new managed Pi instance with `"quietStartup": "header"` in `settings.json`. The preview shows this under `initial_settings`. Pi keeps the version and key hints visible and hides the resource list. Run `sheba run pi --profile daily -- --verbose` to inspect the list once. This preference also affects `clean` and direct Pi launches using the same instance. Bootstrap leaves native and previously registered instances alone, even when their settings file is missing.
+
+### Prepare and use
+
+For first-time setup or a one-time upgrade to Daily policy 4, restore the complete original Guardrails 0.24.2 dependency tree, including `node_modules/`, under `${XDG_DATA_HOME:-$HOME/.local/share}/sheba-inputs/pi-lite-r1-source`. For a tree restored elsewhere, add `--guardrails-source DIR` with its canonical absolute path to both bootstrap commands. Import is offline. Sheba does not retain the source path.
+
+If you have the release archives instead, use the [offline preparation script](../scripts/prepare_pi_offline.py) from a source checkout. Place `pi-linux-x64.tar.gz`, `pi-guardrails-0.24.2.tgz`, `pi-utils-settings-0.24.3.tgz`, `pi-utils-ui-0.6.1.tgz` and `sh-0.4.1.tgz` in a private archive directory. Set `ARCHIVES` to that directory and `PI_DIST` to the extracted directory containing the Pi executable and its companion files. Keep those directories and the new output tree separate and outside Git worktrees.
+
+```sh
+uv run --frozen --offline python scripts/prepare_pi_offline.py \
+  --archives "$ARCHIVES" --host-dir "$PI_DIST" \
+  --output "${XDG_DATA_HOME:-$HOME/.local/share}/sheba-inputs/pi-lite-r1-source"
+```
+
+Use your existing Pi instance selection for both bootstrap commands. When Daily already has Guardrails enabled, reimporting preserves a different default profile and leaves its instance binding alone. Review the selected instance and any updates to exported launchers in the dry run before applying.
+
+```sh
+sheba bootstrap pi --profile daily --with-guardrails --dry-run --json
+sheba bootstrap pi --profile daily --with-guardrails
+sheba check --host pi --profile daily --surface terminal-tui --json
+sheba run pi --profile daily
+```
+
+- `--guardrails` is an alias for `--with-guardrails`. An explicit source requires opt-in. With no explicit source, bootstrap can reuse a verified policy 4 sealed copy without the original files.
+- Plain bootstrap skips both source and cache checks. An existing opt-in survives. Its materialization is reported as `not_checked` and its qualification as `unverified` until separately checked.
+- A Guardrails blocker cancels the entire bootstrap plan. The preview lists only existing unchanged launchers, identifies the standalone blocker and withholds the T3 candidate. For `tree_invalid`, check the store location, parent `node_modules`, permissions and sealed contents before attempting recovery.
+- Inspect `readiness.launch.pi.guardrails` for the requested and planned state, version, materialization, qualification and blocker detail. A successful preview does not prove that a live session prompted.
+- RPC, print and JSON launches exclude the Daily extension and skip its cache checks. RPC approval stays with the client. Caller, plugin and discovery paths receive no Daily qualification. RPC can filter discovered Guardrails entries while retaining ordinary extensions.
+
+### What the launcher checks
+
+Only `profiles.pi-daily.pi.guardrails = true` on `terminal-tui` uses this qualification. The launcher requires a known workspace and terminal input and output. It checks the exact Pi distribution and sealed tree, rejects caller `--no-extensions`, and checks for policy overrides at the agent and workspace ancestor paths using metadata only. A missing policy 4 object blocks launch with exit 4 and reports `source_missing`, even if an earlier sealed copy is present. A conflicting extension, delegate or `guardrails.json` also blocks launch with exit 4. Endpoint-lock conflicts take priority with exit 2.
+
+The launcher disables automatic extension loading and supplies only the selected `builtin:codemode`, then `guardrails`, `permission-gate` and the optional footer, in that order. It removes inherited loader overrides, checks for shadow dependencies and revalidates the plan before handoff. Each footer and codemode combination requires its own L2 evidence. All four policy 4 combinations have `passed` on the pinned Linux x86_64 build. Guardrails bootstrap and terminal launch block with `evidence_missing` when qualification is missing.
+
+Daily launcher policy 4 retains the policy 2 loader and cache settings. It selects Bun's native loader for two subtrees of the verified Guardrails package via `JITI_NATIVE_MODULES` (`@aliou/pi-guardrails/src/core` and `@aliou/pi-guardrails/src/shared/config/migration`). Pi continues to load the extension entry points and provide virtual SDK modules. The launcher sets `JITI_FS_CACHE=0` and `BUN_RUNTIME_TRANSPILER_CACHE_PATH=0`. The qualification key includes all three exact values. A state directory that would make Jiti's path matcher apply to the entire package blocks launch.
+
+Bootstrap verifies the entire original 283-file tree before deriving the managed copy in memory. The derivation keeps only the `Panel` and `truncateToWidth` exports in `@aliou/pi-utils-ui/src/index.ts` and removes the array editor, fuzzy multi-selector and path array editor re-exports from `@aliou/pi-utils-settings/src/index.ts`. It adjusts three Guardrails UI files. All other files are byte-for-byte identical to the original tree, including the two extension entry points, `defaults.ts` and the license files.
+
+Settings and Examples each use 16 content rows. Add policy uses an eight-row minimum and shows up to five patterns at a time. In a pattern form, press **Enter** to advance through fields and submit the pattern. **Ctrl+R** toggles regex. **Tab** navigates wizard steps and **Esc** cancels the wizard.
+
+In **Add policy → Review**, press **Enter** with a name and at least one pattern to add a draft and open its editor. **Esc** returns from that editor to Settings, where an asterisk marks each unsaved scope. **Ctrl+S** saves all dirty scopes, including changes on other tabs. Use **Memory** for a temporary trial. A saved Memory rule lasts for the current process. Saving Local or Global rules can leave a `guardrails.json` override that blocks the next managed Daily launch.
+
+In a long Examples Review, press **↑** or **k** to scroll up and **↓** or **j** to scroll down. The displayed system path uses `~` for the home directory and preserves the file name when it shortens a long path. This affects display only.
+
+Pi Daily seals the verified derived tree under `$XDG_STATE_HOME/sheba/pi-daily/v1/guardrails/<tree_sha256>/`. Parent directories use mode `0700`. The sealed tree uses `0500` directories and `0400` single-link files owned by the user. The upgrade leaves the source, earlier sealed copies and Pi Lite r1 intact. A failed setup can withdraw a newly published, unchanged copy. It preserves pre-existing or modified objects and reports incomplete cleanup.
+
+| Preparation or qualification input | Pinned value |
+| --- | --- |
+| Pi executable SHA-256 | `751cbf0ae60a3783a90c9490798cfdd79fa2e49fda1125ea8a87658af6a1b4f2` |
+| Distribution tree SHA-256 | `166feba72473c362821dabd11b56db4e8a7d1deaad372feba6991d9c621bfabd` |
+| Runtime and loader in the release manifest | Bun 1.4.4 and Jiti 2.7.0 |
+| Original Guardrails source tree SHA-256 (bootstrap input) | `1f7c494a52cbf30d2138cc4d628af5249ee2fdbecc3f3fff5e92c726c6215b68` |
+| Sealed Guardrails tree SHA-256 (policy 4 launch input) | `0cf87eb04e69eb8f7d9bd55a17d9eb8c8219b08f4d70272c400dbb1c12f7e46c` |
+| `defaults.ts` SHA-256 | `8a89cb1f3de418a90f1ea46d4d1b77f7b9d4f8ce080e35d5787e819a45bc290c` |
+| Daily footer SHA-256 when enabled | `0bde5c50d5cc4645d0c597364453ef956f419d89d82d714cbacc2f1b4e497676` |
+
+The distribution's `package.json` declares Jiti 2.7.0. Its embedded debug banner reports 2.6.1. The exact executable and distribution digests above identify the tested build. Neither version string alone establishes compatibility.
+
+### Historical policy 3 terminal observations
+
+The policy 3 sealed tree SHA-256 was `7005b67ca13c324121df521ce0190a75a4a3899d951db70763a0f293b2025e73`.
+
+A native PTY and a loopback coding fixture exercised all four footer and codemode combinations. On 2026-12-27 the six `v031_daily_guardrails` tests passed on the pinned standalone build with policy 3. The TUI cases verified the derived tree, supplied conflicting loader and cache variables and checked that the inherited cache directory stayed absent. The command named `sudo` was a harmless local counter. No privilege change was involved.
+
+- Direct command refusal, one-time approval and refusal produced **0 / 1 / 0** effects. Direct reads of the synthetic `.env` were blocked.
+- In both codemode-enabled combinations, nested `tools.bash` produced the same counts. Nested `tools.read` rejected the synthetic `.env` and read the ordinary file. The tested dynamic imports of `node:fs` and `node:child_process` failed.
+- With both components enabled, a session grant allowed an unprompted repeat. Reloading the extensions and starting a fresh process each restored the prompt. Both refusals had zero starts and zero effects. A policy override blocked launch before Pi started.
+- The native control that loaded only the Guardrails entry without `permission-gate` produced one start and one effect. RPC, print and JSON checks also covered absent and corrupt caches.
+
+### Four-way startup benchmark (`pi-daily`, 2026-12-27)
+
+Measured in a non-root Linux loopback namespace using the pinned Pi `1.10.0` binary, restored Guardrails `0.24.2` tree, `PI_OFFLINE=1`, `JITI_FS_CACHE=0`, `fd` and `rg` available on `PATH`, the same model/workspace/ordinary read fixture, and a loopback coding sink. Initial offline import (`sheba bootstrap pi --with-guardrails --guardrails-source ...`) took `1.443 s` for preview and `2.863 s` for apply. Cold starts ran once per condition before four excluded traced warm-ups and 12 complete rotated warm rounds (nearest-rank p95 over `n=12` samples). Each start issued exactly 2 loopback `POST /v1/chat/completions` coding requests (`112` total across `56` starts, `0` non-chat / reviewer / MCP requests).
+
+| Invocation | Cold input (s) | Cold read (s) | Warm `n` | Input median (s) | Input p95 (s) | Read median (s) | Read p95 (s) | Child procs (warm-up) | Extra vs. native |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Native Pi | 1.077 | 1.334 | 12 | 0.619 | 0.864 | 0.840 | 1.114 | 2 | 0 |
+| `clean` (`sheba run pi --profile pi-clean`) | 1.820 | 2.037 | 12 | 1.686 | 2.383 | 1.916 | 2.620 | 4 | +2 |
+| `daily` (`guardrails = false`) | 2.013 | 2.331 | 12 | 2.324 | 3.196 | 2.580 | 3.474 | 4 | +2 |
+| `daily + Guardrails` (`guardrails = true`) | 5.055 | 5.288 | 12 | 4.617 | 6.018 | 4.867 | 6.353 | 4 | +2 |
+
+The four traced warm-ups each recorded one `fd` and one `rg` invocation. Managed launches also recorded `sheba` and `python3`. The [earlier Pi Lite r1 measurements](#four-way-warm-starts) used a different launcher and configuration.
+
+### Daily footer and startup follow-up (2026-12-27)
+
+A separate Python profile stopped at the final handoff with Guardrails enabled. It recorded three full executable hashes and three distribution checks, down from five each on `a8650bf`. Each planning pass can reuse its own complete distribution check for the same binary, target and denied roots. The locked pass and final descriptor check remain independent. Daily manifest parses fell from twelve to three by sharing a single parse within each batch and verifying each file.
+
+The follow-up alternated builds and Guardrails settings in a 90 × 26 VTE terminal with the same isolated instance, Pi distribution, Chinese working directory and loopback model. After one excluded warm-up per condition, each of 12 rounds started a fresh process for all four conditions. Times start at terminal child creation and include visible input echo and the first displayed README result. Each read used two loopback coding requests. Some runs overlapped local tests.
+
+| Daily build | Handoff median (s) | Input median / p95 (s) | Read median / p95 (s) |
+| --- | ---: | ---: | ---: |
+| Baseline | 1.595 | 2.649 / 3.661 | 2.783 / 3.898 |
+| Updated | 1.620 | 2.440 / 3.401 | 2.563 / 3.593 |
+| Baseline with Guardrails | 2.076 | 5.200 / 6.174 | 5.411 / 6.279 |
+| Updated with Guardrails | 1.564 | 4.886 / 6.926 | 5.009 / 7.090 |
+
+The updated build reached visible input sooner in eight of twelve pairs for each setting. With 12 samples the nearest-rank p95 is the maximum. The slowest updated Guardrails run spent 2.144 s before handoff and 4.782 s from handoff to input. Guardrails tail latency remains open.
+
+### Guardrails loader and first screen (2026-12-27)
+
+In an isolated diagnostic launch of the two upstream entries, Jiti reported 188 transforms with the previous policy and 138 with policy 2. Neither run reported a fallback. Separate file traces showed the same 107 distinct JS and TS file paths under the restored tree, no writable opens and no network connections. These counts describe direct loading only. The Daily terminal tests above exercised the actual managed entry points.
+
+The timing comparison used the preceding footer build as the baseline. Both builds ran with Guardrails, codemode, the footer and the same `header` preference. Each batch excluded one warm-up per build, then alternated launch order for 12 pairs in the same 90 × 26 VTE terminal. The second batch reversed the starting order. The first overlapped other tests. Each run echoed a Chinese request and completed a local README read through two loopback coding requests. Timing excluded debug logging and tracing. The samples predate the additional native credential conflict check.
+
+| Elapsed seconds, 24 pairs | Previous median / p95 | Policy 2 median / p95 | Faster pairs |
+| --- | ---: | ---: | ---: |
+| Launcher start to Pi handoff | 1.353 / 1.964 | 1.585 / 1.949 | 9 |
+| Pi handoff to visible input | 3.199 / 3.729 | 2.924 / 3.442 | 17 |
+| Launcher start to visible input | 4.629 / 5.475 | 4.488 / 5.301 | 13 |
+| Launcher start to first read result | 4.752 / 5.607 | 4.644 / 5.453 | 13 |
+
+Each row uses its own median and nearest-rank p95. The median time after handoff improved in both batches. The higher median before handoff offset much of that gain. The two batches had 6 and 7 faster end-to-end input samples out of 12 respectively. These are local observations with substantial run-to-run variation.
+
+On a fresh managed instance the default screen retained the version and key hints at 58, 90 and 126 columns. A one-off `--verbose` launch showed the resource paths. The following launch hid them again. With the real approval dialog an immediate Escape left the request pending. Escape after a one-second pause refused it. The synthetic command counter advanced only on single approval.
+
+### Python launcher and wheel installation (2026-12-27)
+
+Each `load_catalog` call rereads the packaged file and checks the catalog name. Identical bytes can reuse a parsed catalog within the process. Each store comparison resolves both paths anew and compares distinct lexical and canonical paths in both directions. The pinned executable and its distribution are still verified before locking, under lock and at final handoff.
+
+Before the projection change below, we rotated four wheel installations over 12 rounds with a fresh CPython 3.12 process per measurement. Median CPU time from CLI import to just before native execution fell from 1.339 to 1.284 s with the catalog and path changes. With `uv pip install --compile-bytecode`, it fell from 1.072 to 0.990 s. Precompiling accounted for most of the combined improvement. Neither installation mode writes bytecode at launch.
+
+Projection decoding and encoding now share the field names of five fixed record types. Every decode still checks the values and the exact set of keys. With a synthetic index containing 84 live generations, a complete decode and encode took 35.52 ms of CPU time before the change and 30.19 ms after it (medians of 16 alternating pairs). Every result matched the input bytes.
+
+Both terminal batches used policy 2 with the native credential check, Pi 1.10.0, Guardrails 0.24.2, the footer, codemode and the same compact header. In each batch we excluded one warm-up per build and alternated order for 12 pairs. Each launch in a 90 × 26 VTE terminal echoed Chinese input and read a local README using a loopback model fixture. Times start at launcher creation. With 12 samples, nearest-rank p95 is the maximum.
+
+| Batch | Elapsed seconds | Previous code, ordinary install, median / p95 | Updated code, precompiled install, median / p95 | Faster pairs |
+| --- | --- | ---: | ---: | ---: |
+| Catalog and paths | Pi handoff | 1.522 / 1.812 | 1.157 / 1.310 | 12 |
+| | Visible input | 4.809 / 5.813 | 4.429 / 4.836 | 11 |
+| | First read result | 5.022 / 6.040 | 4.609 / 5.010 | 11 |
+| Including projection fields | Pi handoff | 1.537 / 1.802 | 1.175 / 1.300 | 12 |
+| | Visible input | 4.471 / 6.912 | 4.098 / 4.560 | 10 |
+| | First read result | 4.633 / 7.074 | 4.298 / 4.731 | 10 |
+
+The second batch started with 84 live generations. Compare builds within each batch because the shared disposable instance accumulated state. Most of the gain came before handoff. Median time from Pi handoff to visible input remained about three seconds. These local samples exclude remote inference and do not establish a latency guarantee.
+
+### Daily policy 3 startup and interaction (2026-12-27)
+
+In a separate diagnostic run, the two Guardrails entries required 76 Jiti transforms, down from 138 with policy 2. Neither run reported loader fallback. We kept the two upstream entry points separate. A faster experimental bundle embedded the approval defaults and would require its own build chain and qualification.
+
+We tested two precompiled wheel installations with the same isolated Pi instance, synthetic Git workspace, 90 × 26 VTE terminal, compact header, footer and codemode. Each batch alternated 12 pairs of fresh processes after one excluded warm-up per build. The second batch reversed the starting order. Each process echoed Chinese input and read a real local README at the request of a loopback model fixture. Other checks ran concurrently. Times below are elapsed seconds from launcher creation across 24 pairs, with nearest-rank p95.
+
+| Milestone | Policy 2 median / p95 | Policy 3 median / p95 | Faster pairs |
+| --- | ---: | ---: | ---: |
+| Pi handoff | 1.038 / 1.136 | 1.060 / 1.370 | 8 |
+| Model and input area visible | 4.008 / 4.596 | 3.421 / 3.718 | 23 |
+| Chinese input echoed | 4.065 / 4.665 | 3.478 / 3.777 | 23 |
+| First read result visible | 4.239 / 4.827 | 3.654 / 4.015 | 23 |
+
+The gain came after handoff. Median time from handoff to visible input fell from 3.047 to 2.392 seconds. The median paired reduction in launch-to-echo time was 0.650 seconds in the first batch and 0.649 in the second. These are local observations with no remote inference.
+
+In separate visual checks, text typed as soon as the first content appeared stayed in the editor exactly once until cleared. Settings, examples and onboarding opened and cancelled without creating a Guardrails override or contacting the model. At 90 × 26 both versions clipped the settings title and the bottom border of the examples panel. At 90 × 36 both were visible. The approval dialog fit at 90 × 26 and Escape after the initial key delay prevented execution.
+
+### Policy 4 terminal observations (2026-12-27)
+
+The installed wheel and the source checkout each passed the same six `v031_daily_guardrails` tests against the pinned Pi 1.10.0 standalone build. In all four footer and codemode combinations, rejecting a command, allowing it once and rejecting the repeat produced **0 / 1 / 0** effects. Both codemode combinations matched those counts for nested calls. The command used a harmless local counter. Omitting `permission-gate` in a separate native control produced one effect. RPC, print and JSON continued to run with the terminal cache missing or corrupt.
+
+In a GTK VTE terminal, Settings and Examples kept their titles, borders and shortcuts at 90 × 24, 90 × 26 and 90 × 36. At 24 rows we entered seven patterns, toggled regex, edited the last pattern and cancelled from Review. At 26 rows we scrolled through all 40 lines of the Examples review and resized the terminal without losing the last item. Early Chinese input appeared exactly once. Dismissing a command prompt with Esc left the counter unchanged.
+
+In a separate Memory trial, Enter on Review created a draft, and Ctrl+S in Settings saved it. Reopening Settings showed the rule in the same process. Restarting Pi cleared the rule. These menu interactions sent no model requests and created no project or instance override. The trial did not save changes to Local or Global.
+
+We alternated two precompiled wheel installations for 12 pairs of fresh processes after one excluded warm-up per build. Both used the same isolated instance, synthetic Git workspace, compact header, footer, codemode and 90 × 26 VTE terminal. Each read used two loopback coding requests. Times are cumulative seconds from launcher creation. With 12 samples the nearest-rank p95 is the maximum.
+
+| Milestone | Policy 3 median / p95 | Policy 4 median / p95 | Pairs faster with policy 4 |
+| --- | ---: | ---: | ---: |
+| Pi handoff | 1.738 / 2.641 | 1.812 / 2.214 | 7 |
+| Model and input area visible | 6.271 / 7.289 | 6.130 / 7.194 | 8 |
+| Chinese input echoed | 6.351 / 7.412 | 6.202 / 7.275 | 8 |
+| First read result visible | 6.684 / 7.751 | 6.481 / 7.550 | 8 |
+
+Median handoff took 74 ms longer, while the first screen appeared 141 ms sooner. Some launches overlapped other tests. The differences are small relative to the variation between runs. Compare the two builds within this batch only.
+
+### Manifest validation and projection growth
+
+Path validation now checks each repeated segment once per manifest parse. A 32-pair CPU measurement on the same catalog reduced median parsing time from 24.71 to 13.36 ms. In 16 alternating terminal launches ending at Pi handoff, the median paired reduction was 25.9 ms elapsed and 19.7 ms of CPU time. These measurements isolate the manifest change. The launcher still reads and hashes the complete executable three times and does not reuse file verification across launches.
+
+A separate synthetic Pi workload used three skills, one rule and seven outputs per generation. With 600 live generations the index occupied 1,557,671 bytes and publishing one more generation took a median 1.397 seconds over five runs. Ordinary reconciliation kept the live generations. Explicit scoped sync removed 600 superseded generations while retaining the latest matching one and three unrelated controls. A repeat sync made no changes. In this fixture the 606th publication exceeded the 1,572,864-byte limit and stopped before staging. Actual capacity depends on the encoded records. No automatic pruning was added.
+
+The follow-up measured the same workload before and after reusing the validated index bytes for the preparing and live writes under the state lock. Both writes still validate their new record and the index-wide constraints. With 600 live generations, median locked publication time fell from 1.538 to 0.806 seconds over five runs per build. CPU time fell from 1.112 to 0.547 seconds. The one-generation measurements were noisy (23.2 and 65.8 ms). A separate 20-pair alternating check at that size gave 32.9 and 32.7 ms. Both builds admitted 605 generations in the fixture and stopped at 606.
+
+During launch, reconciliation and publication each read the index and inspect the projection tree under the same state lock. Publication can reuse the decoded index once if the first read passed validation, its bytes were canonical, reconciliation left the index unchanged and the second read returned identical bytes. A new launch starts with no saved result. Destination checks compare absolute path components and still resolve each forbidden root as it is checked.
+
+We measured reconciliation plus publication on the same synthetic workload in eight alternating pairs per size. This test isolated index reuse before the path comparison change. With 600 live generations, median process CPU time fell from 1.050 to 0.752 seconds. With one generation it was about 19 ms in both builds. At 100 generations all eight pairs used less CPU, but the median paired change in elapsed time was 8 ms slower. These measurements exclude Pi startup.
+
+If launch reports `projection_index_capacity_reached`, close sessions that still depend on older resources. Review possible native settings writes before using `sheba sync --host HOST` in the affected workspace. Include `--profile PROFILE` for a named profile. Ordinary sync can retire old generations while retaining their writable slots. If slots remain exhausted, read `sheba sync --help` before considering index-wide tombstone cleanup.
+
+### Startup with accumulated Daily resources (2026-12-29)
+
+We compared precompiled wheels before and after both optimizations in a 90 × 26 VTE terminal. Both used Pi 1.10.0, Guardrails 0.24.2 with policy 4, codemode, the footer and compact header. Each batch alternated 12 pairs of fresh processes after one warm-up per build. A loopback model requested a local README read and answered from its contents. The small batch accumulated records naturally and overlapped some regression tests. The larger batch restored the same 500 live records before every timed launch and verified that each launch preserved them and added exactly one live record.
+
+Times are median / nearest-rank p95 seconds from terminal child creation. With 12 samples p95 is the maximum.
+
+| Prior records | Event | Before | After | Faster pairs |
+| --- | --- | ---: | ---: | ---: |
+| 2–25 | Pi handoff | 1.578 / 2.109 | 1.600 / 2.493 | 6/12 |
+| 2–25 | First screen | 7.063 / 7.971 | 6.438 / 7.790 | 8/12 |
+| 2–25 | Read result | 7.485 / 8.398 | 6.924 / 8.197 | 7/12 |
+| 500 | Pi handoff | 2.095 / 3.270 | 1.918 / 3.164 | 8/12 |
+| 500 | First screen | 6.561 / 7.777 | 6.069 / 7.419 | 9/12 |
+| 500 | Read result | 6.926 / 8.120 | 6.474 / 7.938 | 9/12 |
+
+With 500 records, process CPU time through handoff fell in 11 of 12 pairs, with a median paired saving of 170 ms. The small batch showed no consistent handoff improvement. Much of the observed first-screen difference in both batches occurred after Pi took over. Host and extension code were identical, so the timing difference cannot be attributed entirely to the launcher. Compare builds within each batch only.
+
+### Disable or switch profiles
+
+Run `sheba run pi --profile clean` for a launch without Daily additions. To keep the other Daily features, set `guardrails = false` under `[profiles.pi-daily.pi]` in the Machine configuration and check the terminal plan again. Restart Pi to pick up the change. Disabling the option leaves the sealed copy in place.
+
+Real T3 Code L3 is `NOT RUN` / `unverified`. This run used the restored dependency tree. The separate Pi Lite r1 five-archive regression and Codex 0.179.0 tests were `BLOCKED` / `unverified` for lack of those inputs.

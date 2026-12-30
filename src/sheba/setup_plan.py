@@ -294,9 +294,17 @@ class SetupPlan:
     fingerprint: dict[str, object] = field(default_factory=dict, repr=False)
     writes: list[Write] = field(default_factory=list, repr=False)
     directories: list[Path] = field(default_factory=list, repr=False)
+    prepare_locked: Callable[[], object] | None = field(default=None, repr=False)
     publish: Callable[[set[Path]], object] | None = field(default=None, repr=False)
     next_action: str | None = None
     exit_code: ExitCode = ExitCode.SUCCESS
+    _preparations: list[Callable[[], Path | None]] = field(
+        default_factory=list, init=False, repr=False
+    )
+
+    def record_preparation(self, rollback: Callable[[], Path | None]) -> None:
+        """Register a compensation callback that returns any residual path."""
+        self._preparations.append(rollback)
 
     @property
     def digest(self) -> str:
@@ -530,6 +538,8 @@ def apply_setup_plan(
             try:
                 for original in fresh.snapshots:
                     _check_original(original)
+                if fresh.prepare_locked is not None:
+                    fresh.prepare_locked()
                 for directory in fresh.directories:
                     with safeio.open_publish_dir(directory.parent, create=True) as fd:
                         try:
@@ -606,10 +616,14 @@ def apply_setup_plan(
                             os.rmdir(directory.name, dir_fd=fd)
                     except (Exception, KeyboardInterrupt):
                         residual.append(redact_path(str(directory)))
+                for rollback in reversed(fresh._preparations):
+                    remainder = rollback()
+                    if remainder is not None:
+                        residual.append(redact_path(str(remainder)))
                 if residual:
                     raise StateIOError(
                         "setup could not restore " + ", ".join(residual) + "; preview setup again",
                         code="setup_compensation_incomplete",
                     ) from None
                 raise error
-    return preview.report("applied")
+    return fresh.report("applied")

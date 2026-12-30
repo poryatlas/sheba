@@ -68,9 +68,10 @@ def test_default_profile_precedence_and_preset(hermetic_env):
     henv = hermetic_env
     repo = init_git_repo(henv.root / "repo", env=henv.env)
     henv.write_global_config(
-        starters.load_standard_starter().global_bytes.decode()
+        starters.load_standard_starter()
+        .global_bytes.decode()
+        .replace("# guardrails = false", "guardrails = true")
         + '\n[defaults]\nhost = "pi"\n[defaults.profiles]\npi = "pi-clean"\n'
-        "[profiles.pi-daily.pi]\nguardrails = true\n"
     )
     henv.write_host_toml(
         'schema_version = 1\n[defaults.profiles]\npi = "pi-daily"\n'
@@ -248,6 +249,11 @@ def test_sdist_allowlists_only_packaged_starter_files(tmp_path):
     for name in ("pyproject.toml", "README.md"):
         shutil.copyfile(checkout / name, copy / name)
     shutil.copytree(checkout / "starters", copy / "starters")
+    shutil.copytree(checkout / "assets" / "pi-themes", copy / "assets" / "pi-themes")
+    shutil.copytree(
+        checkout / "src" / "sheba" / "data" / "pi-daily" / "v1",
+        copy / "src" / "sheba" / "data" / "pi-daily" / "v1",
+    )
     (copy / "starters" / "standard-v1" / "examples" / "stray.txt").write_text("stray")
     (copy / "starters" / "unrelated.toml").write_text("stray")
     uv = shutil.which("uv")

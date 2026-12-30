@@ -32,6 +32,7 @@ from conftest import (
     init_git_repo,
     make_fake_host_binary,
     run_sheba_subprocess,
+    synthetic_passwd_home,
 )
 
 _PI_ENTRY = "t3:sheba-pi"
@@ -2826,9 +2827,11 @@ def test_pi_diagnostics_preserve_unset_home_for_interpreter(
     henv.write_host_toml(_CONFIG_V1 + f"\n[hosts.pi]\nbinary = {json.dumps(str(binary))}\n")
 
     del henv.env["HOME"]
-    _assert_exit(run_sheba_subprocess(["export-bin"], henv.env, cwd=repo), 0)
+    with synthetic_passwd_home(henv) as child:
+        _assert_exit(run_sheba_subprocess(["export-bin"], child.env, cwd=repo), 0)
     args = (diagnostic, "--host", "pi")
-    available = _report(_diagnose(henv, repo, *args))
+    with synthetic_passwd_home(henv) as child:
+        available = _report(_diagnose(child, repo, *args))
     assert available["readiness"]["host_binary"] == {"status": "available", "version": "1.10.0"}
     assert available["blockers"] == []
     assert available["shim"]["status"] == "current"

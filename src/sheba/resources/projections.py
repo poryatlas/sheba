@@ -84,6 +84,7 @@ __all__ = [
     "load_projection_index_readonly",
     "mcp_content_digest",
     "profile_key",
+    "projection_index_parse_reuse",
     "projection_state_lock",
     "publish_projection_locked",
     "reconcile_projections_locked",
@@ -112,6 +113,21 @@ _READ_ONLY_FILES = (0o400, 0o500)
 _WRITABLE_FILES = (0o600, 0o700)
 _TRANSITIONAL_FILES = (*_READ_ONLY_FILES, *_WRITABLE_FILES)
 
+# Key by type identity so unknown classes still use dataclasses.fields even with a custom metaclass.
+_RECORD_FIELD_NAMES = {
+    id(record_type): tuple(field.name for field in fields(record_type))
+    for record_type in (
+        ProjectionIndex,
+        ProjectionGeneration,
+        ProjectionItemRecord,
+        ProjectionOutputRecord,
+        PendingNarrowIntent,
+    )
+}
+_RECORD_FIELD_KEYS = {
+    record_id: frozenset(names) for record_id, names in _RECORD_FIELD_NAMES.items()
+}
+
 
 class ProjectionIndexError(StateIOError):
     """Corrupt metadata with a redacted, machine-readable internal reason."""
@@ -129,6 +145,9 @@ def _require(predicate: bool, reason: str = "invalid_projection_schema") -> None
 
 
 def _record_dict(record: object) -> dict[str, object]:
+    names = _RECORD_FIELD_NAMES.get(id(type(record)))
+    if names is not None:
+        return {name: getattr(record, name) for name in names}
     return {field.name: getattr(record, field.name) for field in fields(record)}
 
 
@@ -138,19 +157,25 @@ def _canonical_json(value: object) -> bytes:
     )
 
 
+def _encode_projection_json(value: object) -> bytes:
+    payload = json.dumps(
+        value, default=_record_dict, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    )
+    return _SURROGATE.sub(lambda match: f"\\u{ord(match[0]):04x}", payload).encode("utf-8")
+
+
 def serialize_projection_index(index: ProjectionIndex) -> bytes:
     """Encode the compact v1 schema, preserving UTF-8 and escaping lone surrogates."""
-    payload = json.dumps(
-        index, default=_record_dict, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-    )
-    return (_SURROGATE.sub(lambda match: f"\\u{ord(match[0]):04x}", payload) + "\n").encode("utf-8")
+    return _encode_projection_json(index) + b"\n"
+
+
+def _retirement_headroom(index: ProjectionIndex) -> int:
+    return 4 * sum(generation.state is State.LIVE for generation in index.generations)
 
 
 def effective_retirement_bytes(index: ProjectionIndex) -> int:
     """Account for the four extra bytes needed to durably retire each live record."""
-    return len(serialize_projection_index(index)) + 4 * sum(
-        generation.state is State.LIVE for generation in index.generations
-    )
+    return len(serialize_projection_index(index)) + _retirement_headroom(index)
 
 
 def worktree_key(scope_dir: str | Path) -> str:
@@ -228,7 +253,7 @@ def _matches(pattern: re.Pattern[str], value: object) -> bool:
 
 
 def _closed_record(raw: object, record: type) -> dict[str, object]:
-    _require(isinstance(raw, dict) and raw.keys() == {field.name for field in fields(record)})
+    _require(isinstance(raw, dict) and raw.keys() == _RECORD_FIELD_KEYS[id(record)])
     return raw
 
 
@@ -493,7 +518,63 @@ def _writable_slots(index: ProjectionIndex) -> int:
     )
 
 
-def decode_projection_index(raw: bytes) -> ProjectionIndex:
+def _validated_index(
+    generations: tuple[ProjectionGeneration, ...],
+    raw_tombstones: object,
+) -> ProjectionIndex:
+    _require(
+        len(generations) == len({gen.generation for gen in generations}),
+        "duplicate_generation",
+    )
+    tombstones = _strings(raw_tombstones)
+    _require(
+        tombstones == tuple(sorted(set(tombstones)))
+        and all(
+            not path.endswith(".staging") and safeio._PROJECTION_GENERATION_RE.fullmatch(path)
+            for path in tombstones
+        )
+        and set(tombstones).isdisjoint(map(canonical_rel_gen_dir, generations)),
+        "invalid_retired_writable_generations",
+    )
+    index = ProjectionIndex(generations=generations, retired_writable_generations=tombstones)
+    _require(_writable_slots(index) <= MAX_RETIRED_WRITABLE_GENERATIONS, "projection_index_slots")
+    return index
+
+
+def _require_retirement_budget(index: ProjectionIndex, canonical_size: int) -> None:
+    _require(
+        canonical_size + _retirement_headroom(index) <= safeio.MAX_DATA_FILE_BYTES,
+        "projection_retirement_budget",
+    )
+
+
+class _ProjectionIndexParseReuse:
+    def __init__(self) -> None:
+        self._parsed: tuple[bytes, ProjectionIndex] | None = None
+
+    def _discard(self) -> None:
+        self._parsed = None
+
+    def _consume(self, raw: bytes | None) -> ProjectionIndex | None:
+        parsed, self._parsed = self._parsed, None
+        if parsed is not None and raw == parsed[0]:
+            return parsed[1]
+        return decode_projection_index(raw) if raw is not None else None
+
+
+@contextmanager
+def projection_index_parse_reuse() -> Iterator[_ProjectionIndexParseReuse]:
+    """Scope one reconcile-to-publish parse reuse inside the caller's state.lock."""
+    reuse = _ProjectionIndexParseReuse()
+    try:
+        yield reuse
+    finally:
+        reuse._discard()
+
+
+def decode_projection_index(
+    raw: bytes, *, _remember_parse: _ProjectionIndexParseReuse | None = None
+) -> ProjectionIndex:
     """Validate the full v1 schema, including headroom, before any disk-tree access."""
     _require(len(raw) <= safeio.MAX_DATA_FILE_BYTES, "projection_index_size")
     try:
@@ -509,35 +590,17 @@ def decode_projection_index(raw: bytes) -> ProjectionIndex:
             and data["schema_version"] == 1
         )
         generations = tuple(map(_decode_generation, _array(data["generations"])))
-        _require(
-            len(generations) == len({gen.generation for gen in generations}),
-            "duplicate_generation",
-        )
-        tombstones = _strings(data.get("retired_writable_generations", []))
-        _require(
-            tombstones == tuple(sorted(set(tombstones)))
-            and all(
-                not path.endswith(".staging") and safeio._PROJECTION_GENERATION_RE.fullmatch(path)
-                for path in tombstones
-            )
-            and set(tombstones).isdisjoint(map(canonical_rel_gen_dir, generations)),
-            "invalid_retired_writable_generations",
-        )
-        index = ProjectionIndex(generations=generations, retired_writable_generations=tombstones)
-        _require(
-            _writable_slots(index) <= MAX_RETIRED_WRITABLE_GENERATIONS, "projection_index_slots"
-        )
-        _require(
-            effective_retirement_bytes(index) <= safeio.MAX_DATA_FILE_BYTES,
-            "projection_retirement_budget",
-        )
-        return index
+        index = _validated_index(generations, data.get("retired_writable_generations", []))
+        canonical = serialize_projection_index(index)
+        _require_retirement_budget(index, len(canonical))
     except (ValueError, TypeError, RecursionError):
         raise ProjectionIndexError("invalid_projection_schema") from None
+    if _remember_parse is not None and raw == canonical:
+        _remember_parse._parsed = (raw, index)
+    return index
 
 
-def load_projection_index_readonly(state_dir: str | Path) -> ProjectionIndex | None:
-    """Read and validate projection metadata without locking or inspecting projected/."""
+def _read_projection_index(state_dir: str | Path) -> bytes | None:
     try:
         raw, _ = safeio.safe_read_bytes(
             state_dir,
@@ -551,15 +614,47 @@ def load_projection_index_readonly(state_dir: str | Path) -> ProjectionIndex | N
         return None
     except (PathError, InvalidInputError):
         raise ProjectionIndexError("unsafe_projection_index_file") from None
-    return decode_projection_index(raw)
+    return raw
+
+
+def load_projection_index_readonly(state_dir: str | Path) -> ProjectionIndex | None:
+    """Read and validate projection metadata without locking or inspecting projected/."""
+    raw = _read_projection_index(state_dir)
+    return decode_projection_index(raw) if raw is not None else None
 
 
 def save_projection_index_locked(state_dir: str | Path, index: ProjectionIndex) -> None:
     """Atomically save a validated index while the caller holds state.lock."""
     raw = serialize_projection_index(index)
     decode_projection_index(raw)
+    _write_projection_index_locked(state_dir, raw)
+
+
+def _write_projection_index_locked(state_dir: str | Path, raw: bytes) -> None:
     with safeio.scoped_private_umask():
         safeio.atomic_write_bytes(state_dir, _INDEX, raw, create_parents=True)
+
+
+def _save_publication_append_locked(
+    state_dir: str | Path,
+    before: ProjectionIndex,
+    prefix: bytes,
+    record: bytes,
+    suffix: bytes,
+) -> None:
+    # The envelope comes from the same locked verification as the immutable old records.
+    envelope_size = len(prefix) + len(suffix)
+    _require(envelope_size + len(record) <= safeio.MAX_DATA_FILE_BYTES, "projection_index_size")
+    try:
+        data = json.loads(record.decode("utf-8"), object_pairs_hook=_unique_object)
+        generation = _decode_generation(data)
+        index = _validated_index(
+            (*before.generations, generation), list(before.retired_writable_generations)
+        )
+        _require_retirement_budget(index, envelope_size + len(_encode_projection_json(generation)))
+    except (ValueError, TypeError, RecursionError):
+        raise ProjectionIndexError("invalid_projection_schema") from None
+    _write_projection_index_locked(state_dir, b"".join((prefix, record, suffix)))
 
 
 @contextmanager
@@ -802,13 +897,27 @@ def _walk_prefixes(
                 _walk_prefixes(child_fd, (*prefix, name), visit_generation)
 
 
-def verify_projection_index_locked(state_dir: str | Path) -> ProjectionDiskState:
+def verify_projection_index_locked(
+    state_dir: str | Path,
+    *,
+    _remember_parse: _ProjectionIndexParseReuse | None = None,
+    _reuse_parse: _ProjectionIndexParseReuse | None = None,
+) -> ProjectionDiskState:
     """Validate both sides under state.lock, using only metadata inside projected/.
 
     An absent index admits an absent root, an empty root, or prefix scaffolding.
     Every generation boundary still requires an indexed record or tombstone.
     """
-    index = load_projection_index_readonly(state_dir) or ProjectionIndex()
+    raw = _read_projection_index(state_dir)
+    if _reuse_parse is not None:
+        decoded = _reuse_parse._consume(raw)
+    else:
+        decoded = (
+            decode_projection_index(raw, _remember_parse=_remember_parse)
+            if raw is not None
+            else None
+        )
+    index = decoded or ProjectionIndex()
     projected_root = Path(state_dir) / "projected"
     active = {canonical_rel_gen_dir(gen): gen for gen in index.generations}
     expected = {path for path, gen in active.items() if gen.state in (State.LIVE, State.NARROWING)}
@@ -932,19 +1041,19 @@ def guard_projection_destination(
     forbidden = _destination_overlap_roots(config, env)
     if not forbidden:
         return
-    proj_paths = (
-        Path(os.path.abspath(projected)),
-        Path(safeio.realpath_preserving_io(projected)),
+    projected_parts = (
+        Path(os.path.abspath(projected)).parts,
+        Path(safeio.realpath_preserving_io(projected)).parts,
     )
     for root in forbidden:
-        root_paths = (
-            Path(os.path.abspath(root)),
-            Path(safeio.realpath_preserving_io(root)),
+        root_parts = (
+            Path(os.path.abspath(root)).parts,
+            Path(safeio.realpath_preserving_io(root)).parts,
         )
         if any(
-            proj.is_relative_to(cand) or cand.is_relative_to(proj)
-            for proj in proj_paths
-            for cand in root_paths
+            safeio.path_parts_overlap(proj, candidate)
+            for proj in projected_parts
+            for candidate in root_parts
         ):
             raise ConflictOrDeniedError(
                 "projection destination overlaps a declared source tree or native host root",
@@ -1182,8 +1291,12 @@ def _render_output_records(
     return tuple(records)
 
 
-def _admit_publication(index: ProjectionIndex, generation: ProjectionGeneration) -> None:
-    if len(serialize_projection_index(index)) > MAX_PROJECTION_INDEX_PUBLISH_BYTES or (
+def _admit_publication(
+    index: ProjectionIndex, generation: ProjectionGeneration, *, live_size: int | None = None
+) -> None:
+    if live_size is None:
+        live_size = len(serialize_projection_index(index))
+    if live_size > MAX_PROJECTION_INDEX_PUBLISH_BYTES or (
         generation.host_writable_native
         and _writable_slots(index) > MAX_RETIRED_WRITABLE_GENERATIONS
     ):
@@ -1345,10 +1458,11 @@ def publish_projection_locked(
     effective_uid_fn: Callable[[], int] = os.geteuid,
     config: LoadedConfig | None = None,
     env: Mapping[str, str] | None = None,
+    index_parse_reuse: _ProjectionIndexParseReuse | None = None,
 ) -> ProjectionGeneration:
     """Publish an authorized render plan under state.lock after caller reconciliation."""
     guard_projection_destination(state_dir, config=config, env=env)
-    disk = verify_projection_index_locked(state_dir)
+    disk = verify_projection_index_locked(state_dir, _reuse_parse=index_parse_reuse)
     index = disk.index
     _require(
         all(gen.state is State.LIVE for gen in index.generations),
@@ -1365,7 +1479,17 @@ def publish_projection_locked(
     )
     gen = replace(generation, outputs=outputs, state=State.LIVE, pending_narrow=None)
     prospective = replace(index, generations=(*index.generations, gen))
-    _admit_publication(prospective, gen)
+    # Split at the closing generations bracket. Quoted JSON strings cannot contain this
+    # structural delimiter. Both writes copy the exact canonical old records and metadata.
+    prefix, delimiter, tail = serialize_projection_index(index).rpartition(
+        b'],"retired_writable_generations":'
+    )
+    _require(bool(delimiter))
+    if index.generations:
+        prefix += b","
+    suffix = delimiter + tail
+    live_record = _encode_projection_json(gen)
+    _admit_publication(prospective, gen, live_size=len(prefix) + len(live_record) + len(suffix))
     projected = Path(state_dir) / "projected"
     observed = set(disk.recreated_tombstones)
     if observed:
@@ -1375,8 +1499,8 @@ def publish_projection_locked(
     *parents, name = relpath.split("/")
     staging = f"{name}.staging"
     preparing = replace(gen, state=State.PREPARING)
-    save_projection_index_locked(
-        state_dir, replace(index, generations=(*index.generations, preparing))
+    _save_publication_append_locked(
+        state_dir, index, prefix, _encode_projection_json(preparing), suffix
     )
     with (
         _projection_tree_errors(),
@@ -1395,7 +1519,7 @@ def publish_projection_locked(
         safeio._fsync_directory(prof_fd)
 
     _sweep_profiles(projected, prospective, {}, observed, touched_profiles=("/".join(parents),))
-    save_projection_index_locked(state_dir, prospective)
+    _save_publication_append_locked(state_dir, index, prefix, live_record, suffix)
     return gen
 
 
@@ -2032,6 +2156,7 @@ def reconcile_projections_locked(
     prune_superseded: bool = False,
     pruning: ProjectionPruning | Callable[[], ProjectionPruning] | None = None,
     prune_retired_tombstones: bool = False,
+    index_parse_reuse: _ProjectionIndexParseReuse | None = None,
 ) -> ProjectionReconciliation:
     """Verify and reconcile under the caller's single state.lock.
 
@@ -2040,7 +2165,9 @@ def reconcile_projections_locked(
     """
     if prune_superseded and pruning is None:
         raise ValueError("superseded pruning requires a scoped selection")
-    disk = verify_projection_index_locked(state_dir)
+    if index_parse_reuse is not None:
+        index_parse_reuse._discard()
+    disk = verify_projection_index_locked(state_dir, _remember_parse=index_parse_reuse)
     observed = set(disk.recreated_tombstones)
     preparing = tuple(gen for gen in disk.index.generations if gen.state is State.PREPARING)
     index = _dispose_generations(state_dir, disk.index, preparing, observed)
@@ -2088,6 +2215,8 @@ def reconcile_projections_locked(
         )
         pruned = previous - len(index.retired_writable_generations)
 
+    if index_parse_reuse is not None and index is not disk.index:
+        index_parse_reuse._discard()
     return ProjectionReconciliation(
         index,
         removed_generations=len(disk.index.generations) - len(index.generations),

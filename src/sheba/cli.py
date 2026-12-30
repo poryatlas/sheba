@@ -25,6 +25,11 @@ if TYPE_CHECKING:
     )
 
 _PROJECT_CONFIG = "sheba.toml"
+_PROJECTION_CAPACITY_CODE = "projection_index_capacity_reached"
+_PI_GUARDRAILS_SOURCE_GUIDANCE = (
+    "Prepare the current Daily cache from the restored original Guardrails 0.24.2 source "
+    "with `sheba bootstrap pi --profile daily --with-guardrails --guardrails-source <DIR>`."
+)
 _NATIVE_COMMANDS = {
     "claim": "record native settings baselines",
     "release": "release orphaned native settings baselines",
@@ -181,7 +186,22 @@ def _parse_args(argv: list[str]):
     bootstrap.add_argument("--instance-name", metavar="ID")
     bootstrap.add_argument("--model", metavar="ID")
     bootstrap.add_argument("--cwd", metavar="DIR")
-    bootstrap.add_argument("--guardrails", action="store_true")
+    bootstrap.add_argument(
+        "--with-guardrails",
+        "--guardrails",
+        dest="guardrails",
+        nargs=0,
+        const=True,
+        default=False,
+        action=_SingletonOption,
+    )
+    bootstrap.add_argument("--guardrails-source", metavar="DIR", action=_SingletonOption)
+    bootstrap.add_argument(
+        "--theme",
+        choices=("lytmode", "mocha", "tide", "system"),
+        action=_SingletonOption,
+        help="initial dark terminal theme for managed Pi Daily",
+    )
     bootstrap.add_argument("--dry-run", action="store_true")
     bootstrap.add_argument("--json", action="store_true")
     for command in (native_import, bootstrap):
@@ -293,6 +313,18 @@ def _parse_args(argv: list[str]):
             raise _invalid_arguments()
         if args.guardrails and (args.host not in (None, HostId.PI) or args.profile == "clean"):
             raise _invalid_arguments()
+        if args.theme is not None and (
+            args.host not in (None, HostId.PI)
+            or args.profile == "clean"
+            or args.instance == "native"
+        ):
+            raise _invalid_arguments()
+        if args.guardrails_source is not None:
+            if not args.guardrails or args.host not in (None, HostId.PI) or args.profile == "clean":
+                raise _invalid_arguments()
+            from sheba.pi_guardrails import validate_guardrails_source_arg
+
+            validate_guardrails_source_arg(args.guardrails_source)
     if args.command == "preset" or getattr(args, "preset", None) is not None:
         _validate_preset_args(args)
     return args
@@ -1047,6 +1079,15 @@ def _check(args) -> dict:
         resolve_check_inspection,
         surface_suppressed_resources,
     )
+    from sheba.pi_daily import (
+        PI_FOOTER_NERD_FONT_ENV,
+        PiDailyPlan,
+        verify_pi_daily_enhancement_capability,
+    )
+    from sheba.pi_guardrails import (
+        GUARDRAILS_FORCED_LOADER_ENV_KEYS,
+        guardrails_loader_env_matches,
+    )
     from sheba.policy import unauthorized_host_plugins, visible_resources
     from sheba.provenance import (
         redact_launcher_label,
@@ -1079,7 +1120,9 @@ def _check(args) -> dict:
         HOST_ENTRY_MODES,
         ID_RE,
         CapabilityState,
+        ConflictOrDeniedError,
         HostId,
+        HostUnavailableError,
         InvalidInputError,
         McpTransport,
         ResourceKind,
@@ -1194,6 +1237,7 @@ def _check(args) -> dict:
     native_env_vars: tuple[tuple[str, bool], ...] = ()
     native_startup_env: tuple[tuple[str, str], ...] = ()
     native_extra_scrub: frozenset[str] = frozenset()
+    native_readiness = None
     native_blockers = observation.blockers
     if (readiness_fn := getattr(adapter, "effective_native_readiness_readonly", None)) is not None:
         native_readiness = readiness_fn(cwd, filtered_env, loaded_config, resolution, parsed)
@@ -1269,15 +1313,50 @@ def _check(args) -> dict:
         blockers.append("missing_provider_url")
 
     scrubbed = resolution.env_vars_to_scrub | native_extra_scrub | resolution.filtered_only_env
+    pi_injected_env_keys = GUARDRAILS_FORCED_LOADER_ENV_KEYS | {PI_FOOTER_NERD_FONT_ENV}
+    injected_env_vars = {
+        key for key, _ in native_startup_env if host is HostId.PI and key in pi_injected_env_keys
+    }
     effective_env = dict(env)
     for key, value in native_startup_env:
         effective_env[key] = value
     for key in scrubbed:
         effective_env.pop(key, None)
     effective_env["SHEBA_SHIM_DEPTH"] = "1"
+    pi_daily = native_readiness.pi_daily if native_readiness is not None else None
+    is_pi_assistant = bool(host is HostId.PI and parsed.pi_assistant)
+    pi_enhancement_blocker = None
+    if is_pi_assistant and isinstance(pi_daily, PiDailyPlan) and pi_daily.has_enhancements:
+        project_resources = (
+            *resolution.skills_enabled,
+            *resolution.mcps_enabled,
+            *resolution.rules_enabled,
+        )
+        if project_resources:
+            # Launch stops at the first capability failure in projection order.
+            for resource in project_resources:
+                pi_enhancement_blocker = component_blockers.get(f"{resource.kind}:{resource.id}")
+                if pi_enhancement_blocker is not None:
+                    break
+        else:
+            context = resolution.surface_context
+            assert context is not None and context.entry_mode is not None
+            try:
+                verify_pi_daily_enhancement_capability(capability, version, context.entry_mode)
+            except (ConflictOrDeniedError, HostUnavailableError) as exc:
+                pi_enhancement_blocker = exc.code
+                blockers.append(exc.code)
+    if (
+        host is HostId.PI
+        and isinstance(pi_daily, PiDailyPlan)
+        and pi_daily.guardrails
+        and not guardrails_loader_env_matches(effective_env)
+    ):
+        component_blockers["pi.guardrails"] = "env_scrub_violation"
+        blockers.append("env_scrub_violation")
 
     def _env_present(name: str) -> bool:
-        if not name or name in scrubbed:
+        if not name or name in scrubbed or name in injected_env_vars:
             return False
         return is_host_env_value_usable(host, effective_env.get(name))
 
@@ -1319,7 +1398,9 @@ def _check(args) -> dict:
             required, name = mcp_credential_requirement(mcp, loaded_config)
             if not required:
                 continue
-            present = bool(name and name in env and effective_env.get(name))
+            present = bool(
+                name and name in env and name not in injected_env_vars and effective_env.get(name)
+            )
             blocker = "missing_env_var"
             if name:
                 display_name = redact_env_var_name(name)
@@ -1329,7 +1410,15 @@ def _check(args) -> dict:
             if not present:
                 component_blockers[scope] = blocker
                 blockers.append(blocker)
-    launch_report = launch_preview_report(resolution, redact_label, component_blockers)
+    launch_report = launch_preview_report(
+        resolution,
+        redact_label,
+        component_blockers,
+        pi_daily=pi_daily,
+        is_pi_assistant=is_pi_assistant,
+        pi_enhancement_blocker=pi_enhancement_blocker,
+        blockers=blockers,
+    )
 
     shim, shim_issue = inspect_shim_status_with_issue_readonly(
         env, loaded_config, host=host, profile=selected_profile
@@ -1879,6 +1968,56 @@ def _check(args) -> dict:
                 "Clear enabled and disabled AGY plugin selections to use standalone launch. "
                 + next_action
             )
+    if host is HostId.PI and "endpoint_lock_violation" in blockers:
+        next_action = (
+            "Check that the model's actual endpoint origin is in `allowed_origins`. "
+            "If extensions are active, retry with `--profile clean` and `--no-extensions`, "
+            "or disable the conflicting extension and re-check. " + next_action
+        )
+    elif host is HostId.PI and "pi_daily_asset_invalid" in blockers:
+        next_action = (
+            "Verify or reinstall the Sheba package so Pi Daily assets match pinned digests. "
+            + next_action
+        )
+    elif host is HostId.PI and "pi_guardrails_unverified" in blockers:
+        gr_info = (launch_report.get("pi") or {}).get("guardrails") or {}
+        detail = gr_info.get("detail")
+        if detail == "source_missing":
+            next_action = (
+                f"{_PI_GUARDRAILS_SOURCE_GUIDANCE} Earlier sealed copies stay in place. "
+                f"{next_action}"
+            )
+        elif detail == "policy_override":
+            next_action = (
+                "Remove guardrails.json override files from agent or project .pi/extensions, "
+                "or set guardrails = false. " + next_action
+            )
+        elif detail == "extension_conflict":
+            next_action = (
+                "Remove conflicting extensions, --no-extensions, or delegates, or set "
+                "guardrails = false. " + next_action
+            )
+        elif detail == "host_mismatch":
+            next_action = (
+                "Use the pinned standalone Pi 1.10.0 binary or set guardrails = false. "
+                + next_action
+            )
+        elif detail == "tree_invalid":
+            next_action = (
+                "Check the Guardrails storage location, parent `node_modules`, and sealed "
+                "cache integrity. This blocker can indicate a path conflict, a dependency "
+                "conflict, or a problem with the sealed cache. " + next_action
+            )
+        elif detail == "workspace_unknown":
+            next_action = (
+                "Launch from a verifiable workspace without unknown session resume, or set "
+                "guardrails = false. " + next_action
+            )
+        else:
+            next_action = (
+                "Verify Guardrails qualification inputs for Pi Daily terminal-tui or set "
+                "guardrails = false. " + next_action
+            )
     if args.surface is not None or args.instance is not None:
         replay = ["sheba" if sheba_exe_redacted else sheba_exe, args.command, "--host", host.value]
         selected_options = {
@@ -2007,6 +2146,22 @@ def _print_check(report: dict) -> None:
     )
     launch = readiness["launch"]
     print(f"Launch preview {launch['surface']} ({launch['instance_scope']})")
+    if (pi_info := launch.get("pi")) is not None:
+        tools = ",".join(pi_info["tools_add_planned"]) or "none"
+        prompts = ",".join(pi_info["prompt_templates"]) or "none"
+        footer = pi_info["footer"]
+        footer_state = "on" if footer["planned"] else "off"
+        nerd_suffix = " (nerd-font)" if footer["nerd_font"] else ""
+        rules_state = "on" if pi_info["engineering_rules"] else "off"
+        gr = pi_info["guardrails"]
+        gr_state = "on" if gr["planned"] else "off"
+        gr_extra = f"/{gr['materialization']}" if gr["requested"] else ""
+        gr_detail = f":{gr['detail']}" if gr["detail"] else ""
+        print(
+            f"Pi daily loading={pi_info['resource_loading']} tools={tools} "
+            f"rules={rules_state} prompts={prompts} footer={footer_state}{nerd_suffix} "
+            f"guardrails={gr_state}{gr_extra}{gr_detail}"
+        )
     if launch["approval_owner"] == "rpc-client":
         print("RPC approval belongs to the client. Sheba has not verified client approval.")
     for decision in launch["components"]:
@@ -2215,7 +2370,9 @@ def _setup_command(args) -> int:
             instance_name=args.instance_name,
             model=args.model,
             guardrails=args.guardrails,
+            guardrails_source=args.guardrails_source,
             dry_run=args.dry_run,
+            theme=args.theme,
         )
         if interactive:
 
@@ -2237,6 +2394,7 @@ def _setup_command(args) -> int:
 
     plan = rebuild()
     code = plan.exit_code
+    applied_report: dict[str, object] | None = None
     status = "blocked" if plan.blockers else "preview" if plan.changes else "unchanged"
     if not plan.blockers and not args.dry_run:
         if args.accept_plan is not None and args.accept_plan != plan.digest:
@@ -2255,13 +2413,14 @@ def _setup_command(args) -> int:
             status, code = "blocked", ExitCode.CONFLICT_OR_DENIED
         elif plan.changes:
             try:
-                status = apply_setup_plan(plan, rebuild=rebuild, env=env)["status"]
+                applied_report = apply_setup_plan(plan, rebuild=rebuild, env=env)
+                status = str(applied_report["status"])
             except ShebaError as exc:
                 if exc.exit_code == ExitCode.IO_OR_CORRUPT_STATE:
                     raise
                 plan.blockers.append(exc.code)
                 status, code = "blocked", exc.exit_code
-    report = plan.report(status)
+    report = applied_report if applied_report is not None else plan.report(status)
     if args.command == "import":
         report = {
             **plan.details,
@@ -2887,6 +3046,23 @@ def _print_run_error(exc: ShebaError) -> int:
         guidance = "Specify pi, codex or agy explicitly."
     elif exc.code == "invalid_arguments":
         guidance = "See sheba run --help."
+    elif (
+        exc.code == "pi_guardrails_unverified" and getattr(exc, "detail", None) == "source_missing"
+    ):
+        label += " (source_missing)"
+        guidance = (
+            f"{_PI_GUARDRAILS_SOURCE_GUIDANCE} "
+            "Use `sheba check --host pi --profile daily --surface terminal-tui` or "
+            "`sheba doctor --host pi --profile daily --surface terminal-tui` for diagnostics."
+        )
+    elif exc.code == _PROJECTION_CAPACITY_CODE:
+        guidance = (
+            "Close sessions using older resources. "
+            "Review the native settings writes that sync may perform. If needed, run "
+            "`sheba sync --host HOST [--profile PROFILE]` in the affected workspace "
+            "to reconcile obsolete projections. If capacity is still exhausted, "
+            "see `sheba sync --help` for retired tombstone cleanup requirements."
+        )
     else:
         guidance = "Use sheba check or sheba doctor for diagnostics."
     try:
@@ -3035,7 +3211,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             _emit_stdout(_emit_report)
     except ShebaError as exc:
-        if is_run:
+        if is_run or (arguments[:1] == ["_launch"] and exc.code == _PROJECTION_CAPACITY_CODE):
             return _print_run_error(exc)
         return _print_error(exc, errors_as_json)
     except OSError:

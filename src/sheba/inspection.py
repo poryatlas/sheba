@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from inspect import Parameter, signature
 
 from sheba import config, git_identity, policy
@@ -107,8 +107,15 @@ def launch_preview_report(
     resolution: EffectiveResolution,
     redact_label: Callable[[str], str],
     component_blockers: Mapping[str, str],
+    *,
+    pi_daily: object | None = None,
+    is_pi_assistant: bool = False,
+    pi_enhancement_blocker: str | None = None,
+    blockers: Collection[str] = (),
 ) -> dict[str, object]:
+    from sheba.pi_daily import PI_DAILY_GUARDRAILS_VERSION, PiDailyPlan, resolve_pi_intent
     from sheba.provenance import redact_scoped_label
+    from sheba.types import CapabilityState
 
     context = resolution.surface_context
     assert context is not None
@@ -130,7 +137,73 @@ def launch_preview_report(
         if context.surface is Surface.TERMINAL_TUI
         else "none"
     )
-    report = {
+    pi_plan = pi_daily if isinstance(pi_daily, PiDailyPlan) else None
+    merged_decisions: dict[str, tuple[str, str]] = {}
+    for item in resolution.surface_decisions:
+        merged_decisions[item.scope] = (
+            "blocked" if item.scope in component_blockers else item.action,
+            component_blockers.get(item.scope, item.reason),
+        )
+    blocker_set = set(blockers)
+    endpoint_blocked = "endpoint_lock_violation" in blocker_set
+    asset_blocked = (
+        "pi_daily_asset_invalid" in blocker_set or "pi_daily_store_overlap" in blocker_set
+    )
+    planned_asset_blocker = "pi_daily_asset_invalid" if asset_blocked else pi_enhancement_blocker
+    enhancement_decision = (
+        ("enabled", "surface_allowed")
+        if pi_enhancement_blocker is None
+        else ("blocked", pi_enhancement_blocker)
+    )
+    if pi_plan is not None:
+        for item in pi_plan.decisions:
+            if item.scope == "pi.guardrails":
+                merged_decisions[item.scope] = (
+                    "blocked" if item.scope in component_blockers else item.action,
+                    component_blockers.get(item.scope, item.reason),
+                )
+            else:
+                merged_decisions.setdefault(
+                    item.scope,
+                    (
+                        "blocked" if item.scope in component_blockers else item.action,
+                        component_blockers.get(item.scope, item.reason),
+                    ),
+                )
+        if (
+            pi_plan.intent.engineering_rules_requested
+            and "pi.engineering_rules" not in merged_decisions
+        ):
+            if asset_blocked:
+                merged_decisions["pi.engineering_rules"] = ("blocked", "pi_daily_asset_invalid")
+            elif pi_plan.engineering_rules_planned:
+                merged_decisions["pi.engineering_rules"] = enhancement_decision
+        for template_id in pi_plan.intent.prompt_templates_requested:
+            scope = f"pi.prompt:{template_id}"
+            if scope in merged_decisions:
+                continue
+            if asset_blocked:
+                merged_decisions[scope] = ("blocked", "pi_daily_asset_invalid")
+            elif template_id in pi_plan.prompt_templates_planned:
+                merged_decisions[scope] = enhancement_decision
+        if pi_plan.intent.footer_requested and "pi.footer" not in merged_decisions:
+            if endpoint_blocked:
+                merged_decisions["pi.footer"] = ("blocked", "endpoint_lock_violation")
+            elif asset_blocked:
+                merged_decisions["pi.footer"] = ("blocked", "pi_daily_asset_invalid")
+            elif pi_plan.footer_planned:
+                merged_decisions["pi.footer"] = enhancement_decision
+
+    guardrails_action = merged_decisions.get("pi.guardrails", (None,))[0]
+    if guardrails_action in ("pending", "enabled"):
+        if endpoint_blocked:
+            merged_decisions["pi.guardrails"] = ("blocked", "endpoint_lock_violation")
+        elif guardrails_action == "pending":
+            merged_decisions["pi.guardrails"] = ("blocked", "pi_guardrails_unverified")
+        elif planned_asset_blocker is not None:
+            merged_decisions["pi.guardrails"] = ("blocked", planned_asset_blocker)
+
+    report: dict[str, object] = {
         "surface": context.surface,
         "entry_mode": context.entry_mode,
         "public_only": context.public_only,
@@ -139,13 +212,114 @@ def launch_preview_report(
         "approval_verified": False,
         "components": [
             {
-                "scope": redact_label(redact_scoped_label(item.scope)),
-                "action": "blocked" if item.scope in component_blockers else item.action,
-                "reason": component_blockers.get(item.scope, item.reason),
+                "scope": redact_label(redact_scoped_label(scope)),
+                "action": action,
+                "reason": reason,
             }
-            for item in resolution.surface_decisions
+            for scope, (action, reason) in merged_decisions.items()
         ],
     }
+    if (
+        context.host is HostId.PI
+        and context.entry_mode is not None
+        and (is_pi_assistant or pi_plan is not None)
+    ):
+        if pi_plan is not None:
+            tools_planned = []
+            tools_skipped = [
+                {"tool": item.tool, "reason": item.reason} for item in pi_plan.tool_reasons
+            ]
+            for tool in pi_plan.tool_delta:
+                tool_blocker = (
+                    "endpoint_lock_violation"
+                    if endpoint_blocked and tool == "+codemode"
+                    else pi_enhancement_blocker
+                )
+                if tool_blocker is None:
+                    tools_planned.append(tool)
+                else:
+                    tools_skipped.append({"tool": tool, "reason": tool_blocker})
+            footer_planned = (
+                pi_plan.footer_planned and not endpoint_blocked and planned_asset_blocker is None
+            )
+            rules_planned = pi_plan.engineering_rules_planned and planned_asset_blocker is None
+            prompts_planned = (
+                list(pi_plan.prompt_templates_planned) if planned_asset_blocker is None else []
+            )
+            guardrails_info = pi_plan.guardrails_state
+            if guardrails_info is not None:
+                gr_blocker = component_blockers.get("pi.guardrails")
+                gr_planned = (
+                    guardrails_info.planned
+                    and not endpoint_blocked
+                    and planned_asset_blocker is None
+                    and gr_blocker is None
+                )
+                gr_detail = guardrails_info.detail
+                if (
+                    endpoint_blocked
+                    and context.surface is Surface.TERMINAL_TUI
+                    and guardrails_info.requested
+                ):
+                    gr_detail = "endpoint_lock_violation"
+                elif gr_blocker is not None:
+                    gr_detail = gr_blocker
+                elif planned_asset_blocker is not None and guardrails_info.planned:
+                    gr_detail = planned_asset_blocker
+                guardrails_report = {
+                    "requested": guardrails_info.requested,
+                    "planned": gr_planned,
+                    "version": guardrails_info.version,
+                    "materialization": guardrails_info.materialization,
+                    "qualification": guardrails_info.qualification,
+                    "detail": gr_detail,
+                }
+            else:
+                guardrails_report = {
+                    "requested": pi_plan.intent.guardrails_requested,
+                    "planned": False,
+                    "version": PI_DAILY_GUARDRAILS_VERSION,
+                    "materialization": "not_checked",
+                    "qualification": CapabilityState.UNVERIFIED.value,
+                    "detail": None,
+                }
+            report["pi"] = {
+                "resource_loading": pi_plan.intent.resource_loading.value,
+                "tools_add_requested": list(pi_plan.intent.tools_add_requested),
+                "tools_add_planned": tools_planned,
+                "tools_skipped": tools_skipped,
+                "engineering_rules": rules_planned,
+                "prompt_templates": prompts_planned,
+                "footer": {
+                    "requested": pi_plan.intent.footer_requested,
+                    "planned": footer_planned,
+                    "nerd_font": bool(footer_planned and pi_plan.footer_nerd_font),
+                },
+                "guardrails": guardrails_report,
+            }
+        else:
+            intent = resolve_pi_intent(resolution, is_assistant=is_pi_assistant)
+            report["pi"] = {
+                "resource_loading": intent.resource_loading.value,
+                "tools_add_requested": list(intent.tools_add_requested),
+                "tools_add_planned": [],
+                "tools_skipped": [],
+                "engineering_rules": False,
+                "prompt_templates": [],
+                "footer": {
+                    "requested": intent.footer_requested,
+                    "planned": False,
+                    "nerd_font": False,
+                },
+                "guardrails": {
+                    "requested": intent.guardrails_requested,
+                    "planned": False,
+                    "version": PI_DAILY_GUARDRAILS_VERSION,
+                    "materialization": "not_checked",
+                    "qualification": CapabilityState.UNVERIFIED.value,
+                    "detail": None,
+                },
+            }
     if resolution.instance_remapped:
         report.update(instance_remapped=True, instance_source="profile")
     return report
@@ -221,6 +395,8 @@ def observe_host(
         observe_kwargs: dict[str, object] = {"authorized_instance": authorized_instance}
         if "scrubbed_vars" in parameters or accepts_kwargs:
             observe_kwargs["scrubbed_vars"] = resolution.env_vars_to_scrub
+        if "resolution" in parameters or accepts_kwargs:
+            observe_kwargs["resolution"] = resolution
         observation = observe(cwd, env, loaded_config, **observe_kwargs)
     else:
         observation_env = env

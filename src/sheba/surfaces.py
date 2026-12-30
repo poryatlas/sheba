@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
+from sheba.pi_daily import PI_DAILY_FOOTER_PIN
 from sheba.safeio import JS_TRIM_CHARS
 from sheba.types import (
     CapabilityState,
@@ -40,6 +41,11 @@ GUARDRAILS_ENTRYPOINTS = (
     "extensions/guardrails/index.ts",
     "extensions/permission-gate/index.ts",
 )
+GUARDRAILS_ALL_ENTRYPOINTS = (
+    *GUARDRAILS_ENTRYPOINTS,
+    "extensions/path-access/index.ts",
+    "extensions/herdr/index.ts",
+)
 
 
 @dataclass(frozen=True)
@@ -69,22 +75,51 @@ PI_FOOTER = BuiltinComponent(
     content_digest="f842b1a74b4cb51f869062f840c19be4bb2f5009417c64581a92c7ead0482981",
     content_size=6588,
 )
-BUILTIN_COMPONENTS = (PI_GUARDRAILS, PI_FOOTER)
+PI_DAILY_FOOTER = BuiltinComponent(
+    "pi.footer",
+    HostId.PI,
+    (Surface.TERMINAL_TUI,),
+    ("sheba-pi-footer.ts",),
+    CapabilityState.PASSED,
+    content_digest=PI_DAILY_FOOTER_PIN.sha256,
+    content_size=PI_DAILY_FOOTER_PIN.bytes,
+)
+BUILTIN_COMPONENTS = (PI_GUARDRAILS, PI_FOOTER, PI_DAILY_FOOTER)
 
 
 def guardrails_reference(ref: str) -> bool:
-    """Identify the scoped package or a path under its scoped installation directory."""
-    ref = ref.strip(JS_TRIM_CHARS).removeprefix("npm:").strip(JS_TRIM_CHARS)
-    return (
-        ref == GUARDRAILS_PACKAGE
-        or ref.startswith(GUARDRAILS_PACKAGE + "@")
-        or ref.rstrip("/").endswith("/" + GUARDRAILS_PACKAGE)
-        or any(
-            ref.endswith(f"/{GUARDRAILS_PACKAGE}/{entry.removesuffix('/index.ts')}{ending}")
-            for entry in GUARDRAILS_ENTRYPOINTS
-            for ending in ("", "/", "/index.ts", "/index.js")
-        )
-    )
+    """Identify the scoped package or any of its four entrypoint paths."""
+    cleaned = ref.strip(JS_TRIM_CHARS)
+    for prefix in ("npm:", "file://"):
+        if cleaned.startswith(prefix):
+            cleaned = cleaned.removeprefix(prefix).strip(JS_TRIM_CHARS)
+    normalized = cleaned.rstrip("/")
+    if normalized == GUARDRAILS_PACKAGE or normalized.startswith(GUARDRAILS_PACKAGE + "@"):
+        return True
+    if normalized.endswith("/" + GUARDRAILS_PACKAGE):
+        return True
+    for entry in GUARDRAILS_ALL_ENTRYPOINTS:
+        base = entry.removesuffix("/index.ts")
+        for ending in ("", "/index.ts", "/index.js"):
+            if normalized == f"{GUARDRAILS_PACKAGE}/{base}{ending}" or normalized.endswith(
+                f"/{GUARDRAILS_PACKAGE}/{base}{ending}"
+            ):
+                return True
+    return False
+
+
+def decide_daily_guardrails_intent(context: SurfaceContext) -> SurfaceDecision:
+    """Evaluate Daily-profile Guardrails intent before host/tree qualification.
+
+    Reuses ``PI_GUARDRAILS.allowed_surfaces`` without relaxing ``PI_GUARDRAILS.qualification``.
+    Returns an internal ``pending`` decision on ``terminal-tui`` that must be resolved to
+    ``enabled`` or ``blocked`` before planning completes.
+    """
+    if context.surface is None:
+        return SurfaceDecision(PI_GUARDRAILS.id, "blocked", "unverified_launch_surface")
+    if context.surface not in PI_GUARDRAILS.allowed_surfaces:
+        return SurfaceDecision(PI_GUARDRAILS.id, "excluded", "terminal_ui_only")
+    return SurfaceDecision(PI_GUARDRAILS.id, "pending", "daily_guardrails_pending")
 
 
 def invalid_component_surfaces() -> InvalidInputError:
